@@ -88,6 +88,14 @@ directory. The probe used an echoing receipt callback to isolate native
 behavior. The composed window acknowledgment, crash, retry, and GUI
 and CLI restore are still pending.
 
+With a private Cargo target and global hooks disabled, formatting,
+Clippy, dependency boundaries, four runtime ownership tests and five
+snapshot tests passed. The second workspace check failed in the
+existing real harness retry test after its fixture deadline elapsed.
+It passed in the first workspace run and failed in a targeted rerun.
+The navigation and workflow fixtures that failed to spawn in the
+first workspace run both passed when rerun individually.
+
 ## Limits / non-goals
 
 Use disposable state only. Live user windows, provider accounts, and

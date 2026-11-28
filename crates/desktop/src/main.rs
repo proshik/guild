@@ -13,6 +13,9 @@ use guild_desktop::{Root, actions, load_desk, logging, menu, paths};
 
 fn main() -> anyhow::Result<()> {
     let private_args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(result) = guild_desktop::system::pi_runtime::entry(&private_args) {
+        return result.map_err(|failure| anyhow::anyhow!("Pi runtime launch stopped: {failure}"));
+    }
     if let Some(result) = guild_desktop::update::helper::entry(&private_args) {
         return result.map_err(|failure| anyhow::anyhow!("update helper stopped: {failure:?}"));
     }

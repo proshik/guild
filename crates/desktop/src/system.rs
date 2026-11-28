@@ -1084,6 +1084,7 @@ pub mod close_prompt;
 pub mod color_sampler;
 pub mod default_app;
 pub mod open_files;
+pub mod pi_runtime;
 
 /// Local OSC7 authority comparison, without spawning a process or trusting env.
 pub(crate) fn local_hostname() -> Option<String> {

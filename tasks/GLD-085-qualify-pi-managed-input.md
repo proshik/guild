@@ -117,7 +117,8 @@ macOS launcher can conceal the session arguments from that census.
 ### Public API and acknowledgement limits
 
 The installed 1.7.0 extension implementation reads editor text from the
-core editor and tracks focus privately in the renderer. `isIdle()` and
+core editor. The follow-up probe below sampled TUI focus through a
+widget. `isIdle()` and
 `hasPendingMessages()` cover agent and queue activity. Before dispatch,
 Pi awaits input hooks and auth in `AgentSession.prompt()`. A check at the
 extension boundary cannot guard changes through that interval. OSC and
@@ -144,6 +145,30 @@ lifecycle events to a prompt using controlled timing and unique text.
 The extension call did not return a request-bound acceptance token. A
 visible turn start alone cannot prove which request ran in a live TUI
 where a person can submit too.
+
+### Focus sampling and abort probe
+
+A second Pi 1.7.0 PTY run used disposable state and the same localhost
+model fixture. A `ctx.ui.setWidget` factory received the public TUI object.
+The fixture captured `getFocusedComponent()` while the default composer
+was known to be focused, then compared object identity before submitting
+and in its `before_agent_start` handler. The handler called `ctx.abort()`
+if it detected a changed draft or focus. This identified the default
+composer in the fixture. The sample itself did not establish composer
+identity across arbitrary extensions or editor replacements.
+[Pi extension widgets](https://docs.pi.dev/latest/extensions#widgets-status-and-footer)
+
+| Scenario | Observed result |
+| --- | --- |
+| Picker open before submission | The focused component differed from the sampled composer. The initial guard refused and Pi made no model request. |
+| Draft changes during an input hook | The guard saw new draft text in `before_agent_start` and called `ctx.abort()`. Pi emitted `agent_start`, persisted the submitted text in the transcript and settled with `aborted=true`. It made no model request for that turn. |
+| Draft changes after the guard passes | A separately loaded extension awaited inside a later `before_agent_start` handler. The user typed a draft during that wait. Pi sent the prompt anyway and settled normally. The single model request also included the previously aborted prompt as history. |
+
+Focus sampling improves the initial check. Pi had already accepted the
+prompt into history when the startup abort suppressed the immediate
+model request. The later hook shows that focus or draft can still change
+after the final check. Live send requires atomic admission and a
+request-bound receipt.
 
 ### Error and recovery contract
 

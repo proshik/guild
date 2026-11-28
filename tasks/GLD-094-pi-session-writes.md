@@ -26,6 +26,8 @@ event when the selection is unchanged, even though it appends a record.
 
 - [x] In the byte-qualified Pi runtime, notify for successful persisted
       session name, compaction, model, thinking level and label appends.
+      Observe the saved Bash result and cache-warming usage that Pi can
+      append between turns.
 - [x] Scope notifications to the supplied native session manager. Closing or
       replacing a subscription excludes queued callbacks from the old owner.
 - [x] Coalesce changes before invoking the callback and preserve a later
@@ -51,7 +53,10 @@ checkpoint already in flight at unsubscribe.
 1. Reproduce stale metadata in real Pi and add a focused PTY fixture. The
    fixture first failed with the subscription missing.
 2. Observe the qualified append, then exercise native rename, compaction,
-   same-model selection, callback coalescing and reload in disposable state
-   with a deterministic localhost model.
+   same-model selection, an idle `!printf`, callback coalescing and reload
+   in disposable state with a deterministic localhost model. The scoped
+   review also checked the native cache-warming append path. The fixture
+   exercised its usage record directly through Pi's session manager, with
+   no live cache-warming timer or request.
 3. Keep journal ownership, save policy and the decision on restore
    eligibility in the integration task.

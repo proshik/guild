@@ -55,6 +55,13 @@ export default function (pi) {
   });
   pi.on("agent_settled", (_, ctx) => mark("settled", ctx.sessionManager));
   pi.on("session_shutdown", () => unsubscribe?.());
+  pi.registerCommand("fixture-cache-usage", {
+    description: "Append the native cache-warming usage record without a provider call",
+    handler: (_, ctx) => ctx.sessionManager.appendUsage("cache_warm", "fixture", "fixture", {
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    }),
+  });
   pi.registerCommand("fixture-title-burst", {
     description: "Append several titles during one input event",
     handler: () => {
@@ -133,6 +140,13 @@ def exercise(root, cli, model):
         assert reloaded["file"] == first["file"], reloaded
         pi.send("/name after reload")
         assert written(12, "session_info", name="after reload")["generation"] == 2
+        pi.send("!printf PERSISTED_BASH")
+        bash = written(13, "message")["tail"]["message"]
+        assert bash["role"] == "bashExecution" and bash["output"] == "PERSISTED_BASH", bash
+        pi.send("/fixture-cache-usage")
+        usage = written(14, "usage")["tail"]
+        assert usage["kind"] == "cache_warm" and usage["model"] == "fixture", usage
+
         prompts = [messages[-1]["content"][0]["text"] for messages in model.messages]
         assert prompts[:3] == ["FIRST", "SECOND", "THIRD"], prompts[:3]
         assert len(prompts) > 3 and all("FIRST" in text or "THIRD" in text
@@ -151,4 +165,4 @@ if __name__ == "__main__":
             finally:
                 provider.shutdown()
                 worker.join()
-    print("PASS native Pi metadata append, coalescing and reload")
+    print("PASS native Pi writes, coalescing and reload")

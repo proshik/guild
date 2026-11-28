@@ -81,8 +81,11 @@ function observeSessionWrites(SessionManager) {
   SessionManager.prototype._appendEntry = function (entry) {
     const result = append.call(this, entry);
     const subscription = subscriptions.get(this);
+    const checkpoint = metadata.has(entry.type) ||
+      (entry.type === "message" && entry.message?.role === "bashExecution") ||
+      (entry.type === "usage" && entry.kind === "cache_warm");
     // Pi keeps setup entries in memory until the first conversation message.
-    if (!subscription || !metadata.has(entry.type) || !this.persist ||
+    if (!subscription || !checkpoint || !this.persist ||
         !this.flushed || !this.getSessionFile()) return result;
 
     subscription.pending = true;

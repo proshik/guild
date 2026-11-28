@@ -19,6 +19,8 @@ would notice adds its line under `Unreleased` in its own branch.
 
 - Continue a stopped managed Pi task with a prompt and look up its original delivery receipt after restarting Guild. Pi session names, model changes and compaction are saved for the next reopen.
 
+- Configure Pi’s launch environment and model arguments in Tabs & agents.
+
 ### Fixed
 
 - Scrolling the project and group list stays responsive while Guild checks open Codex sessions for activity and usage limits.

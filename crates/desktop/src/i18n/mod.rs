@@ -420,6 +420,7 @@ labels! {
     SettingsSelection,
     LaunchPrefixes,
     LaunchPrefixHint,
+    PiLaunchPrefixHint,
     LaunchPrefixLabel,
     LaunchArgumentsLabel,
     SettingsNewSessions,

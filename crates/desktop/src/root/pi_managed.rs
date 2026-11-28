@@ -14,7 +14,9 @@ use std::time::Duration;
 use uuid::Uuid;
 
 mod binding;
+mod launch_options;
 use binding::BindingEndpoint;
+pub(crate) use launch_options::LaunchOptions;
 
 /// Private journal and transcript roots for one desktop's state.
 pub struct ManagedPi {
@@ -330,33 +332,6 @@ impl ManagedPi {
 }
 
 impl PiLaunch {
-    /// Managed storage and startup are owned by the reserved launch.
-    pub fn check_arguments(args: &[String]) -> Result<(), String> {
-        const RESERVED: &[&str] = &[
-            "--",
-            "--session",
-            "--session-dir",
-            "--session-id",
-            "--continue",
-            "-c",
-            "--resume",
-            "-r",
-            "--fork",
-            "--no-session",
-            "--export",
-            "--print",
-            "-p",
-            "--mode",
-        ];
-        if args.iter().any(|arg| {
-            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            RESERVED.contains(&flag)
-        }) {
-            return Err("Pi launch arguments override the managed interactive session.".into());
-        }
-        Ok(())
-    }
-
     pub fn binding_path(&self) -> &Path {
         self.binding.path()
     }
@@ -382,14 +357,7 @@ impl PiLaunch {
 
 impl crate::Root {
     pub(super) fn check_managed_pi_launch(&self, session: SessionId) -> Result<(), String> {
-        let settings = self.session_launch_settings(session);
-        let kind = guild_session::HarnessKind::Pi;
-        if !settings.launch_prefixes.get(kind).trim().is_empty() {
-            return Err("Managed Pi requires a direct launch to retain its runtime lease.".into());
-        }
-        let args = shell_words::split(settings.launch_arguments.get(kind))
-            .map_err(|error| format!("Invalid launch arguments: {error}"))?;
-        PiLaunch::check_arguments(&args)
+        LaunchOptions::configured(&self.session_launch_settings(session)).map(drop)
     }
 
     pub(super) fn pending_pi_body(
@@ -503,23 +471,6 @@ impl crate::Root {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn managed_storage_flags_cannot_be_overridden() {
-        for flag in [
-            "--session=/tmp/another.jsonl",
-            "--no-session",
-            "-r",
-            "--",
-            "--mode=rpc",
-        ] {
-            assert!(PiLaunch::check_arguments(&[flag.into()]).is_err());
-        }
-        assert!(
-            PiLaunch::check_arguments(&["--offline".into(), "--model".into(), "fixture".into()])
-                .is_ok()
-        );
-    }
 
     #[test]
     fn restore_refuses_legacy_records_and_can_retry_an_ungranted_reservation() {

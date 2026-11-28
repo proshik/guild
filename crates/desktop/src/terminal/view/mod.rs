@@ -1812,17 +1812,20 @@ pub(crate) fn open_prepared(
         }
         command.arg(first);
     }
-    let extra = shell_words::split(arguments).map_err(|error| {
-        TerminalError::Pty(anyhow::anyhow!("Invalid launch arguments: {error}"))
-    })?;
-    if let Some(prepared) = &managed_pi {
-        crate::root::pi_managed::PiLaunch::check_arguments(&extra)
+    let (extra, prefix) = if harness == HarnessKind::Pi {
+        let options = crate::root::pi_managed::LaunchOptions::parse(prefix, arguments)
             .map_err(|error| TerminalError::Pty(anyhow::anyhow!("{error}")))?;
-        if !prefix.trim().is_empty() {
-            return Err(TerminalError::Pty(anyhow::anyhow!(
-                "Managed Pi requires a direct launch to retain its runtime lease"
-            )));
+        for (key, value) in &options.environment {
+            command.env(key, value);
         }
+        (options.arguments_for(selection), "")
+    } else {
+        let extra = shell_words::split(arguments).map_err(|error| {
+            TerminalError::Pty(anyhow::anyhow!("Invalid launch arguments: {error}"))
+        })?;
+        (extra, prefix)
+    };
+    if let Some(prepared) = &managed_pi {
         command.args(prepared.launch.session_args());
     }
     command

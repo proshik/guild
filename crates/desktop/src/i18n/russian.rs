@@ -615,6 +615,9 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::LaunchPrefixes => "Команда запуска",
         Text::LaunchPrefixLabel => "Префикс (перед программой)",
         Text::LaunchArgumentsLabel => "Аргументы (после программы)",
+        Text::PiLaunchPrefixHint => {
+            "Укажите env NAME=value и параметры модели, провайдера или рассуждения для следующего запуска Pi."
+        }
         Text::LaunchPrefixHint => {
             "Префикс и аргументы применяются к будущим запускам. Кавычки учитываются, переменные не подставляются. Затем идут флаги Guild."
         }

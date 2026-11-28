@@ -963,12 +963,22 @@ fn real_empty_launch_fields_without_project_accept_click_and_typing(cx: &mut Tes
             guild_session::HarnessKind::OpenCode,
             true,
         ),
+        (
+            "pi-launch-prefix-input",
+            guild_session::HarnessKind::Pi,
+            false,
+        ),
+        (
+            "pi-launch-prefix-input-arguments",
+            guild_session::HarnessKind::Pi,
+            true,
+        ),
     ] {
         root.update(visual, |root, cx| {
             root.settings_query = match kind {
                 guild_session::HarnessKind::Claude => "Claude Code",
                 guild_session::HarnessKind::Codex => "Codex",
-                guild_session::HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
+                guild_session::HarnessKind::Pi => "Pi",
                 guild_session::HarnessKind::OpenCode => "OpenCode",
             }
             .into();

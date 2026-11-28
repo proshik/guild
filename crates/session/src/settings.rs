@@ -75,6 +75,8 @@ pub struct LaunchPrefixes {
     pub codex: String,
     /// OpenCode's prefix.
     pub opencode: String,
+    /// Pi's launch settings.
+    pub pi: String,
 }
 impl LaunchPrefixes {
     /// The independently configured value for this harness.
@@ -83,7 +85,7 @@ impl LaunchPrefixes {
             crate::HarnessKind::Claude => &self.claude,
             crate::HarnessKind::Codex => &self.codex,
             crate::HarnessKind::OpenCode => &self.opencode,
-            crate::HarnessKind::Pi => "",
+            crate::HarnessKind::Pi => &self.pi,
         }
     }
     /// Edit one harness without changing the others.
@@ -92,7 +94,7 @@ impl LaunchPrefixes {
             crate::HarnessKind::Claude => &mut self.claude,
             crate::HarnessKind::Codex => &mut self.codex,
             crate::HarnessKind::OpenCode => &mut self.opencode,
-            crate::HarnessKind::Pi => return,
+            crate::HarnessKind::Pi => &mut self.pi,
         } = value;
     }
 }
@@ -1222,6 +1224,12 @@ mod launch_prefix_tests {
         let mut configured = configured;
         configured.launch_arguments.codex = "--model glm".into();
         configured.launch_arguments.claude = "--model 'another model'".into();
+        configured
+            .launch_prefixes
+            .set(crate::HarnessKind::Pi, "env FIXTURE=local".into());
+        configured
+            .launch_arguments
+            .set(crate::HarnessKind::Pi, "--model fixture".into());
         let restored: Settings =
             serde_json::from_str(&serde_json::to_string(&configured).unwrap()).unwrap();
         let value = serde_json::to_value(restored).unwrap();
@@ -1234,5 +1242,7 @@ mod launch_prefix_tests {
             "--model 'another model'"
         );
         assert_eq!(value["launch_arguments"]["opencode"], "");
+        assert_eq!(value["launch_prefixes"]["pi"], "env FIXTURE=local");
+        assert_eq!(value["launch_arguments"]["pi"], "--model fixture");
     }
 }

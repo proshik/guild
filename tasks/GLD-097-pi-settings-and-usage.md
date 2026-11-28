@@ -7,9 +7,11 @@ priority: 2
 component: desktop
 depends_on: [GLD-091, GLD-092]
 touches:
-  - CHANGELOG.md
   - crates/desktop/src/i18n/**
   - crates/desktop/src/root/pi_managed.rs
+  - crates/desktop/src/root/pi_managed/**
+  - crates/desktop/src/root/command.rs
+  - crates/desktop/src/root/body.rs
   - crates/desktop/src/root/usage.rs
   - crates/desktop/src/terminal/view/**
   - crates/desktop/src/view/settings/**
@@ -29,9 +31,7 @@ needs_person: true
 Give Pi the existing Launch command row in Tabs & agents and show the
 focused Pi conversation's usage in the title bar.
 
-The Settings and Usage boards are proposals awaiting approval. The acceptance
-criteria below describe the proposed behavior. Implementation starts after
-the user approves the Penpot design.
+The user approved the Settings and Usage boards in Penpot on 2026-11-29.
 
 ## Acceptance
 
@@ -40,9 +40,9 @@ the user approves the Penpot design.
       launch, including a managed reopen.
 - [ ] When the Pi prefix is empty or contains `env NAME=value` with one or
       more literal assignments, Guild starts the same owned native Pi
-      process. Values are passed directly in its environment. Shell
-      expansion, commands, wrappers and overrides of reserved Guild, Node
-      or session settings are refused before launch.
+      process. Values are passed literally in its environment. Commands,
+      wrappers and overrides of reserved runtime, session and Network
+      settings are refused before launch.
 - [ ] When a person provides launch arguments, Guild accepts the reviewed
       value forms for `--model`, `--provider`, `--models` and `--thinking`.
       It refuses malformed options, free positional input and flags that
@@ -64,9 +64,13 @@ the user approves the Penpot design.
 Reuse the Launch command row and its fields. Interpret Pi's prefix as
 literal environment assignments inside the existing launch path. Inserting
 a shell or a process wrapper could break the link between the PTY owner,
-the runtime lease and the first Pi binding. Review the argument arity,
-supported values, protected environment names and precedence with workflow
-launch selection before wiring the fields.
+the runtime lease and the first Pi binding. Reserve runtime selectors such
+as PATH, HOME, and XDG data and config paths, dynamic linker, Node, Guild and
+Pi ownership variables, and Network's proxy keys. Settings options take
+separate values. An explicit workflow model takes precedence over the
+Settings provider and model, and explicit workflow thinking takes
+precedence over Settings thinking. With no explicit option for a restored
+choice, native Pi reads the model or thinking level from the saved branch.
 
 Use a bounded read-only source on a background worker. Identify the exact Pi
 conversation by its current binding and discard results when that binding
@@ -83,7 +87,7 @@ The boards are on **Guild — Screens → Proposals**, page
 
 ## Plan
 
-1. [ ] Obtain approval for the Settings and Usage boards. Review the launch
+1. [x] Obtain approval for the Settings and Usage boards. Review the launch
    grammar, environment ownership and candidate read-only usage source.
 2. [ ] Pin allowed and refused launches with tests. Wire the Pi row and
    settings into native launch, then verify saved values, fresh launch and

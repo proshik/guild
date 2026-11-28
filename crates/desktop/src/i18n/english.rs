@@ -617,6 +617,9 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::LaunchPrefixHint => {
             "Prefix and arguments apply to future launches. Shell quoting is supported; variables are not expanded. Guild flags follow."
         }
+        Text::PiLaunchPrefixHint => {
+            "Use env NAME=value and model, provider or thinking options for the next Pi launch."
+        }
         Text::SettingsNewSessions => "New tabs",
         Text::SettingsSessionList => "Session list",
         Text::SettleAfterTitle => "Settle sessions after",

@@ -551,6 +551,8 @@ pub fn settled(status: &str, turned: bool) -> bool {
 /// How a wait on a session stands — M5.12, for `guild agent wait`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Waited {
+    /// Pi reported an interrupted or failed turn.
+    Unsuccessful,
     /// What it was doing is over: [`settled`].
     Finished,
     /// Its tab was closed, so nothing more will happen in it.
@@ -575,7 +577,14 @@ pub fn waited(agent: &Agent) -> Waited {
         Waited::Closed
     } else if agent.exited {
         Waited::Exited
-    } else if settled(&agent.status, agent.turned) {
+    } else if agent.harness == Some(crate::HarnessKind::Pi)
+        && matches!(agent.status.as_str(), "cancelled" | "failed")
+    {
+        Waited::Unsuccessful
+    } else if settled(
+        &agent.status,
+        agent.turned && agent.harness != Some(crate::HarnessKind::Pi),
+    ) {
         Waited::Finished
     } else {
         Waited::Going

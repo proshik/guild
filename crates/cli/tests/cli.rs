@@ -1573,7 +1573,12 @@ fn agent_read_refuses_missing_mapping_and_unknown_telemetry_does_not_finish_wait
             if args[1] == "wait" {
                 assert_eq!(out.status.code(), Some(5));
             } else {
-                assert!(String::from_utf8_lossy(&out.stderr).contains("conversation identity"));
+                let expected = if harness == guild_session::HarnessKind::Pi {
+                    "Use the Pi tab"
+                } else {
+                    "conversation identity"
+                };
+                assert!(String::from_utf8_lossy(&out.stderr).contains(expected));
             }
             asked.join().unwrap();
             std::fs::remove_file(&socket).unwrap();

@@ -471,6 +471,7 @@ fn inspect_origin_with(
         return Err("workflow.recovery: original cwd is missing; HOME fallback refused".into());
     }
     match origin.harness {
+        HarnessKind::Pi => Err("workflow.recovery: Pi assignment is unavailable".into()),
         HarnessKind::Claude => {
             let projects = crate::paths::claude_projects_dir();
             let candidates: Vec<_> = std::fs::read_dir(&projects)

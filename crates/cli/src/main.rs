@@ -535,6 +535,7 @@ fn harness_of(named: Option<&str>) -> Result<Option<guild_session::HarnessKind>,
         Some("claude") => Ok(Some(guild_session::HarnessKind::Claude)),
         Some("opencode") => Ok(Some(guild_session::HarnessKind::OpenCode)),
         Some("codex") => Ok(Some(guild_session::HarnessKind::Codex)),
+        Some("pi") => Ok(Some(guild_session::HarnessKind::Pi)),
         Some(other) => {
             eprintln!("guild: unknown harness `{other}`\n\n{USAGE}");
             Err(ExitCode::from(2))
@@ -576,12 +577,18 @@ fn read_agent(session: &str, count: usize, json: bool) -> ExitCode {
             "the window has no harness identity for this session — update Guild if it is an older window",
         );
     };
+    if harness == guild_session::HarnessKind::Pi {
+        return refuse_locally(
+            "Use the Pi tab to read this conversation. Guild does not yet support reading Pi sessions.",
+        );
+    }
     let Some(conversation) = agent.conversation.as_deref().filter(|id| !id.is_empty()) else {
         return refuse_locally(
             "the window has not observed this harness's conversation identity yet — inspect its tab; no conversation will be guessed",
         );
     };
     let replies = match harness {
+        guild_session::HarnessKind::Pi => unreachable!("Pi read was refused above"),
         guild_session::HarnessKind::Claude => {
             let Some(path) = guild_session::transcript::path(
                 &guild_session::transcript::projects_dir(),
@@ -664,6 +671,15 @@ fn wait_agent(
         // and this is *the thing you waited for is not there any more*.
         let gone = match guild_session::command::waited(&agent) {
             Waited::Going => None,
+            Waited::Unsuccessful => {
+                if json {
+                    print_agent(&agent);
+                }
+                return refuse_locally(&format!(
+                    "Pi session {session} ended its turn as {}; inspect the Pi tab",
+                    agent.status
+                ));
+            }
             Waited::Finished => {
                 if json {
                     print_agent(&agent);
@@ -1200,7 +1216,7 @@ Usage:
   guild worktree open [PATH] [--workspace WORKSPACE_ID] [--json]
                                       make a checkout a root and bring it to the
                                       front; no PATH is the folder you are in
-  guild worktree create NAME [--from PATH] [--base REF] [--prompt TEXT | --from-file PATH] [--front] [--workspace WORKSPACE_ID] [--harness claude|opencode|codex] [--json]
+  guild worktree create NAME [--from PATH] [--base REF] [--prompt TEXT | --from-file PATH] [--front] [--workspace WORKSPACE_ID] [--harness claude|opencode|codex|pi] [--json]
                                       a new worktree on a new branch NAME, beside
                                       the repository, from its main branch or REF;
                                       answered once git has made it, or refused
@@ -1210,7 +1226,7 @@ Usage:
                                       remove a worktree and keep its branch; what
                                       git ignores in it is named, and deleted only
                                       with --delete-ignored
-  guild session new [--worktree PATH] [--workspace WORKSPACE_ID] [--prompt TEXT | --from-file PATH] [--front] [--harness claude|opencode|codex] [--json]
+  guild session new [--worktree PATH] [--workspace WORKSPACE_ID] [--prompt TEXT | --from-file PATH] [--front] [--harness claude|opencode|codex|pi] [--json]
                                       an agent session in a tab, in that worktree
                                       (the one you are in by default), asked TEXT
                                       first; behind your work unless --front;
@@ -1218,7 +1234,7 @@ Usage:
                                       + opens: the one chosen in Settings, else
                                       the first installed; refused when that is
                                       the Terminal or the agent is not installed
-  guild session new --group NAME [--workspace WORKSPACE_ID] [--prompt TEXT | --from-file PATH] [--front] [--harness claude|opencode|codex] [--json]
+  guild session new --group NAME [--workspace WORKSPACE_ID] [--prompt TEXT | --from-file PATH] [--front] [--harness claude|opencode|codex|pi] [--json]
                                       the same, in the folder a project group is
                                       bound to; refused when it has none
   guild group check [--workspace WORKSPACE_ID] [--json] [--] [NAME]

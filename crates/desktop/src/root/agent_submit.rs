@@ -41,6 +41,10 @@ impl Root {
             refuse("Session is no longer open".into());
             return;
         };
+        if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
+            refuse("Pi live input is unavailable. Type directly in the Pi tab.".into());
+            return;
+        }
         if !record.open {
             refuse("Session is closed".into());
             return;

@@ -700,6 +700,9 @@ labels! {
     AgentClaudeCode,
     AgentOpenCode,
     AgentCodex,
+    AgentPi,
+    PiNeedsVersion,
+    PiCannotReopen,
     OpenCodeNeedsV2,
     /// A conversation continued while its last process is still closing.
     ResumeStillClosing,
@@ -1885,6 +1888,7 @@ impl Ui {
             guild_session::HarnessKind::Claude => Text::AgentClaudeCode,
             guild_session::HarnessKind::OpenCode => Text::AgentOpenCode,
             guild_session::HarnessKind::Codex => Text::AgentCodex,
+            guild_session::HarnessKind::Pi => Text::AgentPi,
         });
         let page = kind.install_page();
         match self.0 {
@@ -3161,11 +3165,7 @@ impl Ui {
 
 impl Ui {
     pub fn harness_failure(self, harness: guild_session::HarnessKind, code: u32) -> String {
-        let name = match harness {
-            guild_session::HarnessKind::Claude => "Claude Code",
-            guild_session::HarnessKind::Codex => "Codex",
-            guild_session::HarnessKind::OpenCode => "OpenCode",
-        };
+        let name = harness.name();
         match self.0 {
             Language::Russian => format!("{name} не смог продолжить работу (код {code})."),
             Language::English => format!("{name} could not continue (exit {code})."),

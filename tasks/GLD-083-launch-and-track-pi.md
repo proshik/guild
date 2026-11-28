@@ -2,15 +2,18 @@
 id: GLD-083
 title: Launch and track Pi sessions in Guild
 kind: feature
-status: backlog
+status: in_progress
 priority: 2
 component: desktop
 depends_on: [GLD-082]
 touches:
+  - CHANGELOG.md
   - README.md
   - crates/session/src/**
+  - crates/session/tests/**
   - crates/desktop/src/**
   - crates/desktop/assets/hooks/**
+  - crates/desktop/assets/ui/mark-pi.svg
   - crates/desktop/tests/**
   - crates/cli/src/**
   - crates/cli/tests/**
@@ -19,15 +22,15 @@ touches:
 harness: any
 reviews: {spec: 0, code: 2}
 created: "2026-11-28"
-needs_person: true
+needs_person: false
 ---
 
 ## Goal
 
 Make Pi available as a Guild tab and a fresh CLI-started worktree session.
 Let callers wait for a turn using the same status board as the existing
-harnesses. The following design is proposed pending agreement and the
-qualification in GLD-082.
+harnesses. The launch and status constraints follow the measured GLD-082
+qualification.
 
 ## Acceptance
 
@@ -73,6 +76,17 @@ qualification in GLD-082.
 
 ## Design
 
+The user approved all four boards in Guild — Screens → Proposals
+(`f8703b5a-600a-8013-8008-faa7b6c797d7`) on 2026-11-28.
+Use the neutral π mark. The start grid shows five tiles, with Pi after
+Codex and before Terminal, and wraps to 3+2 in narrow panes. Pi uses
+key 4 and Terminal uses T. Missing Pi uses the existing not-on-PATH
+treatment. Append Pi as the fifth entry in launcher and persisted
+default order, preserving Terminal ordinal 4. Tabs & agents offers Pi
+in both the default chooser and the reorder control. Automatic fallback
+is Claude Code, Codex, OpenCode, Pi, Terminal. Pi retains native trust
+and permissions.
+
 Add Pi to the shared harness catalog and persisted run vocabulary. Reuse
 the launch and availability paths and existing terminal ownership and
 status board. Use native OSC 7501 for status and attach a Guild-owned
@@ -117,6 +131,26 @@ Close a Pi tab and restart Guild or switch workspaces to verify record
 retention and absence of a replacement launch.
 Check the old three harnesses and saved default settings with the same
 entry points. Verify the final UI against the approved Penpot proposal.
+
+## Verification
+
+The catalog and wait regressions failed against the old behavior: Pi was
+an unknown choice and an idle Pi record with a previous turn finished a
+wait. The isolated dev window used Pi 1.7.0 with a loopback SSE fixture
+and a fixture key. It exercised concurrent sessions, literal Unicode and
+multiline input, a retry after 429, permanent failure after 401, Escape
+cancellation, missing and old binaries, a fresh CLI worktree task,
+unsupported command refusals and retention of both closed and previously
+open records after restart. A fixture extension invoked the bundled CLI
+from Pi with the assigned Guild socket and session environment.
+Stopping the owned Pi process returned wait exit code 6. With an untrusted
+fixture project, Pi drew its native trust dialog and Guild kept the pending
+initial task at unknown, with no request to the fixture model. A standalone
+version probe created no files in its disposable agent directory.
+The exact Pi UUID and absolute session file were present in the saved
+project record. The cancellation returned a nonzero wait result with
+`cancelled`; reducer tests cover the absence of Done publication.
+Decision 60 records the launch, status and retention boundaries.
 
 ## Limits / non-goals
 

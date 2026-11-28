@@ -39,6 +39,7 @@ impl Launcher {
             "2" => Some(1),
             "3" => Some(2),
             "4" => Some(3),
+            "5" => Some(4),
             _ => None,
         }
     }
@@ -225,7 +226,7 @@ impl Root {
         {
             return false;
         }
-        let digit = matches!(event.keystroke.key.as_str(), "1" | "2" | "3" | "4");
+        let digit = matches!(event.keystroke.key.as_str(), "1" | "2" | "3" | "4" | "5");
         let navigation = matches!(
             event.keystroke.key.as_str(),
             "up" | "down" | "enter" | "escape"
@@ -264,7 +265,9 @@ impl Root {
         let Some(index) = index else {
             return digit;
         };
-        let tab = self.settings.tab_launcher_order()[index];
+        let Some(&tab) = self.settings.tab_launcher_order().get(index) else {
+            return true;
+        };
         if let Some(project) = self.active_project {
             let kind = crate::start::harness_of(tab);
             if kind.is_none_or(|kind| self.available.shown().contains(&kind)) {
@@ -292,6 +295,9 @@ mod tests {
         launcher.modifiers(false);
         launcher.modifiers(true);
         assert_eq!(launcher.digit("4", false), Some(3));
+        launcher.modifiers(false);
+        launcher.modifiers(true);
+        assert_eq!(launcher.digit("5", false), Some(4));
     }
     #[test]
     fn repeat_and_other_shortcuts_never_launch() {

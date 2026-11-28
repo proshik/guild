@@ -126,6 +126,7 @@ fn runs_of(tab: guild_session::DefaultTab) -> Runs {
         DefaultTab::Claude => Runs::Claude(SessionMode::Terminal),
         DefaultTab::OpenCode => Runs::OpenCode(SessionMode::Terminal),
         DefaultTab::Codex => Runs::Codex(SessionMode::Terminal),
+        DefaultTab::Pi => Runs::Pi(SessionMode::Terminal),
         DefaultTab::Terminal => Runs::Shell,
     }
 }
@@ -268,6 +269,11 @@ impl Root {
             cx.notify();
             return;
         }
+        if matches!(runs, Runs::Pi(_)) && Self::pi_floor_missed() {
+            self.warn(self.ui().text(crate::i18n::Text::PiNeedsVersion).into());
+            cx.notify();
+            return;
+        }
         self.open_tab(project, runs, cx);
         self.refocus(window, cx);
     }
@@ -290,6 +296,11 @@ impl Root {
         })
     }
 
+    pub(crate) fn pi_floor_missed() -> bool {
+        let path = guild_session::login_path::path_or_inherited();
+        guild_session::HarnessKind::Pi.floor_miss(&path).is_some()
+    }
+
     /// The `Runs` a harness picked from the add button runs — M14. Claude
     /// and the other harnesses always run in terminals.
     pub(crate) fn runs_for_pick(&self, kind: guild_session::HarnessKind) -> Runs {
@@ -298,6 +309,7 @@ impl Root {
             HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
             HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
             HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
+            HarnessKind::Pi => Runs::Pi(SessionMode::Terminal),
         }
     }
 
@@ -545,6 +557,10 @@ impl Root {
         // workspace not shown — stays closed: a restart reopens what was
         // open, and nothing else.
         if !record.open {
+            return;
+        }
+        if matches!(record.runs, Runs::Pi(_)) {
+            self.desk.close_session(id);
             return;
         }
         let (runs, project, workspace, cwd) = (
@@ -1254,6 +1270,9 @@ impl Root {
             })
             .ok_or("Retained task body disappeared")?;
         let record = self.desk.session(id).ok_or("Task disappeared")?.clone();
+        if matches!(record.runs, Runs::Pi(_)) {
+            return Err(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
+        }
         view.update(cx, |v, _| v.release_quiescent(leader))?;
         let body = Body::open(
             id,
@@ -1304,6 +1323,11 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> Option<TabId> {
         let record = self.desk.session(id)?;
+        if matches!(record.runs, Runs::Pi(_)) && self.tab_holding(id).is_none() {
+            self.warn(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
+            cx.notify();
+            return None;
+        }
         let (runs, project, workspace, cwd) = (
             record.runs,
             record.project,
@@ -1714,10 +1738,11 @@ impl Root {
                 // and then `reopen` forgets it. An empty window is not
                 // what the gesture promises, so a fresh tab of the same
                 // kind takes its place.
-                if !self
-                    .tabs
-                    .iter()
-                    .any(|open| open.sessions().any(|shown| shown == id))
+                if !matches!(runs, Runs::Pi(_))
+                    && !self
+                        .tabs
+                        .iter()
+                        .any(|open| open.sessions().any(|shown| shown == id))
                 {
                     self.open_tab(project, runs, cx);
                 }

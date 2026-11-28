@@ -18,6 +18,8 @@ pub enum Agent {
     OpenCode,
     /// Codex.
     Codex,
+    /// Pi.
+    Pi,
 }
 
 impl Agent {
@@ -27,6 +29,7 @@ impl Agent {
             Self::ClaudeCode => HarnessKind::Claude,
             Self::OpenCode => HarnessKind::OpenCode,
             Self::Codex => HarnessKind::Codex,
+            Self::Pi => HarnessKind::Pi,
         }
     }
 
@@ -36,6 +39,7 @@ impl Agent {
             Self::ClaudeCode => guild_session::DefaultTab::Claude,
             Self::OpenCode => guild_session::DefaultTab::OpenCode,
             Self::Codex => guild_session::DefaultTab::Codex,
+            Self::Pi => guild_session::DefaultTab::Pi,
         }
     }
 
@@ -44,6 +48,7 @@ impl Agent {
             HarnessKind::Claude => Self::ClaudeCode,
             HarnessKind::OpenCode => Self::OpenCode,
             HarnessKind::Codex => Self::Codex,
+            HarnessKind::Pi => Self::Pi,
         }
     }
 }

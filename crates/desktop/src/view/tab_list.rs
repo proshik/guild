@@ -510,6 +510,7 @@ mod tests {
                 guild_session::DefaultTab::OpenCode,
                 guild_session::DefaultTab::Codex,
                 guild_session::DefaultTab::Terminal,
+                guild_session::DefaultTab::Pi,
             ]
         );
         for tab in guild_session::DefaultTab::ALL {

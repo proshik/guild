@@ -62,6 +62,7 @@ pub(crate) fn kind_text(kind: Agent) -> Text {
         Agent::ClaudeCode => Text::AgentClaudeCode,
         Agent::OpenCode => Text::AgentOpenCode,
         Agent::Codex => Text::AgentCodex,
+        Agent::Pi => Text::AgentPi,
     }
 }
 

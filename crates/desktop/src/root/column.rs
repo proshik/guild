@@ -570,6 +570,7 @@ impl Root {
                         guild_session::Runs::Claude(_) => guild_session::DefaultTab::Claude,
                         guild_session::Runs::OpenCode(_) => guild_session::DefaultTab::OpenCode,
                         guild_session::Runs::Codex(_) => guild_session::DefaultTab::Codex,
+                        guild_session::Runs::Pi(_) => guild_session::DefaultTab::Pi,
                         guild_session::Runs::Shell => guild_session::DefaultTab::Terminal,
                     },
                     // A tab whose face is a file beside a session pane.

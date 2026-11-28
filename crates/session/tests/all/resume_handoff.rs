@@ -245,6 +245,7 @@ fn saved_terminal_tasks_of_every_harness_admit_exact_startup_conversations() {
             HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
             HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
             HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
+            HarnessKind::Pi => continue,
         };
         let mut record = SessionRecord::new("task".into(), project, dir.path().into(), runs);
         record.task = true;

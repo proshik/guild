@@ -7,6 +7,10 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Added
+
+- Open Pi sessions from the start screen, tab launcher or `guild session new --harness pi`. Choose Pi as your default in Tabs & agents and follow its turn status in Guild.
+
 ## [v0.1.0] - 2026-11-28
 
 ### Fixed

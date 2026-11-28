@@ -19,6 +19,7 @@ use crate::{Body, Root, Tab};
 enum LifecycleEvent {
     Hook(serde_json::Value),
     Interrupted(SessionId),
+    PiReport(SessionId, Option<crate::terminal::program_status::Report>),
 }
 
 /// The hook package on disk, and the socket listening for it.
@@ -147,6 +148,24 @@ impl Root {
         }
     }
 
+    fn pi_terminal(
+        &self,
+        id: SessionId,
+        cx: &gpui::App,
+    ) -> Option<gpui::Entity<crate::terminal::view::TerminalTab>> {
+        self.tabs
+            .iter()
+            .flat_map(Tab::bodies)
+            .find_map(|body| match body {
+                Body::Terminal { session, view, .. }
+                    if *session == id && view.read(cx).pi_status().is_some() =>
+                {
+                    Some(view.clone())
+                }
+                _ => None,
+            })
+    }
+
     /// Forget what was said about a session's turn: its displayed status
     /// and the managed-input latch both.
     pub(crate) fn forget_status(&mut self, session: SessionId) {
@@ -255,14 +274,7 @@ impl Root {
         // Escape predating a prompt must not cancel that new turn; one arriving
         // after the prompt must still cancel it. Do not reorder all interrupts
         // to one side of the hook batch.
-        let mut events: Vec<_> = self
-            .hooks
-            .as_ref()
-            .map(|state| state.receiver.poll_observed())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(at, payload)| (at, LifecycleEvent::Hook(payload)))
-            .collect();
+        let mut events = Vec::new();
         for body in self.tabs.iter().flat_map(crate::Tab::bodies) {
             if let Body::Terminal { session, view, .. } = body
                 && let Some(at) = view.update(cx, |view, _| view.take_interrupt())
@@ -270,11 +282,46 @@ impl Root {
                 events.push((at, LifecycleEvent::Interrupted(*session)));
             }
         }
+        let mut pi_reports = Vec::new();
+        for body in self.tabs.iter().flat_map(Tab::bodies) {
+            if let Body::Terminal { session, view, .. } = body
+                && view.read(cx).pi_status().is_some()
+            {
+                let (changes, lost) = view.read(cx).take_status_changes();
+                if lost > 0 {
+                    view.update(cx, |view, _| view.pi_discontinuity());
+                    pi_reports.push((*session, None));
+                } else {
+                    events.extend(changes.into_iter().map(|change| {
+                        (change.at, LifecycleEvent::PiReport(*session, change.record))
+                    }));
+                }
+            }
+        }
+        // Drain the PTY first. An extension hook acknowledged before the
+        // child writes an OSC report must be available for the same pass.
+        events.extend(
+            self.hooks
+                .as_ref()
+                .map(|state| state.receiver.poll_observed())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(at, payload)| (at, LifecycleEvent::Hook(payload))),
+        );
         events.sort_by_key(|(at, _)| *at);
         let mut managed_starts = Vec::new();
         for (_, event) in events {
             let payload = match event {
                 LifecycleEvent::Hook(payload) => payload,
+                LifecycleEvent::PiReport(session, report) => {
+                    if let Some(view) = self.pi_terminal(session, cx)
+                        && let Some(report) =
+                            view.update(cx, |view, _| view.pi_report(report.as_ref()))
+                    {
+                        pi_reports.push((session, Some(report)));
+                    }
+                    continue;
+                }
                 LifecycleEvent::Interrupted(session) => {
                     // Esc is no status: the program says what it does next.
                     self.latch.apply(session, Signal::Interrupted);
@@ -305,6 +352,27 @@ impl Root {
                     .find(|tab| tab.sessions().any(|shown| shown == current))
                     .map(|tab| (tab.id, current))
             });
+            if let Some(pi_event) = payload.get("pi_event") {
+                if let Some((_, session)) = tab
+                    && let Some(view) = self.pi_terminal(session, cx)
+                    && let Some(runtime) = payload["guild_runtime"].as_str()
+                    && let Ok(event) = serde_json::from_value(pi_event.clone())
+                {
+                    use crate::terminal::view::pi::Witness;
+                    match view.update(cx, |view, _| view.pi_event(runtime, event)) {
+                        Witness::Bound(identity) => {
+                            self.desk
+                                .record_pi_session(session, identity.id, identity.file);
+                            records_changed = true;
+                            pi_reports.push((session, None));
+                        }
+                        Witness::Unbound => pi_reports.push((session, None)),
+                        Witness::Report(report) => pi_reports.push((session, Some(report))),
+                        Witness::Ignored => {}
+                    }
+                }
+                continue;
+            }
             // A delayed hook from a prior launch cannot change this runtime's
             // identity, Probe cursor or continuation acknowledgement.
             if let (Some((_, session)), Some(runtime)) = (tab, payload["guild_runtime"].as_str()) {
@@ -334,6 +402,7 @@ impl Root {
                     guild_session::HarnessKind::Claude => "session_id",
                     guild_session::HarnessKind::OpenCode => "oc_session",
                     guild_session::HarnessKind::Codex => "codex_session",
+                    guild_session::HarnessKind::Pi => continue,
                 };
                 if let Some(conversation) = payload
                     .get(field)
@@ -545,7 +614,9 @@ impl Root {
         // so a turn that began and ended between two polls is two changes.
         let mut reports = Vec::new();
         for body in self.tabs.iter().flat_map(Tab::bodies) {
-            if let Body::Terminal { session, view, .. } = body {
+            if let Body::Terminal { session, view, .. } = body
+                && view.read(cx).pi_status().is_none()
+            {
                 let (changes, lost) = view.read(cx).take_status_changes();
                 if lost > 0 {
                     tracing::warn!(
@@ -557,8 +628,11 @@ impl Root {
                 reports.extend(changes.into_iter().map(|change| (*session, change)));
             }
         }
-        for (session, change) in reports {
-            let record = change.record.as_ref().and_then(|r| r.reported());
+        let reports = reports
+            .into_iter()
+            .map(|(session, change)| (session, change.record.as_ref().and_then(|r| r.reported())))
+            .chain(pi_reports);
+        for (session, record) in reports {
             let outcome = self.board.report(session, record);
             changed |= outcome.changed;
             records_changed |=

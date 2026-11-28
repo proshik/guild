@@ -7,6 +7,7 @@ mod drawing;
 mod find_bar;
 mod hover;
 mod input;
+pub(crate) mod pi;
 mod platform_input;
 mod pointer;
 mod prepared_rows;
@@ -174,6 +175,7 @@ pub struct TerminalTab {
     awaiting_prompt: bool,
     uncertain_input: bool,
     runtime_identity: Option<String>,
+    pi: Option<pi::Tracker>,
     input_epoch: u64,
     programmatic_epoch: Option<u64>,
     managed_codex_turn: Option<String>,
@@ -278,6 +280,7 @@ impl TerminalTab {
             awaiting_prompt: false,
             uncertain_input: false,
             runtime_identity: None,
+            pi: None,
             input_epoch: 0,
             programmatic_epoch: None,
             managed_codex_turn: None,
@@ -521,6 +524,33 @@ impl TerminalTab {
             .foreground_process()
             .and_then(|pid| u32::try_from(pid).ok())
     }
+    pub(crate) fn pi_event(&mut self, runtime: &str, event: pi::Event) -> pi::Witness {
+        if self.runtime_identity() != Some(runtime) || !self.emulator.owns_foreground_pid(event.pid)
+        {
+            return pi::Witness::Ignored;
+        }
+        self.pi
+            .as_mut()
+            .map_or(pi::Witness::Ignored, |tracker| tracker.witness(event))
+    }
+
+    pub(crate) fn pi_report(
+        &mut self,
+        report: Option<&crate::terminal::program_status::Report>,
+    ) -> Option<guild_session::status::Reported> {
+        self.pi.as_mut()?.report(report)
+    }
+
+    pub(crate) fn pi_discontinuity(&mut self) {
+        if let Some(pi) = &mut self.pi {
+            pi.discontinuity();
+        }
+    }
+
+    pub(crate) fn pi_status(&self) -> Option<&'static str> {
+        self.pi.as_ref().map(pi::Tracker::status)
+    }
+
     pub(crate) fn managed_completion(&self) -> Option<&str> {
         self.managed_codex_completed.as_deref()
     }
@@ -575,7 +605,8 @@ impl TerminalTab {
 
     /// Whether the live terminal can transport a bracketed prompt submission.
     pub(crate) fn accepts_submission(&self) -> bool {
-        !self.exited()
+        self.launched_harness != Some(HarnessKind::Pi)
+            && !self.exited()
             && !self.emulator.input_delivery_failed()
             && self
                 .emulator
@@ -1541,13 +1572,18 @@ pub fn open_with_selection(
         crate::paths::guild_dir().as_deref(),
         path.as_deref(),
     );
-    let (material, diagnostics) = launch_discovery(
-        &mut command,
-        harness,
-        &crate::paths::state_dir().join("discovery"),
-        crate::paths::guild_dir().is_some() && hooks.is_some(),
-        std::env::var_os("OPENCODE_CONFIG_CONTENT"),
-    );
+    // Pi appends the same discovery instructions through its scoped extension.
+    let (material, diagnostics) = if harness == HarnessKind::Pi {
+        (None, Vec::new())
+    } else {
+        launch_discovery(
+            &mut command,
+            harness,
+            &crate::paths::state_dir().join("discovery"),
+            crate::paths::guild_dir().is_some() && hooks.is_some(),
+            std::env::var_os("OPENCODE_CONFIG_CONTENT"),
+        )
+    };
     if let Some(selection) = selection {
         let inherited = command
             .get_env("OPENCODE_CONFIG_CONTENT")
@@ -1567,8 +1603,28 @@ pub fn open_with_selection(
             serde_json::to_string(&runtime).expect("runtime is JSON")
         ));
     }
-    // Flags precede the user's untouched first prompt on every harness.
-    if let Some(first) = first {
+    let (pi_material, pi_tracker) = if harness == HarnessKind::Pi {
+        if resumed.is_some() {
+            return Err(TerminalError::Pty(anyhow::anyhow!(
+                "Pi restore is unavailable"
+            )));
+        }
+        let Some(hooks) = &hooks else {
+            return Err(TerminalError::Pty(anyhow::anyhow!(
+                "Pi requires the Guild hook socket"
+            )));
+        };
+        guild_session::harness::PiHarness::validate_prompt(first)
+            .map_err(|error| TerminalError::Pty(anyhow::anyhow!("{error}")))?;
+        let (material, tracker) =
+            pi::prepare(&mut command, session, &runtime, cwd, &hooks.socket, first)
+                .map_err(|err| TerminalError::Pty(err.into()))?;
+        (Some(material), Some(tracker))
+    } else {
+        (None, None)
+    };
+    // The other harnesses take their first task as an argument.
+    if let Some(first) = first.filter(|_| harness != HarnessKind::Pi) {
         if matches!(harness, HarnessKind::Codex | HarnessKind::Claude) {
             command.arg("--");
         }
@@ -1595,6 +1651,8 @@ pub fn open_with_selection(
         if let Some(material) = material {
             view.emulator.hold_launch_material(material);
         }
+        view.emulator.hold_shell_material(pi_material);
+        view.pi = pi_tracker;
         view.launched_harness = Some(harness);
         view.runtime_identity = Some(runtime);
         view.discovery_diagnostics = diagnostics;
@@ -2193,7 +2251,11 @@ mod tests {
             effort: Some("high".into()),
         };
         let inline = r#"{"permissions":["retained"],"plugins":["fixture-plugin"]}"#;
-        for harness in HarnessKind::ALL {
+        for harness in [
+            HarnessKind::Claude,
+            HarnessKind::OpenCode,
+            HarnessKind::Codex,
+        ] {
             let original = harness_command(
                 harness,
                 "fixture-record",
@@ -2685,7 +2747,11 @@ mod tests {
     /// `guild` it ran was not recognised as a task's.
     #[test]
     fn the_process_is_told_its_record_whatever_it_resumes() {
-        for harness in HarnessKind::ALL {
+        for harness in [
+            HarnessKind::Claude,
+            HarnessKind::OpenCode,
+            HarnessKind::Codex,
+        ] {
             let command = harness_command(
                 harness,
                 "11111111-2222-3333-4444-555555555555",

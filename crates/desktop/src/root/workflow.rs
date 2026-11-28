@@ -792,6 +792,9 @@ impl Root {
             .runs
             .harness()
             .ok_or("workflow.binding: an agent conversation is required")?;
+        if harness == guild_session::HarnessKind::Pi {
+            return Err("workflow.binding: Pi cannot participate in Guild workflows".into());
+        }
         Ok(OriginBinding {
             session: id,
             project: record.project,

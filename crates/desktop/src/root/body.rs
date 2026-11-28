@@ -185,7 +185,10 @@ impl Body {
             ui: Ui(settings.language),
         };
         let opened = match (runs, conversation) {
-            (Runs::Claude(_) | Runs::OpenCode(_) | Runs::Codex(_), Some(conversation)) => {
+            (
+                Runs::Claude(_) | Runs::OpenCode(_) | Runs::Codex(_) | Runs::Pi(_),
+                Some(conversation),
+            ) => {
                 let harness = runs.harness().expect("an agent tab has a harness");
                 terminal::view::open_with_selection(
                     harness,
@@ -215,7 +218,7 @@ impl Body {
             // An agent session without a conversation is impossible: the
             // caller assigns it, and forgetting that means opening a tab
             // with nothing to work with.
-            (Runs::Claude(_) | Runs::OpenCode(_) | Runs::Codex(_), None) => {
+            (Runs::Claude(_) | Runs::OpenCode(_) | Runs::Codex(_) | Runs::Pi(_), None) => {
                 return Self::Broken {
                     session,
                     reason: Ui(settings.language)
@@ -474,6 +477,7 @@ mod tests {
                         let runs = match kind {
                             HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
                             HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
+                            HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
                             HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
                         };
                         let body = cx.update(|cx| {

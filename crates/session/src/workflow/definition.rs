@@ -350,6 +350,11 @@ impl Definition {
         for (id, role) in &self.roles {
             require(identifier(id), format!("roles.{id}"), "invalid role ID")?;
             require(
+                role.harness != Some(crate::HarnessKind::Pi),
+                format!("roles.{id}.harness"),
+                "Pi workflow roles are unavailable",
+            )?;
+            require(
                 label(&role.label),
                 format!("roles.{id}.label"),
                 "invalid label",

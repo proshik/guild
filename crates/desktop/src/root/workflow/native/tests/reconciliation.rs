@@ -175,6 +175,7 @@ fn run_after_resume(
                 match harness {
                     guild_session::HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
                     guild_session::HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
+                    guild_session::HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
                     guild_session::HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
                 },
                 None,

@@ -302,7 +302,14 @@ impl Root {
     fn start_tiles(&self, focused: bool, two_rows: bool, cx: &mut Context<Root>) -> AnyElement {
         let theme = self.theme;
         let ui = self.ui();
-        let mut tiles: Vec<AnyElement> = DefaultTab::ALL
+        const TILES: [DefaultTab; 5] = [
+            DefaultTab::Claude,
+            DefaultTab::OpenCode,
+            DefaultTab::Codex,
+            DefaultTab::Pi,
+            DefaultTab::Terminal,
+        ];
+        let mut tiles: Vec<AnyElement> = TILES
             .into_iter()
             .map(|tab| {
                 // §6.5's rule: a harness the `PATH` does not have is drawn
@@ -410,14 +417,14 @@ impl Root {
         let row = |tiles: Vec<AnyElement>| div().flex().gap(theme::space::CARD_GAP).children(tiles);
         if !two_rows {
             // **They wrap in a narrow place** — decision 20. A tile gives
-            // way no further than its name (no `min_w_0`), so four that
+            // way no further than its name (no `min_w_0`), so tiles that
             // cannot stand side by side go to a second line rather than
-            // cutting their names; `fits` counts one row only where four
+            // cutting their names; `fits` counts one row only where five
             // stand, so this is a guard, not a layout.
             return row(tiles).flex_wrap().into_any_element();
         }
-        // Two rows of two, as `start::fits` counted them from the same
-        // width — a wrap left to the layout drew three and one, or one
+        // A row of three and a row of two, as `start::fits` counted them from the same
+        // width — a wrap left to the layout drew four and one, or one
         // row where the height was counted for two.
         let second = tiles.split_off(tiles.len().div_ceil(2));
         div()
@@ -735,6 +742,7 @@ impl Root {
 /// *Claude Code* reads as a typo.
 fn tab_name(ui: crate::i18n::Ui, tab: DefaultTab) -> &'static str {
     match tab {
+        DefaultTab::Pi => ui.text(Text::AgentPi),
         DefaultTab::Terminal => ui.text(Text::StartTerminalName),
         harness => ui.text(default_tab_text(harness)),
     }
@@ -746,5 +754,6 @@ fn tab_of(kind: HarnessKind) -> DefaultTab {
         HarnessKind::Claude => DefaultTab::Claude,
         HarnessKind::OpenCode => DefaultTab::OpenCode,
         HarnessKind::Codex => DefaultTab::Codex,
+        HarnessKind::Pi => DefaultTab::Pi,
     }
 }

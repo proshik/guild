@@ -263,6 +263,7 @@ impl Root {
         match record.runs.harness()? {
             HarnessKind::Claude=>return Some("claude_input_unqualified: Stop hooks may continue; no post-all-hooks readiness witness".into()),
             HarnessKind::OpenCode=>return Some("opencode_input_unqualified: the adapter cannot establish empty live composer readiness".into()),
+            HarnessKind::Pi=>return Some("pi_input_unqualified: continue manually in the Pi tab".into()),
             HarnessKind::Codex=>{},
         }
         if self.latch.observed_status(id) == "unknown" {

@@ -9,13 +9,14 @@ fn id(session: &str) -> SessionId {
 }
 
 #[test]
-fn all_three_in_stable_order() {
+fn harnesses_in_stable_order() {
     assert_eq!(
         HarnessKind::ALL,
         [
             HarnessKind::Claude,
             HarnessKind::OpenCode,
-            HarnessKind::Codex
+            HarnessKind::Codex,
+            HarnessKind::Pi,
         ]
     );
     assert_eq!(HarnessKind::Claude.program(), "claude");
@@ -320,4 +321,35 @@ fn holders_are_read_with_their_parents() {
         ]
     );
     assert!(super::holders_with_parents(&ps, "nobody").is_empty());
+}
+
+#[test]
+fn pi_is_an_explicit_choice_and_the_last_automatic_agent() {
+    use crate::DefaultTab;
+    let pi: HarnessKind = serde_json::from_str("\"pi\"").unwrap();
+    assert_eq!(pi.program(), "pi");
+    assert_eq!(
+        DefaultTab::first_installed(&[pi]),
+        serde_json::from_str("\"pi\"").unwrap()
+    );
+    assert_eq!(
+        DefaultTab::first_installed(&[pi, HarnessKind::OpenCode]),
+        DefaultTab::OpenCode
+    );
+    assert_eq!(DefaultTab::ALL[3], DefaultTab::Terminal);
+    assert_eq!(
+        DefaultTab::ALL.get(4).copied(),
+        serde_json::from_str("\"pi\"").unwrap()
+    );
+}
+
+#[test]
+fn pi_idle_after_a_turn_does_not_finish_wait() {
+    use crate::command::{Agent, Waited, waited};
+    let agent: Agent = serde_json::from_value(serde_json::json!({
+        "session": "pi-fixture", "worktree": "/tmp/fixture", "harness": "pi",
+        "status": "idle", "turned": true, "task": true, "open": true
+    }))
+    .unwrap();
+    assert_eq!(waited(&agent), Waited::Going);
 }

@@ -857,6 +857,9 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::AgentClaudeCode => "Claude Code",
         Text::AgentOpenCode => "OpenCode",
         Text::AgentCodex => "Codex",
+        Text::AgentPi => "Pi",
+        Text::PiNeedsVersion => "Требуется Pi 1.7.0 или новее. Обновите Pi.",
+        Text::PiCannotReopen => "Guild пока не поддерживает повторное открытие сессий Pi.",
         Text::OpenCodeNeedsV2 => "Требуется OpenCode v2 — обновите OpenCode.",
         Text::ResumeStillClosing => {
             "Прежний процесс этого разговора ещё завершается — попробуйте чуть позже."

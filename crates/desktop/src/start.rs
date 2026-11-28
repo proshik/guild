@@ -28,8 +28,8 @@ pub struct Fits {
     pub heading: bool,
     /// Whether *All tools* and its tiles are drawn.
     pub tiles: bool,
-    /// Whether the tiles stand in two rows of two — the place is too
-    /// narrow for four side by side. The height above is counted for
+    /// Whether the tiles stand in two rows of three and two — the place is too
+    /// narrow for five side by side. The height above is counted for
     /// these rows, and the view draws exactly these (window check 3).
     pub two_rows: bool,
     /// Whether *Recent* is drawn.
@@ -66,7 +66,7 @@ const LINE: f32 = 1.618;
 /// the screen's own parts added up from the design system's numbers: the
 /// padding above and below, the card, the heading with its gap, the tiles
 /// with their rubric — in **two rows** where the place is too narrow for
-/// four tiles side by side, a tile being drawn about square — and the gap
+/// five tiles side by side, a tile being drawn about square — and the gap
 /// between two parts.
 pub fn fits(width: f32, height: f32) -> Fits {
     use crate::theme::{size, space};
@@ -74,8 +74,8 @@ pub fn fits(width: f32, height: f32) -> Fits {
     let gap = px(space::START_GAP);
     let tile = px(space::START_TILE);
     let between = px(space::CARD_GAP);
-    // Four tiles in one row need the column four squares wide.
-    let one_row = 2.0 * gap + 4.0 * tile + 3.0 * between;
+    // Five tiles in one row need the column five squares wide.
+    let one_row = 2.0 * gap + 5.0 * tile + 4.0 * between;
     let rows = if width >= one_row { 1.0 } else { 2.0 };
     let card = 2.0 * gap + px(space::START_CARD);
     let heading = (px(size::SECTION) + px(size::META)) * LINE + px(space::PANEL_PADDING);
@@ -271,7 +271,7 @@ impl Start {
                 self.step_chip(true);
                 None
             }
-            "1" | "2" | "3" | "t" => {
+            "1" | "2" | "3" | "4" | "t" => {
                 let tab = DefaultTab::ALL
                     .into_iter()
                     .find(|tab| tile_key(*tab) == key)?;
@@ -356,12 +356,13 @@ impl Start {
     }
 }
 
-/// The tile's key, by `DefaultTab::ALL`'s order: `1` `2` `3` `t`.
+/// The tile's dedicated start-screen key.
 pub fn tile_key(tab: DefaultTab) -> &'static str {
     match tab {
         DefaultTab::Claude => "1",
         DefaultTab::OpenCode => "2",
         DefaultTab::Codex => "3",
+        DefaultTab::Pi => "4",
         DefaultTab::Terminal => "t",
     }
 }
@@ -373,6 +374,7 @@ pub fn harness_of(tab: DefaultTab) -> Option<HarnessKind> {
         DefaultTab::Claude => Some(HarnessKind::Claude),
         DefaultTab::OpenCode => Some(HarnessKind::OpenCode),
         DefaultTab::Codex => Some(HarnessKind::Codex),
+        DefaultTab::Pi => Some(HarnessKind::Pi),
         DefaultTab::Terminal => None,
     }
 }
@@ -473,7 +475,7 @@ pub fn read_due(since_asked: Option<Duration>, asking: bool, in_front: bool) -> 
 }
 
 /// Whether the screen takes a stroke rather than the window: its bare
-/// keys — the arrows, `enter` and the tiles' `1` `2` `3` `t` — and `cmd`
+/// keys — the arrows, `enter` and the tiles' `1` `2` `3` `4` `t` — and `cmd`
 /// with `enter` alone. **`cmd` with a digit or `t` is the window's**
 /// (`cmd-1` switches projects, `cmd-t` opens a session), and so is
 /// anything with `ctrl`, `alt` or `shift` (`others`).
@@ -486,6 +488,6 @@ pub fn hears(key: &str, cmd: bool, others: bool) -> bool {
     }
     matches!(
         key,
-        "up" | "down" | "left" | "right" | "enter" | "1" | "2" | "3" | "t"
+        "up" | "down" | "left" | "right" | "enter" | "1" | "2" | "3" | "4" | "t"
     )
 }

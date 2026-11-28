@@ -855,6 +855,9 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::AgentClaudeCode => "Claude Code",
         Text::AgentOpenCode => "OpenCode",
         Text::AgentCodex => "Codex",
+        Text::AgentPi => "Pi",
+        Text::PiNeedsVersion => "Pi 1.7.0 or later is required. Update Pi.",
+        Text::PiCannotReopen => "Pi sessions cannot yet be reopened in Guild.",
         Text::OpenCodeNeedsV2 => "OpenCode v2 is required — please update OpenCode.",
         Text::ResumeStillClosing => {
             "This conversation's last process is still closing — try again in a moment."

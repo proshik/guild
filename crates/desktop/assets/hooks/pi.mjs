@@ -1,0 +1,85 @@
+import { realpathSync, readFileSync, unlinkSync } from "node:fs";
+import { request } from "node:http";
+
+const launch = __GUILD_PI_LAUNCH__;
+const counter = Symbol.for("guild.pi." + launch.runtime);
+
+export default function (pi) {
+  const generation = (process[counter] ?? 0) + 1;
+  process[counter] = generation;
+  let sequence = 0;
+  let turn = 0;
+  let active = false;
+
+  async function report(event, ctx, extra = {}) {
+    if (process[counter] !== generation || realpathSync(ctx.cwd) !== launch.cwd) return false;
+    const id = ctx.sessionManager.getSessionId();
+    const file = ctx.sessionManager.getSessionFile();
+    if (!id || !file) return false;
+    const body = JSON.stringify({
+      guild_session: launch.session, guild_runtime: launch.runtime,
+      pi_event: { event, generation, sequence: ++sequence, pid: process.pid,
+        id, file, cwd: launch.cwd, turn, ...extra },
+    });
+    return new Promise((resolve) => {
+      const req = request({
+        socketPath: launch.socket, path: "/hook", method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+      }, (res) => {
+        res.resume();
+        resolve(res.statusCode === 204);
+      });
+      req.on("error", () => resolve(false));
+      req.on("close", () => resolve(false));
+      req.setTimeout(1000, () => req.destroy());
+      req.end(body);
+    });
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    active = await report("bind", ctx);
+    if (!active) {
+      if (launch.prompt) ctx.ui.notify("Guild could not bind this Pi session. Enter the initial prompt manually.", "error");
+      return;
+    }
+    if (!launch.prompt) return;
+    let text;
+    try {
+      text = readFileSync(launch.prompt, "utf8");
+      unlinkSync(launch.prompt);
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      throw error;
+    }
+    setTimeout(async () => {
+      if (!active || process[counter] !== generation) return;
+      try {
+        await pi.sendUserMessage(text, { expandPromptTemplates: false });
+      } catch {
+        await report("input_failed", ctx);
+        ctx.ui.notify("Guild could not submit the initial Pi prompt.", "error");
+      }
+    }, 150);
+  });
+
+  pi.on("before_agent_start", (event) => {
+    if (active) return { systemPrompt: event.systemPrompt + "\n" + launch.instructions };
+  });
+
+  let running = false;
+  pi.on("agent_start", async (_event, ctx) => {
+    if (!active || running) return;
+    running = true;
+    turn += 1;
+    await report("begin", ctx);
+  });
+  pi.on("agent_settled", async (event, ctx) => {
+    if (!active || !running) return;
+    running = false;
+    await report("settle", ctx, { aborted: event.aborted });
+  });
+  pi.on("session_shutdown", async (_event, ctx) => {
+    active = false;
+    await report("unbind", ctx);
+  });
+}

@@ -25,24 +25,32 @@ pub enum DefaultTab {
     OpenCode,
     /// Codex.
     Codex,
+    /// Pi.
+    Pi,
     /// A plain terminal.
     Terminal,
 }
 
 impl DefaultTab {
     /// Every tab the **+** can open, in the order the choice lists them.
-    pub const ALL: [Self; 4] = [Self::Claude, Self::OpenCode, Self::Codex, Self::Terminal];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::OpenCode,
+        Self::Codex,
+        Self::Terminal,
+        Self::Pi,
+    ];
 
     /// The default nobody chose — GLD-081: the first of Claude Code,
-    /// Codex and OpenCode in `available`, else a terminal, which needs
-    /// nothing on the `PATH`. Its own order, not [`Self::ALL`]'s: the
-    /// tiles' order is a layout, this one is a preference.
+    /// Codex, OpenCode and Pi in `available`, then a terminal. Launcher
+    /// ordinals are kept separately in [`Self::ALL`].
     pub fn first_installed(available: &[crate::HarnessKind]) -> Self {
         use crate::HarnessKind;
         [
             (HarnessKind::Claude, Self::Claude),
             (HarnessKind::Codex, Self::Codex),
             (HarnessKind::OpenCode, Self::OpenCode),
+            (HarnessKind::Pi, Self::Pi),
         ]
         .into_iter()
         .find(|(kind, _)| available.contains(kind))
@@ -75,6 +83,7 @@ impl LaunchPrefixes {
             crate::HarnessKind::Claude => &self.claude,
             crate::HarnessKind::Codex => &self.codex,
             crate::HarnessKind::OpenCode => &self.opencode,
+            crate::HarnessKind::Pi => "",
         }
     }
     /// Edit one harness without changing the others.
@@ -83,6 +92,7 @@ impl LaunchPrefixes {
             crate::HarnessKind::Claude => &mut self.claude,
             crate::HarnessKind::Codex => &mut self.codex,
             crate::HarnessKind::OpenCode => &mut self.opencode,
+            crate::HarnessKind::Pi => return,
         } = value;
     }
 }

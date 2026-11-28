@@ -204,12 +204,6 @@ impl Root {
             ))
         }
         .map_err(|_| "Could not fingerprint continuation")?;
-        let fingerprint = if kind == guild_session::HarnessKind::Pi {
-            resume_handoff::fingerprint(&(fingerprint, &record.pi_session_file))
-                .map_err(|_| "Could not fingerprint Pi continuation")?
-        } else {
-            fingerprint
-        };
         Ok(Attempt {
             controller,
             session: id,

@@ -370,6 +370,7 @@ impl Root {
                             self.desk
                                 .record_pi_session(session, identity.id, identity.file);
                             pi_identity_changed = true;
+                            self.refresh_pi_history();
                             pi_reports.push((session, None));
                         }
                         Witness::Unbound => pi_reports.push((session, None)),

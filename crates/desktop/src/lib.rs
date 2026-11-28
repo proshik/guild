@@ -1104,6 +1104,12 @@ pub(crate) enum Body {
         /// `terminal::facts` says why.
         facts: std::rc::Rc<terminal::facts::Facts>,
     },
+    /// A Pi launch waiting for the private journal and snapshot worker.
+    PendingPi {
+        session: SessionId,
+        ticket: uuid::Uuid,
+        focus: gpui::FocusHandle,
+    },
     /// The tab failed to open — the window shows what happened.
     Broken {
         session: SessionId,

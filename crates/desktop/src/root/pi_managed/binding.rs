@@ -1,9 +1,10 @@
 //! The private request/reply door for one window-owned Pi child.
 
-use super::ManagedPi;
+use super::{AcceptedIdentity, BindingAuthority, ManagedPi};
 use guild_session::{SessionId, history::pi::managed::ObservedBinding};
 use serde::Deserialize;
 use std::io::{self, BufRead, BufReader, Read as _, Write};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::{
     fs::PermissionsExt as _,
     net::{UnixListener, UnixStream},
@@ -67,9 +68,18 @@ impl BindingEndpoint {
         session: SessionId,
         runtime: Uuid,
         pid: u32,
-        owner: Weak<()>,
+        owner: Weak<BindingAuthority>,
+        stop: UnixStream,
     ) {
         while owner.strong_count() != 0 {
+            match next_connection(&self.listener, &stop) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    tracing::warn!(%error, %session, "Pi binding socket stopped");
+                    break;
+                }
+            }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     if let Err(error) = handle(&mut stream, &managed, session, runtime, pid, &owner)
@@ -77,14 +87,37 @@ impl BindingEndpoint {
                         tracing::warn!(%error, %session, "Pi binding request refused");
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => {
                     tracing::warn!(%error, %session, "Pi binding socket stopped");
                     break;
                 }
             }
+        }
+    }
+}
+
+fn next_connection(listener: &UnixListener, stop: &UnixStream) -> io::Result<bool> {
+    let mut fds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stop.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: both descriptors outlive the call and poll writes only these two entries.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+            return Ok(fds[1].revents == 0 && fds[0].revents & libc::POLLIN != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
@@ -95,7 +128,7 @@ fn handle(
     session: SessionId,
     runtime: Uuid,
     pid: u32,
-    owner: &Weak<()>,
+    owner: &Weak<BindingAuthority>,
 ) -> Result<(), String> {
     if crate::system::pi_runtime::peer_pid(stream)? != pid {
         return Err("The request came from outside the owned Pi process.".into());
@@ -135,8 +168,20 @@ fn handle(
         },
         request.receipt,
     )?;
-    if owner.strong_count() == 0 {
-        return Err("The Pi terminal retired before acknowledgment.".into());
+    let owner = owner
+        .upgrade()
+        .ok_or("The Pi terminal retired before acknowledgment.")?;
+    if matches!(request.event, Event::Bind) {
+        *owner
+            .accepted
+            .lock()
+            .map_err(|_| "The Pi binding witness is unavailable.")? = Some(AcceptedIdentity {
+            pid,
+            generation: request.generation,
+            id: request.id,
+            path: request.file,
+            cwd: request.cwd,
+        });
     }
     writeln!(stream, "{receipt}").map_err(|error| error.to_string())
 }

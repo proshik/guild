@@ -3,12 +3,15 @@
 On macOS the Guild app and descendants can access only localhost on IP.
 """
 import json
+import os
+import signal
 import shlex
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 root = Path(tempfile.mkdtemp(prefix='g091-', dir='/tmp')).resolve()
@@ -23,13 +26,20 @@ for directory in [agent, work, bindir, state, shell_dir, root / 'logs']:
 target = Path(sys.argv[1]).resolve()
 real_pi = Path(sys.argv[2]).resolve()
 preloaded = '--preload' in sys.argv[3:]
+restore = '--restore' in sys.argv[3:]
+winctl = os.environ.get('GUILD_TEST_WINCTL')
+if restore:
+    assert winctl, 'GUILD_TEST_WINCTL must name the PID-targeted window tool'
+    (state/'settings.json').write_text(json.dumps({'session_folds': {'settled_open': True}}))
 prompts = []
+contexts = []
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers['content-length'])))
+        contexts.append(data['messages'])
         prompts.append(''.join(part['text'] for part in data['messages'][-1]['content']))
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -60,6 +70,14 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 export default function (pi) {
+  pi.registerCommand("fixture-select-first", {
+    description: "Select the first assistant reply in the fixture",
+    handler: async (_args, ctx) => {
+      const first = ctx.sessionManager.getEntries().find(
+        (entry) => entry.type === "message" && entry.message.role === "assistant");
+      await ctx.navigateTree(first.id, { summarize: false });
+    },
+  });
   pi.on("input", async (event) => {
     if (!["HANDLED_FIXTURE", "UNCERTAIN_FIXTURE"].includes(event.text)) return;
     appendFileSync(join(process.env.HOME, "attempts"), event.text + "\n");
@@ -108,8 +126,14 @@ if preloaded:
     preload.write_text("require('node:fs').writeFileSync(process.env.HOME + '/preloaded', 'yes');")
     env['NODE_OPTIONS'] = '--require=' + str(preload)
 log=(root/'desktop.log').open('w')
-app=subprocess.Popen(['/usr/bin/sandbox-exec','-f',str(sandbox),str(target/'guild-desktop')],cwd=work,env=env,stdout=log,stderr=log)
-sock = root / f'guild-hooks-{app.pid}.sock'
+def start_app():
+    process = subprocess.Popen(
+        ['/usr/bin/sandbox-exec', '-f', str(sandbox), str(target/'guild-desktop')],
+        cwd=work, env=env, stdout=log, stderr=log)
+    return process, root / f'guild-hooks-{process.pid}.sock'
+
+
+app, sock = start_app()
 sessions = []
 def command(*args,text=None,timeout=12):
     return subprocess.run([str(target/'guild'),*map(str,args)],cwd=work,env={**env,'GUILD_SOCKET':str(sock)},input=text,text=True,capture_output=True,timeout=timeout)
@@ -131,6 +155,185 @@ def wait_for(pred,secs=10):
         time.sleep(.15)
     raise AssertionError('timed out')
 
+def window_key(code, *mods):
+    subprocess.run([winctl, 'key', str(app.pid), str(code), *mods], check=True, timeout=10)
+
+
+def window_click(x, y):
+    subprocess.run([winctl, 'click', str(app.pid), str(x), str(y)], check=True, timeout=10)
+
+
+def window_shot(name):
+    subprocess.run([winctl, 'shot', str(app.pid), str(root/name)], check=True, timeout=10)
+
+
+def native(text):
+    window_key(53)
+    subprocess.run([winctl, 'type', str(app.pid), text], check=True, timeout=10)
+    window_key(36)
+
+
+def owner(sid):
+    journal = state / 'pi-ownership' / sid / 'owner.json'
+    return json.loads(journal.read_text()) if journal.exists() else {}
+
+
+def bound(sid):
+    return (owner(sid).get('committed') or {}).get('binding')
+
+
+def new_path(sid, before, generation=1):
+    def ready():
+        current = listing().get(sid, {})
+        candidate = current.get('pi_session_file')
+        journal = bound(sid)
+        if candidate and candidate != str(before) and journal and journal['generation'] == generation:
+            assert journal['path'] == candidate
+            return Path(candidate)
+    return wait_for(ready, 15)
+
+
+def restore_scenario(sid, receipt, request, resumed):
+    global app, sock
+    current = listing()[sid]
+    cid = current['conversation']
+    source = Path(current['pi_session_file'])
+    window_shot('before-selection.png')
+    native('/fixture-select-first')
+    window_shot('after-selection.png')
+    marker = wait_for(lambda: (
+        entry if entry.get('customType') == 'guild.managed-leaf-v1' else None
+    ) if (entry := json.loads(source.read_text().splitlines()[-1])) else None)
+    wait_for(lambda: (bound(sid) or {}).get('leaf') == marker['id'])
+
+    # The normal CLI closes/reopens its task, including an idempotent
+    # retry from the retired physical path.
+    raw = source.read_bytes()
+    ok('agent', 'stop', sid, '--json')
+    ok('session', 'resume', sid, '--front', '--json')
+    opened = new_path(sid, source)
+    assert opened.read_bytes() == raw == source.read_bytes()
+    assert listing()[sid]['conversation'] == cid
+    assert ok(*request, text=resumed)['receipt'] == receipt
+
+    # The same record also reopens by keyboard from the visible Recent row.
+    ok('agent', 'stop', sid, '--json')
+    time.sleep(1)
+    window_key(125)
+    window_shot('recent-resume.png')
+    window_key(36)
+    gui = new_path(sid, opened)
+    assert gui.read_bytes() == raw and listing()[sid]['conversation'] == cid
+    opened = gui
+
+    # The closed row in Sessions resolves to the same journal record.
+    ok('agent', 'stop', sid, '--json')
+    window_key(1, 'cmd', 'shift')
+    time.sleep(1)
+    window_shot('sessions-closed.png')
+    window_click(90, 680)
+    opened = new_path(sid, opened)
+    assert opened.read_bytes() == raw
+    window_key(1, 'cmd', 'shift')
+
+    # Kill the window while the fixture Pi is stopped and still owns the
+    # runtime lease. A replacement window cannot stage or start over it.
+    active = owner(sid)['committed']['owner']['pid']
+    os.kill(active, signal.SIGSTOP)
+    try:
+        app.kill()
+        app.wait(timeout=8)
+        generations = set((state/'pi-transcripts').iterdir())
+        # A pre-parity Pi record has a transcript and no ownership journal.
+        project_state = work/'.guild/state.json'
+        saved = json.loads(project_state.read_text())
+        legacy = next(row.copy() for row in saved['sessions'] if row['id'] == sid)
+        legacy_sid, legacy_cid = str(uuid.uuid4()), str(uuid.uuid4())
+        external = root/'legacy.jsonl'
+        header, entries = raw.split(b'\n', 1)
+        external.write_bytes(json.dumps({**json.loads(header), 'id': legacy_cid}).encode()
+                             + b'\n' + entries)
+        legacy.update(id=legacy_sid, harness_session=legacy_cid,
+                      pi_session_file=str(external), open=False)
+        saved['sessions'].append(legacy)
+        project_state.write_text(json.dumps(saved))
+        app, sock = start_app()
+        wait_for(lambda: sock.exists(), 12)
+        time.sleep(1)
+        assert set((state/'pi-transcripts').iterdir()) == generations
+        assert bound(sid)['path'] == str(opened)
+        refused = command('session', 'resume', legacy_sid, '--json')
+        assert refused.returncode and 'no saved managed Pi conversation' in refused.stdout
+        assert set((state/'pi-transcripts').iterdir()) == generations
+    finally:
+        try:
+            os.kill(active, signal.SIGCONT)
+            os.kill(active, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    # Close the failed desktop reopen and retry via the normal CLI.
+    if listing().get(sid, {}).get('status') != 'closed':
+        ok('agent', 'stop', sid, '--json')
+    ok('session', 'resume', sid, '--front', '--json')
+    retried = new_path(sid, opened)
+    assert retried.read_bytes() == raw == opened.read_bytes()
+    assert prompts == ['INITIAL_FIXTURE', '/literal\n@witness Привет', resumed], prompts
+
+    ok('agent', 'send', sid, '--from-file', '-', '--json', text='RESTORED_FIXTURE')
+    completed(sid)
+    context = json.dumps(contexts[-1])
+    assert 'INITIAL_FIXTURE' in context and 'CONTINUATION_FIXTURE' not in context
+    assert retried.read_bytes().startswith(raw)
+
+    # Native /new is a new binding on the same owner and inside its
+    # reserved generation. Its previous tree remains available on disk.
+    native('/new')
+    window_shot('new.png')
+    new = new_path(sid, retried, generation=2)
+    assert new.parent == retried.parent and listing()[sid]['conversation'] != cid
+    assert retried.read_bytes().startswith(raw)
+    ok('agent', 'send', sid, '--from-file', '-', '--json', text='NEW_NATIVE_FIXTURE')
+    completed(sid)
+
+    workspace = json.loads((state/'workspace.json').read_text())['active_workspace']
+    away = ok('workspace', 'create', 'Away', '--select', '--json')['id']
+    last_pid = owner(sid)['committed']['owner']['pid']
+    app.kill()
+    app.wait(timeout=8)
+    try:
+        os.kill(last_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    wait_for(lambda: not subprocess.run(
+        ['/bin/ps', '-p', str(last_pid), '-o', 'pid='], capture_output=True).stdout)
+    app, sock = start_app()
+    wait_for(lambda: sock.exists(), 12)
+    assert json.loads((state/'workspace.json').read_text())['active_workspace'] == away
+    assert bound(sid)['path'] == str(new)
+    ok('workspace', 'select', workspace, '--json')
+    home = new_path(sid, new)
+    assert home.read_bytes() == new.read_bytes()
+    assert prompts[-2:] == ['RESTORED_FIXTURE', 'NEW_NATIVE_FIXTURE'], prompts
+    # The same saved tab also reopens immediately when its workspace is
+    # already selected on desktop startup.
+    last_pid = owner(sid)['committed']['owner']['pid']
+    app.kill()
+    app.wait(timeout=8)
+    try:
+        os.kill(last_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    wait_for(lambda: not subprocess.run(
+        ['/bin/ps', '-p', str(last_pid), '-o', 'pid='], capture_output=True).stdout)
+    app, sock = start_app()
+    wait_for(lambda: sock.exists(), 12)
+    startup = new_path(sid, home)
+    assert startup.read_bytes() == home.read_bytes()
+    assert prompts[-2:] == ['RESTORED_FIXTURE', 'NEW_NATIVE_FIXTURE'], prompts
+    print('Pi CLI, Recent, Sessions, crash/retry, legacy refusal, /new and desktop/workspace reopen passed')
+
+
 def completed(sid):
     result = ok('agent', 'wait', sid, '--timeout', '10', '--json')
     assert result['status'] == 'done', result
@@ -148,7 +351,12 @@ try:
     wait_for(lambda: sock.exists() or app.poll() is not None)
     assert app.poll() is None, (app.returncode, (root/'desktop.log').read_text())
     ok('worktree', 'open', work, '--json')
-    sid = session('INITIAL_FIXTURE')
+    if restore:
+        sid = ok('session', 'new', '--harness', 'pi', '--worktree', work, '--front',
+                 '--from-file', '-', '--json', text='INITIAL_FIXTURE')['session']
+        sessions.append(sid)
+    else:
+        sid = session('INITIAL_FIXTURE')
     completed(sid)
     if preloaded:
         assert (root/'preloaded').read_text() == 'yes'
@@ -176,6 +384,10 @@ try:
     for key in ['conversation', 'pi_session_file']:
         assert current[key] and current[key] == original[key], current
     assert prompts == ['INITIAL_FIXTURE', sent, resumed], prompts
+    if restore:
+        restore_scenario(sid, first, request, resumed)
+        raise SystemExit(0)
+
 
     for name, state, expected in [
         ('HANDLED_FIXTURE', 'failed_to_start', 'handled'),

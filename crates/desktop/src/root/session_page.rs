@@ -233,6 +233,14 @@ impl Root {
                 let Some(found) = self.settled_past(&closed).cloned() else {
                     return;
                 };
+                if let Some(session) = found.managed_pi {
+                    if !self.go_to_session_in_workspace(session, cx) {
+                        self.reopen(session, cx);
+                    }
+                    self.focusing_front = true;
+                    self.refocus(window, cx);
+                    return;
+                }
                 // Its own project goes in front once it can start: the start
                 // screen's path opens the tab in the project it is given,
                 // and the strip, the tools and the saved selection follow

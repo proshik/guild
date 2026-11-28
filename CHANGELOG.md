@@ -14,6 +14,8 @@ would notice adds its line under `Unreleased` in its own branch.
 - Assign a managed workflow role to Pi, optionally choosing its model and thinking level. The assignment opens in Pi’s terminal tab and the child can submit its workflow report.
 - Send a follow-up to a live Pi task with `guild agent send` or `guild session resume --from-file` when the installed Pi runtime supports guarded input.
 
+- Resume managed Pi conversations from Recent, Sessions, or `guild session resume`. Guild reopens the same conversation at its selected branch after a restart, with the rest of the tree available in Pi. Older external transcripts remain readable.
+
 ## [v0.1.0] - 2026-11-28
 
 ### Fixed

@@ -175,6 +175,7 @@ pub struct TerminalTab {
     awaiting_prompt: bool,
     uncertain_input: bool,
     runtime_identity: Option<String>,
+    pi_owner: Option<std::sync::Arc<crate::root::pi_managed::BindingAuthority>>,
     pi: Option<pi::Tracker>,
     input_epoch: u64,
     programmatic_epoch: Option<u64>,
@@ -280,6 +281,7 @@ impl TerminalTab {
             awaiting_prompt: false,
             uncertain_input: false,
             runtime_identity: None,
+            pi_owner: None,
             pi: None,
             input_epoch: 0,
             programmatic_epoch: None,
@@ -504,6 +506,7 @@ impl TerminalTab {
         // Intentional handoff transfers the child to the reaper; the later
         // EOF has no child status to publish and must not become a failure.
         self.launched_harness = None;
+        self.pi_owner = None;
         self.facts.set_exited();
         self.save_screen();
         self.emulator.let_go()
@@ -525,13 +528,30 @@ impl TerminalTab {
             .and_then(|pid| u32::try_from(pid).ok())
     }
     pub(crate) fn pi_event(&mut self, runtime: &str, event: pi::Event) -> pi::Witness {
-        if self.runtime_identity() != Some(runtime) || !self.emulator.owns_foreground_pid(event.pid)
+        if self.runtime_identity() != Some(runtime)
+            || !self.emulator.owns_foreground_pid(event.pid)
+            || self
+                .pi_owner
+                .as_ref()
+                .is_some_and(|owner| !event.permitted_by(owner))
         {
             return pi::Witness::Ignored;
         }
-        self.pi
+        let witness = self
+            .pi
             .as_mut()
-            .map_or(pi::Witness::Ignored, |tracker| tracker.witness(event))
+            .map_or(pi::Witness::Ignored, |tracker| tracker.witness(event));
+        if matches!(witness, pi::Witness::Bound(_))
+            && let Some(report) = self
+                .status_root()
+                .filter(|report| report.state == crate::terminal::program_status::State::Idle)
+            && let Some(tracker) = self.pi.as_mut()
+        {
+            // Pi can keep an unchanged native Idle report across /new.
+            // At bind that report can qualify only the new, accepted identity.
+            tracker.report(Some(&report));
+        }
+        witness
     }
 
     pub(crate) fn pi_report(
@@ -753,6 +773,7 @@ impl TerminalTab {
                                     tab.reader_exit_count += 1;
                                 }
                                 if let Some(status) = tab.emulator.exit_status() {
+                                    tab.pi_owner = None;
                                     heard |= tab.facts.set_exited();
                                     let tail = if tab.launched_harness.is_some()
                                         && status.exit_code() != 0
@@ -917,6 +938,7 @@ impl TerminalTab {
 
     /// Mark the process ended, and tell the window if that is news.
     fn exit_heard(&mut self, cx: &mut Context<Self>) {
+        self.pi_owner = None;
         if self.facts.set_exited()
             && let Some(listener) = self.facts.listener()
         {
@@ -1547,6 +1569,48 @@ pub fn open_with_selection(
     start: &StartSize,
     cx: &mut gpui::App,
 ) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
+    open_prepared(
+        harness,
+        session,
+        cwd,
+        conversation,
+        permission_mode,
+        prefix,
+        arguments,
+        ide,
+        hooks,
+        first,
+        selection,
+        look,
+        start,
+        None,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_prepared(
+    harness: HarnessKind,
+    // The record this tab is, which its process is told as `GUILD_SESSION`
+    // — M13.3. Not the conversation's id: those differ for a resumed
+    // OpenCode or Codex session.
+    session: &str,
+    cwd: &Path,
+    conversation: &Conversation,
+    permission_mode: guild_session::PermissionMode,
+    prefix: &str,
+    arguments: &str,
+    ide: Option<u16>,
+    hooks: Option<&guild_session::Hooks>,
+    // The first thing the session is asked, when the command line started
+    // it with a task — M13. `None` for every tab a person opens.
+    first: Option<&str>,
+    selection: Option<&guild_session::harness::LaunchSelection>,
+    look: Look,
+    start: &StartSize,
+    managed_pi: Option<crate::root::pi_managed::PreparedPi>,
+    cx: &mut gpui::App,
+) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
     let resumed = match conversation {
         Conversation::Resume(id) => Some(id.as_str()),
         _ => None,
@@ -1623,7 +1687,10 @@ pub fn open_with_selection(
     }
     // A launch nonce distinguishes delayed hooks from a replaced runtime with
     // the same task/conversation. It is not a caller/session identity.
-    let runtime = guild_session::SessionId::new().to_string();
+    let runtime = managed_pi.as_ref().map_or_else(
+        || guild_session::SessionId::new().to_string(),
+        |prepared| prepared.launch.gate.runtime().to_string(),
+    );
     command.env("GUILD_RUNTIME", &runtime);
     if harness == HarnessKind::Codex {
         command.arg("-c");
@@ -1633,7 +1700,7 @@ pub fn open_with_selection(
         ));
     }
     let (pi_material, pi_tracker) = if harness == HarnessKind::Pi {
-        if resumed.is_some() {
+        if resumed.is_some() && managed_pi.is_none() {
             return Err(TerminalError::Pty(anyhow::anyhow!(
                 "Pi restore is unavailable"
             )));
@@ -1645,9 +1712,16 @@ pub fn open_with_selection(
         };
         guild_session::harness::PiHarness::validate_prompt(first)
             .map_err(|error| TerminalError::Pty(anyhow::anyhow!("{error}")))?;
-        let (material, tracker) =
-            pi::prepare(&mut command, session, &runtime, cwd, &hooks.socket, first)
-                .map_err(|err| TerminalError::Pty(err.into()))?;
+        let (material, tracker) = pi::prepare(
+            &mut command,
+            session,
+            &runtime,
+            cwd,
+            &hooks.socket,
+            first,
+            managed_pi.as_ref().map(|prepared| &prepared.launch),
+        )
+        .map_err(|err| TerminalError::Pty(err.into()))?;
         (Some(material), Some(tracker))
     } else {
         (None, None)
@@ -1665,6 +1739,16 @@ pub fn open_with_selection(
     let extra = shell_words::split(arguments).map_err(|error| {
         TerminalError::Pty(anyhow::anyhow!("Invalid launch arguments: {error}"))
     })?;
+    if let Some(prepared) = &managed_pi {
+        crate::root::pi_managed::PiLaunch::check_arguments(&extra)
+            .map_err(|error| TerminalError::Pty(anyhow::anyhow!("{error}")))?;
+        if !prefix.trim().is_empty() {
+            return Err(TerminalError::Pty(anyhow::anyhow!(
+                "Managed Pi requires a direct launch to retain its runtime lease"
+            )));
+        }
+        command.args(prepared.launch.session_args());
+    }
     command
         .get_argv_mut()
         .splice(1..1, extra.into_iter().map(std::ffi::OsString::from));
@@ -1677,7 +1761,50 @@ pub fn open_with_selection(
     {
         pi::compatible::wrap_launch(&mut command, material.path());
     }
+    let managed_timeout = std::time::Duration::from_secs(12);
+    if let Some(prepared) = &managed_pi {
+        let helper = std::env::current_exe().map_err(|error| TerminalError::Pty(error.into()))?;
+        if !std::path::Path::new(&command.get_argv()[0]).is_absolute() {
+            return Err(TerminalError::Pty(anyhow::anyhow!(
+                "Pi launch helper is unavailable"
+            )));
+        }
+        let mut wrapper = vec![helper.into_os_string()];
+        wrapper.extend(
+            prepared
+                .launch
+                .gate
+                .wrapper_args(&prepared.launch.lease, managed_timeout),
+        );
+        command.get_argv_mut().splice(..0, wrapper);
+    }
     let emulator = Emulator::spawn_harness(command, cwd, start.get(), prefix, &network)?;
+    let pi_owner = if let Some(prepared) = managed_pi {
+        let pid = emulator
+            .process_id()
+            .ok_or_else(|| TerminalError::Pty(anyhow::anyhow!("Pi launch has no PTY owner")))?;
+        let (owner, stop) = crate::root::pi_managed::BindingAuthority::new()
+            .map_err(|error| TerminalError::Pty(error.into()))?;
+        let weak = std::sync::Arc::downgrade(&owner);
+        std::thread::Builder::new()
+            .name("guild-pi-binding".into())
+            .spawn(move || {
+                if let Err(error) = prepared.launch.run(
+                    prepared.managed,
+                    prepared.session,
+                    pid,
+                    weak,
+                    stop,
+                    managed_timeout,
+                ) {
+                    tracing::warn!(%error, "Managed Pi launch stopped");
+                }
+            })
+            .map_err(|error| TerminalError::Pty(error.into()))?;
+        Some(owner)
+    } else {
+        None
+    };
     let start = Some(start.clone());
     let view = cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, cx));
     view.update(cx, |view, _| {
@@ -1687,6 +1814,7 @@ pub fn open_with_selection(
         }
         view.emulator.hold_shell_material(pi_material);
         view.pi = pi_tracker;
+        view.pi_owner = pi_owner;
         view.launched_harness = Some(harness);
         view.runtime_identity = Some(runtime);
         view.discovery_diagnostics = diagnostics;
@@ -1746,7 +1874,7 @@ fn harness_command(
     if is_claude {
         command.arg(conversation.flag());
         command.arg(conversation.id());
-    } else if matches!(conversation, Conversation::Resume(_)) {
+    } else if harness != HarnessKind::Pi && matches!(conversation, Conversation::Resume(_)) {
         for arg in harness.impl_().resume_args(conversation.id()) {
             command.arg(arg);
         }

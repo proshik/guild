@@ -48,6 +48,7 @@ test("a managed bind needs an exact receipt and a tree selection reports the app
     await handlers.get("session_tree")({}, ctx);
     assert.equal(reports.at(-1).event, "checkpoint");
     assert.equal(reports.at(-1).data.leaf, "marker");
+    assert.equal(managed.isReady(ctx), true);
 
     let reply;
     defer = new Promise((resolve) => { reply = resolve; });
@@ -56,13 +57,13 @@ test("a managed bind needs an exact receipt and a tree selection reports the app
     leaf = "concurrent";
     reply();
     assert.equal(await checkpoint, false);
+    assert.equal(managed.isReady(ctx), false);
 
     defer = new Promise((resolve) => { reply = resolve; });
     const suspended = managed.checkpoint(ctx);
     managed.suspend();
     reply();
     assert.equal(await suspended, false);
-    assert.equal(await checkpoint, false);
     assert.equal(handlers.get("input")().action, "handled");
   } finally {
     rmSync(directory, { recursive: true, force: true });

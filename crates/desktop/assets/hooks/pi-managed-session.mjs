@@ -81,7 +81,16 @@ export function managedSession(pi, launch, post) {
   return {
     bind: (ctx) => publish("bind", ctx),
     checkpoint: (ctx) => publish("checkpoint", ctx),
-    isReady: () => ready,
+    isReady(ctx) {
+      if (!ready || !accepted) return false;
+      try {
+        const current = observe(ctx, true);
+        return current.id === accepted.id && current.file === accepted.file &&
+          current.leaf === accepted.leaf;
+      } catch {
+        return false;
+      }
+    },
     suspend() {
       revision += 1;
       accepted = undefined;

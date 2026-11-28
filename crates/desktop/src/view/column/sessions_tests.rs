@@ -92,6 +92,7 @@ fn the_sessions_page_lists_by_urgency_settles_and_takes_keys(cx: &mut TestAppCon
             r.board.report(new_work, Some(Reported::Working));
             r.board.report(done, Some(Reported::Done));
             r.settled.pasts.push(crate::root::settled::SettledPast {
+                managed_pi: None,
                 project,
                 past: guild_session::history::Past {
                     pi_file: None,
@@ -172,6 +173,7 @@ fn the_sessions_page_lists_by_urgency_settles_and_takes_keys(cx: &mut TestAppCon
         root.update(cx, |r, cx| {
             for n in 0..10 {
                 r.settled.pasts.push(crate::root::settled::SettledPast {
+                    managed_pi: None,
                     project: r.active_project.unwrap(),
                     past: guild_session::history::Past {
                         pi_file: None,
@@ -515,6 +517,7 @@ fn continuing_a_settled_conversation_selects_its_project_and_names_filter_apart(
             );
             r.board.report(codex, Some(Reported::Working));
             r.settled.pasts.push(crate::root::settled::SettledPast {
+                managed_pi: None,
                 project: b,
                 past: guild_session::history::Past {
                     pi_file: None,
@@ -651,6 +654,7 @@ fn continuing_waits_for_the_previous_process_and_never_starts_a_second(cx: &mut 
             r.active_project = Some(project);
             r.restored_workspaces.insert(workspace);
             r.settled.pasts.push(crate::root::settled::SettledPast {
+                managed_pi: None,
                 project,
                 past: guild_session::history::Past {
                     pi_file: None,

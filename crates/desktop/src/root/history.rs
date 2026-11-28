@@ -549,9 +549,11 @@ impl Root {
                 Front::File(Place::new(path.clone(), at.line, at.character))
             }
             Some(Body::File { .. }) => return None,
-            Some(Body::Terminal { session, .. } | Body::Broken { session, .. }) => {
-                Front::Session(*session)
-            }
+            Some(
+                Body::Terminal { session, .. }
+                | Body::Broken { session, .. }
+                | Body::PendingPi { session, .. },
+            ) => Front::Session(*session),
             Some(Body::Diff {
                 base: Base::Proposal,
                 tab,
@@ -597,7 +599,9 @@ impl Root {
     fn body_is_front(body: &Body, front: &Front) -> bool {
         match (body, front) {
             (
-                Body::Terminal { session, .. } | Body::Broken { session, .. },
+                Body::Terminal { session, .. }
+                | Body::Broken { session, .. }
+                | Body::PendingPi { session, .. },
                 Front::Session(wanted),
             ) => session == wanted,
             (

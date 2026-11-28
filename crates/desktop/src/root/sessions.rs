@@ -164,7 +164,11 @@ impl Root {
             workspace: record.workspace,
             project: record.project,
         };
+        let pi = record.runs.harness() == Some(guild_session::HarnessKind::Pi);
         let (workspace, closing) = (record.workspace, ClosedTab::closing(record));
+        if pi {
+            self.refresh_pi_history();
+        }
         let forgotten = closing.session().is_none();
         // A tab of a workspace not restored is on disk alone (GLD-058).
         self.forget_behind(seat, id);

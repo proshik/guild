@@ -262,6 +262,11 @@ pub fn recent(
     rows
 }
 
+/// Read one history row from a journal-qualified file in a canonical cwd.
+pub fn managed_history_row(file: PathBuf, cwd: &Path, id: &str) -> Option<Past> {
+    index(file, cwd, Some(&HashSet::from([id])))
+}
+
 fn index(file: PathBuf, cwd: &Path, bound_ids: Option<&HashSet<&str>>) -> Option<Past> {
     let stream = open(&file).ok()?;
     let touched = stream.metadata().ok()?.modified().ok()?;

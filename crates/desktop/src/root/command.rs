@@ -512,6 +512,35 @@ impl Root {
                 return;
             }
         };
+        if let Some(record) = self.desk.session(id)
+            && record.runs.harness() == Some(guild_session::HarnessKind::Pi)
+        {
+            let cwd = record.cwd.clone();
+            let session = session.to_owned();
+            let caller = caller.map(str::to_owned);
+            let worktree = cwd.clone();
+            let work = cx
+                .background_executor()
+                .spawn(async move { super::pi_managed::PreparedPi::prepare(id, &cwd, true) });
+            cx.spawn(async move |root, cx| {
+                let prepared = work.await;
+                let _ = root.update(cx, |root, cx| {
+                    let reply = match prepared.and_then(|prepared| {
+                        root.resumable(&session, caller.as_deref())?;
+                        root.reopen_with_prepared_pi(id, None, None, front, Some(prepared), cx)
+                            .ok_or("The Pi session is no longer available.")?;
+                        root.save();
+                        Ok(Answer::Resumed { session, worktree })
+                    }) {
+                        Ok(reply) => reply,
+                        Err(because) => Answer::Refused { because },
+                    };
+                    let _ = answer.send(reply);
+                });
+            })
+            .detach();
+            return;
+        }
         let (session, caller) = (session.to_owned(), caller.map(str::to_owned));
         cx.spawn(async move |root, cx| {
             let holders = cx
@@ -545,9 +574,6 @@ impl Root {
         let Some(record) = self.desk.session(id) else {
             return Err(format!("this window has no session {session}"));
         };
-        if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
-            return Err(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
-        }
         // Bringing a task back is starting it: decision 35's rule, as
         // `session new` asks it. A person's session is a tab like any other.
         if guild_session::command::refuses_session(record.task, self.is_task(caller)) {

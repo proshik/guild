@@ -9,6 +9,7 @@
 //   winctl tap <pid> shift|cmd|alt|ctrl [count]  lone modifier taps (double Shift)
 //   winctl scroll <pid> <x> <y> <dy>             wheel lines, negative is down
 //   winctl swipe <pid> <x> <y> <dx> [steps] [--momentum N]  precise horizontal swipe
+//   winctl type <pid> <text>                    Unicode events without the pasteboard
 //   winctl paste <pid> <text>                    pbcopy + cmd-v
 //   winctl shot <pid> <file.png>                 screencapture of the window
 //
@@ -223,6 +224,22 @@ case "swipe":
             wheel(tail, phase: 0, momentumPhase: phase)
             usleep(16_000)
         }
+    }
+case "type":
+    let pid = pid_t(args[2])!
+    ensureFront(pid)
+    let source = CGEventSource(stateID: .privateState)
+    for character in args[3] {
+        let units = Array(String(character).utf16)
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+            event?.flags = []
+            units.withUnsafeBufferPointer {
+                event?.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+            }
+            event?.postToPid(pid)
+        }
+        usleep(10_000)
     }
 case "paste":
     let pid = pid_t(args[2])!

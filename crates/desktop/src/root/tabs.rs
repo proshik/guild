@@ -512,22 +512,33 @@ impl Root {
         // directory came from current_dir, everything ran in the same
         // place regardless of what was being worked on.
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
-        let body = Body::open(
-            id,
-            runs,
-            &cwd,
-            conversation,
-            &self.session_launch_settings(id),
-            self.theme,
-            ide,
-            hooks,
-            first,
-            self.desk
-                .session(id)
-                .and_then(|record| record.launch_selection.as_ref()),
-            &self.start_size,
-            cx,
-        );
+        let body = if matches!(runs, Runs::Pi(_))
+            && self
+                .session_launch_settings(id)
+                .launch_prefixes
+                .get(guild_session::HarnessKind::Pi)
+                .trim()
+                .is_empty()
+        {
+            self.pending_pi_body(id, cwd, first, false, None, cx)
+        } else {
+            Body::open(
+                id,
+                runs,
+                &cwd,
+                conversation,
+                &self.session_launch_settings(id),
+                self.theme,
+                ide,
+                hooks,
+                first,
+                self.desk
+                    .session(id)
+                    .and_then(|record| record.launch_selection.as_ref()),
+                &self.start_size,
+                cx,
+            )
+        };
 
         let tab = self.adopt(seat, project, body, cx);
         if front {
@@ -559,11 +570,6 @@ impl Root {
         if !record.open {
             return;
         }
-        if matches!(record.runs, Runs::Pi(_)) {
-            self.desk.close_session(id);
-            self.warn(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
-            return;
-        }
         let (runs, project, workspace, cwd) = (
             record.runs,
             record.project,
@@ -576,28 +582,37 @@ impl Root {
         // honest — there is nothing to pretend with. An agent continues
         // its conversation by its own harness's id — `continue_or_forget`,
         // which a reopen asks too.
-        let Some(conversation) = self.continue_or_forget(id) else {
-            return;
+        let conversation = if matches!(runs, Runs::Pi(_)) {
+            None
+        } else {
+            let Some(conversation) = self.continue_or_forget(id) else {
+                return;
+            };
+            conversation
         };
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
         // A session coming back is never asked its first prompt again:
         // that turn is already in its transcript.
-        let body = Body::open(
-            id,
-            runs,
-            &cwd,
-            conversation,
-            &self.session_launch_settings(id),
-            self.theme,
-            ide,
-            hooks,
-            None,
-            self.desk
-                .session(id)
-                .and_then(|record| record.launch_selection.as_ref()),
-            &self.start_size,
-            cx,
-        );
+        let body = if matches!(runs, Runs::Pi(_)) {
+            self.pending_pi_body(id, cwd, None, true, None, cx)
+        } else {
+            Body::open(
+                id,
+                runs,
+                &cwd,
+                conversation,
+                &self.session_launch_settings(id),
+                self.theme,
+                ide,
+                hooks,
+                None,
+                self.desk
+                    .session(id)
+                    .and_then(|record| record.launch_selection.as_ref()),
+                &self.start_size,
+                cx,
+            )
+        };
 
         self.desk.reopen_session(id);
         self.closed.forget(id);
@@ -1323,10 +1338,20 @@ impl Root {
         front: bool,
         cx: &mut Context<Root>,
     ) -> Option<TabId> {
+        self.reopen_with_prepared_pi(id, conversation, first, front, None, cx)
+    }
+
+    pub(super) fn reopen_with_prepared_pi(
+        &mut self,
+        id: SessionId,
+        conversation: Option<Conversation>,
+        first: Option<String>,
+        front: bool,
+        prepared: Option<super::pi_managed::PreparedPi>,
+        cx: &mut Context<Root>,
+    ) -> Option<TabId> {
         let record = self.desk.session(id)?;
-        if matches!(record.runs, Runs::Pi(_)) && self.tab_holding(id).is_none() {
-            self.warn(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
-            cx.notify();
+        if matches!(record.runs, Runs::Pi(_)) && first.is_some() {
             return None;
         }
         let (runs, project, workspace, cwd) = (
@@ -1367,6 +1392,7 @@ impl Root {
 
         // The same check as when restoring, unless the caller knows.
         let conversation = match conversation {
+            None if matches!(runs, Runs::Pi(_)) => None,
             Some(known) => Some(known),
             None => match self.continue_or_forget(id) {
                 Some(conversation) => conversation,
@@ -1380,22 +1406,26 @@ impl Root {
             },
         };
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
-        let body = Body::open(
-            id,
-            runs,
-            &cwd,
-            conversation,
-            &self.session_launch_settings(id),
-            self.theme,
-            ide,
-            hooks,
-            first,
-            self.desk
-                .session(id)
-                .and_then(|record| record.launch_selection.as_ref()),
-            &self.start_size,
-            cx,
-        );
+        let body = if matches!(runs, Runs::Pi(_)) {
+            self.pending_pi_body(id, cwd, None, true, prepared, cx)
+        } else {
+            Body::open(
+                id,
+                runs,
+                &cwd,
+                conversation,
+                &self.session_launch_settings(id),
+                self.theme,
+                ide,
+                hooks,
+                first,
+                self.desk
+                    .session(id)
+                    .and_then(|record| record.launch_selection.as_ref()),
+                &self.start_size,
+                cx,
+            )
+        };
 
         self.desk.reopen_session(id);
         self.closed.forget(id);
@@ -1410,6 +1440,9 @@ impl Root {
             self.active_project = Some(project);
             self.unfold_group_of(project);
             self.active_tab = Some(tab);
+            if matches!(runs, Runs::Pi(_)) {
+                self.focusing_front = true;
+            }
         } else {
             self.put_back(before, cx);
         }

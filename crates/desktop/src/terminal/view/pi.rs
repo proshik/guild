@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use super::super::program_status::{Report, State};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     command: &mut portable_pty::CommandBuilder,
     session: &str,
@@ -15,6 +16,7 @@ pub(super) fn prepare(
     cwd: &Path,
     socket: &Path,
     prompt: Option<&str>,
+    managed: Option<&crate::root::pi_managed::PiLaunch>,
 ) -> io::Result<(tempfile::TempDir, Tracker)> {
     let cwd = cwd.canonicalize()?;
     let dir = tempfile::Builder::new()
@@ -28,6 +30,10 @@ pub(super) fn prepare(
     if let Some(prompt) = prompt {
         std::fs::write(&input, prompt)?;
     }
+    std::fs::write(
+        launch_path.join("managed-session.mjs"),
+        include_str!("../../../assets/hooks/pi-managed-session.mjs"),
+    )?;
     let config = serde_json::to_string(&serde_json::json!({
         "cwd": cwd,
         "socket": socket,
@@ -35,6 +41,8 @@ pub(super) fn prepare(
         "runtime": runtime,
         "prompt": prompt.map(|_| input),
         "delivery": delivery_socket,
+        "directory": managed.map(|launch| &launch.directory),
+        "bindingSocket": managed.map(|launch| launch.binding_path()),
         "instructions": guild_session::command::SESSION_PROMPT,
     }))?;
     let extension = launch_path.join("guild.mjs");
@@ -77,6 +85,17 @@ pub(crate) struct Event {
     identity: Option<Identity>,
 }
 
+impl Event {
+    pub(super) fn permitted_by(&self, owner: &crate::root::pi_managed::BindingAuthority) -> bool {
+        self.event == "project_trust"
+            || self.identity.as_ref().is_some_and(|identity| {
+                uuid::Uuid::parse_str(&identity.id).is_ok_and(|id| {
+                    owner.permits(self.pid, self.generation, id, &identity.file, &self.cwd)
+                })
+            })
+    }
+}
+
 pub(crate) enum Witness {
     Ignored,
     Bound(Identity),
@@ -98,6 +117,7 @@ pub(super) struct Tracker {
     live_turn: bool,
     startup_turn: bool,
     early_working: bool,
+    early_idle: bool,
     native_working: bool,
     native_done: bool,
     settled: bool,
@@ -152,7 +172,11 @@ impl Tracker {
             return Witness::Ignored;
         }
         if name == "bind" && (generation > self.generation || self.trust_pending) && turn == 0 {
+            let idle = self.early_idle;
             self.discontinuity();
+            if idle {
+                self.status = Some("idle");
+            }
             self.identity = Some(identity.clone());
             self.delivery_ready = delivery;
             self.pid = Some(pid);
@@ -254,6 +278,7 @@ impl Tracker {
 
     pub(super) fn report(&mut self, report: Option<&Report>) -> Option<Reported> {
         let Some(report) = report else {
+            self.early_idle = false;
             if self.status == Some("waiting") {
                 self.status = None;
                 return Some(Reported::Idle);
@@ -262,6 +287,9 @@ impl Tracker {
         };
         if report.app.as_deref() != Some("pi") || report.id.is_some() {
             return None;
+        }
+        if self.identity.is_none() {
+            self.early_idle = report.state == State::Idle;
         }
         if report.state == State::Blocked && (self.identity.is_some() || self.trust_pending) {
             self.status = Some("waiting");
@@ -332,6 +360,7 @@ impl Tracker {
         self.live_turn = false;
         self.startup_turn = false;
         self.early_working = false;
+        self.early_idle = false;
         self.native_working = false;
         self.native_done = false;
         self.settled = false;
@@ -391,6 +420,33 @@ mod tests {
             Witness::Bound(identity) if identity.id == ID && identity.file == Path::new(FILE)
         ));
         tracker
+    }
+
+    #[test]
+    fn native_idle_received_while_a_durable_bind_is_pending_qualifies_the_bound_editor() {
+        let mut tracker = Tracker {
+            cwd: CWD.into(),
+            ..Tracker::default()
+        };
+        assert_eq!(tracker.report(Some(&native(State::Idle, "pi"))), None);
+        assert_eq!(tracker.status(), "unknown");
+        assert!(matches!(
+            tracker.witness(event("bind", 1, 0)),
+            Witness::Bound(_)
+        ));
+        assert_eq!(tracker.status(), "idle");
+
+        let mut blocked = Tracker {
+            cwd: CWD.into(),
+            ..Tracker::default()
+        };
+        blocked.report(Some(&native(State::Idle, "pi")));
+        blocked.report(Some(&native(State::Blocked, "pi")));
+        assert!(matches!(
+            blocked.witness(event("bind", 1, 0)),
+            Witness::Bound(_)
+        ));
+        assert_eq!(blocked.status(), "unknown");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { realpathSync, readFileSync, unlinkSync } from "node:fs";
+import { managedSession, postManagedBinding } from "./managed-session.mjs";
 import { startDelivery } from "./delivery.mjs";
 import { request } from "node:http";
 
@@ -15,6 +16,10 @@ export default function (pi) {
   let startupText;
   let startupTurn = false;
   let startupInput = false;
+  const managed = launch.bindingSocket ? managedSession(pi, launch, (event, cwd, report) =>
+    process[counter] === generation
+      ? postManagedBinding(launch.bindingSocket, { event, cwd, generation, ...report })
+      : undefined) : undefined;
 
   async function post(event, cwd, extra = {}) {
     if (process[counter] !== generation || realpathSync(cwd) !== launch.cwd) return false;
@@ -50,9 +55,10 @@ export default function (pi) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    if (managed && !await managed.bind(ctx)) return;
     try {
       closeDelivery = await startDelivery(launch.delivery, launch.runtime, generation, ctx,
-                                          () => active && process[counter] === generation);
+                                          () => active && process[counter] === generation && (!managed || managed.isReady(ctx)));
     } catch {
       // Pi remains usable if the private endpoint cannot be opened.
     }
@@ -110,10 +116,12 @@ export default function (pi) {
   pi.on("agent_settled", async (event, ctx) => {
     if (!active || !running) return;
     running = false;
+    if (managed) await managed.checkpoint(ctx);
     await report("settle", ctx, { aborted: event.aborted });
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     active = false;
+    managed?.suspend();
     await closeDelivery?.();
     await report("unbind", ctx);
   });

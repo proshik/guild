@@ -1,10 +1,14 @@
 //! The disk half of a managed Pi launch, called by the window off its UI thread.
 
 use crate::system::pi_runtime::{Coordinator, Intent, LaunchGate};
+use gpui::AppContext as _;
 use guild_session::SessionId;
 use guild_session::history::pi::managed::{ObservedBinding, PrivateStore, SavedBinding};
 use std::ffi::OsString;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -16,6 +20,75 @@ pub struct ManagedPi {
     journal: Coordinator,
     ownership: PathBuf,
     store: PrivateStore,
+}
+
+/// Window-owned witness published only after the runtime's binding is saved.
+pub(crate) struct BindingAuthority {
+    accepted: Mutex<Option<AcceptedIdentity>>,
+    _cancel: UnixStream,
+}
+
+struct AcceptedIdentity {
+    pid: u32,
+    generation: u64,
+    id: Uuid,
+    path: PathBuf,
+    cwd: PathBuf,
+}
+
+impl BindingAuthority {
+    pub(crate) fn new() -> std::io::Result<(Arc<Self>, UnixStream)> {
+        let (cancel, stop) = UnixStream::pair()?;
+        Ok((
+            Arc::new(Self {
+                accepted: Mutex::new(None),
+                _cancel: cancel,
+            }),
+            stop,
+        ))
+    }
+
+    pub(crate) fn permits(
+        &self,
+        pid: u32,
+        generation: u64,
+        id: Uuid,
+        path: &Path,
+        cwd: &Path,
+    ) -> bool {
+        self.accepted.lock().is_ok_and(|accepted| {
+            accepted.as_ref().is_some_and(|accepted| {
+                accepted.pid == pid
+                    && accepted.generation == generation
+                    && accepted.id == id
+                    && accepted.path == path
+                    && accepted.cwd == cwd
+            })
+        })
+    }
+}
+
+pub(crate) struct PreparedPi {
+    pub managed: ManagedPi,
+    pub session: SessionId,
+    pub launch: PiLaunch,
+}
+
+impl PreparedPi {
+    pub(super) fn prepare(session: SessionId, cwd: &Path, restoring: bool) -> Result<Self, String> {
+        if restoring
+            && !crate::terminal::retiring::wait_gone(&session.to_string(), Duration::from_secs(3))
+        {
+            return Err("The Pi session is still closing its previous process.".into());
+        }
+        let managed = ManagedPi::open(&crate::paths::state_dir())?;
+        let launch = managed.prepare(session, cwd, restoring)?;
+        Ok(Self {
+            managed,
+            session,
+            launch,
+        })
+    }
 }
 
 /// A durable launch reservation and its single-use exec gate.
@@ -192,20 +265,29 @@ impl PiLaunch {
 
     /// On the launch worker, confirm the waiting child and serve its durable
     /// reports while the window keeps the terminal's ownership token.
-    pub fn run(
+    pub(crate) fn run(
         self,
         managed: ManagedPi,
         session: SessionId,
         pid: u32,
-        owner: std::sync::Weak<()>,
+        owner: std::sync::Weak<BindingAuthority>,
+        stop: UnixStream,
         timeout: Duration,
     ) -> Result<(), String> {
         managed.grant(session, &self, timeout, |peer| {
             peer == pid && owner.strong_count() != 0
         })?;
         self.binding
-            .serve(managed, session, self.gate.runtime(), pid, owner);
+            .serve(managed, session, self.gate.runtime(), pid, owner, stop);
         Ok(())
+    }
+
+    fn conversation(&self) -> guild_session::Conversation {
+        if self.file.is_some() {
+            guild_session::Conversation::Resume(self.id.to_string())
+        } else {
+            guild_session::Conversation::New(self.id.to_string())
+        }
     }
 
     pub fn session_args(&self) -> Vec<OsString> {
@@ -216,6 +298,87 @@ impl PiLaunch {
             args.extend([OsString::from("--session-id"), self.id.to_string().into()]);
         }
         args
+    }
+}
+
+impl crate::Root {
+    pub(super) fn pending_pi_body(
+        &self,
+        session: SessionId,
+        cwd: PathBuf,
+        first: Option<String>,
+        restoring: bool,
+        prepared: Option<PreparedPi>,
+        cx: &mut gpui::Context<Self>,
+    ) -> crate::Body {
+        let ticket = Uuid::new_v4();
+        let work = cx.background_spawn(async move {
+            prepared.map_or_else(|| PreparedPi::prepare(session, &cwd, restoring), Ok)
+        });
+        cx.spawn(async move |root, cx| {
+            let prepared = work.await;
+            let _ = root.update(cx, |root, cx| {
+                root.finish_pi_body(session, ticket, first, prepared, cx)
+            });
+        })
+        .detach();
+        crate::Body::PendingPi {
+            session,
+            ticket,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    fn finish_pi_body(
+        &mut self,
+        session: SessionId,
+        ticket: Uuid,
+        first: Option<String>,
+        prepared: Result<PreparedPi, String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use crate::Body;
+        let Some((index, pane)) = self.tabs.iter().enumerate().find_map(|(index, tab)| {
+            tab.panes.find(|body| matches!(body, Body::PendingPi { ticket: pending, .. } if *pending == ticket))
+                .map(|pane| (index, pane))
+        }) else {
+            return;
+        };
+        let Some(record) = self.desk.session(session) else {
+            return;
+        };
+        let new_body = match prepared {
+            Ok(prepared) => {
+                let cwd = prepared.launch.cwd.clone();
+                // The reservation chooses the only allowed native argv.
+                let conversation = prepared.launch.conversation();
+                Body::open_prepared(
+                    session,
+                    record.runs,
+                    &cwd,
+                    Some(conversation),
+                    &self.session_launch_settings(session),
+                    self.theme,
+                    self.ide_port(),
+                    self.hook_launch(),
+                    first,
+                    record.launch_selection.as_ref(),
+                    &self.start_size,
+                    Some(prepared),
+                    cx,
+                )
+            }
+            Err(reason) => Body::Broken { session, reason },
+        };
+        if let Body::Broken { reason, .. } = &new_body {
+            self.warn(reason.clone());
+        }
+        let tab = &mut self.tabs[index];
+        if let Some(Body::PendingPi { focus, .. }) = tab.panes.take(pane) {
+            self.closed_focus.push(focus);
+        }
+        let _ = tab.panes.fill(pane, new_body);
+        cx.notify();
     }
 }
 

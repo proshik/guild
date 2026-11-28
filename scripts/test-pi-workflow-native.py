@@ -1,6 +1,6 @@
 """Run the native Pi workflow acceptance fixture with a loopback-only model.
 
-Usage: python3 scripts/test-pi-workflow-native.py BUILD_BIN_DIR PI_BINARY origin|child|legacy|recover|origin-recover|correction|correction-unknown [REVUST_PACKAGE_OR_WINCTL]
+Usage: python3 scripts/test-pi-workflow-native.py BUILD_BIN_DIR PI_BINARY origin|child|legacy|recover|origin-recover|origin-refusal|correction|correction-unknown [REVUST_PACKAGE_OR_WINCTL]
 """
 
 import hashlib
@@ -28,7 +28,16 @@ for directory in (agent, work, bindir, state, shell_dir):
     directory.mkdir(mode=0o700)
 target = Path(sys.argv[1]).resolve(strict=True)
 case = sys.argv[3]
-assert case in {"origin", "child", "legacy", "recover", "origin-recover", "correction", "correction-unknown"}
+assert case in {
+    "origin",
+    "child",
+    "legacy",
+    "recover",
+    "origin-recover",
+    "origin-refusal",
+    "correction",
+    "correction-unknown",
+}
 pi_origin = case not in {"child", "legacy"}
 correction_case = case in {"correction", "correction-unknown"}
 calls = []
@@ -263,7 +272,8 @@ try:
             capture_output=True,
             timeout=15,
         )
-        assert (p.returncode != 0) == expect_gap, (args, p.stdout, p.stderr)
+        if expect_gap is not None:
+            assert (p.returncode != 0) == expect_gap, (args, p.stdout, p.stderr)
         return json.loads(p.stdout)["reply"]
 
     request = {
@@ -484,7 +494,7 @@ try:
                 state
                 if any(
                     (row.get("job") or {}).get("state") == "exited"
-                and (row.get("result") or {}).get("archive", {}).get("classification") == "findings"
+                    and (row.get("result") or {}).get("archive", {}).get("classification") == "findings"
                     for row in state["snapshot"]["reviews"]
                 )
                 else None
@@ -500,7 +510,16 @@ try:
         hold = root / "hold-correction"
         if case == "correction-unknown":
             hold.touch()
-        corrected = workflow("retry", run, body=control)
+
+        def reserve_correction():
+            control["expected_revision"] = workflow("status", run)["revision"]
+            reply = workflow("retry", run, body=control, expect_gap=None)
+            if reply["kind"] == "gap":
+                assert reply["message"] == "workflow.correction: stale expected revision", reply
+                return None
+            return reply
+
+        corrected = wait_for(reserve_correction)
 
         def delivered_correction():
             state = workflow("status", run)
@@ -538,14 +557,17 @@ try:
         assert listing()[child]["conversation"] == event["binding"]["conversation"]
         print("Pi correction reached the exact conversation once and replay returned its receipt", flush=True)
         raise SystemExit(0)
-    if case in {"recover", "origin-recover"}:
-        stopped_origin = case == "origin-recover"
+    if case in {"recover", "origin-recover", "origin-refusal"}:
+        stopped_origin = case != "recover"
         if stopped_origin:
             original = listing()[parent]
             provenance = [json.loads(line) for line in (root / "provenance.jsonl").read_text().splitlines()]
             origin_pid = next(row["pid"] for row in provenance if row["session"] == parent)
             os.kill(origin_pid, signal.SIGTERM)
             wait_for(lambda: listing()[parent]["exited"])
+            if case == "origin-refusal":
+                journal = state / "pi-ownership" / parent / "owner.json"
+                journal.rename(journal.with_suffix(".saved-fixture"))
         control = {
             "version": 1,
             "request_id": "pi-recover",
@@ -555,7 +577,29 @@ try:
             ok("worktree", "open", checkout, "--json")
             # The isolated standard-size window shows the assigned child's Process button here.
             winctl = str(Path(sys.argv[4]).resolve(strict=True))
-            subprocess.run([winctl, "click", str(app.pid), "493", "53"], check=True, timeout=12)
+            subprocess.run(
+                [winctl, "shot", str(app.pid), str(root / "process-before-recovery.png")],
+                check=True,
+                timeout=12,
+            )
+
+            def recovery_requested():
+                current = workflow("status", run, caller=child)
+                return any(
+                    ((event.get("request") or {}).get("context") or {}).get("operation") == "origin_recovery"
+                    for event in current["snapshot"]["events"]
+                )
+
+            for _ in range(3):
+                if recovery_requested():
+                    break
+                subprocess.run([winctl, "click", str(app.pid), "493", "53"], check=True, timeout=12)
+                try:
+                    wait_for(recovery_requested, 2)
+                    break
+                except AssertionError:
+                    continue
+            assert recovery_requested(), "the window did not admit the Process navigation gesture"
         else:
             recovered = workflow("recover", run, body=control)
             assert recovered["run"] == run, recovered
@@ -572,6 +616,16 @@ try:
             )
 
         observation = wait_for(observed_recovery)
+        if case == "origin-refusal":
+            assert observation["phase"] == "recovery_gap" and not observation["resume_attempted"], observation
+            assert "no sealed managed Pi conversation" in observation["reason"], observation
+            retained = listing()[parent]
+            assert retained["tab"] and retained["exited"]
+            assert retained["conversation"] == original["conversation"]
+            assert retained["pi_session_file"] == original["pi_session_file"]
+            assert len(calls) == previous_calls + 1
+            print("Pi restore refused an unqualified lease and preserved the stopped pane", flush=True)
+            raise SystemExit(0)
         assert observation["phase"] == ("resume_launched" if stopped_origin else "origin_live_reused"), (
             observation
         )

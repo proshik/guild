@@ -733,14 +733,14 @@ impl Root {
         }
         let terminal = view.read(cx);
         let conversation = record.harness_session.as_deref()?;
-        if terminal.accepted_pi_id()?.to_string() != conversation
-            || !terminal.pi_bound_to(conversation)
+        let file = record.pi_session_file.as_deref()?;
+        let pid = terminal.process_id()?;
+        if !terminal.pi_bound_to(conversation)
+            || !terminal.observes_pi_binding(pid, conversation, file)
         {
             return None;
         }
-        let target =
-            terminal.pi_delivery_target(conversation, record.pi_session_file.as_deref()?)?;
-        let pid = terminal.process_id()?;
+        let target = terminal.pi_delivery_target(conversation, file)?;
         let birth = crate::terminal::ownership::monotonic_birth(i32::try_from(pid).ok()?)?;
         Some(store::reconciliation::PiOwner {
             pid,

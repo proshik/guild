@@ -149,7 +149,7 @@ impl Root {
         &mut self,
         effect: Reserved,
         prepared: Option<PreparedPi>,
-        mut previous: Completed,
+        previous: Completed,
         cx: &mut Context<Self>,
     ) {
         if effect.inspected {
@@ -198,14 +198,51 @@ impl Root {
                 }
             })
             .and_then(|_| self.recovery_live_origin(&effect, cx));
-        if matches!(admitted, Ok(false)) && effect.original.harness == HarnessKind::Pi {
-            // A stopped pane can still retain the PTY leader for group cleanup.
-            // Release that stopped view before claiming the new native lease.
-            self.close_stopped_workflow_origin(effect.original.session, cx);
-            if let Some(Effect::Recovery(reserved, _)) = previous.effect.as_mut() {
-                reserved.request_epoch = self.processes.epoch;
-            }
+        if matches!(admitted, Ok(false))
+            && effect.original.harness == HarnessKind::Pi
+            && let Some(view) = self.pi_terminal(effect.original.session, cx)
+            && let Some(leader) = view.read(cx).recovery_leader()
+        {
+            let entity = view.entity_id();
+            let inspection = cx
+                .background_executor()
+                .spawn(async move { crate::terminal::ownership::quiescent_session(leader) });
+            cx.spawn(async move |root, cx| {
+                let inspected = inspection.await;
+                let _ = root.update(cx, |root, cx| {
+                    let inspected = inspected.and_then(|_| {
+                        root.recovery_binding(&effect, cx)?;
+                        root.check_recovery_epoch(&effect)?;
+                        if root.recovery_live_origin(&effect, cx)? {
+                            return Err(
+                                "workflow.recovery: Pi origin became live during inspection".into(),
+                            );
+                        }
+                        let view = root
+                            .pi_terminal(effect.original.session, cx)
+                            .filter(|view| view.entity_id() == entity)
+                            .ok_or(
+                                "workflow.recovery: retained Pi view changed during inspection",
+                            )?;
+                        // Keep the stopped pane and transcript available if source or lease
+                        // qualification subsequently refuses the restore.
+                        view.update(cx, |terminal, _| terminal.release_quiescent(leader))?;
+                        Ok(false)
+                    });
+                    root.publish_workflow_recovery_inspection(previous, inspected);
+                });
+            })
+            .detach();
+            return;
         }
+        self.publish_workflow_recovery_inspection(previous, admitted);
+    }
+
+    fn publish_workflow_recovery_inspection(
+        &mut self,
+        previous: Completed,
+        inspection: Result<bool, String>,
+    ) {
         // The owning workflow worker performs bounded external probes, while the
         // native callback rechecks identity before touching a terminal.
         if let Some(queue) = self.workflows.as_mut()
@@ -213,7 +250,7 @@ impl Root {
                 .send
                 .try_send(Work::RecoveryInspected {
                     previous: Box::new(previous),
-                    inspection: admitted,
+                    inspection,
                 })
                 .is_err()
         {
@@ -392,8 +429,6 @@ impl Root {
             if origin.harness == HarnessKind::Pi && prepared.is_none() {
                 return Err("workflow.recovery: exact Pi restore lease is unavailable".into());
             }
-            // A stopped body must not be mistaken for the newly resumed one.
-            self.close_stopped_workflow_origin(origin.session, cx);
             let conversation = origin
                 .conversation
                 .clone()
@@ -403,15 +438,42 @@ impl Root {
             *resume_attempted = true;
             self.forget_status(origin.session);
             let tab = if origin.harness == HarnessKind::Pi {
-                self.reopen_with_prepared_pi(
-                    origin.session,
-                    Some(Conversation::Resume(conversation)),
-                    None,
-                    false,
-                    prepared,
-                    cx,
-                )
+                if let Some(view) = self.pi_terminal(origin.session, cx) {
+                    let terminal = view.read(cx);
+                    if !terminal.exited() || terminal.recovery_leader().is_some() {
+                        return Err(
+                            "workflow.recovery: the retained Pi owner is not quiescent".into()
+                        );
+                    }
+                    if !self.reopen_quiescent_task(
+                        origin.session,
+                        view.entity_id(),
+                        None,
+                        &conversation,
+                        None,
+                        prepared,
+                        false,
+                        cx,
+                    )? {
+                        return Err("workflow.recovery: retained Pi launch failed".into());
+                    }
+                    self.tabs
+                        .iter()
+                        .find(|tab| tab.sessions().any(|id| id == origin.session))
+                        .map(|tab| tab.id)
+                } else {
+                    self.reopen_with_prepared_pi(
+                        origin.session,
+                        Some(Conversation::Resume(conversation)),
+                        None,
+                        false,
+                        prepared,
+                        cx,
+                    )
+                }
             } else {
+                // A stopped body must not be mistaken for the newly resumed one.
+                self.close_stopped_workflow_origin(origin.session, cx);
                 self.reopen_prompt(
                     origin.session,
                     Some(Conversation::Resume(conversation)),

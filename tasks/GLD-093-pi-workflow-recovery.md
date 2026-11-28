@@ -96,20 +96,26 @@ source-qualified checkpoint, refused workflow recovery before reservation, and
 retained the exact conversation and report across restart. Reopening at that
 revision refused without a further model request.
 
-The composed test build uses GLD-092 commit `8818186`, including GLD-091.
+The final integration uses commit `801b173`, which includes the coordinated
+GLD-091 and GLD-092 runtime APIs.
 With real Pi 1.7.0 and a loopback-only model, the workflow origin started a
 run, the assigned Pi child resumed on its original CID, and the same report
 request returned the retained receipt from the new process. The Process
 control restored a stopped Pi origin, then the original parent acknowledged
 the current source and native owner. Live recovery reused the original owner.
 A retained transcript with its fixture ownership journal removed remained
-readable and refused reopen. A checked correction delivered once, and a
+readable and refused reopen. A separate refusal left the original stopped Pi
+pane and transcript in place. A checked correction delivered once, and a
 correction with a deliberately delayed result retained its unknown outcome.
+All eight native fixture scenarios and `just check` passed on the composed
+branch with a private Cargo target and global hooks disabled.
 
 Independent read-only review identified four issues. The follow-up confirmed
 the fixes for the unknown launch barrier, source revalidation after lease
 acquisition, positive pre-admission correction refusal, and suppression of
-automatic startup input during Pi recovery.
+automatic startup input during Pi recovery. A final review of the retained
+pane fix confirmed quiescence is checked before release and the pane is
+replaced only after source and lease qualification.
 
 ## Limits / non-goals
 

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use guild_session::codex_transcript::SessionStartBoundary;
 use guild_session::command::{Answer, Command};
 use serde_json::Value;
 
@@ -239,10 +240,16 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// script succeeds at doing nothing.
 pub struct Receiver {
     path: PathBuf,
-    heard: mpsc::Receiver<(Instant, Value)>,
+    heard: mpsc::Receiver<ObservedHook>,
     usage: mpsc::Receiver<Value>,
     asked: mpsc::Receiver<Asked>,
     stop: Arc<AtomicBool>,
+}
+
+pub(crate) struct ObservedHook {
+    pub(crate) at: Instant,
+    pub(crate) payload: Value,
+    pub(crate) session_start: Option<SessionStartBoundary>,
 }
 
 /// A command waiting for the window, and the way back to whoever asked.
@@ -313,6 +320,13 @@ impl Receiver {
 
     /// Payloads with their local receive time, for ordering against terminal input.
     pub fn poll_observed(&self) -> Vec<(Instant, Value)> {
+        self.heard
+            .try_iter()
+            .map(|hook| (hook.at, hook.payload))
+            .collect()
+    }
+
+    pub(crate) fn poll_admitted(&self) -> Vec<ObservedHook> {
         self.heard.try_iter().collect()
     }
 
@@ -342,7 +356,7 @@ impl Drop for Receiver {
 /// Where each door's requests go.
 #[derive(Clone)]
 struct Senders {
-    hooks: mpsc::Sender<(Instant, Value)>,
+    hooks: mpsc::Sender<ObservedHook>,
     usage: mpsc::Sender<Value>,
     commands: mpsc::Sender<Asked>,
 }
@@ -390,7 +404,23 @@ fn serve(mut stream: UnixStream, senders: &Senders) {
                         if path == USAGE_PATH {
                             let _ = senders.usage.send(payload);
                         } else {
-                            let _ = senders.hooks.send((Instant::now(), payload));
+                            let at = Instant::now();
+                            let session_start = if payload["hook_event_name"] == "SessionStart"
+                                && payload["codex_session"]
+                                    .as_str()
+                                    .is_some_and(|id| !id.is_empty())
+                            {
+                                payload["transcript_path"]
+                                    .as_str()
+                                    .and_then(|path| SessionStartBoundary::capture(Path::new(path)))
+                            } else {
+                                None
+                            };
+                            let _ = senders.hooks.send(ObservedHook {
+                                at,
+                                payload,
+                                session_start,
+                            });
                         }
                         reply(&mut stream, 204);
                     }

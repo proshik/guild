@@ -904,7 +904,6 @@ fn runtime_permission_cannot_be_answered_by_shared_history() {
     write!(writer, "{}", turn_event("task_started", "owned")).unwrap();
     probe.poll_evidence(ID);
     probe.take_runtime_starts();
-    probe.hook_signal(&payload, Signal::PermissionAsked);
     write!(
         writer,
         "{}{}{}",
@@ -913,7 +912,9 @@ fn runtime_permission_cannot_be_answered_by_shared_history() {
         turn_event("task_complete", "owned")
     )
     .unwrap();
-    assert!(probe.poll_runtime_evidence(ID, true).is_empty());
+    let read = probe.request(ID).read();
+    probe.hook_signal(&payload, Signal::PermissionAsked);
+    assert!(probe.apply(read, true).is_empty());
     assert_eq!(probe.runtime_completion(), None);
     assert!(
         probe.poll_runtime_evidence(ID, false).is_empty(),
@@ -925,4 +926,352 @@ fn runtime_permission_cannot_be_answered_by_shared_history() {
         Some(Signal::ToolFinished),
         "shared completion must not settle before local permission resolution"
     );
+}
+
+#[test]
+fn a_delayed_read_cannot_publish_after_switching_away_and_back() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(
+        home.path(),
+        ID,
+        concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"old\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"old\"}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-11-28T12:00:00Z\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\"}}}\n"
+        ),
+    );
+    let mut probe = codex_transcript::Probe::new(home.path().into(), None);
+    let delayed = probe.request(ID).read();
+    probe.select("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    probe.select(ID);
+    assert!(probe.apply(delayed, false).is_empty());
+    assert!(probe.take_rate_limits().is_none());
+    assert!(probe.runtime_completion().is_none());
+    assert!(
+        probe.poll(ID).is_empty(),
+        "rebound history must be baselined"
+    );
+
+    let mut append = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    writeln!(
+        append,
+        "{}",
+        serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"new"}})
+    )
+    .unwrap();
+    assert_eq!(probe.poll(ID), [Signal::PromptSubmitted]);
+}
+
+#[test]
+fn older_reads_cannot_cross_an_interrupt_or_submission_baseline() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(home.path(), ID, "");
+    let mut probe = codex_transcript::Probe::new(home.path().into(), Some(ID));
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    let before_interrupt = probe.request(ID).read();
+    write!(writer, "{}", turn_event("task_started", "interrupted")).unwrap();
+    probe.local_interrupt();
+    assert!(probe.apply(before_interrupt, false).is_empty());
+    assert!(
+        probe.poll(ID).is_empty(),
+        "the pre-Escape start must stay suppressed"
+    );
+
+    write!(writer, "{}", turn_event("task_started", "before_send")).unwrap();
+    let before_send = probe.request(ID).read();
+    probe.baseline_managed(ID);
+    assert!(probe.apply(before_send, false).is_empty());
+    write!(writer, "{}", turn_event("task_started", "after_send")).unwrap();
+    assert_eq!(probe.poll(ID), [Signal::PromptSubmitted]);
+}
+
+#[test]
+fn periodic_completion_requires_a_later_eof_observation() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(home.path(), ID, &turn_event("task_started", "old"));
+    let mut probe = codex_transcript::Probe::new(home.path().into(), None);
+    assert_eq!(probe.poll(ID), [Signal::PromptSubmitted]);
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    write!(writer, "{}", turn_event("task_complete", "old")).unwrap();
+    let old_eof = probe.request(ID).read();
+    write!(
+        writer,
+        "{{\"padding\":\"{}\"}}\n{}",
+        "x".repeat(2 * 1024 * 1024),
+        turn_event("task_started", "new")
+    )
+    .unwrap();
+    assert!(
+        probe.apply(old_eof, false).is_empty(),
+        "an earlier EOF must not publish completion"
+    );
+    let signals: Vec<_> = (0..6)
+        .flat_map(|_| {
+            let result = probe.request(ID).read();
+            probe
+                .apply(result, false)
+                .into_iter()
+                .map(|e| e.signal)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(signals, [Signal::TurnEnded, Signal::PromptSubmitted]);
+}
+
+#[test]
+fn periodic_rollout_does_not_replay_an_oversized_unterminated_prefix() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(home.path(), ID, "");
+    let mut probe = codex_transcript::Probe::new(home.path().into(), None);
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    write!(writer, "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"oversized\",\"padding\":\"{}", "x".repeat(5 * 1024 * 1024)).unwrap();
+    for _ in 0..7 {
+        let result = probe.request(ID).read();
+        assert!(probe.apply(result, false).is_empty());
+    }
+    write!(writer, "\"}}}}\n{}", turn_event("task_started", "fresh")).unwrap();
+    let result = probe.request(ID).read();
+    let events = probe.apply(result, false);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["turn_id"], "fresh");
+}
+
+#[test]
+fn a_late_hook_can_recover_a_turn_written_before_the_switch_was_observed() {
+    let home = tempfile::tempdir().unwrap();
+    let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    rollout(home.path(), ID, "");
+    let file = rollout(home.path(), other, &turn_event("task_started", "history"));
+    let mut probe = codex_transcript::Probe::new(home.path().into(), Some(ID));
+    let switch = probe.request(other);
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    write!(
+        writer,
+        "{}{}",
+        turn_event("task_started", "fresh"),
+        turn_event("task_complete", "fresh")
+    )
+    .unwrap();
+    assert!(probe.apply(switch.read(), false).is_empty());
+    let hook = serde_json::json!({"codex_session": other, "turn_id": "fresh"});
+    assert_eq!(
+        probe.hook_signal(&hook, Signal::PromptSubmitted),
+        Some(Signal::PromptSubmitted)
+    );
+    let signals: Vec<_> = (0..4)
+        .flat_map(|_| {
+            let result = probe.request(other).read();
+            probe
+                .apply(result, false)
+                .into_iter()
+                .map(|e| e.signal)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(signals, [Signal::TurnEnded]);
+}
+
+#[test]
+fn bounded_periodic_frames_preserve_supported_records_across_jobs() {
+    let home = tempfile::tempdir().unwrap();
+    let line = serde_json::json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed", "turn_id": "owned", "thread_id": ID,
+            "item": {"type":"CommandExecution","id":"command","status":"failed","output":"x".repeat(2 * 1024 * 1024)}
+        }
+    });
+    rollout(home.path(), ID, &format!("{line}\n"));
+    let mut probe = codex_transcript::Probe::new(home.path().into(), None);
+    for _ in 0..2 {
+        let read = probe.request(ID).read();
+        assert!(
+            probe.apply(read, false).is_empty(),
+            "one pass cannot consume the frame"
+        );
+    }
+    let read = probe.request(ID).read();
+    let events = probe.apply(read, false);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].signal, Signal::ToolFinished);
+    assert_eq!(events[0].payload["tool_use_id"], "command");
+}
+
+#[test]
+fn periodic_input_receipts_require_a_byte_boundary_and_the_read_generation() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(
+        home.path(),
+        ID,
+        &turn_event("task_started", "already-written"),
+    );
+    let mut probe = codex_transcript::Probe::new(home.path().into(), None);
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    let read = probe.request_for_input(ID, 10, false).read();
+    let events = probe.apply(read, false);
+    assert_eq!(events[0].signal, Signal::PromptSubmitted);
+    assert!(!events[0].acknowledges_input(10), "no boundary yet");
+    write!(writer, "{}", turn_event("task_started", "after-boundary")).unwrap();
+    let read = probe.request_for_input(ID, 10, false).read();
+    let events = probe.apply(read, false);
+    assert!(events[0].acknowledges_input(10));
+    assert!(!events[0].acknowledges_input(11));
+}
+
+#[test]
+fn managed_start_observed_in_an_old_generation_cannot_be_relabelled() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(home.path(), ID, "");
+    let mut probe = codex_transcript::Probe::new(home.path().into(), Some(ID));
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    let payload = serde_json::json!({"turn_id": "owned", "codex_session": ID});
+    probe.hook_signal(&payload, Signal::PromptSubmitted);
+    probe.pin_runtime_turn("owned");
+    write!(
+        writer,
+        "{}{}",
+        turn_event("task_started", "owned"),
+        turn_event("task_complete", "owned")
+    )
+    .unwrap();
+
+    let read = probe.request_for_input(ID, 5, true).read();
+    assert!(probe.apply(read, false).is_empty());
+    let read = probe.request_for_input(ID, 6, false).read();
+    assert_eq!(probe.apply(read, false)[0].signal, Signal::TurnEnded);
+    assert_eq!(probe.runtime_completion_for(5), Some("owned"));
+    assert_eq!(probe.runtime_completion_for(6), None);
+    assert_eq!(probe.take_runtime_starts_for(6).count(), 0);
+}
+
+#[test]
+fn switch_replay_keeps_limits_on_the_correct_side_of_the_observed_prefix() {
+    let home = tempfile::tempdir().unwrap();
+    let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    rollout(home.path(), ID, "");
+    let file = rollout(home.path(), other, "");
+    let mut probe = codex_transcript::Probe::new(home.path().into(), Some(ID));
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    let limits = |at: &str| {
+        serde_json::json!({
+            "type":"event_msg", "timestamp":at,
+            "payload":{"type":"token_count","rate_limits":{"limit_id":"codex"}}
+        })
+        .to_string()
+    };
+    let old = limits("2026-11-28T10:00:00Z");
+    let cut = old.len() - 2;
+    write!(writer, "{}", &old[..cut]).unwrap();
+    let read = probe.request(other).read();
+    assert!(probe.apply(read, false).is_empty());
+    writeln!(writer, "{}", &old[cut..]).unwrap();
+    let hook = serde_json::json!({"codex_session":other, "turn_id":"fresh"});
+    assert_eq!(
+        probe.hook_signal(&hook, Signal::PromptSubmitted),
+        Some(Signal::PromptSubmitted)
+    );
+    let read = probe.request(other).read();
+    assert!(probe.apply(read, false).is_empty());
+    assert!(probe.take_rate_limits().is_none());
+
+    writeln!(writer, "{}", limits("2026-11-28T11:00:00Z")).unwrap();
+    let read = probe.request(other).read();
+    assert!(probe.apply(read, false).is_empty());
+    assert_eq!(probe.take_rate_limits().unwrap().at, "2026-11-28T11:00:00Z");
+}
+
+#[test]
+fn a_large_valid_metadata_header_can_still_identify_the_periodic_source() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(home.path(), ID, "");
+    let metadata = serde_json::json!({
+        "type":"session_meta",
+        "payload":{"id":ID,"base_instructions":"x".repeat(96 * 1024)}
+    });
+    std::fs::write(
+        file,
+        format!("{metadata}\n{}", turn_event("task_started", "fresh")),
+    )
+    .unwrap();
+    let mut probe = codex_transcript::Probe::new(home.path().into(), None);
+    let read = probe.request(ID).read();
+    let events = probe.apply(read, false);
+    assert_eq!(events[0].signal, Signal::PromptSubmitted);
+}
+
+#[test]
+fn session_start_checkpoint_skips_the_historical_tail_even_if_it_looks_like_json() {
+    use codex_transcript::SessionStartBoundary;
+    let home = tempfile::tempdir().unwrap();
+    let to = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    rollout(home.path(), ID, "");
+    let file = rollout(
+        home.path(),
+        to,
+        &format!("{}   ", turn_event("task_started", "old")),
+    );
+    let mut probe = codex_transcript::Probe::new(home.path().into(), Some(ID));
+    assert!(probe.select(to));
+    assert!(probe.admit_session_start_boundary(SessionStartBoundary::capture(&file).unwrap()));
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    write!(
+        writer,
+        "{}{}",
+        turn_event("task_started", "historical-tail"),
+        turn_event("task_started", "fresh")
+    )
+    .unwrap();
+    let read = probe.request(to).read();
+    let events = probe.apply(read, false);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].signal, Signal::PromptSubmitted);
+    assert_eq!(events[0].payload["turn_id"], "fresh");
+}
+
+#[test]
+fn a_replaced_or_shortened_rollout_refuses_the_session_start_checkpoint() {
+    use codex_transcript::SessionStartBoundary;
+    for replaced in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let to = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        rollout(home.path(), ID, "");
+        let file = rollout(
+            home.path(),
+            to,
+            &format!("{{\"historical_padding\":\"{}\"}}\n", "x".repeat(2048)),
+        );
+        let mut probe = codex_transcript::Probe::new(home.path().into(), Some(ID));
+        assert!(probe.select(to));
+        assert!(probe.admit_session_start_boundary(SessionStartBoundary::capture(&file).unwrap()));
+        if replaced {
+            std::fs::rename(&file, home.path().join("retired.jsonl")).unwrap();
+        }
+        let padding = if replaced { 4096 } else { 0 };
+        rollout(
+            home.path(),
+            to,
+            &format!(
+                "{{\"padding\":\"{}\"}}\n{}{}",
+                "x".repeat(padding),
+                turn_event("task_started", "uncertain"),
+                turn_event("task_complete", "uncertain"),
+            ),
+        );
+        for _ in 0..2 {
+            let read = probe.request(to).read();
+            assert!(probe.apply(read, false).is_empty());
+        }
+        assert!(probe.take_rate_limits().is_none());
+        let hook = serde_json::json!({"codex_session":to,"turn_id":"uncertain"});
+        assert_eq!(
+            probe.hook_signal(&hook, Signal::PromptSubmitted),
+            Some(Signal::PromptSubmitted)
+        );
+        let read = probe.request(to).read();
+        assert!(probe.apply(read, false).is_empty());
+        let read = probe.request(to).read();
+        let events = probe.apply(read, false);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].signal, Signal::TurnEnded);
+    }
 }

@@ -17,6 +17,7 @@ fn isolated_terminal_window_regressions() {
         ])
         .env("GUILD_STATE_DIR", state.path())
         .env("GUILD_PANEL_WINDOW_TEST", "1")
+        .env("GUILD_NO_GLOBAL_HOOKS", "1")
         .env("SHELL", "/nonexistent/guild-test-shell")
         .output()
         .unwrap();
@@ -1630,6 +1631,25 @@ mod tests {
     }
 }
 
+fn poll_codex_rollout(root: &Entity<crate::Root>, cx: &mut VisualTestContext) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // A previous pass can be in flight, and an ending pass requires a
+    // later observation of its EOF. Drive both through the normal clock.
+    for _ in 0..4 {
+        cx.update(|_, cx| root.update(cx, |r, cx| r.poll_status(cx)));
+        while cx.update(|_, cx| {
+            root.read(cx).tabs.iter().flat_map(crate::Tab::bodies).any(|body| {
+                matches!(body, crate::Body::Terminal { view, .. } if view.read(cx).test_codex_read_pending())
+            })
+        }) {
+            assert!(Instant::now() < deadline, "rollout reader stuck");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    cx.update(|_, cx| root.update(cx, |r, cx| r.poll_status(cx)));
+}
+
 #[gpui::test]
 #[ignore = "runs in the isolated subprocess wrapper"]
 fn codex_queued_hooks_and_disk_completion_keep_exact_request(cx: &mut TestAppContext) {
@@ -1727,9 +1747,9 @@ fn codex_queued_hooks_and_disk_completion_keep_exact_request(cx: &mut TestAppCon
         .unwrap();
     };
     let poll = |expected, cx: &mut VisualTestContext| {
+        poll_codex_rollout(&root, cx);
         cx.update(|_, cx| {
-            root.update(cx, |r, cx| {
-                r.poll_status(cx);
+            root.update(cx, |r, _| {
                 assert_eq!(r.latch.status(session), expected);
                 assert_eq!(
                     r.desk.session(session).unwrap().harness_session.as_deref(),
@@ -1927,10 +1947,9 @@ fn codex_queued_hooks_and_disk_completion_keep_exact_request(cx: &mut TestAppCon
         None,
     );
     post("PermissionRequest", "resumed", None, "failed", other, None);
+    poll_codex_rollout(&root, cx);
     cx.update(|_, cx| {
-        root.update(cx, |r, cx| {
-            r.poll_status(cx);
-            r.poll_status(cx);
+        root.update(cx, |r, _| {
             assert_eq!(r.latch.status(session), Status::Working);
             assert_eq!(
                 r.desk.session(session).unwrap().harness_session.as_deref(),
@@ -2035,7 +2054,7 @@ fn codex_interrupt_and_hook_prompt_keep_source_order(cx: &mut TestAppContext) {
         };
         frames(cx);
         // Prime the exact cursor before the next disk-only turn starts.
-        cx.update(|_, cx| root.update(cx, |r, cx| r.poll_status(cx)));
+        poll_codex_rollout(&root, cx);
         if !prompt_hook {
             append("task_started");
         }
@@ -2054,9 +2073,9 @@ fn codex_interrupt_and_hook_prompt_keep_source_order(cx: &mut TestAppContext) {
         if completion_queued {
             append("task_complete");
         }
+        poll_codex_rollout(&root, cx);
         cx.update(|_, cx| {
-            root.update(cx, |r, cx| {
-                r.poll_status(cx);
+            root.update(cx, |r, _| {
                 assert_eq!(
                     r.latch.status(session),
                     if interrupt_first && completion_queued {
@@ -2072,9 +2091,9 @@ fn codex_interrupt_and_hook_prompt_keep_source_order(cx: &mut TestAppContext) {
         if !completion_queued {
             append("task_complete");
         }
+        poll_codex_rollout(&root, cx);
         cx.update(|_, cx| {
-            root.update(cx, |r, cx| {
-                r.poll_status(cx);
+            root.update(cx, |r, _| {
                 assert_eq!(
                     r.latch.status(session),
                     if interrupt_first {
@@ -2092,9 +2111,9 @@ fn codex_interrupt_and_hook_prompt_keep_source_order(cx: &mut TestAppContext) {
             let mut file = std::fs::OpenOptions::new().append(true).open(file).unwrap();
             for kind in ["task_started", "task_complete"] {
                 writeln!(file, "{}", serde_json::json!({"type":"event_msg","payload":{"type":kind,"turn_id":"after-interrupt"}})).unwrap();
+                poll_codex_rollout(&root, cx);
                 cx.update(|_, cx| {
-                    root.update(cx, |r, cx| {
-                        r.poll_status(cx);
+                    root.update(cx, |r, _| {
                         assert_eq!(
                             r.latch.status(session),
                             if kind == "task_started" {
@@ -2627,5 +2646,349 @@ fn review_activity_schema_reaches_production_card_and_accessible_details(cx: &mu
     frames(cx);
     cx.update(|_, cx| root.update(cx, |r, _| assert!(r.terminal_list.is_none())));
     cx.update(|_, cx| view.update(cx, |v, cx| v.hang_up_for_quit(cx)));
+    stop(&root, cx);
+}
+
+fn adopt_codex_fixture(
+    root: &mut crate::Root,
+    conversation: &str,
+    home: &std::path::Path,
+    cx: &mut gpui::Context<crate::Root>,
+) -> (
+    guild_session::SessionId,
+    Entity<crate::terminal::view::TerminalTab>,
+) {
+    use guild_session::{Runs, SessionMode, SessionRecord};
+    let project = root.active_project.unwrap();
+    let seat = guild_session::Seat {
+        workspace: root.active_workspace,
+        project,
+    };
+    let cwd = home.parent().unwrap();
+    let session = root.desk.add_session(SessionRecord::new(
+        "Codex fixture".into(),
+        seat,
+        cwd.into(),
+        Runs::Codex(SessionMode::Terminal),
+    ));
+    root.desk
+        .record_harness_session(session, conversation.into());
+    let view = open_command(
+        portable_pty::CommandBuilder::new("/bin/cat"),
+        cwd,
+        Look::of(&root.settings, root.theme),
+        None,
+        cx,
+    )
+    .unwrap();
+    view.update(cx, |v, _| v.attach_test_codex_probe(home.into()));
+    root.adopt(
+        seat,
+        project,
+        crate::Body::Terminal {
+            session,
+            facts: view.read(cx).facts().clone(),
+            view: view.clone(),
+        },
+        cx,
+    );
+    (session, view)
+}
+
+fn fixture_rollout(rollouts: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let file = rollouts.join(format!("rollout-{id}.jsonl"));
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type":"session_meta", "payload": {"id":id}
+            })
+        ),
+    )
+    .unwrap();
+    file
+}
+
+fn append_fixture_start(file: &std::path::Path, turn: &str) {
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    writeln!(
+        out,
+        "{}",
+        serde_json::json!({
+            "type":"event_msg","payload":{"type":"task_started", "turn_id":turn}
+        })
+    )
+    .unwrap();
+}
+
+#[gpui::test]
+#[ignore = "runs in the isolated subprocess wrapper"]
+fn codex_rollout_open_cannot_block_window_poll(cx: &mut TestAppContext) {
+    use guild_session::status::Status;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    let (dir, root, cx) = mount(cx);
+    let home = dir.path().join("codex");
+    let rollouts = home.join("sessions/2026/10/13");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    let a = "11111111-2222-3333-4444-555555555555";
+    let b = "22222222-2222-3333-4444-555555555555";
+    let peer = "33333333-2222-3333-4444-555555555555";
+    let fifo = rollouts.join(format!("rollout-{a}.jsonl"));
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fixture_rollout(&rollouts, b);
+    let peer_file = fixture_rollout(&rollouts, peer);
+    let session = cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            let workspace = r.active_workspace;
+            let mut group = None;
+            for index in 0..28 {
+                let path = dir.path().join(format!("scroll-project-{index}"));
+                std::fs::create_dir(&path).unwrap();
+                r.desk.open_in(workspace, &path);
+                if let Some(group) = group {
+                    r.desk.move_to_project_group(workspace, &path, Some(group));
+                } else {
+                    group = Some(
+                        r.desk
+                            .create_project_group(workspace, "Scroll fixtures", &path)
+                            .unwrap(),
+                    );
+                }
+            }
+            let (session, _) = adopt_codex_fixture(r, a, &home, cx);
+            cx.notify();
+            session
+        })
+    });
+    frames(cx);
+
+    // A writer connected to the actual FIFO proves a reader entered the
+    // syscall. Keep it open without a header while switching and scrolling.
+    let (connected, reader_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let _writer = loop {
+            if let Ok(writer) = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                break writer;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let _ = connected.send(());
+        let _ = released.recv_timeout(Duration::from_secs(8));
+    });
+    let before = Instant::now();
+    cx.update(|_, cx| root.update(cx, |r, cx| r.poll_status(cx)));
+    reader_entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(before.elapsed() < Duration::from_secs(3));
+
+    for conversation in [b, a] {
+        cx.update(|_, cx| {
+            root.update(cx, |r, cx| {
+                r.desk.record_harness_session(session, conversation.into());
+                r.poll_status(cx);
+            })
+        });
+    }
+    let peer_session =
+        cx.update(|_, cx| root.update(cx, |r, cx| adopt_codex_fixture(r, peer, &home, cx).0));
+    append_fixture_start(&peer_file, "peer-fresh");
+    frames(cx);
+    let scroll = cx.update(|_, cx| {
+        let r = root.read(cx);
+        r.project_drag.scroll(r.active_workspace)
+    });
+    let offset = scroll.offset();
+    assert!(scroll.max_offset().y > px(0.));
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: scroll.bounds().center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-120.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    frames(cx);
+    assert!(
+        scroll.offset().y < offset.y,
+        "project group list did not scroll"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            r.poll_status(cx);
+            r.latch.status(peer_session) == Status::Working
+        })
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "peer stalled behind the duplicate read"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            r.desk.record_harness_session(session, b.into());
+            r.poll_status(cx);
+        })
+    });
+    release.send(()).unwrap();
+    watchdog.join().unwrap();
+    stop(&root, cx);
+}
+
+#[gpui::test]
+#[ignore = "runs in the isolated subprocess wrapper"]
+fn delayed_codex_start_does_not_acknowledge_newer_enter(cx: &mut TestAppContext) {
+    use guild_session::status::Status;
+    use std::time::{Duration, Instant};
+
+    let (dir, root, cx) = mount(cx);
+    let home = dir.path().join("codex");
+    let rollouts = home.join("sessions/2026/10/13");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    let id = "11111111-2222-3333-4444-555555555555";
+    let file = fixture_rollout(&rollouts, id);
+    let (session, view) =
+        cx.update(|_, cx| root.update(cx, |r, cx| adopt_codex_fixture(r, id, &home, cx)));
+    append_fixture_start(&file, "earlier");
+    cx.update(|_, cx| root.update(cx, |r, cx| r.poll_status(cx)));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while cx.update(|_, cx| view.read(cx).test_codex_read_pending()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Exercise real terminal input admission. The fixture tab is retained
+    // behind the start screen and has no window focus binding.
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.on_key(
+                &gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                cx,
+            );
+        })
+    });
+    cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            assert!(view.read(cx).input_pending());
+            r.poll_status(cx);
+            assert_eq!(r.latch.status(session), Status::Working);
+            assert!(
+                view.read(cx).input_pending(),
+                "old start acknowledged a later Enter"
+            );
+        })
+    });
+    stop(&root, cx);
+}
+
+#[gpui::test]
+#[ignore = "runs in the isolated subprocess wrapper"]
+fn codex_session_start_receipt_preserves_fresh_disk_only_evidence(cx: &mut TestAppContext) {
+    use guild_session::status::Status;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (dir, root, cx) = mount(cx);
+    let home = dir.path().join("codex");
+    let rollouts = home.join("sessions/2026/10/13");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    let from = "11111111-2222-3333-4444-555555555555";
+    let to = "22222222-2222-3333-4444-555555555555";
+    fixture_rollout(&rollouts, from);
+    let file = fixture_rollout(&rollouts, to);
+    append_fixture_start(&file, "historic");
+    let timestamp = "2026-11-28T12:00:00Z";
+    let limits = |percent: u8| {
+        serde_json::json!({
+            "type": "event_msg", "timestamp": timestamp,
+            "payload": {"type":"token_count","rate_limits":{
+                "limit_id":"codex","primary":{"used_percent":percent,"window_minutes":300}
+            }}
+        })
+    };
+    let mut writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    writeln!(writer, "{}", limits(91)).unwrap();
+    // Reading the historical prefix would take more passes than the fixture
+    // drives. A fresh start within that window proves the reader sought past it.
+    let historical = "x".repeat(512 * 1024);
+    for _ in 0..12 {
+        writeln!(writer, "{{\"padding\":\"{historical}\"}}").unwrap();
+    }
+
+    let (session, socket) = cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            let (session, _) = adopt_codex_fixture(r, from, &home, cx);
+            r.attach_test_hooks(dir.path());
+            (session, r.hook_launch().unwrap().socket)
+        })
+    });
+    poll_codex_rollout(&root, cx);
+
+    let payload = serde_json::json!({
+        "hook_event_name": "SessionStart", "session_id": session.to_string(),
+        "guild_session": session.to_string(), "codex_session": to,
+        "transcript_path": file
+    })
+    .to_string();
+    let mut socket = UnixStream::connect(socket).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        socket,
+        "POST /hook HTTP/1.1\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    )
+    .unwrap();
+    let mut receipt = String::new();
+    socket.read_to_string(&mut receipt).unwrap();
+    assert!(receipt.starts_with("HTTP/1.1 204"));
+
+    // The window has not drained SessionStart or scheduled a read for `to`.
+    append_fixture_start(&file, "fresh");
+    writeln!(writer, "{}", limits(42)).unwrap();
+    poll_codex_rollout(&root, cx);
+    cx.update(|_, cx| {
+        let r = root.read(cx);
+        assert_eq!(
+            r.desk.session(session).unwrap().harness_session.as_deref(),
+            Some(to)
+        );
+        assert_eq!(r.latch.status(session), Status::Working);
+        assert_eq!(
+            r.usage
+                .of(crate::agents::Agent::Codex)
+                .unwrap()
+                .windows()
+                .first()
+                .map(|window| window.left),
+            Some(58)
+        );
+    });
     stop(&root, cx);
 }

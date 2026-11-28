@@ -551,6 +551,8 @@ pub fn settled(status: &str, turned: bool) -> bool {
 /// How a wait on a session stands — M5.12, for `guild agent wait`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Waited {
+    /// Pi reported an interrupted or failed turn.
+    Unsuccessful,
     /// What it was doing is over: [`settled`].
     Finished,
     /// Its tab was closed, so nothing more will happen in it.
@@ -575,7 +577,14 @@ pub fn waited(agent: &Agent) -> Waited {
         Waited::Closed
     } else if agent.exited {
         Waited::Exited
-    } else if settled(&agent.status, agent.turned) {
+    } else if agent.harness == Some(crate::HarnessKind::Pi)
+        && matches!(agent.status.as_str(), "cancelled" | "failed")
+    {
+        Waited::Unsuccessful
+    } else if settled(
+        &agent.status,
+        agent.turned && agent.harness != Some(crate::HarnessKind::Pi),
+    ) {
         Waited::Finished
     } else {
         Waited::Going
@@ -683,13 +692,14 @@ pub fn not_installed(kind: crate::HarnessKind) -> String {
 /// a session an agent can be asked anything in — GLD-081's review.
 pub fn no_agent_installed() -> String {
     use crate::HarnessKind;
-    let [first, second, third] = [
+    let [first, second, third, fourth] = [
         HarnessKind::Claude,
         HarnessKind::Codex,
         HarnessKind::OpenCode,
+        HarnessKind::Pi,
     ]
     .map(|kind| format!("{} from {}", kind.name(), kind.install_page()));
-    format!("no agent is installed: install {first}, {second} or {third}")
+    format!("no agent is installed: install {first}, {second}, {third} or {fourth}")
 }
 
 /// Why a command without `--harness` started nothing when the person chose
@@ -697,7 +707,7 @@ pub fn no_agent_installed() -> String {
 /// can be given to, so the command is asked to name its agent rather than
 /// have one picked behind the person's choice — GLD-081's review.
 pub const TERMINAL_IS_THE_DEFAULT: &str = "the window's default tab is the Terminal, which runs no agent — \
-     name one with --harness claude|opencode|codex";
+     name one with --harness claude|opencode|codex|pi";
 
 /// Shared public CLI capability/discovery guidance for managed terminal sessions.
 /// Claude and Codex receive additive SessionStart context; OpenCode receives

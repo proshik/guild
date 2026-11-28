@@ -33,6 +33,7 @@ pub fn record_of(
         .filter(|record| record.harness == Some(harness))
         .find(|record| match harness {
             HarnessKind::Claude => record.id.to_string() == conversation,
+            HarnessKind::Pi => false,
             HarnessKind::OpenCode | HarnessKind::Codex => {
                 record.harness_session == Some(conversation)
             }

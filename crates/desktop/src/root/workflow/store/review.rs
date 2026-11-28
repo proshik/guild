@@ -739,6 +739,7 @@ impl Runs {
                         guild_session::HarnessKind::Claude => "claude",
                         guild_session::HarnessKind::Codex => "codex",
                         guild_session::HarnessKind::OpenCode => "opencode",
+                        guild_session::HarnessKind::Pi => "pi",
                     });
                     if executor.is_some_and(|v| runner["executor"] != v)
                         || role.model.as_ref().is_some_and(|v| runner["model"] != *v)

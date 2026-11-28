@@ -341,6 +341,10 @@ impl Root {
             return Err(TASK_FROM_A_TASK.to_owned());
         }
         self.command_agent_installed(task.harness)?;
+        if task.harness == guild_session::HarnessKind::Pi {
+            guild_session::harness::PiHarness::validate_prompt(Some(&task.prompt))?;
+            self.check_pi_version()?;
+        }
         if task.harness == guild_session::HarnessKind::OpenCode && Self::opencode_floor_missed() {
             return Err(OPENCODE_FLOOR.to_owned());
         }
@@ -367,6 +371,9 @@ impl Root {
         harness: guild_session::HarnessKind,
         selection: &guild_session::harness::LaunchSelection,
     ) -> Result<(), String> {
+        if harness == guild_session::HarnessKind::Pi {
+            return Err("Pi is unavailable for workflow assignments. Choose Claude Code, Codex or OpenCode.".into());
+        }
         validate_launch_selection(harness, Some(selection))?;
         self.refuses_task(
             origin.project,
@@ -398,12 +405,33 @@ impl Root {
                     Some(guild_session::HarnessKind::Claude) => Some(record.id.to_string()),
                     _ => record.harness_session.clone(),
                 },
-                status: self.board.observed_status(record.id).to_owned(),
+                status: if matches!(record.runs, guild_session::Runs::Pi(_)) {
+                    self.tabs
+                        .iter()
+                        .flat_map(crate::Tab::bodies)
+                        .find_map(|body| match body {
+                            crate::Body::Terminal { session, view, .. }
+                                if *session == record.id =>
+                            {
+                                view.read(cx).pi_status()
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or("unknown")
+                        .to_owned()
+                } else {
+                    self.board.observed_status(record.id).to_owned()
+                },
                 kind: guild_session::command::kind_word(self.board.status(record.id))
                     .map(str::to_owned),
                 turned: record.had_turn,
                 task: record.task,
-                open: record.open,
+                open: record.open
+                    && (!matches!(record.runs, guild_session::Runs::Pi(_))
+                        || self
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.sessions().any(|id| id == record.id))),
                 workspace: record.workspace.to_string(),
                 exited: self
                     .tabs
@@ -515,6 +543,9 @@ impl Root {
         let Some(record) = self.desk.session(id) else {
             return Err(format!("this window has no session {session}"));
         };
+        if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
+            return Err(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
+        }
         // Bringing a task back is starting it: decision 35's rule, as
         // `session new` asks it. A person's session is a tab like any other.
         if guild_session::command::refuses_session(record.task, self.is_task(caller)) {
@@ -729,6 +760,7 @@ impl Root {
             DefaultTab::Claude => Ok(HarnessKind::Claude),
             DefaultTab::OpenCode => Ok(HarnessKind::OpenCode),
             DefaultTab::Codex => Ok(HarnessKind::Codex),
+            DefaultTab::Pi => Ok(HarnessKind::Pi),
             DefaultTab::Terminal if chosen => Err(command::TERMINAL_IS_THE_DEFAULT.to_owned()),
             DefaultTab::Terminal => Err(command::no_agent_installed()),
         }
@@ -746,6 +778,13 @@ impl Root {
         }
     }
 
+    fn check_pi_version(&self) -> Result<(), String> {
+        if Self::pi_floor_missed() {
+            return Err(self.ui().text(crate::i18n::Text::PiNeedsVersion).into());
+        }
+        Ok(())
+    }
+
     /// The `Runs` a `session new` starts a tab with, for a chosen harness.
     /// All harnesses run in terminals.
     fn runs_for(harness: guild_session::HarnessKind) -> guild_session::Runs {
@@ -754,6 +793,7 @@ impl Root {
             HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
             HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
             HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
+            HarnessKind::Pi => Runs::Pi(SessionMode::Terminal),
         }
     }
 
@@ -775,7 +815,7 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> Answer {
         if let Err(because) =
-            self.command_session_refusal(prompt.is_some(), caller, harness, selection.as_ref())
+            self.command_session_refusal(prompt.as_deref(), caller, harness, selection.as_ref())
         {
             return Answer::Refused { because };
         }
@@ -804,16 +844,20 @@ impl Root {
     /// and its `--group` door.
     fn command_session_refusal(
         &self,
-        task: bool,
+        prompt: Option<&str>,
         caller: Option<&str>,
         harness: guild_session::HarnessKind,
         selection: Option<&guild_session::harness::LaunchSelection>,
     ) -> Result<(), String> {
-        if guild_session::command::refuses_session(task, self.is_task(caller)) {
+        if guild_session::command::refuses_session(prompt.is_some(), self.is_task(caller)) {
             return Err(TASK_FROM_A_TASK.to_owned());
         }
         validate_launch_selection(harness, selection)?;
         self.command_agent_installed(harness)?;
+        if harness == guild_session::HarnessKind::Pi {
+            guild_session::harness::PiHarness::validate_prompt(prompt)?;
+            self.check_pi_version()?;
+        }
         // The `guild session new --harness opencode` door is the agent's
         // and the shell's opencode — an opencode below V2 would launch and
         // never report status. The menu refuses at `open_harness_tab`; this
@@ -897,7 +941,7 @@ impl Root {
         harness: guild_session::HarnessKind,
         cx: &mut Context<Root>,
     ) -> Answer {
-        if let Err(because) = self.command_session_refusal(prompt.is_some(), caller, harness, None)
+        if let Err(because) = self.command_session_refusal(prompt.as_deref(), caller, harness, None)
         {
             return Answer::Refused { because };
         }

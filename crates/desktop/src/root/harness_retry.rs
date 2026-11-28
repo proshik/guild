@@ -203,6 +203,11 @@ impl Root {
         let Some(record) = self.desk.session(session).cloned() else {
             return;
         };
+        if matches!(record.runs, guild_session::Runs::Pi(_)) {
+            self.warn(self.ui().text(Text::PiCannotReopen).into());
+            cx.notify();
+            return;
+        }
         let Some(mut settings) = facts.launch_settings() else {
             return;
         };

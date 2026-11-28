@@ -823,7 +823,8 @@ fn launcher_order_preserves_preferences_and_repairs_duplicates() {
             guild_session::DefaultTab::Terminal,
             guild_session::DefaultTab::Codex,
             guild_session::DefaultTab::Claude,
-            guild_session::DefaultTab::OpenCode
+            guild_session::DefaultTab::OpenCode,
+            guild_session::DefaultTab::Pi
         ]
     );
     let restored: Settings =

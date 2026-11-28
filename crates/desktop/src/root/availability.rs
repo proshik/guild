@@ -222,7 +222,10 @@ impl Root {
     pub(crate) fn default_tab_now(&mut self, cx: &mut Context<Root>) -> DefaultTab {
         match self.settings.default_tab {
             Some(chosen) => chosen,
-            None => DefaultTab::first_installed(&self.available_now(cx)),
+            None => match DefaultTab::first_installed(&self.available_now(cx)) {
+                DefaultTab::Pi if Self::pi_floor_missed() => DefaultTab::Terminal,
+                available => available,
+            },
         }
     }
 }

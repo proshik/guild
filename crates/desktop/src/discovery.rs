@@ -98,6 +98,11 @@ impl Material {
     ) -> io::Result<()> {
         self.verify()?;
         match harness {
+            HarnessKind::Pi => {
+                return Err(io::Error::other(
+                    "Pi installs discovery through its launch extension",
+                ));
+            }
             HarnessKind::Claude => {
                 let positions: Vec<_> = command
                     .get_argv()
@@ -331,7 +336,11 @@ mod tests {
     fn every_terminal_harness_gets_the_same_additive_source() {
         let parent = tempfile::tempdir().unwrap();
         let mut material = Material::prepare(parent.path()).unwrap();
-        for harness in HarnessKind::ALL {
+        for harness in [
+            HarnessKind::Claude,
+            HarnessKind::OpenCode,
+            HarnessKind::Codex,
+        ] {
             for resumed in [false, true] {
                 let mut command = CommandBuilder::new(harness.program());
                 if resumed {
@@ -357,6 +366,7 @@ mod tests {
                     || a.contains("approval_policy")
                     || a.contains("sandbox")));
                 match harness {
+                    HarnessKind::Pi => unreachable!("Pi has its own extension fixture"),
                     HarnessKind::Claude => {
                         let config: Value = serde_json::from_slice(
                             &std::fs::read(material.path().join("claude.json")).unwrap(),
@@ -410,7 +420,11 @@ mod tests {
         let root = PathBuf::from(root);
         let mut material = Material::prepare(&root).unwrap();
         let mut commands = json!({});
-        for harness in HarnessKind::ALL {
+        for harness in [
+            HarnessKind::Claude,
+            HarnessKind::OpenCode,
+            HarnessKind::Codex,
+        ] {
             let mut command = CommandBuilder::new(harness.program());
             material.apply(&mut command, harness, None).unwrap();
             commands[harness.program()] = json!({"argv":command.get_argv().iter().map(|a|a.to_string_lossy()).collect::<Vec<_>>(),

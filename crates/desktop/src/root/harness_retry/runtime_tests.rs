@@ -153,6 +153,7 @@ fn runtime_fixture(cx: &mut gpui::TestAppContext) {
                 let runs = match kind {
                     HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
                     HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
+                    HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
                     HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
                 };
                 let mut record =
@@ -256,6 +257,7 @@ fn runtime_fixture(cx: &mut gpui::TestAppContext) {
                 HarnessKind::Codex => Some(guild_session::status::Reported::Blocked(Some(
                     guild_session::status::Kind::Permission,
                 ))),
+                HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
                 HarnessKind::OpenCode => Some(guild_session::status::Reported::Error),
             },
         };

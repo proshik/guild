@@ -307,6 +307,7 @@ pub const CHANGE_LIMIT: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootChange {
     pub sequence: u64,
+    pub(crate) at: std::time::Instant,
     pub record: Option<Report>,
 }
 
@@ -340,6 +341,7 @@ impl Records {
         self.sequence += 1;
         self.changes.push_back(RootChange {
             sequence: self.sequence,
+            at: std::time::Instant::now(),
             record: self.root.clone(),
         });
     }

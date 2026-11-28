@@ -772,3 +772,22 @@ here; the comment beside the citation carries the rule it names.
       and an agent that is not installed is refused with its install page
       before any record, tab or worktree is made — the command line is
       never told *started* for a session that cannot run.
+
+60. **Pi starts fresh and keeps its native trust.** Guild attaches a private
+    extension to its own Pi process by absolute path. The extension consumes
+    the startup text once after session start, with prompt-template expansion
+    disabled, and appends Guild instructions to Pi's composed system prompt.
+    It leaves Pi and project settings alone.
+    - **Identity and completion have separate witnesses.** The owned
+      extension binds the exact session ID and file in the original working
+      directory. Guild saves the binding before replying to CLI observations.
+      The terminal's Pi root OSC records drive the activity board.
+      Before a session ID exists, the owned extension's project trust event
+      can qualify the terminal's root Blocked report. Binding the session
+      replaces this provisional trust state.
+      A completed turn needs both native Done and a matching, non-aborted
+      settled event. An idle status cannot complete a Pi wait.
+    - **The saved identity preserves the record.** Reopen and managed
+      continuation require separate qualification. Guild keeps the record
+      without launching Pi on restore or treating an idle TUI as an input
+      destination.

@@ -25,7 +25,7 @@ fn start(rows: Vec<Past>) -> Start {
     start
 }
 
-const ALL: [HarnessKind; 3] = HarnessKind::ALL;
+const ALL: [HarnessKind; 4] = HarnessKind::ALL;
 
 #[test]
 fn the_highlight_starts_on_the_card_and_enter_starts_the_default() {
@@ -70,6 +70,14 @@ fn a_tile_s_key_starts_it_unless_its_harness_is_missing() {
         })
     );
     assert_eq!(s.key("2", &[HarnessKind::Claude]), None);
+    assert_eq!(
+        s.key("4", &ALL),
+        Some(Deed::Tile {
+            tab: DefaultTab::Pi
+        })
+    );
+    assert_eq!(s.key("4", &[HarnessKind::Claude]), None);
+    assert!(hears("4", false, false));
 }
 
 #[test]
@@ -311,20 +319,22 @@ fn a_claude_row_that_is_not_a_uuid_makes_nothing() {
 /// "What a press does". Any other modifier is somebody else's stroke too.
 #[test]
 fn the_screen_hears_its_bare_keys_and_cmd_enter_and_nothing_else() {
-    for key in ["1", "2", "3", "t", "up", "down", "left", "right", "enter"] {
+    for key in [
+        "1", "2", "3", "4", "t", "up", "down", "left", "right", "enter",
+    ] {
         assert!(hears(key, false, false), "{key}");
     }
     assert!(
         hears("enter", true, false),
         "cmd-enter opens the same session"
     );
-    for key in ["1", "2", "3", "t", "up", "down"] {
+    for key in ["1", "2", "3", "4", "t", "up", "down"] {
         assert!(!hears(key, true, false), "cmd-{key} is the window's");
     }
     assert!(!hears("t", false, true), "shift-t, ctrl-t, alt-t");
     assert!(!hears("enter", false, true));
     assert!(!hears("a", false, false));
-    assert!(!hears("4", false, false));
+    assert!(!hears("5", false, false));
     assert!(!hears("escape", false, false));
 }
 
@@ -470,8 +480,8 @@ fn a_place_under_the_screen_s_height_drops_a_part_rather_than_cutting_it() {
 #[test]
 fn a_narrow_place_draws_its_tiles_in_the_two_rows_it_counted() {
     assert!(fits(318.0, 600.0).two_rows, "the floor");
-    assert!(fits(407.0, 600.0).two_rows);
-    assert!(!fits(408.0, 600.0).two_rows, "four squares and their gaps");
+    assert!(fits(499.0, 600.0).two_rows);
+    assert!(!fits(500.0, 600.0).two_rows, "five squares and their gaps");
 }
 
 /// Command-Enter is admitted by the keyboard gate but carries no mode into

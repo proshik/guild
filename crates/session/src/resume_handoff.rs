@@ -353,6 +353,11 @@ pub fn authorize_controller(
 }
 /// Startup handoff is never permission to type into any existing live or exited tab.
 pub fn admit_target(record: &crate::SessionRecord, in_tab: bool) -> Result<String, String> {
+    if matches!(record.runs, crate::Runs::Pi(_)) {
+        return Err(
+            "Pi managed continuation is unavailable. Continue manually in the Pi tab.".into(),
+        );
+    }
     if !record.task
         || !matches!(
             record.runs,
@@ -375,6 +380,11 @@ pub fn admit_target(record: &crate::SessionRecord, in_tab: bool) -> Result<Strin
 }
 /// Validate immutable task provenance even when reading a receipt for an open retry.
 pub fn target_conversation(record: &crate::SessionRecord) -> Result<String, String> {
+    if matches!(record.runs, crate::Runs::Pi(_)) {
+        return Err(
+            "Pi managed continuation is unavailable. Continue manually in the Pi tab.".into(),
+        );
+    }
     if !record.task
         || !matches!(
             record.runs,

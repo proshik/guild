@@ -211,6 +211,9 @@ impl Root {
             }
         }
         let record = self.desk.session(id)?;
+        if matches!(record.runs, guild_session::Runs::Pi(_)) {
+            return None;
+        }
         let key = id.to_string();
         let claude = || {
             let projects = paths::claude_projects_dir();

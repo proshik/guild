@@ -21,6 +21,7 @@
 mod claude;
 mod codex;
 mod opencode;
+mod pi;
 mod selection;
 pub use selection::LaunchSelection;
 
@@ -34,6 +35,7 @@ use crate::settings::PermissionMode;
 pub use claude::ClaudeHarness;
 pub use codex::CodexHarness;
 pub use opencode::OpenCodeHarness;
+pub use pi::PiHarness;
 
 /// Whether an agent is **known** on this machine: its own directory —
 /// [`CodexHarness::home`], [`OpenCodeHarness::config_dir`] for its plugin,
@@ -76,7 +78,7 @@ impl AgentDirs {
     /// of its own.
     pub fn of(&self, harness: HarnessKind) -> Option<&Path> {
         match harness {
-            HarnessKind::Claude => None,
+            HarnessKind::Claude | HarnessKind::Pi => None,
             HarnessKind::Codex => Some(&self.codex),
             HarnessKind::OpenCode => Some(&self.opencode),
         }
@@ -103,11 +105,13 @@ pub enum HarnessKind {
     OpenCode,
     /// Codex.
     Codex,
+    /// Pi.
+    Pi,
 }
 
 impl HarnessKind {
     /// Every harness, in a stable order — what the UI's choice menu lists.
-    pub const ALL: [HarnessKind; 3] = [Self::Claude, Self::OpenCode, Self::Codex];
+    pub const ALL: [HarnessKind; 4] = [Self::Claude, Self::OpenCode, Self::Codex, Self::Pi];
 
     /// The concrete implementation of this harness.
     pub fn impl_(self) -> &'static dyn Harness {
@@ -115,6 +119,7 @@ impl HarnessKind {
             Self::Claude => &ClaudeHarness,
             Self::OpenCode => &OpenCodeHarness,
             Self::Codex => &CodexHarness,
+            Self::Pi => &PiHarness,
         }
     }
 
@@ -124,6 +129,7 @@ impl HarnessKind {
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
             Self::Codex => "codex",
+            Self::Pi => "pi",
         }
     }
 
@@ -134,6 +140,7 @@ impl HarnessKind {
             Self::Claude => "Claude Code",
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex",
+            Self::Pi => "Pi",
         }
     }
 
@@ -145,6 +152,7 @@ impl HarnessKind {
             Self::Claude => "https://code.claude.com/docs/en/setup",
             Self::OpenCode => "https://opencode.ai/docs",
             Self::Codex => "https://github.com/openai/codex",
+            Self::Pi => "https://docs.pi.dev/latest/quickstart",
         }
     }
 

@@ -517,6 +517,10 @@ pub const UI: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/ui/mark-opencode-light.svg"),
     ),
     (
+        "ui/mark-pi.svg",
+        include_bytes!("../../assets/ui/mark-pi.svg"),
+    ),
+    (
         "ui/mark-terminal.svg",
         include_bytes!("../../assets/ui/mark-terminal.svg"),
     ),

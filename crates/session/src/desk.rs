@@ -111,6 +111,8 @@ pub enum Runs {
     OpenCode(SessionMode),
     /// A Codex session in a terminal.
     Codex(SessionMode),
+    /// A Pi session in a terminal.
+    Pi(SessionMode),
     /// An ordinary shell in the project directory.
     Shell,
 }
@@ -123,7 +125,10 @@ impl Runs {
 
     /// Is this a session of any harness (not a shell)?
     pub fn is_agent(self) -> bool {
-        matches!(self, Self::Claude(_) | Self::OpenCode(_) | Self::Codex(_))
+        matches!(
+            self,
+            Self::Claude(_) | Self::OpenCode(_) | Self::Codex(_) | Self::Pi(_)
+        )
     }
 
     /// Which harness this session runs, if any.
@@ -132,6 +137,7 @@ impl Runs {
             Self::Claude(_) => Some(crate::HarnessKind::Claude),
             Self::OpenCode(_) => Some(crate::HarnessKind::OpenCode),
             Self::Codex(_) => Some(crate::HarnessKind::Codex),
+            Self::Pi(_) => Some(crate::HarnessKind::Pi),
             Self::Shell => None,
         }
     }
@@ -232,6 +238,9 @@ pub struct SessionRecord {
     /// `None` until the first turn reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session: Option<String>,
+    /// The absolute session file reported by the owned Pi runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_session_file: Option<PathBuf>,
     /// Explicit per-session model/effort choices; old records retain their defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_selection: Option<crate::harness::LaunchSelection>,
@@ -288,6 +297,7 @@ impl SessionRecord {
             // task, after it has made the record.
             task: false,
             harness_session: None,
+            pi_session_file: None,
             launch_selection: None,
             launch_permission: None,
             workflow_run: None,
@@ -304,6 +314,7 @@ impl SessionRecord {
         match self.runs {
             Runs::Claude(_) => self.had_turn,
             Runs::OpenCode(_) | Runs::Codex(_) => self.harness_session.is_some(),
+            Runs::Pi(_) => true,
             Runs::Shell => false,
         }
     }
@@ -1118,9 +1129,17 @@ impl Desk {
         });
     }
 
-    /// Record the harness's own session id, once the first turn reports it —
-    /// M14. What lets a reopened OpenCode or Codex resume its real
-    /// conversation.
+    /// Keep the exact identity reported by a Guild-owned Pi extension.
+    pub fn record_pi_session(&mut self, id: SessionId, conversation: String, file: PathBuf) {
+        if let Some(record) = self.session_mut(id)
+            && matches!(record.runs, Runs::Pi(_))
+        {
+            record.harness_session = Some(conversation);
+            record.pi_session_file = Some(file);
+        }
+    }
+
+    /// Record the harness's own conversation identity.
     pub fn record_harness_session(&mut self, id: SessionId, harness_session: String) {
         self.with_session(id, |session| {
             session.harness_session = Some(harness_session)

@@ -84,6 +84,7 @@ pub fn resumption(
             Continuation::Start => Resumption::Continue(Conversation::New(id.to_owned())),
             Continuation::Impossible => Resumption::Forget,
         },
+        Runs::Pi(_) => Resumption::Unidentified,
         Runs::OpenCode(_) | Runs::Codex(_) => match harness_session.filter(|id| !id.is_empty()) {
             Some(theirs) => Resumption::Continue(Conversation::Resume(theirs.to_owned())),
             None => Resumption::Unidentified,

@@ -40,7 +40,7 @@ fn translations_actually_differ_from_the_original() {
         // git's own word for the place, printed by git and typed by a
         // person into a terminal — translating either would be inventing a
         // second name for something that has one. *Claude Code*, *OpenCode*
-        // and *Codex* are products' names, the headings of the counter's
+        // *Codex* and *Pi* are products' names, the headings of the counter's
         // list since M12.2.
         .filter(|text| {
             !matches!(
@@ -50,6 +50,7 @@ fn translations_actually_differ_from_the_original() {
                     | Text::LogHead
                     | Text::AgentOpenCode
                     | Text::AgentCodex
+                    | Text::AgentPi
             )
         })
         .collect();

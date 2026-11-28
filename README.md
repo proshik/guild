@@ -22,7 +22,7 @@ Guild makes worktrees, starts agents and shows who needs you first.
 
 ## What is Guild
 
-Guild is a native macOS window for running many AI agents at once. It makes git worktrees, starts **Claude Code**, **Codex** and **OpenCode** in them, shows who needs you first, and answers a command line your agents can use too.
+Guild is a native macOS window for running many AI agents at once. It makes git worktrees, starts **Claude Code**, **Codex**, **OpenCode** and **Pi** in them, shows who needs you first, and answers a command line your agents can use too.
 
 It is the window a person works in all day while the agents do the work: a file tree, an editor, diffs, git, and agent sessions in tabs. Agents run in the next tab, in the worktree they were given; you read what they did — the files, the diff, the commit — in the same window, and answer them there.
 
@@ -56,7 +56,7 @@ A project is a repository, and its rows are its worktrees, read from git. Gather
 
 ### Start — an agent per worktree, in a tab
 
-Start Claude Code, Codex or OpenCode in a worktree, from its `+` or with `guild session new`. Each runs its own CLI in Guild's terminal, the way it runs anywhere else. [More on terminal sessions →](docs/guide.md#terminal-sessions-in-the-desktop)
+Start Claude Code, Codex, OpenCode or Pi in a worktree, from its `+` or with `guild session new`. Each runs its own CLI in Guild's terminal, the way it runs anywhere else. [More on terminal sessions →](docs/guide.md#terminal-sessions-in-the-desktop)
 
 - **Your launch command** — a prefix and arguments per agent, for a wrapper or a model of your choice.
 - **Areas and panes** — split the screen into areas, and a tab into panes, each with its own agent.
@@ -115,7 +115,7 @@ Everything else the window does, by area, and where to find it. Every shortcut c
 
 | Feature | Where | What it does |
 |---|---|---|
-| Three agents | `+` beside the tabs | Claude Code, Codex and OpenCode, each its own CLI in a terminal of Guild's own |
+| Agent sessions | `+` beside the tabs | Claude Code, Codex, OpenCode and Pi, each its own CLI in a terminal of Guild's own |
 | Status from the agent | Tab and column marks | Working, waiting for you, finished, and unread until you have looked |
 | Sessions mode | Column ▸ Sessions | Every agent of the workspace, by who needs you first; Settled holds the idle and the closed |
 | Diffs from Claude Code | Diff tab | With `claude --ide`, an edit arrives as a diff with Apply and Refuse |
@@ -214,7 +214,8 @@ A window on your Mac around the agent CLIs you already use. Nothing in it needs 
 ### Requirements
 
 - macOS 13 or later, on Apple silicon.
-- At least one agent CLI. Guild reads each agent's status from its CLI, which needs **Claude Code 2.1.295**, **Codex 0.163.0** or **OpenCode 2.2** or later. Each comes from its own install page: [Claude Code](https://code.claude.com/docs/en/setup), [Codex](https://github.com/openai/codex), [OpenCode](https://opencode.ai/docs). Until you choose a default agent in Settings, a new tab opens the first one installed.
+- At least one agent CLI. Guild reads each agent's status from its CLI, which needs **Claude Code 2.1.295**, **Codex 0.163.0**, **OpenCode 2.2** or **Pi 1.7.0** or later. Each comes from its own install page: [Claude Code](https://code.claude.com/docs/en/setup), [Codex](https://github.com/openai/codex), [OpenCode](https://opencode.ai/docs), [Pi](https://docs.pi.dev/latest/quickstart). Until you choose a default agent in Settings, a new tab tries Claude Code, Codex, OpenCode and Pi in that order, then opens a Terminal.
+- For Pi, start a fresh session with `guild session new --harness pi` or from the launcher. Pi handles its own trust prompts. Guild tracks Pi turns and preserves the session record. Read and continue the conversation in Pi itself.
 
 ### Download
 

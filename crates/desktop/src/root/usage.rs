@@ -325,7 +325,7 @@ impl Usage {
         match agent {
             Agent::ClaudeCode => Some(&self.claude),
             Agent::Codex => Some(&self.codex),
-            Agent::OpenCode => None,
+            Agent::OpenCode | Agent::Pi => None,
         }
     }
 

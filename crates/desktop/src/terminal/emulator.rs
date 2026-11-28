@@ -1538,6 +1538,19 @@ impl Emulator {
     /// The process the terminal is running in front — its foreground
     /// process group's leader — M12.3. A shell at its prompt is itself;
     /// `claude` typed at it is `claude`.
+    pub(crate) fn owns_foreground_pid(&self, pid: u32) -> bool {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        // The managed Pi executable may be wrapped by a process in the same
+        // foreground group. The launch nonce is checked separately.
+        let group = unsafe { libc::getpgid(pid) };
+        group > 0 && self.foreground_process() == Some(group)
+    }
+
     pub fn foreground_process(&self) -> Option<i32> {
         self.master
             .borrow()

@@ -26,7 +26,7 @@ pub(crate) fn runs_colour(runs: Runs, theme: theme::Theme) -> u32 {
         Runs::Codex(_) => theme::brand::CODEX,
         // A shell is not an agent's work, hence not an accent colour: it
         // must not compete for attention with the sessions.
-        Runs::Shell => theme.text.muted,
+        Runs::Shell | Runs::Pi(_) => theme.text.muted,
     }
 }
 
@@ -49,6 +49,7 @@ pub(crate) fn runs_glyph(runs: Runs) -> &'static str {
         // Every harness session wears the same mark; the colour says which.
         Runs::Claude(_) | Runs::OpenCode(_) | Runs::Codex(_) => "\u{2733}\u{fe0e}",
         Runs::Shell => "\u{276f}",
+        Runs::Pi(_) => "π",
     }
 }
 
@@ -103,6 +104,7 @@ pub(crate) fn default_tab_text(tab: DefaultTab) -> Text {
         DefaultTab::Claude => Text::AgentClaudeCode,
         DefaultTab::OpenCode => Text::AgentOpenCode,
         DefaultTab::Codex => Text::AgentCodex,
+        DefaultTab::Pi => Text::AgentPi,
         DefaultTab::Terminal => Text::Terminal,
     }
 }
@@ -126,6 +128,7 @@ pub(crate) fn harness_mark_file(tab: DefaultTab, theme: theme::Theme) -> (&'stat
         DefaultTab::OpenCode if theme.kind.is_light() => ("ui/mark-opencode-light.svg", Paint::Own),
         DefaultTab::OpenCode => ("ui/mark-opencode.svg", Paint::Own),
         DefaultTab::Codex => ("ui/mark-codex.svg", Paint::Own),
+        DefaultTab::Pi => ("ui/mark-pi.svg", Paint::Tint(theme.text.muted)),
         DefaultTab::Terminal => ("ui/mark-terminal.svg", Paint::Tint(theme.text.muted)),
     }
 }

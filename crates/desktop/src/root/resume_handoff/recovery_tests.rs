@@ -378,6 +378,7 @@ fn public_cli_fixture(cx: &mut TestAppContext) {
         let runs = match kind {
             HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
             HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
+            HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
             HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
         };
         let mut task = SessionRecord::new("controlled".into(), project, folder.clone(), runs);
@@ -404,6 +405,7 @@ fn public_cli_fixture(cx: &mut TestAppContext) {
                 std::fs::write(&path,serde_json::json!({"type":"session_meta","payload":{"id":conversation,"cwd":folder}}).to_string()+"\n").unwrap();
                 std::fs::write(folder.join("rollout-path"), path.to_str().unwrap()).unwrap();
             }
+            HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
             HarnessKind::OpenCode => {
                 std::fs::write(folder.join(".saved-opencode.json"),serde_json::json!({"info":{"id":conversation,"location":{"directory":folder}},"messages":[]}).to_string()).unwrap();
             }

@@ -91,12 +91,14 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
         let runs = match harness {
             HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
             HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
+            HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
             HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
         };
         let mut record = SessionRecord::new("Original fixture".into(), seat, folder.clone(), runs);
         let conversation = match harness {
             HarnessKind::Claude => record.id.to_string(),
             HarnessKind::Codex => SessionId::new().to_string(),
+            HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
             HarnessKind::OpenCode => "ses_controlledOriginal".into(),
         };
         record.harness_session = Some(conversation.clone());
@@ -121,6 +123,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
                 std::fs::create_dir_all(&p).unwrap();
                 std::fs::write(p.join(format!("rollout-2026-10-19T00-00-00-{conversation}.jsonl")),serde_json::json!({"type":"session_meta","payload":{"id":conversation,"cwd":folder}}).to_string()+"\n").unwrap();
             }
+            HarnessKind::Pi => unreachable!("Pi is outside this fixture"),
             HarnessKind::OpenCode => {}
         }
         let entity = cx.new(|cx| {

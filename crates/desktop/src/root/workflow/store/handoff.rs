@@ -500,7 +500,11 @@ mod tests {
             covered: false,
             pending: false,
         };
-        for kind in guild_session::HarnessKind::ALL {
+        for kind in [
+            guild_session::HarnessKind::Claude,
+            guild_session::HarnessKind::OpenCode,
+            guild_session::HarnessKind::Codex,
+        ] {
             let mut original = binding.clone();
             original.harness = kind;
             let mut p = safe.clone();

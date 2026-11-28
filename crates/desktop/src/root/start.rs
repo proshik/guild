@@ -209,7 +209,12 @@ impl Root {
                 Some(record.project) == self.active_project
                     && record.runs.harness() == Some(HarnessKind::Pi)
             })
-            .filter_map(|record| record.pi_session_file.clone())
+            .filter_map(|record| {
+                Some((
+                    record.pi_session_file.clone()?,
+                    record.harness_session.clone()?,
+                ))
+            })
             .collect();
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {

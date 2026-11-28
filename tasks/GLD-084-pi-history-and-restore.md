@@ -73,7 +73,7 @@ empty and failure states keep the close control.
 
 
 Use the versioned Pi session header and, where the qualified format allows
-it, its entry-parent links to project the active branch. Treat an ID and
+it, its entry-parent links to identify the sole saved branch. Treat an ID and
 a validated file location as parts of the same session identity. Limit
 reads and handle partial writes, unsupported versions and malformed files.
 GLD-082 found that Pi accepts a second writer, and its managed launcher
@@ -88,7 +88,7 @@ revalidate the exact transcript, worktree and ownership at launch.
 ## Plan
 
 1. Use sanitized real Pi files from GLD-082 to pin versioned parsing, worktree
-   matching and active branch projection.
+   matching and sole saved branch projection.
 2. Reuse the history and transcript entry points. Pin Pi restore refusal
    and record retention at all entry points.
 3. Check mixed history and persisted state in an isolated build. Apply the
@@ -98,7 +98,8 @@ revalidate the exact transcript, worktree and ownership at launch.
 
 ## Implementation
 
-The reader accepts v3 UUID headers and checks canonical original CWD.
+The reader accepts v3 headers with Pi session IDs and checks canonical
+original CWD.
 It limits reads to 16 MiB and ignores bytes after the final newline.
 Indexing opens at most 2,048 entries per directory and reads up to 64 KiB
 per candidate for its header and title. Default buckets, an inherited
@@ -112,9 +113,9 @@ are outside the supported discovery subset.
 Pi 1.7.0 and current source assign the last entry as the leaf when loading
 a saved file. `branch()` and `resetLeaf()` change only memory until an
 append. A linear saved tree is readable. A persisted tree with multiple
-branches cannot reveal live selection and is refused. A replacement with a
-different UUID or worktree is refused. A historical rewrite that keeps the
-same UUID, path and worktree retains the same observable identity.
+branches is refused because Guild cannot prove the selected branch. A replacement with a
+different ID or worktree is refused. A historical rewrite that keeps the
+same ID, path and worktree retains the same observable identity.
 Decision 60 records the boundary.
 
 ## Checks
@@ -159,6 +160,34 @@ writer during restart and workspace change, and verify record retention.
   run failed on ordering two Working sessions in the existing Sessions
   column test. That test passed on an immediate isolated retry and the
   subsequent full `just check` passed.
+
+### First independent review
+
+- The shared read/index opener already used `O_NONBLOCK | O_NOFOLLOW`
+  followed by descriptor metadata. A regular file, final symlink and FIFO
+  regression passed before and after the review corrections.
+- Recent now carries the file path and exact saved ID together. Replacing a
+  file found only through a binding cannot introduce a different conversation.
+  A file found independently in the configured store still qualifies by its
+  own header. The regression reproduced the stale-binding admission first.
+- The installed Pi 1.7.0 `assertValidSessionId` accepts ASCII alphanumerics
+  at both ends and allows period, underscore and hyphen inside. Recent and
+  read now accept that grammar and require exact matches. Guild-owned launch
+  bindings retain their UUID check. The regression reproduced rejection of
+  a valid custom ID first and covers prefix refusal and malformed IDs.
+- The independent SessionManager probe observed byte-identical JSONL on
+  `branch(base)`. Reopening selected the last persisted leaf, which differed
+  from the in-memory selection. Guild names its positive result the sole
+  saved branch and reports when it cannot prove the selected branch.
+- Five Pi history tests, four CLI read tests, 23 Start tests, formatting,
+  workspace lint and boundaries passed. Real Pi 1.7.0 ran only against the
+  local mock. It wrote `Trace.v1_local-2` under `--session-id`, and the
+  isolated Guild window showed the external conversation and reply in
+  Recent's card. In the first UI attempt, the commit panel kept arrow
+  focus and Enter opened an idle fixture Pi tab. The successful attempt
+  clicked the external row directly and verified that no Guild session
+  was created by the gesture. Exact CLI reads, replacement refusal,
+  branch refusal and restart retention passed in the same live run.
 
 ## Limits / non-goals
 

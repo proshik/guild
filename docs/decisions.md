@@ -791,9 +791,10 @@ here; the comment beside the citation carries the rule it names.
       continuation require separate qualification. Guild keeps the record
       without launching Pi on restore or treating an idle TUI as an input
       destination.
-    - **Pi history reads only the saved conversation.** Match the exact UUID,
-      bound file and canonical original worktree. The v3 append-only tree does
-      not record navigation that changes the leaf only in memory. A linear
-      tree supplies an unambiguous saved transcript. A multi-branch tree gets
-      an explicit refusal because the last append cannot prove the active
+    - **Pi history reads only the saved conversation.** Match the exact session
+      ID, bound file and canonical original worktree. History accepts Pi
+      custom IDs. Guild-owned launch bindings require UUIDs. The v3 append-only
+      tree does not record navigation that changes the leaf only in memory.
+      A linear tree supplies the sole saved branch. A multi-branch tree gets
+      an explicit refusal because the last append cannot prove the selected
       branch. These reads provide no authority to start or resume Pi.

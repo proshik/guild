@@ -89,12 +89,12 @@ impl History {
         self.recent_with_pi_files(stores, folder, &[], limit)
     }
 
-    /// Recent sessions including exact Pi files already known to the caller.
+    /// Recent sessions including Pi files and exact IDs already known to the caller.
     pub fn recent_with_pi_files(
         &mut self,
         stores: &Stores,
         folder: &Path,
-        bound: &[PathBuf],
+        bound: &[(PathBuf, String)],
         limit: usize,
     ) -> Vec<Past> {
         let mut all = self.claude(stores, folder, limit, None);

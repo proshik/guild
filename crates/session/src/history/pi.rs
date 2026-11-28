@@ -4,7 +4,7 @@ use super::{Past, one_line};
 use crate::HarnessKind;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -47,11 +47,21 @@ fn open(file: &Path) -> Result<File, String> {
     Ok(stream)
 }
 
+// Pi 1.7.0's assertValidSessionId also permits IDs supplied with --session-id.
+fn valid_session_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 fn header(line: &[u8]) -> Result<Header, String> {
     let header: Header =
         serde_json::from_slice(line).map_err(|_| "Invalid Pi session header.".to_owned())?;
-    if header.kind != "session" || uuid::Uuid::parse_str(&header.id).is_err() {
-        return Err("The Pi header has no valid session UUID.".into());
+    if header.kind != "session" || !valid_session_id(&header.id) {
+        return Err("The Pi header has no valid session ID.".into());
     }
     if header.version != 3 {
         return Err(format!(
@@ -94,7 +104,7 @@ fn message(entry: &Value) -> Option<Message> {
 }
 
 /// Read the sole saved branch. When Pi has persisted several branches, the
-/// last append is insufficient evidence of which one the person selected.
+/// last append cannot prove which branch the person selected.
 pub fn read(file: &Path, id: &str, cwd: &Path) -> Result<Vec<Message>, String> {
     let cwd = fs::canonicalize(cwd)
         .map_err(|err| format!("Cannot resolve the Pi session's original worktree: {err}"))?;
@@ -126,7 +136,7 @@ pub fn read(file: &Path, id: &str, cwd: &Path) -> Result<Vec<Message>, String> {
         .ok_or("The Pi session has no complete header.")?;
     let header = header(first)?;
     if header.id != id {
-        return Err("The Pi session file has a different UUID.".into());
+        return Err("The Pi session file has a different session ID.".into());
     }
     if !matches_cwd(&header, &cwd) {
         return Err("The Pi session belongs to a different original worktree.".into());
@@ -158,7 +168,7 @@ pub fn read(file: &Path, id: &str, cwd: &Path) -> Result<Vec<Message>, String> {
             ));
         }
         if parent != previous.as_deref() {
-            return Err("Cannot determine the active Pi branch from the saved tree.".into());
+            return Err("Cannot prove the selected Pi branch from the saved tree.".into());
         }
         previous = Some(entry_id.to_owned());
         messages.extend(message(&entry));
@@ -194,7 +204,12 @@ fn configured_dir(settings: &Path) -> Option<PathBuf> {
 }
 
 /// Index default and configured stores and files already bound by Guild.
-pub fn recent(agent: &Path, cwd: &Path, bound_files: &[PathBuf], limit: usize) -> Vec<Past> {
+pub fn recent(
+    agent: &Path,
+    cwd: &Path,
+    bound_files: &[(PathBuf, String)],
+    limit: usize,
+) -> Vec<Past> {
     let Ok(canonical) = fs::canonicalize(cwd) else {
         return Vec::new();
     };
@@ -210,11 +225,16 @@ pub fn recent(agent: &Path, cwd: &Path, bound_files: &[PathBuf], limit: usize) -
         configured_dir(&canonical.join(".pi/settings.json")),
         configured_dir(&agent.join("settings.json")),
     ];
-    let mut files = bound_files
-        .iter()
-        .take(MAX_FILES)
-        .cloned()
-        .collect::<HashSet<_>>();
+    // An independently discovered file is eligible by its own header. A
+    // bound-only file must still match one of Guild's saved IDs for that path.
+    let mut files: HashMap<PathBuf, Option<HashSet<&str>>> = HashMap::new();
+    for (file, id) in bound_files.iter().take(MAX_FILES) {
+        files
+            .entry(file.clone())
+            .or_default()
+            .get_or_insert_with(HashSet::new)
+            .insert(id.as_str());
+    }
     for dir in directories
         .into_iter()
         .flatten()
@@ -226,25 +246,27 @@ pub fn recent(agent: &Path, cwd: &Path, bound_files: &[PathBuf], limit: usize) -
                     .take(MAX_FILES)
                     .flatten()
                     .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl")),
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                    .map(|path| (path, None)),
             );
         }
     }
     let mut rows: Vec<_> = files
         .into_iter()
-        .filter_map(|file| index(file, &canonical))
+        .filter_map(|(file, ids)| index(file, &canonical, ids.as_ref()))
         .collect();
     rows.sort_by(|a, b| b.touched.cmp(&a.touched).then_with(|| a.id.cmp(&b.id)));
     rows.truncate(limit);
     rows
 }
 
-fn index(file: PathBuf, cwd: &Path) -> Option<Past> {
+fn index(file: PathBuf, cwd: &Path, bound_ids: Option<&HashSet<&str>>) -> Option<Past> {
     let stream = open(&file).ok()?;
     let touched = stream.metadata().ok()?.modified().ok()?;
     let mut lines = BufReader::new(stream.take(INDEX_BYTES)).split(b'\n');
     let header = header(&lines.next()?.ok()?).ok()?;
-    if !matches_cwd(&header, cwd) {
+    if !matches_cwd(&header, cwd) || bound_ids.is_some_and(|ids| !ids.contains(header.id.as_str()))
+    {
         return None;
     }
     let mut title = None;

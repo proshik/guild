@@ -1,0 +1,118 @@
+---
+id: GLD-097
+title: Configure Pi launch and view session usage
+kind: feature
+status: backlog
+priority: 2
+component: desktop
+depends_on: [GLD-091, GLD-092]
+touches:
+  - CHANGELOG.md
+  - crates/desktop/src/i18n/**
+  - crates/desktop/src/root/pi_managed.rs
+  - crates/desktop/src/root/usage.rs
+  - crates/desktop/src/terminal/view/**
+  - crates/desktop/src/view/settings/**
+  - crates/desktop/src/view/usage.rs
+  - crates/session/src/history/pi/**
+  - crates/session/src/settings.rs
+  - docs/decisions.md
+  - tasks/GLD-097-pi-settings-and-usage.md
+harness: any
+reviews: {spec: 1, code: 1}
+created: "2026-11-29"
+needs_person: true
+---
+
+## Goal
+
+Give Pi the existing Launch command row in Tabs & agents and show the
+focused Pi conversation's usage in the title bar.
+
+The Settings and Usage boards are proposals awaiting approval. The acceptance
+criteria below describe the proposed behavior. Implementation starts after
+the user approves the Penpot design.
+
+## Acceptance
+
+- [ ] When a person opens Tabs & agents, the common Launch command setting
+      includes Pi. Its values persist independently and apply on the next Pi
+      launch, including a managed reopen.
+- [ ] When the Pi prefix is empty or contains `env NAME=value` with one or
+      more literal assignments, Guild starts the same owned native Pi
+      process. Values are passed directly in its environment. Shell
+      expansion, commands, wrappers and overrides of reserved Guild, Node
+      or session settings are refused before launch.
+- [ ] When a person provides launch arguments, Guild accepts the reviewed
+      value forms for `--model`, `--provider`, `--models` and `--thinking`.
+      It refuses malformed options, free positional input and flags that
+      change the launch mode or session storage before starting Pi. Native
+      project trust and workflow task initiation still use their existing
+      paths.
+- [ ] When Usage opens from a focused Pi pane with an exact session binding,
+      it shows that conversation's cumulative input, output, cache read and
+      cache write tokens and its estimated USD cost when known. A different
+      pane or conversation invalidates the displayed result. Missing data
+      has its own state, distinct from a reported zero.
+- [ ] When the local source is unavailable, changing or mismatched, Usage
+      has no values for that conversation until an exact result is available.
+      Refresh leaves the window responsive. Pi Usage displays session
+      totals without account allowance, reset windows or credential access.
+
+## Design
+
+Reuse the Launch command row and its fields. Interpret Pi's prefix as
+literal environment assignments inside the existing launch path. Inserting
+a shell or a process wrapper could break the link between the PTY owner,
+the runtime lease and the first Pi binding. Review the argument arity,
+supported values, protected environment names and precedence with workflow
+launch selection before wiring the fields.
+
+Use a bounded read-only source on a background worker. Identify the exact Pi
+conversation by its current binding and discard results when that binding
+changes. Match Pi's cumulative usage semantics for the full conversation,
+including entries before compaction and on saved branches. Check token
+and cost attribution against Pi's own session statistics before choosing the
+reader. Pi's session statistics are separate from the subscription quota
+windows shown for other harnesses.
+
+The boards are on **Guild — Screens → Proposals**, page
+`f8703b5a-600a-8013-8008-faa7b6c797d7`. The Settings board is
+`811aeb02-1724-80c0-8009-04495c3c652a`. The Usage board is
+`811aeb02-1724-80c0-8009-04495c70a37d`. [Penpot workflow](../docs/penpot.md)
+
+## Plan
+
+1. [ ] Obtain approval for the Settings and Usage boards. Review the launch
+   grammar, environment ownership and candidate read-only usage source.
+2. [ ] Pin allowed and refused launches with tests. Wire the Pi row and
+   settings into native launch, then verify saved values, fresh launch and
+   exact managed reopen in a disposable window.
+3. [ ] Pin usage totals and identity changes with tests. Connect the worker
+   and Pi Usage UI, then compare real Pi totals against a deterministic
+   local-model session and exercise missing data and scope changes.
+4. [ ] Run the project checks and review. Compare the window with the
+   approved boards, update the changelog, and sync the Penpot Library and
+   Screens as directed by the project's design workflow.
+5. [ ] Record lasting launch or usage rules in decisions, or record that no
+   additional rule arose.
+
+## Checks
+
+The existing native Pi integration already passed end-to-end Network checks
+for Direct, Proxy and Follow policy. A Pi-originated Terminal Job ran through
+Guild, retained its exit code and receipt, reopened its output, and refused
+reuse of the request ID with a different descriptor. These are baseline
+checks for existing behavior. The proposed Settings and Usage changes still
+need their own checks.
+
+## Limits / non-goals
+
+Account quotas, provider-specific allowance requests, executable prefixes and
+changes to Network or Terminal Jobs are outside this proposal.
+
+## Context
+
+[Managed live input](GLD-091-pi-session-integration.md) ·
+[Managed resume](GLD-092-pi-managed-resume.md) ·
+[Pi session statistics](https://docs.pi.dev/latest/rpc-commands#get_session_stats)

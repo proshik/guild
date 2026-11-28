@@ -978,7 +978,7 @@ fn real_empty_launch_fields_without_project_accept_click_and_typing(cx: &mut Tes
             root.settings_query = match kind {
                 guild_session::HarnessKind::Claude => "Claude Code",
                 guild_session::HarnessKind::Codex => "Codex",
-                guild_session::HarnessKind::Pi => "Pi",
+                guild_session::HarnessKind::Pi => "pi_launch_prefix",
                 guild_session::HarnessKind::OpenCode => "OpenCode",
             }
             .into();

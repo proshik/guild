@@ -1,5 +1,5 @@
 ---
-id: GLD-082
+id: GLD-096
 title: Keep Codex rollout reads off the window thread
 kind: fix
 status: backlog
@@ -52,3 +52,9 @@ Run the Codex transcript, input, continuation and terminal status fixtures, and 
 ## Limits / non-goals
 
 Permission hooks, Escape, explicit submission and PTY delivery retain their existing paths. The trial uses a private state directory and synthetic scroll events.
+
+## Context
+
+Commit `ceda3aa` implemented this fix under GLD-082. The Codex task was
+assigned GLD-096 when the branches came together because
+[the Pi qualification task](GLD-082-qualify-pi-harness.md) already held GLD-082.

@@ -362,7 +362,13 @@ def stopped_scenario(sid):
         return receipt
 
     ok('agent', 'stop', sid, '--json')
-    first = continuation('closed-fixture', '/literal stopped\n@witness Привет')
+    def status():
+        return ok('session', 'continuation-status', sid, '--json')['observation']
+
+    closed = wait_for(lambda: row if (row := status())['runtime'] == 'stopped' else None)
+    assert closed['reason'].startswith('pi_native_admission:'), closed
+    literal = '/literal stopped\n@witness Привет'
+    first = continuation('closed-fixture', literal)
     opened = new_path(sid, source)
     assert opened.read_bytes().startswith(raw)
     assert source.read_bytes() == raw
@@ -373,10 +379,29 @@ def stopped_scenario(sid):
             ('/name retained title', 'session_info', {'name': 'retained title'}),
             ('/model', 'model_change', {'modelId': 'guild-fixture'}),
             ('/compact', 'compaction', {}),
+            ('!touch shell-started; while [ ! -f shell-release ]; do sleep .1; done; printf PERSISTED_BASH',
+             'message', {}),
         ]:
             old_leaf = bound(sid)['leaf']
             time.sleep(.45)
             native(command_text)
+            if kind == 'message':
+                wait_for(lambda: (work / 'shell-started').exists())
+                running_owner = owner(sid)['committed']['owner']
+                before = list(prompts)
+                try:
+                    live = status()
+                    assert live['runtime'] == 'live' and live['conversation'] == cid, live
+                    assert live['reason'].startswith('pi_native_admission:'), live
+                    assert owner(sid)['committed']['owner'] == running_owner
+                    original = ok('session', 'continuation-status', sid, '--request-id',
+                                  'closed-fixture', '--json')['receipt']
+                    assert original == first
+                    replay = ok('session', 'resume', sid, '--request-id', 'closed-fixture',
+                                '--from-file', '-', '--front', '--json', text=literal)['receipt']
+                    assert replay == first and owner(sid)['committed']['owner'] == running_owner
+                finally:
+                    (work / 'shell-release').touch()
             if kind == 'model_change':
                 time.sleep(.4)
                 window_key(36)
@@ -391,6 +416,10 @@ def stopped_scenario(sid):
             except AssertionError as error:
                 window_shot(kind + '-timeout.png')
                 raise AssertionError((command_text, listing()[sid], bound(sid))) from error
+            if kind == 'message':
+                message = observed['message']
+                assert message['role'] == 'bashExecution' and message['output'] == 'PERSISTED_BASH'
+                assert owner(sid)['committed']['owner'] == running_owner and prompts == before
             # Close on the first observed durable acknowledgement.
             ok('agent', 'stop', sid, '--json')
             snapshot = opened.read_bytes()
@@ -515,6 +544,8 @@ try:
     assert (root/'attempts').read_text().splitlines() == [
         'HANDLED_FIXTURE', 'UNCERTAIN_FIXTURE',
     ]
+    observation = ok('session', 'continuation-status', sid, '--json')['observation']
+    assert observation['runtime'] == 'live' and observation['reason'].startswith('delivery_unknown:'), observation
     blocked = command('session', 'resume', sid, '--request-id', 'next',
                       '--from-file', '-', '--json', text='NEVER_REPLAY')
     assert blocked.returncode and 'unobserved' in blocked.stdout, blocked.stdout

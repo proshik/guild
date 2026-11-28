@@ -531,6 +531,12 @@ impl TerminalTab {
         self.pi_owner.as_ref()?.native_id()
     }
 
+    pub(crate) fn observes_pi_binding(&self, pid: u32, id: &str, file: &Path) -> bool {
+        self.pi_owner
+            .as_ref()
+            .is_some_and(|owner| owner.observes(pid, id, file))
+    }
+
     pub(crate) fn pi_event(&mut self, runtime: &str, event: pi::Event) -> pi::Witness {
         if self.runtime_identity() != Some(runtime)
             || !self.emulator.owns_foreground_pid(event.pid)

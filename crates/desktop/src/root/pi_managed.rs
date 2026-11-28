@@ -57,6 +57,17 @@ impl BindingAuthority {
             .map(|accepted| accepted.id)
     }
 
+    pub(crate) fn observes(&self, pid: u32, id: &str, file: &Path) -> bool {
+        let Ok(id) = Uuid::parse_str(id) else {
+            return false;
+        };
+        self.accepted.lock().is_ok_and(|accepted| {
+            accepted.as_ref().is_some_and(|accepted| {
+                accepted.pid == pid && accepted.id == id && accepted.path == file
+            })
+        })
+    }
+
     pub(crate) fn permits(
         &self,
         pid: u32,
@@ -189,6 +200,29 @@ impl ManagedPi {
             return None;
         }
         self.journal.claim(session).ok()?.resumable().cloned()
+    }
+
+    pub(super) fn observe_stopped_binding(
+        &self,
+        session: SessionId,
+        require_owner_gone: bool,
+    ) -> Result<SavedBinding, String> {
+        if !self
+            .ownership
+            .join(session.to_string())
+            .join("owner.json")
+            .is_file()
+        {
+            return Err("Pi has no sealed managed binding.".into());
+        }
+        let claim = self.journal.claim(session)?;
+        let saved = claim
+            .resumable()
+            .ok_or("Pi has no sealed managed binding.")?;
+        if require_owner_gone {
+            claim.check_stopped(Some(saved))?;
+        }
+        Ok(saved.clone())
     }
 
     /// Prepare a fresh launch or stage the current stopped conversation.

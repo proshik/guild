@@ -59,6 +59,15 @@ restart, and retained /name, same-model selection and /compact checkpoints.
 It also accepts project trust after the caller expires and confirms that a
 fresh live send works without delivery of the expired prompt.
 
+The follow-up composition passed the native fixture for concurrent CLI
+no-prompt resume, Recent and Sessions resume, stopped delivery, and idle
+Bash persistence through close and reopen. A read-only status query during
+Bash identified the same bound live owner, and retrying the request
+returned the earlier receipt without replay. The native adapter fixture
+also covered cache-warm records and reload. Exact runtime observations
+remain separate from Pi's native admission check and unresolved receipts
+take precedence over that readiness limitation.
+
 ## Limits / non-goals
 
 Externally opened or unsealed Pi histories require the existing read-only

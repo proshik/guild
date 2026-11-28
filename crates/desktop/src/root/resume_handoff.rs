@@ -341,13 +341,24 @@ impl Root {
     ) -> Result<Runtime, String> {
         let record = self.desk.session(id).ok_or("Task is not in this window")?;
         let runtime = self.continuation_runtime(id, cx)?;
-        if record.runs.harness() == Some(guild_session::HarnessKind::Pi)
-            && matches!(runtime, Runtime::Live { .. })
-        {
-            self.pi_live_target(id, cx)?;
-            return Err(
-                "pi_native_admission: Pi checks its composer when the request is delivered".into(),
-            );
+        if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
+            if self.pi_launching.contains(&id) {
+                return Err("This Pi session already has a pending launch.".into());
+            }
+            if let Runtime::Live { pid, .. } = runtime {
+                let exact = self.pi_terminal(id, cx).is_some_and(|view| {
+                    record
+                        .harness_session
+                        .as_deref()
+                        .zip(record.pi_session_file.as_deref())
+                        .is_some_and(|(native, file)| {
+                            view.read(cx).observes_pi_binding(pid, native, file)
+                        })
+                });
+                if !exact {
+                    return Err("ownership_unqualified: no exact managed Pi binding".into());
+                }
+            }
         }
         self.continuation_launch_admission(record)?;
         Ok(runtime)
@@ -815,6 +826,14 @@ impl Root {
                 .await;
             let _ = root.update(cx, |root, cx| {
                 let current = root.desk.session(original.id);
+                let current_runtime = root.continuation_preflight_runtime(original.id, cx);
+                let pi = original.runs.harness() == Some(guild_session::HarnessKind::Pi);
+                let same_runtime = match (&runtime, &current_runtime) {
+                    (Ok(Runtime::Live { entity, pid, .. }), Ok(Runtime::Live {
+                        entity: current_entity, pid: current_pid, ..
+                    })) if pi => entity == current_entity && pid == current_pid,
+                    _ => runtime == current_runtime,
+                };
                 let unchanged = current.is_some_and(|r| {
                     r.cwd == original.cwd
                         && r.runs == original.runs
@@ -822,8 +841,7 @@ impl Root {
                         && r.workspace == original.workspace
                         && resume_handoff::target_conversation(r).ok().as_deref()
                             == Some(&conversation)
-                }) && root.continuation_preflight_runtime(original.id, cx)
-                    == runtime;
+                }) && same_runtime;
                 let inspected = inspection.is_ok();
                 let gap = if !unchanged {
                     Some("binding_changed: runtime changed during preflight".into())
@@ -840,7 +858,13 @@ impl Root {
                                     .into(),
                             ),
                             Ok(false) => {
-                                if matches!(runtime, Ok(Runtime::Live { .. })) {
+                                if pi {
+                                    Some(if matches!(runtime, Ok(Runtime::Live { .. })) {
+                                        "pi_native_admission: Pi checks its composer when the request is delivered"
+                                    } else {
+                                        "pi_native_admission: stopped Pi needs private restore and native readiness"
+                                    }.into())
+                                } else if matches!(runtime, Ok(Runtime::Live { .. })) {
                                     root.continuation_live_gap(original.id, cx)
                                 } else {
                                     None
@@ -859,7 +883,9 @@ impl Root {
                         && matches!(runtime, Ok(Runtime::Live { .. }))
                     {
                         "live"
-                    } else if gap.is_none() {
+                    } else if (unchanged && inspected && pi)
+                        || gap.is_none()
+                    {
                         "stopped"
                     } else {
                         "unknown"
@@ -918,6 +944,11 @@ fn inspect_continuation_snapshot(
     } = runtime
     {
         let kind = record.runs.harness().ok_or("Task harness missing")?;
+        if kind == guild_session::HarnessKind::Pi {
+            // The window checked the accepted owned binding before and after this probe.
+            // Native commands may temporarily own the foreground within the same runtime.
+            return Ok(None);
+        }
         inspect_live_runtime(*pid, *foreground, kind)?;
         if kind != guild_session::HarnessKind::Codex {
             // These adapters cannot qualify live input; retain their precise
@@ -956,17 +987,19 @@ fn inspect_continuation_snapshot(
             return Err("Pi has no sealed managed binding.".into());
         }
         let managed = super::pi_managed::ManagedPi::open(&state)?;
-        let saved = managed
-            .saved_binding(record.id)
-            .ok_or("Pi has no sealed managed binding.")?;
+        let saved = managed.observe_stopped_binding(
+            record.id,
+            matches!(
+                runtime,
+                Runtime::Closed | Runtime::Retained { leader: None, .. }
+            ),
+        )?;
         if saved.id.to_string() != conversation
             || saved.cwd != record.cwd.canonicalize().map_err(|e| e.to_string())?
         {
             return Err("The saved Pi binding differs from the task.".into());
         }
-        return Err(
-            "pi_native_admission: stopped Pi needs private restore and native readiness".into(),
-        );
+        return Ok(None);
     }
     if record.runs.harness() == Some(guild_session::HarnessKind::OpenCode) {
         opencode_service::inspect(record, conversation, allow_service)

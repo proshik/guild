@@ -445,12 +445,15 @@ impl Root {
                                                 cx.notify();
                                             }),
                                         )
-                                        .placeholder(if arguments {
-                                            "--model glm"
-                                        } else if harness == guild_session::HarnessKind::Pi {
-                                            "env NAME=value"
-                                        } else {
-                                            "pai"
+                                        .placeholder(match (harness, arguments) {
+                                            (guild_session::HarnessKind::Pi, false) => {
+                                                "env NO_COLOR=1"
+                                            }
+                                            (guild_session::HarnessKind::Pi, true) => {
+                                                "--thinking high"
+                                            }
+                                            (_, false) => "pai",
+                                            (_, true) => "--model glm",
                                         })
                                         .padded()
                                         .vertical_scroll()

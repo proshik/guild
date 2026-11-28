@@ -227,6 +227,9 @@ pub enum Command {
         caller: Option<String>,
         /// Bring the tab forward only when explicitly requested.
         front: bool,
+        /// In-process deadline assigned by the command socket.
+        #[serde(skip)]
+        deadline: Option<std::time::Instant>,
     },
     /// Read a durable startup continuation receipt without replaying it.
     SessionContinuationStatus {

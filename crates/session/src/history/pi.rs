@@ -1,5 +1,7 @@
 //! Read-only Pi v3 history. The on-disk tree cannot witness a live /tree selection.
 
+pub mod managed;
+
 use super::{Past, one_line};
 use crate::HarnessKind;
 use serde::Deserialize;
@@ -258,6 +260,11 @@ pub fn recent(
     rows.sort_by(|a, b| b.touched.cmp(&a.touched).then_with(|| a.id.cmp(&b.id)));
     rows.truncate(limit);
     rows
+}
+
+/// Read one history row from a journal-qualified file in a canonical cwd.
+pub fn managed_history_row(file: PathBuf, cwd: &Path, id: &str) -> Option<Past> {
+    index(file, cwd, Some(&HashSet::from([id])))
 }
 
 fn index(file: PathBuf, cwd: &Path, bound_ids: Option<&HashSet<&str>>) -> Option<Past> {

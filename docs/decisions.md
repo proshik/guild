@@ -773,7 +773,7 @@ here; the comment beside the citation carries the rule it names.
       before any record, tab or worktree is made — the command line is
       never told *started* for a session that cannot run.
 
-60. **Pi starts fresh and keeps its native trust.** Guild attaches a private
+60. **Managed Pi keeps its native trust and restores its private tree.** Guild attaches a private
     extension to its own Pi process by absolute path. The extension consumes
     the startup text once after session start, with prompt-template expansion
     disabled, and appends Guild instructions to Pi's composed system prompt.
@@ -787,10 +787,44 @@ here; the comment beside the citation carries the rule it names.
       replaces this provisional trust state.
       A completed turn needs both native Done and a matching, non-aborted
       settled event. An idle status cannot complete a Pi wait.
-    - **The saved identity preserves the record.** Reopen and managed
-      continuation require separate qualification. Guild keeps the record
-      without launching Pi on restore or treating an idle TUI as an input
-      destination.
+    - **One owned process writes each private generation.** Before exec,
+      the PTY wrapper acquires the runtime lease and the window journals its
+      exact process generation. Recent, Sessions, ordinary CLI resume and
+      workspace restore use the same reservation. A stopped and sealed
+      source is copied byte-for-byte to a new private generation. Pi uses
+      native session arguments to open that exact file with the same UUID.
+      A refusal retains the source and any reserved candidate. An unresolved
+      owner blocks a new launch before allocation.
+    - **The acknowledgment follows the journal write.** The extension sends
+      the native identity and leaf through a private request socket. The
+      peer must be the window-owned process. Before echoing the request
+      receipt, the worker commits the verified binding and publishes its
+      runtime witness. A native tree selection appends a plain custom
+      marker so Pi's loader reopens the selected branch. Checkpoint delay
+      suspends automated delivery while the person's native editor remains
+      available. A generation or context change invalidates a delayed reply.
+    - **Live delivery requires native admission.** Resolve and qualify the
+      npm Pi runtime in the PTY launch helper, then exec Pi with its original
+      arguments and environment. Custom wrappers, Node preloads and unsupported
+      runtimes keep the ordinary launch. The private endpoint binds the launch
+      nonce, extension generation, conversation ID and file. Its request pins
+      Pi's current leaf and completes through Pi's composer admission, without
+      writing terminal input. Persist a continuation reservation before
+      delivery and record the request's outcome and start witness together.
+      An identical retry returns that receipt across physical file rotation.
+      The logical conversation stays in the descriptor and dispatch pins the
+      current physical file. A changed descriptor conflicts. A lost response
+      remains uncertain and excludes another continuation.
+    - **Stopped task prompts use the same native admission.** Flush the
+      continuation reservation before preparing the stopped-source journal.
+      Record PTY process creation separately from native input. Dispatch once
+      after the exact new runtime binds its staged conversation and leaf, with
+      the admission deadline carried into Pi. Expiry leaves no deferred input.
+      The durable receipt survives restart and does not authorize replay.
+    - **Native metadata uses the managed checkpoint.** A qualified Pi runtime
+      observes persisted session metadata, including same-model selections.
+      Metadata, tree and settled reports serialize through the same private
+      checkpoint. Retirement cancels queued callbacks from that generation.
     - **Pi history reads only the saved conversation.** Match the exact session
       ID, bound file and canonical original worktree. History accepts Pi
       custom IDs. Guild-owned launch bindings require UUIDs. The v3 append-only

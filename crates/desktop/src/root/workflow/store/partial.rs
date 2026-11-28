@@ -116,6 +116,9 @@ impl Runs {
         }
         let intent: Intent =
             serde_json::from_value(request.context["effect"].clone()).map_err(|e| e.to_string())?;
+        if intent.plan.harness == guild_session::HarnessKind::Pi {
+            return Err("workflow.partial: Pi assignment restart is unavailable".into());
+        }
         let Operation::Launch { checkout } = &intent.operation else {
             return Err("workflow.partial: only positively failed launch after created checkout may retry; uncertain checkout is never replayed".into());
         };

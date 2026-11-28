@@ -212,6 +212,7 @@ impl Root {
                 prompt,
                 caller,
                 front,
+                deadline,
             } => {
                 self.command_resume_task(
                     session,
@@ -219,6 +220,7 @@ impl Root {
                     prompt,
                     caller.as_deref(),
                     *front,
+                    *deadline,
                     answer,
                     cx,
                 );
@@ -370,15 +372,13 @@ impl Root {
         origin: &guild_session::workflow::OriginBinding,
         harness: guild_session::HarnessKind,
         selection: &guild_session::harness::LaunchSelection,
+        prompt: &str,
     ) -> Result<(), String> {
-        if harness == guild_session::HarnessKind::Pi {
-            return Err("Pi is unavailable for workflow assignments. Choose Claude Code, Codex or OpenCode.".into());
-        }
         validate_launch_selection(harness, Some(selection))?;
         self.refuses_task(
             origin.project,
             &Task {
-                prompt: String::new(),
+                prompt: prompt.to_owned(),
                 caller: Some(origin.session.to_string()),
                 front: false,
                 workspace: Some(origin.workspace.to_string()),
@@ -514,6 +514,49 @@ impl Root {
                 return;
             }
         };
+        if let Some(record) = self.desk.session(id)
+            && record.runs.harness() == Some(guild_session::HarnessKind::Pi)
+        {
+            if let Err(because) = self.check_managed_pi_launch(id) {
+                let _ = answer.send(Answer::Refused { because });
+                return;
+            }
+            if !self.pi_launching.insert(id) {
+                let _ = answer.send(Answer::Refused {
+                    because: "This Pi session already has a pending launch.".into(),
+                });
+                return;
+            }
+            let cwd = record.cwd.clone();
+            let session = session.to_owned();
+            let caller = caller.map(str::to_owned);
+            let work = cx.background_executor().spawn(async move {
+                super::pi_managed::PreparedPi::prepare(
+                    id,
+                    &cwd,
+                    super::pi_managed::PiSource::Restore(None),
+                )
+            });
+            cx.spawn(async move |root, cx| {
+                let prepared = work.await;
+                let _ = root.update(cx, |root, cx| {
+                    let result = prepared.and_then(|mut prepared| {
+                        root.resumable(&session, caller.as_deref())?;
+                        root.check_managed_pi_launch(id)?;
+                        prepared.reply = Some(answer.clone());
+                        root.reopen_with_prepared_pi(id, None, None, front, Some(prepared), cx)
+                            .ok_or("The Pi session is no longer available.")?;
+                        Ok(())
+                    });
+                    if let Err(because) = result {
+                        root.pi_launching.remove(&id);
+                        let _ = answer.send(Answer::Refused { because });
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let (session, caller) = (session.to_owned(), caller.map(str::to_owned));
         cx.spawn(async move |root, cx| {
             let holders = cx
@@ -547,9 +590,6 @@ impl Root {
         let Some(record) = self.desk.session(id) else {
             return Err(format!("this window has no session {session}"));
         };
-        if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
-            return Err(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
-        }
         // Bringing a task back is starting it: decision 35's rule, as
         // `session new` asks it. A person's session is a tab like any other.
         if guild_session::command::refuses_session(record.task, self.is_task(caller)) {
@@ -1574,6 +1614,9 @@ fn validate_launch_selection(
         return Ok(());
     };
     selection.validate()?;
+    if harness == guild_session::HarnessKind::Pi {
+        selection.args(harness)?;
+    }
     if harness == guild_session::HarnessKind::OpenCode
         && (selection.model.is_some() || selection.effort.is_some())
     {

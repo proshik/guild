@@ -319,6 +319,7 @@ fn main() -> ExitCode {
                     prompt: value,
                     caller: std::env::var(guild_session::SESSION_VAR).ok(),
                     front,
+                    deadline: None,
                 }
             } else {
                 Command::SessionResume {
@@ -1149,7 +1150,7 @@ process ended — both exit with code 6, and neither says the work was done:
 or stalled. Do not stop or restart a session merely because telemetry is missing.
 Reading requires this window's exact harness conversation mapping.
 
-Managed task continuation for Claude, Codex and OpenCode:
+Managed task continuation for Claude, Codex, OpenCode and Pi:
   guild session continuation-status SESSION --json
   guild session resume SESSION --from-file TASK|- --request-id STABLE_ID --json
   guild session continuation-status SESSION --request-id STABLE_ID --json
@@ -1158,7 +1159,10 @@ or sending input. With an ID, it reads the original durable delivery receipt.
 A proven stopped task resumes its exact saved conversation with literal startup
 text. An exited retained body needs positive owned-session quiescence; Guild
 never stops live or unknown work to obtain readiness. Codex live continuation
-requires fresh true rollout completion and unchanged input. Claude Stop hooks
+requires fresh true rollout completion and unchanged input. Pi restores a stopped
+task before admitting its prompt through guarded native input. pi_launched records
+process creation for stopped Pi, and pi_delivery records the native input outcome.
+Claude Stop hooks
 and OpenCode idle do not prove safe live input: those adapters return a precise
 readiness limitation. OpenCode startup refuses unknown external holders, even
 when they appear unrelated; missing saved history never intentionally creates one.
@@ -1255,7 +1259,7 @@ Usage:
                                       in its folder, and which do not
   guild session resume SESSION [--front] [--json]
   guild session resume SESSION --from-file PATH|- --request-id ID [--front] [--json]
-                                      checked startup for stopped tasks; qualified Codex live input
+                                      checked startup for stopped tasks, guarded live input for qualified Codex and Pi
   guild session continuation-status SESSION [--request-id ID] [--json]
                                       read-only readiness, or original request delivery receipt
                                       bring a closed session back into its tab,

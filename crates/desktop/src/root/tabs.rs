@@ -512,22 +512,33 @@ impl Root {
         // directory came from current_dir, everything ran in the same
         // place regardless of what was being worked on.
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
-        let body = Body::open(
-            id,
-            runs,
-            &cwd,
-            conversation,
-            &self.session_launch_settings(id),
-            self.theme,
-            ide,
-            hooks,
-            first,
-            self.desk
-                .session(id)
-                .and_then(|record| record.launch_selection.as_ref()),
-            &self.start_size,
-            cx,
-        );
+        let body = if matches!(runs, Runs::Pi(_))
+            && self
+                .session_launch_settings(id)
+                .launch_prefixes
+                .get(guild_session::HarnessKind::Pi)
+                .trim()
+                .is_empty()
+        {
+            self.pending_pi_body(id, cwd, first, super::pi_managed::PiSource::Fresh, None, cx)
+        } else {
+            Body::open(
+                id,
+                runs,
+                &cwd,
+                conversation,
+                &self.session_launch_settings(id),
+                self.theme,
+                ide,
+                hooks,
+                first,
+                self.desk
+                    .session(id)
+                    .and_then(|record| record.launch_selection.as_ref()),
+                &self.start_size,
+                cx,
+            )
+        };
 
         let tab = self.adopt(seat, project, body, cx);
         if front {
@@ -556,12 +567,7 @@ impl Root {
         // A closed record a saved strip still names — a task stopped in a
         // workspace not shown — stays closed: a restart reopens what was
         // open, and nothing else.
-        if !record.open {
-            return;
-        }
-        if matches!(record.runs, Runs::Pi(_)) {
-            self.desk.close_session(id);
-            self.warn(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
+        if !record.open || self.pi_launching.contains(&id) {
             return;
         }
         let (runs, project, workspace, cwd) = (
@@ -576,28 +582,44 @@ impl Root {
         // honest — there is nothing to pretend with. An agent continues
         // its conversation by its own harness's id — `continue_or_forget`,
         // which a reopen asks too.
-        let Some(conversation) = self.continue_or_forget(id) else {
-            return;
+        let conversation = if matches!(runs, Runs::Pi(_)) {
+            None
+        } else {
+            let Some(conversation) = self.continue_or_forget(id) else {
+                return;
+            };
+            conversation
         };
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
         // A session coming back is never asked its first prompt again:
         // that turn is already in its transcript.
-        let body = Body::open(
-            id,
-            runs,
-            &cwd,
-            conversation,
-            &self.session_launch_settings(id),
-            self.theme,
-            ide,
-            hooks,
-            None,
-            self.desk
-                .session(id)
-                .and_then(|record| record.launch_selection.as_ref()),
-            &self.start_size,
-            cx,
-        );
+        let body = if matches!(runs, Runs::Pi(_)) {
+            self.pending_pi_body(
+                id,
+                cwd,
+                None,
+                super::pi_managed::PiSource::Restore(None),
+                None,
+                cx,
+            )
+        } else {
+            Body::open(
+                id,
+                runs,
+                &cwd,
+                conversation,
+                &self.session_launch_settings(id),
+                self.theme,
+                ide,
+                hooks,
+                None,
+                self.desk
+                    .session(id)
+                    .and_then(|record| record.launch_selection.as_ref()),
+                &self.start_size,
+                cx,
+            )
+        };
 
         self.desk.reopen_session(id);
         self.closed.forget(id);
@@ -1250,9 +1272,10 @@ impl Root {
         &mut self,
         id: SessionId,
         entity: gpui::EntityId,
-        leader: u32,
+        leader: Option<u32>,
         conversation: &str,
-        first: String,
+        first: Option<String>,
+        prepared: Option<super::pi_managed::PreparedPi>,
         front: bool,
         cx: &mut Context<Root>,
     ) -> Result<bool, String> {
@@ -1271,22 +1294,33 @@ impl Root {
             })
             .ok_or("Retained task body disappeared")?;
         let record = self.desk.session(id).ok_or("Task disappeared")?.clone();
-        if matches!(record.runs, Runs::Pi(_)) {
+        if matches!(record.runs, Runs::Pi(_)) && prepared.is_none() {
             return Err(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
         }
-        view.update(cx, |v, _| v.release_quiescent(leader))?;
-        let body = Body::open(
+        // A prepared Pi restore already reaped the proven-quiescent leader
+        // before taking the stopped-source journal reservation.
+        if prepared.is_none() {
+            view.update(cx, |v, _| {
+                v.release_quiescent(leader.ok_or("Retained owner disappeared")?)
+            })?;
+        }
+        let cwd = prepared
+            .as_ref()
+            .map_or(&record.cwd, |prepared| &prepared.launch.cwd)
+            .clone();
+        let body = Body::open_prepared(
             id,
             record.runs,
-            &record.cwd,
+            &cwd,
             Some(Conversation::Resume(conversation.into())),
             &self.session_launch_settings(id),
             self.theme,
             self.ide_port(),
             self.hook_launch(),
-            Some(first),
+            first,
             record.launch_selection.as_ref(),
             &self.start_size,
+            prepared,
             cx,
         );
         let launched = matches!(body, Body::Terminal { .. });
@@ -1323,10 +1357,22 @@ impl Root {
         front: bool,
         cx: &mut Context<Root>,
     ) -> Option<TabId> {
+        self.reopen_with_prepared_pi(id, conversation, first, front, None, cx)
+    }
+
+    pub(super) fn reopen_with_prepared_pi(
+        &mut self,
+        id: SessionId,
+        conversation: Option<Conversation>,
+        first: Option<String>,
+        front: bool,
+        prepared: Option<super::pi_managed::PreparedPi>,
+        cx: &mut Context<Root>,
+    ) -> Option<TabId> {
         let record = self.desk.session(id)?;
-        if matches!(record.runs, Runs::Pi(_)) && self.tab_holding(id).is_none() {
-            self.warn(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
-            cx.notify();
+        if matches!(record.runs, Runs::Pi(_))
+            && (first.is_some() || (prepared.is_none() && self.pi_launching.contains(&id)))
+        {
             return None;
         }
         let (runs, project, workspace, cwd) = (
@@ -1367,6 +1413,7 @@ impl Root {
 
         // The same check as when restoring, unless the caller knows.
         let conversation = match conversation {
+            None if matches!(runs, Runs::Pi(_)) => None,
             Some(known) => Some(known),
             None => match self.continue_or_forget(id) {
                 Some(conversation) => conversation,
@@ -1380,22 +1427,64 @@ impl Root {
             },
         };
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
-        let body = Body::open(
-            id,
-            runs,
-            &cwd,
-            conversation,
-            &self.session_launch_settings(id),
-            self.theme,
-            ide,
-            hooks,
-            first,
-            self.desk
-                .session(id)
-                .and_then(|record| record.launch_selection.as_ref()),
-            &self.start_size,
-            cx,
-        );
+        let body = if matches!(runs, Runs::Pi(_)) {
+            if prepared
+                .as_ref()
+                .is_some_and(|prepared| prepared.require_guarded)
+            {
+                let prepared = prepared.expect("guarded launch was prepared");
+                let cwd = prepared.launch.cwd.clone();
+                Body::open_prepared(
+                    id,
+                    runs,
+                    &cwd,
+                    Some(prepared.launch.conversation()),
+                    &self.session_launch_settings(id),
+                    self.theme,
+                    ide,
+                    hooks,
+                    None,
+                    self.desk
+                        .session(id)
+                        .and_then(|record| record.launch_selection.as_ref()),
+                    &self.start_size,
+                    Some(prepared),
+                    cx,
+                )
+            } else {
+                let expected = conversation
+                    .as_ref()
+                    .and_then(|conversation| match conversation {
+                        Conversation::Resume(id) => uuid::Uuid::parse_str(id).ok(),
+                        _ => None,
+                    });
+                self.pending_pi_body(
+                    id,
+                    cwd,
+                    None,
+                    super::pi_managed::PiSource::Restore(expected),
+                    prepared,
+                    cx,
+                )
+            }
+        } else {
+            Body::open(
+                id,
+                runs,
+                &cwd,
+                conversation,
+                &self.session_launch_settings(id),
+                self.theme,
+                ide,
+                hooks,
+                first,
+                self.desk
+                    .session(id)
+                    .and_then(|record| record.launch_selection.as_ref()),
+                &self.start_size,
+                cx,
+            )
+        };
 
         self.desk.reopen_session(id);
         self.closed.forget(id);
@@ -1410,6 +1499,9 @@ impl Root {
             self.active_project = Some(project);
             self.unfold_group_of(project);
             self.active_tab = Some(tab);
+            if matches!(runs, Runs::Pi(_)) {
+                self.focusing_front = true;
+            }
         } else {
             self.put_back(before, cx);
         }

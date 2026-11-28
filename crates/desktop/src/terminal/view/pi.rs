@@ -1,5 +1,6 @@
 //! Per-launch material and identity for the native Pi terminal.
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use guild_session::status::Reported;
@@ -7,6 +8,7 @@ use serde::Deserialize;
 
 use super::super::program_status::{Report, State};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     command: &mut portable_pty::CommandBuilder,
     session: &str,
@@ -14,20 +16,33 @@ pub(super) fn prepare(
     cwd: &Path,
     socket: &Path,
     prompt: Option<&str>,
+    managed: Option<&crate::root::pi_managed::PiLaunch>,
 ) -> io::Result<(tempfile::TempDir, Tracker)> {
     let cwd = cwd.canonicalize()?;
-    let dir = tempfile::Builder::new().prefix("guild-pi-").tempdir()?;
+    let dir = tempfile::Builder::new()
+        .prefix("guild-pi-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let launch_path = dir.path().canonicalize()?;
     let input = launch_path.join("input");
+    let delivery_socket = launch_path.join(delivery::SOCKET);
+    std::fs::write(launch_path.join("delivery.mjs"), delivery::EXTENSION)?;
     if let Some(prompt) = prompt {
         std::fs::write(&input, prompt)?;
     }
+    std::fs::write(
+        launch_path.join("managed-session.mjs"),
+        include_str!("../../../assets/hooks/pi-managed-session.mjs"),
+    )?;
     let config = serde_json::to_string(&serde_json::json!({
         "cwd": cwd,
         "socket": socket,
         "session": session,
         "runtime": runtime,
         "prompt": prompt.map(|_| input),
+        "delivery": delivery_socket,
+        "directory": managed.map(|launch| &launch.directory),
+        "bindingSocket": managed.map(|launch| launch.binding_path()),
         "instructions": guild_session::command::SESSION_PROMPT,
     }))?;
     let extension = launch_path.join("guild.mjs");
@@ -41,6 +56,7 @@ pub(super) fn prepare(
         dir,
         Tracker {
             cwd,
+            delivery_socket,
             ..Tracker::default()
         },
     ))
@@ -61,8 +77,23 @@ pub(crate) struct Event {
     cwd: PathBuf,
     turn: u64,
     aborted: Option<bool>,
+    #[serde(default)]
+    startup: bool,
+    #[serde(default)]
+    delivery: bool,
     #[serde(flatten)]
     identity: Option<Identity>,
+}
+
+impl Event {
+    pub(super) fn permitted_by(&self, owner: &crate::root::pi_managed::BindingAuthority) -> bool {
+        self.event == "project_trust"
+            || self.identity.as_ref().is_some_and(|identity| {
+                uuid::Uuid::parse_str(&identity.id).is_ok_and(|id| {
+                    owner.permits(self.pid, self.generation, id, &identity.file, &self.cwd)
+                })
+            })
+    }
 }
 
 pub(crate) enum Witness {
@@ -75,6 +106,8 @@ pub(crate) enum Witness {
 #[derive(Default)]
 pub(super) struct Tracker {
     cwd: PathBuf,
+    delivery_socket: PathBuf,
+    delivery_ready: bool,
     identity: Option<Identity>,
     pid: Option<u32>,
     generation: u64,
@@ -82,7 +115,9 @@ pub(super) struct Tracker {
     turn: u64,
     trust_pending: bool,
     live_turn: bool,
+    startup_turn: bool,
     early_working: bool,
+    early_idle: bool,
     native_working: bool,
     native_done: bool,
     settled: bool,
@@ -99,6 +134,8 @@ impl Tracker {
             cwd,
             turn,
             aborted,
+            startup,
+            delivery,
             identity,
         } = event;
         if cwd != self.cwd
@@ -135,8 +172,13 @@ impl Tracker {
             return Witness::Ignored;
         }
         if name == "bind" && (generation > self.generation || self.trust_pending) && turn == 0 {
+            let idle = self.early_idle;
             self.discontinuity();
+            if idle {
+                self.status = Some("idle");
+            }
             self.identity = Some(identity.clone());
+            self.delivery_ready = delivery;
             self.pid = Some(pid);
             self.generation = generation;
             self.sequence = sequence;
@@ -151,6 +193,7 @@ impl Tracker {
                 self.turn = turn;
                 let working = self.early_working;
                 self.discontinuity();
+                self.startup_turn = turn == 1 && startup;
                 self.live_turn = true;
                 if working {
                     Witness::Report(self.working())
@@ -187,8 +230,55 @@ impl Tracker {
         effect
     }
 
+    pub(super) fn delivery_target(
+        &self,
+        runtime: &str,
+        id: &str,
+        file: &Path,
+    ) -> Option<delivery::Target> {
+        let identity = self.identity.as_ref()?;
+        if !self.delivery_ready || identity.id != id || identity.file != file {
+            return None;
+        }
+        Some(delivery::Target {
+            socket: self.delivery_socket.clone(),
+            binding: delivery::Binding {
+                runtime: runtime.to_owned(),
+                generation: self.generation,
+                session_id: identity.id.clone(),
+                session_file: identity.file.clone(),
+            },
+            turn: self.turn,
+        })
+    }
+
+    pub(super) fn confirm_delivery_start(&mut self, target: &delivery::Target) {
+        if self.generation == target.binding.generation
+            && self.turn == target.turn
+            && self.identity.as_ref().is_some_and(|identity| {
+                identity.id == target.binding.session_id
+                    && identity.file == target.binding.session_file
+            })
+        {
+            // The request's prepared start can arrive ahead of the native
+            // agents list update. A subsequent wait must not see the old Done.
+            self.status = Some("working");
+        }
+    }
+
+    pub(super) fn is_bound_to(&self, id: &str) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|identity| identity.id == id)
+    }
+
+    pub(super) fn take_startup_turn(&mut self) -> bool {
+        self.identity.is_some() && std::mem::take(&mut self.startup_turn)
+    }
+
     pub(super) fn report(&mut self, report: Option<&Report>) -> Option<Reported> {
         let Some(report) = report else {
+            self.early_idle = false;
             if self.status == Some("waiting") {
                 self.status = None;
                 return Some(Reported::Idle);
@@ -197,6 +287,9 @@ impl Tracker {
         };
         if report.app.as_deref() != Some("pi") || report.id.is_some() {
             return None;
+        }
+        if self.identity.is_none() {
+            self.early_idle = report.state == State::Idle;
         }
         if report.state == State::Blocked && (self.identity.is_some() || self.trust_pending) {
             self.status = Some("waiting");
@@ -265,7 +358,9 @@ impl Tracker {
     pub(super) fn discontinuity(&mut self) {
         self.trust_pending = false;
         self.live_turn = false;
+        self.startup_turn = false;
         self.early_working = false;
+        self.early_idle = false;
         self.native_working = false;
         self.native_done = false;
         self.settled = false;
@@ -294,6 +389,8 @@ mod tests {
             cwd: CWD.into(),
             turn,
             aborted: None,
+            startup: false,
+            delivery: false,
             identity: Some(Identity {
                 id: ID.into(),
                 file: FILE.into(),
@@ -323,6 +420,64 @@ mod tests {
             Witness::Bound(identity) if identity.id == ID && identity.file == Path::new(FILE)
         ));
         tracker
+    }
+
+    #[test]
+    fn native_idle_received_while_a_durable_bind_is_pending_qualifies_the_bound_editor() {
+        let mut tracker = Tracker {
+            cwd: CWD.into(),
+            ..Tracker::default()
+        };
+        assert_eq!(tracker.report(Some(&native(State::Idle, "pi"))), None);
+        assert_eq!(tracker.status(), "unknown");
+        assert!(matches!(
+            tracker.witness(event("bind", 1, 0)),
+            Witness::Bound(_)
+        ));
+        assert_eq!(tracker.status(), "idle");
+
+        let mut blocked = Tracker {
+            cwd: CWD.into(),
+            ..Tracker::default()
+        };
+        blocked.report(Some(&native(State::Idle, "pi")));
+        blocked.report(Some(&native(State::Blocked, "pi")));
+        assert!(matches!(
+            blocked.witness(event("bind", 1, 0)),
+            Witness::Bound(_)
+        ));
+        assert_eq!(blocked.status(), "unknown");
+    }
+
+    #[test]
+    fn only_the_bound_initial_turn_can_confirm_startup_once() {
+        let mut tracker = bound();
+        let mut begin = event("begin", 2, 1);
+        begin.startup = true;
+        tracker.witness(begin);
+        assert_eq!(
+            tracker.report(Some(&native(State::Working, "pi"))),
+            Some(Reported::Working)
+        );
+        assert!(tracker.take_startup_turn());
+        assert!(!tracker.take_startup_turn());
+
+        let mut later = event("begin", 3, 2);
+        later.startup = true;
+        tracker.witness(later);
+        assert_eq!(
+            tracker.report(Some(&native(State::Working, "pi"))),
+            Some(Reported::Working)
+        );
+        assert!(!tracker.take_startup_turn());
+
+        let mut tracker = bound();
+        let mut begin = event("begin", 2, 1);
+        begin.startup = true;
+        tracker.witness(begin);
+        tracker.witness(event("unbind", 3, 1));
+        assert!(!tracker.take_startup_turn());
+        assert!(!tracker.is_bound_to(ID));
     }
 
     #[test]
@@ -452,3 +607,6 @@ mod tests {
         assert_eq!(tracker.status(), "unknown");
     }
 }
+
+pub(crate) mod compatible;
+pub(crate) mod delivery;

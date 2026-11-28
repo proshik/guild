@@ -46,7 +46,7 @@ enum Work {
     },
     CorrectionObserved {
         effect: Box<store::correction::Pending>,
-        observed: bool,
+        result: correction::Delivery,
     },
     HandoffPermitted {
         previous: Box<Completed>,
@@ -89,7 +89,10 @@ enum Effect {
     Handoff(Box<store::handoff::Reserved>),
     Assignment(Box<Reserved>),
     Review(Box<store::review::PendingReview>),
-    Recovery(Box<store::recovery::Reserved>),
+    Recovery(
+        Box<store::recovery::Reserved>,
+        Option<Box<super::pi_managed::PreparedPi>>,
+    ),
 }
 impl Effect {
     fn run(&self) -> RunId {
@@ -98,7 +101,7 @@ impl Effect {
             Self::Correction(e) => e.run,
             Self::Assignment(e) => e.plan.run,
             Self::Review(e) => e.run,
-            Self::Recovery(e) => e.run,
+            Self::Recovery(e, _) => e.run,
         }
     }
 }
@@ -120,8 +123,9 @@ pub(crate) struct Queue {
     prompts: store::handoff::Prompts,
     startups: Vec<(store::recovery::Reserved, u32, mpsc::Receiver<Answer>)>,
     startup_outcomes: std::collections::VecDeque<(store::recovery::Reserved, bool)>,
-    corrections: Vec<(store::correction::Pending, mpsc::Receiver<Answer>)>,
-    correction_outcomes: std::collections::VecDeque<(store::correction::Pending, bool)>,
+    corrections: Vec<(store::correction::Pending, correction::Completion)>,
+    correction_outcomes:
+        std::collections::VecDeque<(store::correction::Pending, correction::Delivery)>,
     handoffs: Vec<(store::handoff::Reserved, mpsc::Receiver<Answer>)>,
     handoff_outcomes: std::collections::VecDeque<(store::handoff::Reserved, bool)>,
     native: Option<PendingNative>,
@@ -161,6 +165,7 @@ impl Queue {
                     if stopping.load(Ordering::Acquire) {
                         break;
                     }
+                    let mut checkout_observed_now = None;
                     let (mut completion, admit) = match work {
                         Work::CorrectionPermitted {mut previous}=>{
                             if let Some(Effect::Correction(e))=previous.effect.as_mut() {
@@ -178,8 +183,8 @@ impl Queue {
                             }
                             (*previous,false)
                         }
-                        Work::CorrectionObserved {effect,observed}=>{
-                            if let Err(error)=store.correction_delivery(&effect,if observed {"observed"} else {"unknown"}) {tracing::error!(%error,"correction turn witness not retained; no replay");}
+                        Work::CorrectionObserved {effect,result}=>{
+                            if let Err(error)=store.settle_correction(&effect,result.stage()) {tracing::error!(%error,"correction turn witness not retained; no replay");}
                             let reply=store.execute(&WorkflowCommand::Status {version:1,run:effect.run},None,None,&[]);let (answer,_)=mpsc::channel();
                             (Completed {reply,answer,effect:None,answered:true,presentation:crate::root::process::Presentation::None},false)
                         }
@@ -235,10 +240,10 @@ impl Queue {
                                     store
                                         .recovery_effect
                                         .take()
-                                        .map(|e| Effect::Recovery(Box::new(e)))
+                                        .map(|e| Effect::Recovery(Box::new(e), None))
                                 });
                             let review_effect = review_effect.map(|mut effect| {
-                                if let Effect::Recovery(r) = &mut effect {
+                                if let Effect::Recovery(r, _) = &mut effect {
                                     r.request_epoch = match job.presentation {
                                         crate::root::process::Presentation::Recover(epoch) => epoch,
                                         _ => 0,
@@ -269,7 +274,7 @@ impl Queue {
                             mut previous,
                             inspection,
                         } => {
-                            if let Some(Effect::Recovery(effect)) = previous.effect.as_mut() {
+                            if let Some(Effect::Recovery(effect, prepared)) = previous.effect.as_mut() {
                                 effect.stopped_qualified = matches!(inspection, Ok(false));
                                 effect.inspection = Some(
                                     inspection
@@ -281,7 +286,17 @@ impl Queue {
                                             }
                                         })
                                         .and_then(|_| store::Runs::recovery_preflight(effect))
-                                        .and_then(|_| if effect.stopped_qualified {store.startup_preflight(effect)} else {Ok(())}),
+                                        .and_then(|_| {
+                                            if effect.stopped_qualified {
+                                                store.startup_preflight(effect)?;
+                                                if effect.binding.origin.harness == guild_session::HarnessKind::Pi {
+                                                    let launch = recovery::prepare_pi_origin(&effect.binding)?;
+                                                    store::Runs::recovery_preflight(effect)?;
+                                                    *prepared = Some(Box::new(launch));
+                                                }
+                                            }
+                                            Ok(())
+                                        }),
                                 );
                                 effect.inspected = true;
                             }
@@ -293,7 +308,7 @@ impl Queue {
                         } => {
                             let run = previous.effect.as_ref().map(Effect::run);
                             let result = match previous.effect.as_ref() {
-                                Some(Effect::Recovery(effect)) => {
+                                Some(Effect::Recovery(effect, _)) => {
                                     store.observe_recovery(effect, observation)
                                 }
                                 _ => Err("workflow.recovery: callback ownership mismatch".into()),
@@ -436,7 +451,12 @@ impl Queue {
                                 .ok_or("workflow.assignment: native reservation missing".into())
                                 .and_then(|effect| match effect {
                                     Effect::Assignment(effect) => {
-                                        store.observe_assignment(effect, observed)
+                                        let checkout = matches!(&observed, Observed::CheckoutCreated { .. });
+                                        store.observe_assignment(effect, observed)?;
+                                        if checkout {
+                                            checkout_observed_now = Some(effect.attempt);
+                                        }
+                                        Ok(())
                                     }
                                     _ => Err("workflow: mismatched native callback".into()),
                                 });
@@ -472,7 +492,7 @@ impl Queue {
                             _ => None,
                         };
                         if let Some(run) = run {
-                            match store.reserve_assignment(run) {
+                            match store.reserve_assignment(run, checkout_observed_now) {
                                 Ok(effect) => {
                                     completion.effect =
                                         effect.map(|e| Effect::Assignment(Box::new(e)))
@@ -578,14 +598,14 @@ impl Queue {
         if self.in_flight {
             return;
         }
-        if let Some((effect, observed)) = self.correction_outcomes.pop_front() {
+        if let Some((effect, result)) = self.correction_outcomes.pop_front() {
             match self.send.try_send(Work::CorrectionObserved {
                 effect: Box::new(effect),
-                observed,
+                result,
             }) {
                 Ok(()) => self.in_flight = true,
-                Err(mpsc::TrySendError::Full(Work::CorrectionObserved { effect, observed })) => {
-                    self.correction_outcomes.push_front((*effect, observed))
+                Err(mpsc::TrySendError::Full(Work::CorrectionObserved { effect, result })) => {
+                    self.correction_outcomes.push_front((*effect, result))
                 }
                 Err(_) => tracing::error!("correction observation lost; no replay"),
             }
@@ -694,6 +714,41 @@ impl Drop for Queue {
     }
 }
 impl Root {
+    fn workflow_pi_owner(
+        &self,
+        session: SessionId,
+        cx: &gpui::App,
+    ) -> Option<store::reconciliation::PiOwner> {
+        let record = self.desk.session(session)?;
+        let mut holders = self
+            .tabs
+            .iter()
+            .flat_map(crate::Tab::bodies)
+            .filter(|body| body.session() == Some(session));
+        let crate::Body::Terminal { view, .. } = holders.next()? else {
+            return None;
+        };
+        if !record.open || holders.next().is_some() {
+            return None;
+        }
+        let terminal = view.read(cx);
+        let conversation = record.harness_session.as_deref()?;
+        let file = record.pi_session_file.as_deref()?;
+        let pid = terminal.process_id()?;
+        if !terminal.pi_bound_to(conversation)
+            || !terminal.observes_pi_binding(pid, conversation, file)
+        {
+            return None;
+        }
+        let target = terminal.pi_delivery_target(conversation, file)?;
+        let birth = crate::terminal::ownership::monotonic_birth(i32::try_from(pid).ok()?)?;
+        Some(store::reconciliation::PiOwner {
+            pid,
+            birth,
+            generation: target.binding.generation,
+        })
+    }
+
     fn refresh_reconciliation_observations(&self, cx: &gpui::App) {
         let Some(queue) = self.workflows.as_ref() else {
             return;
@@ -736,6 +791,13 @@ impl Root {
             }
             holders.sort_unstable();
             holders.dedup();
+            let pi_owner = if binding.harness == guild_session::HarnessKind::Pi {
+                let owner = self.workflow_pi_owner(record.id, cx);
+                qualified &= owner.is_some();
+                owner
+            } else {
+                None
+            };
             rows.insert(
                 record.id.to_string(),
                 store::reconciliation::Native {
@@ -746,6 +808,7 @@ impl Root {
                     status: format!("{:?}", self.status_of(record.id)),
                     holders,
                     identity_qualified: qualified,
+                    pi_owner,
                 },
             );
         }
@@ -792,9 +855,6 @@ impl Root {
             .runs
             .harness()
             .ok_or("workflow.binding: an agent conversation is required")?;
-        if harness == guild_session::HarnessKind::Pi {
-            return Err("workflow.binding: Pi cannot participate in Guild workflows".into());
-        }
         Ok(OriginBinding {
             session: id,
             project: record.project,
@@ -1023,6 +1083,15 @@ impl Root {
             } else {
                 caller.map(|id| self.workflow_binding(id)).transpose()?
             };
+            if matches!(request, WorkflowCommand::Checkpoint { .. })
+                && let Some(binding) = origin.as_ref()
+                && binding.harness == guild_session::HarnessKind::Pi
+                && self.workflow_pi_owner(binding.session, cx).is_none()
+            {
+                return Err(
+                    "workflow.report: the assigned Pi conversation is not live and bound".into(),
+                );
+            }
             let caller_pid = caller.and_then(|caller| {
                 self.tabs
                     .iter()
@@ -1038,6 +1107,12 @@ impl Root {
             });
             if matches!(request, WorkflowCommand::Recover { .. }) {
                 let session = caller.ok_or("workflow.recovery: actual caller required")?;
+                if origin.as_ref().is_some_and(|binding| {
+                    binding.harness == guild_session::HarnessKind::Pi
+                        && self.workflow_pi_owner(session, cx).is_none()
+                }) {
+                    return Err("workflow.recovery: Pi caller has no exact owned generation".into());
+                }
                 if !self.tabs.iter().flat_map(crate::Tab::bodies).any(|b|matches!(b,crate::Body::Terminal {session:s,view,..} if *s==session && !view.read(cx).exited() && view.read(cx).process_id().is_some())) {return Err("workflow.recovery: caller has no live owned native runtime".into());}
             }
             let review_host = if matches!(request, WorkflowCommand::Review { .. }) {
@@ -1153,7 +1228,7 @@ impl Root {
                     {
                         Effect::Assignment(effect) => effect,
                         Effect::Review(_)
-                        | Effect::Recovery(_)
+                        | Effect::Recovery(..)
                         | Effect::Handoff(_)
                         | Effect::Correction(_) => {
                             unreachable!("effect uses its own native permission callback")
@@ -1251,9 +1326,10 @@ impl Root {
                 self.perform_workflow_handoff(effect, completion, cx);
                 return;
             }
-            if let Some(Effect::Recovery(effect)) = &completion.effect {
-                let effect = effect.clone();
-                self.perform_workflow_recovery(*effect, completion, cx);
+            if let Some(Effect::Recovery(effect, prepared)) = &mut completion.effect {
+                let effect = *effect.clone();
+                let prepared = prepared.take().map(|prepared| *prepared);
+                self.perform_workflow_recovery(effect, prepared, completion, cx);
                 return;
             }
             if let Some(Effect::Review(effect)) = &completion.effect {

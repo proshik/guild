@@ -735,11 +735,13 @@ impl Root {
         let right = if lit {
             format!(
                 "{} ↵",
-                ui.text(if past.harness == HarnessKind::Pi {
-                    Text::StartRead
-                } else {
-                    Text::StartResume
-                })
+                ui.text(
+                    if past.harness == HarnessKind::Pi && self.managed_pi_row(past).is_none() {
+                        Text::StartRead
+                    } else {
+                        Text::StartResume
+                    }
+                )
             )
         } else {
             age

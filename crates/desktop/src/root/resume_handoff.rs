@@ -1,5 +1,6 @@
 //! Managed same-conversation continuation. No blind input or automatic replay.
 mod opencode_service;
+mod pi_startup;
 
 use crate::{Body, Root};
 use gpui::Context;
@@ -29,7 +30,7 @@ enum Runtime {
     },
     Retained {
         entity: gpui::EntityId,
-        leader: u32,
+        leader: Option<u32>,
         epoch: u64,
     },
 }
@@ -122,11 +123,13 @@ impl Root {
             );
         }
         if terminal.exited() {
+            let leader = terminal.recovery_leader();
+            if leader.is_none() && kind != guild_session::HarnessKind::Pi {
+                return Err("ownership_unqualified: exited body lacks a retained owner".into());
+            }
             return Ok(Runtime::Retained {
                 entity: view.entity_id(),
-                leader: terminal
-                    .recovery_leader()
-                    .ok_or("ownership_unqualified: exited body lacks a retained owner")?,
+                leader,
                 epoch: terminal.input_epoch(),
             });
         }
@@ -162,8 +165,14 @@ impl Root {
             return Err("Continuation harness changed".into());
         }
         let legacy = previous.as_ref().is_some_and(|r| r.request.version == 1);
-        let path=previous.as_ref().and_then(|r|r.request.path).unwrap_or_else(|| {
-            if self.tabs.iter().flat_map(crate::Tab::bodies).any(|b|matches!(b,Body::Terminal {session,facts,..} if *session==id && !facts.exited())) {DeliveryPath::Live} else {DeliveryPath::Startup}
+        let path = previous.as_ref().and_then(|r| r.request.path).unwrap_or_else(|| {
+            if self.tabs.iter().flat_map(crate::Tab::bodies).any(|body| {
+                matches!(body, Body::Terminal { session, facts, .. } if *session == id && !facts.exited())
+            }) {
+                DeliveryPath::Live
+            } else {
+                DeliveryPath::Startup
+            }
         });
         let fingerprint = if legacy {
             resume_handoff::fingerprint(&(
@@ -331,8 +340,28 @@ impl Root {
         cx: &gpui::App,
     ) -> Result<Runtime, String> {
         let record = self.desk.session(id).ok_or("Task is not in this window")?;
+        let runtime = self.continuation_runtime(id, cx)?;
+        if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
+            if self.pi_launching.contains(&id) {
+                return Err("This Pi session already has a pending launch.".into());
+            }
+            if let Runtime::Live { pid, .. } = runtime {
+                let exact = self.pi_terminal(id, cx).is_some_and(|view| {
+                    record
+                        .harness_session
+                        .as_deref()
+                        .zip(record.pi_session_file.as_deref())
+                        .is_some_and(|(native, file)| {
+                            view.read(cx).observes_pi_binding(pid, native, file)
+                        })
+                });
+                if !exact {
+                    return Err("ownership_unqualified: no exact managed Pi binding".into());
+                }
+            }
+        }
         self.continuation_launch_admission(record)?;
-        self.continuation_runtime(id, cx)
+        Ok(runtime)
     }
     fn continuation_admission(
         &self,
@@ -368,6 +397,7 @@ impl Root {
         prompt: &str,
         caller: Option<&str>,
         front: bool,
+        deadline: Option<std::time::Instant>,
         answer: std::sync::mpsc::Sender<Answer>,
         cx: &mut Context<Self>,
     ) {
@@ -375,6 +405,9 @@ impl Root {
             let attempt = self.continuation_attempt(session, key, prompt, caller, front)?;
             if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
                 return Ok((attempt, None, Some(receipt)));
+            }
+            if attempt.kind() == guild_session::HarnessKind::Pi {
+                return Ok((attempt, None, None));
             }
             let runtime = self.continuation_runtime(attempt.session, cx)?;
             self.continuation_admission(&attempt, &runtime, cx)?;
@@ -389,6 +422,16 @@ impl Root {
         };
         if let Some(receipt) = previous {
             let _ = answer.send(reply(Ok(receipt)));
+            return;
+        }
+        if attempt.kind() == guild_session::HarnessKind::Pi {
+            let deadline = deadline
+                .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
+            if attempt.path == Some(resume_handoff::DeliveryPath::Startup) {
+                self.resume_stopped_pi(attempt, prompt, front, deadline, answer, cx);
+            } else {
+                self.resume_live_pi(attempt, prompt, answer, cx);
+            }
             return;
         }
         let runtime = runtime.expect("fresh attempt captures runtime");
@@ -477,6 +520,69 @@ impl Root {
         settings.launch_prefixes.get(kind).is_empty()
             && settings.launch_arguments.get(kind).is_empty()
     }
+    fn resume_live_pi(
+        &mut self,
+        attempt: Attempt,
+        prompt: &str,
+        answer: std::sync::mpsc::Sender<Answer>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::terminal::view::pi::delivery;
+
+        let prepared = (|| {
+            let record = self
+                .desk
+                .session(attempt.session)
+                .ok_or("Task is not in this window")?;
+            if record.workflow_run.is_some() {
+                return Err("workflow_owned: use the retained workflow delivery route".into());
+            }
+            self.continuation_launch_admission(record)?;
+            let runtime = self.continuation_runtime(attempt.session, cx)?;
+            if !matches!(runtime, Runtime::Live { .. }) {
+                return Err("Pi continuation requires a live tab.".into());
+            }
+            let target = self.pi_live_target(attempt.session, cx)?;
+            if target.binding.session_id != attempt.conversation {
+                return Err("The Pi conversation changed before delivery.".into());
+            }
+            let (receipt, fresh) = self.continuation_receipts.reserve(&attempt)?;
+            Ok((target, receipt, fresh))
+        })();
+        let (target, receipt, fresh) = match prepared {
+            Ok(value) => value,
+            Err(because) => {
+                let _ = answer.send(reply(Err(because)));
+                return;
+            }
+        };
+        if !fresh {
+            let _ = answer.send(reply(Ok(receipt)));
+            return;
+        }
+
+        let prompt = prompt.to_owned();
+        let request_id = attempt.request_id.clone();
+        cx.spawn(async move |root, cx| {
+            let (target, outcome) = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome =
+                        delivery::submit(&target.socket, &target.binding, &request_id, &prompt);
+                    (target, outcome)
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                if outcome == delivery::Outcome::Started {
+                    root.confirm_pi_delivery_start(attempt.session, &target, cx);
+                }
+                let receipt = root.continuation_receipts.finish_pi_live(&attempt, outcome);
+                let _ = answer.send(reply(receipt));
+            });
+        })
+        .detach();
+    }
+
     fn continuation_context(
         &self,
         attempt: &Attempt,
@@ -577,7 +683,8 @@ impl Root {
                 *entity,
                 *leader,
                 &attempt.conversation,
-                prompt,
+                Some(prompt),
+                None,
                 front,
                 cx,
             )?,
@@ -719,6 +826,14 @@ impl Root {
                 .await;
             let _ = root.update(cx, |root, cx| {
                 let current = root.desk.session(original.id);
+                let current_runtime = root.continuation_preflight_runtime(original.id, cx);
+                let pi = original.runs.harness() == Some(guild_session::HarnessKind::Pi);
+                let same_runtime = match (&runtime, &current_runtime) {
+                    (Ok(Runtime::Live { entity, pid, .. }), Ok(Runtime::Live {
+                        entity: current_entity, pid: current_pid, ..
+                    })) if pi => entity == current_entity && pid == current_pid,
+                    _ => runtime == current_runtime,
+                };
                 let unchanged = current.is_some_and(|r| {
                     r.cwd == original.cwd
                         && r.runs == original.runs
@@ -726,8 +841,7 @@ impl Root {
                         && r.workspace == original.workspace
                         && resume_handoff::target_conversation(r).ok().as_deref()
                             == Some(&conversation)
-                }) && root.continuation_preflight_runtime(original.id, cx)
-                    == runtime;
+                }) && same_runtime;
                 let inspected = inspection.is_ok();
                 let gap = if !unchanged {
                     Some("binding_changed: runtime changed during preflight".into())
@@ -744,7 +858,13 @@ impl Root {
                                     .into(),
                             ),
                             Ok(false) => {
-                                if matches!(runtime, Ok(Runtime::Live { .. })) {
+                                if pi {
+                                    Some(if matches!(runtime, Ok(Runtime::Live { .. })) {
+                                        "pi_native_admission: Pi checks its composer when the request is delivered"
+                                    } else {
+                                        "pi_native_admission: stopped Pi needs private restore and native readiness"
+                                    }.into())
+                                } else if matches!(runtime, Ok(Runtime::Live { .. })) {
                                     root.continuation_live_gap(original.id, cx)
                                 } else {
                                     None
@@ -763,7 +883,9 @@ impl Root {
                         && matches!(runtime, Ok(Runtime::Live { .. }))
                     {
                         "live"
-                    } else if gap.is_none() {
+                    } else if (unchanged && inspected && pi)
+                        || gap.is_none()
+                    {
                         "stopped"
                     } else {
                         "unknown"
@@ -822,6 +944,11 @@ fn inspect_continuation_snapshot(
     } = runtime
     {
         let kind = record.runs.harness().ok_or("Task harness missing")?;
+        if kind == guild_session::HarnessKind::Pi {
+            // The window checked the accepted owned binding before and after this probe.
+            // Native commands may temporarily own the foreground within the same runtime.
+            return Ok(None);
+        }
         inspect_live_runtime(*pid, *foreground, kind)?;
         if kind != guild_session::HarnessKind::Codex {
             // These adapters cannot qualify live input; retain their precise
@@ -847,8 +974,32 @@ fn inspect_continuation_snapshot(
     {
         return Err("adapter_unavailable: OpenCode V2 is required".into());
     }
-    if let Runtime::Retained { leader, .. } = runtime {
+    if let Runtime::Retained {
+        leader: Some(leader),
+        ..
+    } = runtime
+    {
         crate::terminal::ownership::quiescent_session(*leader)?;
+    }
+    if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
+        let state = crate::paths::state_dir();
+        if !state.join("pi-ownership").is_dir() || !state.join("pi-transcripts").is_dir() {
+            return Err("Pi has no sealed managed binding.".into());
+        }
+        let managed = super::pi_managed::ManagedPi::open(&state)?;
+        let saved = managed.observe_stopped_binding(
+            record.id,
+            matches!(
+                runtime,
+                Runtime::Closed | Runtime::Retained { leader: None, .. }
+            ),
+        )?;
+        if saved.id.to_string() != conversation
+            || saved.cwd != record.cwd.canonicalize().map_err(|e| e.to_string())?
+        {
+            return Err("The saved Pi binding differs from the task.".into());
+        }
+        return Ok(None);
     }
     if record.runs.harness() == Some(guild_session::HarnessKind::OpenCode) {
         opencode_service::inspect(record, conversation, allow_service)
@@ -1425,7 +1576,7 @@ mod tests {
                     ("new", "continue", false, false),
                 ] {
                     let (answer, received) = std::sync::mpsc::channel();
-                    root.command_resume_task(&session, key, text, None, front, answer, cx);
+                    root.command_resume_task(&session, key, text, None, front, None, answer, cx);
                     assert_eq!(
                         matches!(
                             received.try_recv().unwrap(),

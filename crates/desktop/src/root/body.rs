@@ -122,6 +122,7 @@ impl Body {
             )),
             Self::Diff { tab, .. } => Some(tab.read(cx).focus_handle(cx)),
             Self::Annotate { tab, .. } => Some(tab.read(cx).focus_handle(cx)),
+            Self::PendingPi { focus, .. } => Some(focus.clone()),
             Self::Broken { .. } | Self::Settings { .. } | Self::Process { .. } => None,
         }
     }
@@ -129,7 +130,9 @@ impl Body {
     /// The session being shown, if this tab shows one.
     pub(crate) fn session(&self) -> Option<SessionId> {
         match self {
-            Self::Terminal { session, .. } | Self::Broken { session, .. } => Some(*session),
+            Self::Terminal { session, .. }
+            | Self::Broken { session, .. }
+            | Self::PendingPi { session, .. } => Some(*session),
             Self::Settings { .. }
             | Self::Process { .. }
             | Self::File { .. }
@@ -174,6 +177,54 @@ impl Body {
         // reads changes — `terminal::facts`.
         cx: &mut gpui::Context<crate::Root>,
     ) -> Self {
+        Self::open_prepared(
+            session,
+            runs,
+            cwd,
+            conversation,
+            settings,
+            theme,
+            ide,
+            hooks,
+            first,
+            selection,
+            start,
+            None,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_prepared(
+        session: SessionId,
+        runs: Runs,
+        cwd: &std::path::Path,
+        conversation: Option<Conversation>,
+        settings: &Settings,
+        // The palette in effect — the window's, which the settings alone
+        // cannot say: the mode may follow the system, and a customization
+        // is computed from the built-in palette, not stored as one.
+        theme: theme::Theme,
+        // The port this window is announcing itself on, when it is: a
+        // terminal session is pointed at it so that the agent's edits
+        // come back to the window they were asked for in. M8.6.
+        ide: Option<u16>,
+        // The hooks a terminal session reports through, when the window
+        // is listening for them. M5.10.
+        hooks: Option<guild_session::Hooks>,
+        // What the session is asked first, when the command line started
+        // it with a task — M13. A terminal session takes it as `claude`'s
+        // positional prompt.
+        first: Option<String>,
+        // The window's start size — what a terminal tab is spawned at, so
+        // that a tab restored behind another is not born at 80 × 24.
+        selection: Option<&guild_session::harness::LaunchSelection>,
+        start: &terminal::view::StartSize,
+        // The window's root: a terminal tells it by id when a fact it
+        // reads changes — `terminal::facts`.
+        prepared_pi: Option<super::pi_managed::PreparedPi>,
+        cx: &mut gpui::Context<crate::Root>,
+    ) -> Self {
         let root = cx.entity_id();
         let permission_mode = settings.permission_mode;
         let look = terminal::view::Look {
@@ -190,7 +241,7 @@ impl Body {
                 Some(conversation),
             ) => {
                 let harness = runs.harness().expect("an agent tab has a harness");
-                terminal::view::open_with_selection(
+                terminal::view::open_prepared(
                     harness,
                     &session.to_string(),
                     cwd,
@@ -204,6 +255,7 @@ impl Body {
                     selection,
                     look,
                     start,
+                    prepared_pi,
                     cx,
                 )
             }

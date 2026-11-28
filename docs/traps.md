@@ -1445,6 +1445,11 @@ match its per-launch GUILD_RUNTIME and exact conversation before acknowledging a
 continuation; filter a wrong launch before it can alter bindings or the Probe.
 The nonce is launch evidence, never replacement caller/task authority.
 
+On macOS a Pi delivery peer can write its reply and close before Guild tries
+to set `SO_RCVTIMEO`. The timeout call can fail with `EINVAL` while the reply
+is still readable. Poll the nonblocking descriptor to the existing absolute
+deadline and consume any buffered reply before classifying a disconnect.
+
 OpenCode --session creates an ID when it is absent. A valid export followed by
 history deletion reproduced an unintended startup. Reserve durably, then repeat
 exact history/holder inspection before launch; a known missing history refuses

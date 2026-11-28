@@ -350,9 +350,9 @@ impl Definition {
         for (id, role) in &self.roles {
             require(identifier(id), format!("roles.{id}"), "invalid role ID")?;
             require(
-                role.harness != Some(crate::HarnessKind::Pi),
+                role.harness != Some(crate::HarnessKind::Pi) || role.owner == Owner::Managed,
                 format!("roles.{id}.harness"),
-                "Pi workflow roles are unavailable",
+                "Pi is supported for managed child roles only",
             )?;
             require(
                 label(&role.label),
@@ -362,6 +362,14 @@ impl Definition {
             for (field, value) in [("model", &role.model), ("effort", &role.effort)] {
                 crate::harness::LaunchSelection::validate_option(field, value.as_deref())
                     .map_err(|reason| format!("roles.{id}.{field}: {reason}"))?;
+            }
+            if role.harness == Some(crate::HarnessKind::Pi) {
+                crate::harness::LaunchSelection {
+                    model: role.model.clone(),
+                    effort: role.effort.clone(),
+                }
+                .args(crate::HarnessKind::Pi)
+                .map_err(|reason| format!("roles.{id}: {reason}"))?;
             }
         }
         for id in self.outcomes.keys() {

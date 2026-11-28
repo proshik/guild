@@ -81,6 +81,7 @@ impl Runs {
     pub(in crate::root::workflow) fn reserve_assignment(
         &mut self,
         run: RunId,
+        checkout_observed_now: Option<AttemptId>,
     ) -> Result<Option<Reserved>, String> {
         let path = self
             .paths
@@ -147,13 +148,18 @@ impl Runs {
                             .into(),
                     );
                 }
-                continuation = Some((reserved.plan, Operation::Launch { checkout: path }));
+                continuation = Some((receipt.attempt, reserved.plan, path));
             } else if matches!(reserved.operation, Operation::Launch { .. }) {
                 continuation = None;
             }
         }
-        let (plan, operation) = if let Some(continuation) = continuation {
-            continuation
+        let (plan, operation) = if let Some((attempt, plan, checkout)) = continuation {
+            if plan.harness == guild_session::HarnessKind::Pi
+                && checkout_observed_now != Some(attempt)
+            {
+                return Err("workflow.assignment: Pi assignment restart is unavailable; retained checkout preserved".into());
+            }
+            (plan, Operation::Launch { checkout })
         } else {
             let Some(node) = model.graph.nodes().into_iter().find(|n| {
                 n.state == NodeState::Ready

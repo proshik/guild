@@ -6,7 +6,8 @@
 //! `open_harness_tab`, so OpenCode's floor holds here without being
 //! written twice; a row is `go_to_session_in_workspace`, `reopen_with` or
 //! `open_record`, the same halves the Sessions panel and the command line
-//! reach. A Pi row reads its saved file in this pane. What is decided without a window — which of the three a row
+//! reach. A managed Pi row restores its private conversation. Other Pi rows
+//! read their saved file here. What is decided without a window — which deed a row
 //! comes to, which strokes are the screen's, when a read is due and
 //! whether its answer changes the picture — is `crate::start`, and tested
 //! there.
@@ -15,6 +16,7 @@
 //! clock**, the way `root::usage` posts its figures: a read opens files
 //! and runs `opencode`, which the window's thread must never wait on.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
@@ -22,7 +24,7 @@ use std::time::Instant;
 use gpui::{Context, KeyDownEvent, Window};
 use guild_session::history::pi;
 use guild_session::history::{History, LIMIT, Past, Stores};
-use guild_session::{Conversation, HarnessKind, ProjectId, Runs, SessionRecord};
+use guild_session::{Conversation, HarnessKind, ProjectId, Runs, SessionId, SessionRecord};
 
 use crate::Root;
 use crate::i18n::Text;
@@ -43,6 +45,7 @@ pub(crate) struct StartReading {
     history: Option<History>,
     answer: Option<Receiver<Read>>,
     transcript: Option<PiReading>,
+    managed_pi: HashMap<(PathBuf, String), SessionId>,
 }
 
 type PiResult = Result<Vec<pi::Message>, String>;
@@ -67,6 +70,7 @@ struct Read {
     folder: PathBuf,
     history: History,
     rows: Vec<Past>,
+    managed_pi: HashMap<(PathBuf, String), SessionId>,
 }
 
 impl Root {
@@ -176,6 +180,7 @@ impl Root {
             // and is read at once — the previous folder's rows must not
             // stand under this one's name while it reads.
             self.start = Start::default();
+            self.start_reading.managed_pi.clear();
             self.start_reading.folder = Some(folder.clone());
             self.start_reading.asked_at = None;
             changed = true;
@@ -207,13 +212,17 @@ impl Root {
             .sessions()
             .filter(|record| {
                 Some(record.project) == self.active_project
+                    && record.workspace == self.active_workspace
                     && record.runs.harness() == Some(HarnessKind::Pi)
             })
-            .filter_map(|record| {
-                Some((
-                    record.pi_session_file.clone()?,
-                    record.harness_session.clone()?,
-                ))
+            .map(|record| {
+                (
+                    record.id,
+                    record
+                        .pi_session_file
+                        .clone()
+                        .zip(record.harness_session.clone()),
+                )
             })
             .collect();
         let (send, receive) = mpsc::channel();
@@ -224,14 +233,48 @@ impl Root {
             // clock with or without the screen.
             let path = guild_session::login_path::path_or_inherited();
             let stores = Stores::home(path.into());
+            let managed = (!bound.is_empty())
+                .then(|| super::pi_managed::ManagedPi::open(&crate::paths::state_dir()).ok())
+                .flatten();
+            let canonical = folder.canonicalize().ok();
+            let mut managed_pi = HashMap::new();
+            let bound: Vec<_> = bound
+                .into_iter()
+                .filter_map(|(session, legacy)| {
+                    let saved = managed
+                        .as_ref()
+                        .and_then(|managed| managed.saved_binding(session));
+                    if let Some(saved) =
+                        saved.filter(|saved| Some(&saved.cwd) == canonical.as_ref())
+                    {
+                        let current = (saved.path, saved.id.to_string());
+                        managed_pi.insert(current.clone(), session);
+                        return Some(current);
+                    }
+                    legacy
+                })
+                .collect();
             let rows = history.recent_with_pi_files(&stores, &folder, &bound, LIMIT);
             let _ = send.send(Read {
                 folder,
                 history,
                 rows,
+                managed_pi,
             });
         });
         self.start_reading.answer = Some(receive);
+    }
+
+    pub(super) fn refresh_pi_history(&mut self) {
+        self.start_reading.asked_at = None;
+        self.settled.refresh_pi();
+    }
+
+    pub(crate) fn managed_pi_row(&self, past: &Past) -> Option<SessionId> {
+        self.start_reading
+            .managed_pi
+            .get(&(past.pi_file.clone()?, past.id.clone()))
+            .copied()
     }
 
     /// Whether the rows are this folder's to draw: an answer has come,
@@ -282,6 +325,8 @@ impl Root {
         self.start_reading.history = Some(read.history);
         let mut changed = false;
         if self.start_reading.folder.as_ref() == Some(&read.folder) {
+            changed |= self.start_reading.managed_pi != read.managed_pi;
+            self.start_reading.managed_pi = read.managed_pi;
             changed |= self.start.answered(read.rows);
         }
         changed
@@ -343,7 +388,11 @@ impl Root {
     /// was not opened here.
     pub(crate) fn start_deed(&mut self, deed: Deed, window: &mut Window, cx: &mut Context<Root>) {
         if let Deed::ReadPi { past } = deed {
-            return self.open_pi_read(past, window, cx);
+            let Some(id) = self.managed_pi_row(&past) else {
+                return self.open_pi_read(past, window, cx);
+            };
+            self.resume_managed_pi_row(id, &past.id, self.empty_pane_in_front(), window, cx);
+            return;
         }
         let into = self.empty_pane_in_front();
         // A resume reads the disk on a thread first, and pours what it
@@ -665,6 +714,46 @@ impl Root {
             }
         }
         self.pour_opened(from.into, &before, window, cx);
+        self.focus_resumed(window, cx);
+    }
+
+    pub(super) fn resume_managed_pi_row(
+        &mut self,
+        session: SessionId,
+        expected: &str,
+        into: Option<(crate::TabId, guild_session::PaneId)>,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if !self
+            .desk
+            .session(session)
+            .is_some_and(|record| record.workspace == self.active_workspace)
+        {
+            return;
+        }
+        let Ok(native_id) = uuid::Uuid::parse_str(expected) else {
+            return;
+        };
+        let before = self.tab_ids_if(into);
+        let held = self
+            .tabs
+            .iter()
+            .flat_map(crate::Tab::bodies)
+            .find(|body| body.session() == Some(session));
+        if let Some(held) = held {
+            if !matches!(held, crate::Body::Terminal { view, .. }
+                if view.read(cx).accepted_pi_id() == Some(native_id))
+            {
+                self.warn("The selected Pi conversation is no longer current.".into());
+                cx.notify();
+                return;
+            }
+            self.go_to_session_in_workspace(session, cx);
+        } else {
+            self.reopen_with(session, Some(Conversation::Resume(expected.to_owned())), cx);
+            self.pour_opened(into, &before, window, cx);
+        }
         self.focus_resumed(window, cx);
     }
 

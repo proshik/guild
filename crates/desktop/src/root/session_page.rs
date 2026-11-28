@@ -233,6 +233,10 @@ impl Root {
                 let Some(found) = self.settled_past(&closed).cloned() else {
                     return;
                 };
+                if let Some(session) = found.managed_pi {
+                    self.resume_managed_pi_row(session, &found.past.id, None, window, cx);
+                    return;
+                }
                 // Its own project goes in front once it can start: the start
                 // screen's path opens the tab in the project it is given,
                 // and the strip, the tools and the saved selection follow

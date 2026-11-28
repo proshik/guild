@@ -136,7 +136,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
             root.desk.record_harness_session(child,child.to_string());
             let peer=root.workflow_binding(child).unwrap();let run=RunId::new();
             root.processes.runs.entry(run).or_default().value=Some(serde_json::json!({"origin":binding.origin,"review_ledger":{"retained":true}}));
-            Reserved {startup:None,run,attempt:AttemptId::new(),revision:1,path:folder.clone(),frozen:String::new(),binding:binding.clone(),original:binding.origin.clone(),source:guild_session::workflow::SourceIdentity::unversioned(folder.clone(),vec![]).unwrap(),reconciliation:serde_json::json!({"children":[],"review_ledger":{"retained":true}}),caller:child,peer,peer_pid:root.tabs.iter().flat_map(crate::Tab::bodies).find_map(|b|match b {Body::Terminal {session,view,..} if *session==child=>view.read(cx).process_id(),_=>None}),request_epoch:root.processes.epoch,inspected:true,stopped_qualified:true,inspection:Some(Ok(()))}
+            Reserved {startup:None,run,attempt:AttemptId::new(),revision:1,path:folder.clone(),frozen:String::new(),binding:binding.clone(),original:binding.origin.clone(),source:guild_session::workflow::SourceIdentity::unversioned(folder.clone(),vec![]).unwrap(),reconciliation:serde_json::json!({"children":[],"review_ledger":{"retained":true}}),caller:child,peer,peer_pid:root.tabs.iter().flat_map(crate::Tab::bodies).find_map(|b|match b {Body::Terminal {session,view,..} if *session==child=>view.read(cx).process_id(),_=>None}),peer_pi_owner:None,origin_pi_owner:None,request_epoch:root.processes.epoch,inspected:true,stopped_qualified:true,inspection:Some(Ok(()))}
         });
         effect.original.area = Some(if harness == HarnessKind::Claude {
             guild_session::AreaId::new()
@@ -166,7 +166,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
             stale.peer_pid = None;
             let mut resume_attempted = false;
             assert!(
-                root.finish_workflow_recovery(&stale, &mut resume_attempted, cx)
+                root.finish_workflow_recovery(&stale, &mut resume_attempted, None, cx)
                     .unwrap_err()
                     .contains("runtime closed or changed")
             );
@@ -175,7 +175,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
             root.desk.record_harness_session(origin, "changed".into());
             if harness != HarnessKind::Claude {
                 assert!(
-                    root.finish_workflow_recovery(&effect, &mut false, cx)
+                    root.finish_workflow_recovery(&effect, &mut false, None, cx)
                         .unwrap_err()
                         .contains("binding/settings changed")
                 );
@@ -186,7 +186,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
                 .closed_at
                 .insert(origin, effect.request_epoch + 1);
             let refused = root
-                .finish_workflow_recovery(&effect, &mut false, cx)
+                .finish_workflow_recovery(&effect, &mut false, None, cx)
                 .unwrap_err();
             assert!(refused.contains("stale callback"), "{refused}");
             root.processes.closed_at.remove(&origin);
@@ -200,7 +200,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
                 cx,
             );
             assert!(
-                root.finish_workflow_recovery(&effect, &mut false, cx)
+                root.finish_workflow_recovery(&effect, &mut false, None, cx)
                     .unwrap_err()
                     .contains("unknown runtime ownership")
             );
@@ -211,7 +211,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
             foreign.harness_session = Some(conversation.clone());
             let foreign = root.desk.add_session(foreign);
             assert!(
-                root.finish_workflow_recovery(&effect, &mut false, cx)
+                root.finish_workflow_recovery(&effect, &mut false, None, cx)
                     .unwrap_err()
                     .contains("another native record")
             );
@@ -219,7 +219,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
             // Child navigation may already have opened historical Process first.
             root.open_process(effect.run, false, cx).unwrap();
             let observation = root
-                .finish_workflow_recovery(&effect, &mut resume_attempted, cx)
+                .finish_workflow_recovery(&effect, &mut resume_attempted, None, cx)
                 .unwrap();
             assert!(resume_attempted);
             assert_eq!(observation["phase"], "resume_launched");
@@ -248,7 +248,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
             root.active_workspace = other;
             resume_attempted = false;
             let live = root
-                .finish_workflow_recovery(&effect, &mut resume_attempted, cx)
+                .finish_workflow_recovery(&effect, &mut resume_attempted, None, cx)
                 .unwrap();
             assert_eq!(live["phase"], "origin_live_reused");
             assert!(!resume_attempted);
@@ -302,7 +302,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
         effect.binding.origin.conversation = None;
         entity.update(cx, |root, cx| {
             assert!(
-                root.finish_workflow_recovery(&effect, &mut false, cx)
+                root.finish_workflow_recovery(&effect, &mut false, None, cx)
                     .is_err()
             )
         });

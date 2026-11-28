@@ -148,7 +148,7 @@ impl Root {
         }
     }
 
-    fn pi_terminal(
+    pub(super) fn pi_terminal(
         &self,
         id: SessionId,
         cx: &gpui::App,
@@ -319,6 +319,11 @@ impl Root {
                         && let Some(report) =
                             view.update(cx, |view, _| view.pi_report(report.as_ref()))
                     {
+                        if report == guild_session::status::Reported::Working
+                            && view.update(cx, |view, _| view.take_pi_startup_turn())
+                        {
+                            self.workflow_prompt_submitted(session);
+                        }
                         pi_reports.push((session, Some(report)));
                     }
                     continue;
@@ -365,10 +370,18 @@ impl Root {
                             self.desk
                                 .record_pi_session(session, identity.id, identity.file);
                             pi_identity_changed = true;
+                            self.refresh_pi_history();
                             pi_reports.push((session, None));
                         }
                         Witness::Unbound => pi_reports.push((session, None)),
-                        Witness::Report(report) => pi_reports.push((session, Some(report))),
+                        Witness::Report(report) => {
+                            if report == guild_session::status::Reported::Working
+                                && view.update(cx, |view, _| view.take_pi_startup_turn())
+                            {
+                                self.workflow_prompt_submitted(session);
+                            }
+                            pi_reports.push((session, Some(report)));
+                        }
                         Witness::Ignored => {}
                     }
                 }
@@ -653,7 +666,9 @@ impl Root {
                         view.update(cx, |v, _| v.prompt_submitted());
                     }
                 }
-                self.prompt_began(session);
+                if self.pi_terminal(session, cx).is_none() {
+                    self.prompt_began(session);
+                }
             }
             // A turn the program reported finishing is the witness `guild
             // agent send` needs after a restart, as a hook's was.

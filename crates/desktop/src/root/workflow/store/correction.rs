@@ -10,6 +10,7 @@ pub(in crate::root::workflow) struct Pending {
     pub path: PathBuf,
     pub source: SourceIdentity,
     pub origin: OriginBinding,
+    pub origin_pi_owner: Option<reconciliation::PiOwner>,
     pub native: Option<serde_json::Value>,
     pub prompt: handoff::Prompt,
     pub text: String,
@@ -226,6 +227,7 @@ impl Runs {
             .ok_or("workflow.correction: assigned native prompt unavailable")?;
         if !prompt.native.task
             || !prompt.native.identity_qualified
+            || !prompt.native.has_required_owner()
             || prompt.native.holders.len() != 1
             || !matches_peer(a, &prompt.native.binding)?
             || prompt.native.selection.as_ref() != Some(&a.plan.selection)
@@ -287,7 +289,24 @@ impl Runs {
                 "workflow.correction: findings payload exceeds bounds; inspect archive".into(),
             );
         }
-        let context = serde_json::json!({"operation":"same_session_correction","spec":spec,"caller":caller,"review":spec.attempt,"round":round.sha256,"from":from,"to":to,"claim":claim,"ledger":ledger,"source":source,"prompt":prompt,"digest":digest(text.as_bytes())});
+        if a.plan.harness == guild_session::HarnessKind::Pi {
+            guild_session::resume_handoff::validate("workflow-correction", &text)
+                .map_err(|reason| format!("workflow.correction: {reason}"))?;
+        }
+        let origin_pi_owner = if frozen.origin.harness == guild_session::HarnessKind::Pi {
+            Some(
+                self.observations
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&frozen.origin.session.to_string())
+                    .filter(|native| native.has_required_owner())
+                    .and_then(|native| native.pi_owner.clone())
+                    .ok_or("workflow.correction: Pi parent runtime generation is unavailable")?,
+            )
+        } else {
+            None
+        };
+        let context = serde_json::json!({"operation":"same_session_correction","spec":spec,"caller":caller,"review":spec.attempt,"round":round.sha256,"from":from,"to":to,"claim":claim,"ledger":ledger,"source":source,"prompt":prompt,"origin_pi_owner":origin_pi_owner,"digest":digest(text.as_bytes())});
         if let std::collections::btree_map::Entry::Vacant(e) = self.journals.entry(frozen.run) {
             e.insert(Journal::open(path)?);
         }
@@ -305,6 +324,7 @@ impl Runs {
                 path: path.to_path_buf(),
                 source,
                 origin: frozen.origin.clone(),
+                origin_pi_owner,
                 native: reconciliation::permit(&history),
                 prompt,
                 text,
@@ -392,18 +412,28 @@ impl Runs {
             .get_mut(&e.run)
             .ok_or("workflow.correction: claim unavailable")?;
         let value = serde_json::json!({"operation":"correction_delivery","correction":e.attempt,"stage":stage,"session":e.prompt.native.binding.session});
-        if matches!(stage, "submitted" | "refused") {
-            j.resolve(e.attempt, e.revision, value)?;
-        } else {
-            let mutation = Mutation::new(
-                &format!("correction-observed-{}", e.attempt),
-                j.revision(),
-                serde_json::json!({"operation":"correction_observation","correction":e.attempt}),
-            )?;
-            let (r, fresh) = j.reserve(&mutation)?;
-            if fresh {
-                j.resolve(r.attempt, r.revision, value)?;
-            }
+        j.resolve(e.attempt, e.revision, value)?;
+        Ok(())
+    }
+
+    pub(in crate::root::workflow) fn settle_correction(
+        &mut self,
+        e: &Pending,
+        stage: &str,
+    ) -> Result<(), String> {
+        let j = self
+            .journals
+            .get_mut(&e.run)
+            .ok_or("workflow.correction: claim unavailable")?;
+        let value = serde_json::json!({"operation":"correction_delivery","correction":e.attempt,"stage":stage,"session":e.prompt.native.binding.session});
+        let mutation = Mutation::new(
+            &format!("correction-observed-{}", e.attempt),
+            j.revision(),
+            serde_json::json!({"operation":"correction_observation","correction":e.attempt}),
+        )?;
+        let (r, fresh) = j.reserve(&mutation)?;
+        if fresh {
+            j.resolve(r.attempt, r.revision, value)?;
         }
         Ok(())
     }

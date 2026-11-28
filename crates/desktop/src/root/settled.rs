@@ -28,6 +28,7 @@ pub(crate) struct SettledPast {
     pub(crate) project: ProjectId,
     /// What the harness says of it.
     pub(crate) past: Past,
+    pub(crate) managed_pi: Option<SessionId>,
 }
 
 /// The history being read for the Settled section, and the last answer.
@@ -58,6 +59,12 @@ pub(crate) struct SettledReading {
     /// The readers' caches between reads — on the thread while one runs.
     history: Option<History>,
     answer: Option<Receiver<Read>>,
+}
+
+impl SettledReading {
+    pub(super) fn refresh_pi(&mut self) {
+        self.asked_at = None;
+    }
 }
 
 /// A thread's answer, with the folders it was asked for.
@@ -191,6 +198,15 @@ impl Root {
             })
             .map(|record| (record.id.to_string(), record.cwd.clone()))
             .collect();
+        let pi_sessions: Vec<_> = self
+            .desk
+            .sessions()
+            .filter(|record| {
+                record.workspace == self.active_workspace
+                    && record.runs.harness() == Some(guild_session::HarnessKind::Pi)
+            })
+            .map(|record| (record.project, record.id))
+            .collect();
         let cancel = Arc::new(AtomicBool::new(false));
         self.settled.cancel = Some(cancel.clone());
         let (send, receive) = mpsc::channel();
@@ -213,8 +229,40 @@ impl Root {
                         .map(|past| SettledPast {
                             project: *project,
                             past,
+                            managed_pi: None,
                         }),
                 );
+            }
+            if !pi_sessions.is_empty()
+                && let Ok(managed) = super::pi_managed::ManagedPi::open(&crate::paths::state_dir())
+            {
+                for (project, folder) in &folders {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let Ok(cwd) = folder.canonicalize() else {
+                        continue;
+                    };
+                    pasts.extend(pi_sessions.iter().filter_map(|(id, session)| {
+                        if id != project {
+                            return None;
+                        }
+                        let saved = managed.saved_binding(*session)?;
+                        if saved.cwd != cwd {
+                            return None;
+                        }
+                        let past = guild_session::history::pi::managed_history_row(
+                            saved.path,
+                            &cwd,
+                            &saved.id.to_string(),
+                        )?;
+                        (past.touched >= since).then_some(SettledPast {
+                            project: *project,
+                            past,
+                            managed_pi: Some(*session),
+                        })
+                    }));
+                }
             }
             let transcripts = legacy
                 .into_iter()

@@ -927,6 +927,7 @@ pub struct Root {
     start: crate::start::Start,
     /// The history read on a thread, and whose folder it is for.
     start_reading: root::start::StartReading,
+    pi_launching: std::collections::HashSet<SessionId>,
     /// The Sessions mode's Settled history, read on a thread.
     settled: root::settled::SettledReading,
     /// What the Sessions mode's filter menu has unticked.
@@ -1103,6 +1104,12 @@ pub(crate) enum Body {
         /// What the window reads about the tab without reading `view` —
         /// `terminal::facts` says why.
         facts: std::rc::Rc<terminal::facts::Facts>,
+    },
+    /// A Pi launch waiting for the private journal and snapshot worker.
+    PendingPi {
+        session: SessionId,
+        ticket: uuid::Uuid,
+        focus: gpui::FocusHandle,
     },
     /// The tab failed to open — the window shows what happened.
     Broken {
@@ -1521,6 +1528,7 @@ impl Root {
             start_focus: cx.focus_handle(),
             start: Default::default(),
             start_reading: Default::default(),
+            pi_launching: Default::default(),
             settled: Default::default(),
             session_filter: Default::default(),
             session_cursor: None,
@@ -2118,3 +2126,6 @@ mod transport;
 mod source_occurrences;
 
 pub mod source_snippet;
+
+#[doc(hidden)]
+pub use terminal::view::pi::compatible::{pi_launch_helper, register_pi_launch_helper};

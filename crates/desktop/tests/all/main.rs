@@ -94,6 +94,7 @@ mod origin;
 mod palettes;
 mod panel_corners;
 mod paths;
+mod pi_runtime;
 mod pick;
 mod picker;
 mod preview;

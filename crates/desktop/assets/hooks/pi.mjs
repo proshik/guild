@@ -1,4 +1,6 @@
 import { realpathSync, readFileSync, unlinkSync } from "node:fs";
+import { managedSession, postManagedBinding } from "./managed-session.mjs";
+import { startDelivery } from "./delivery.mjs";
 import { request } from "node:http";
 
 const launch = __GUILD_PI_LAUNCH__;
@@ -10,6 +12,14 @@ export default function (pi) {
   let sequence = 0;
   let turn = 0;
   let active = false;
+  let closeDelivery;
+  let startupText;
+  let startupTurn = false;
+  let startupInput = false;
+  const managed = launch.bindingSocket ? managedSession(pi, launch, (event, cwd, report) =>
+    process[counter] === generation
+      ? postManagedBinding(launch.bindingSocket, { event, cwd, generation, ...report })
+      : undefined) : undefined;
 
   async function post(event, cwd, extra = {}) {
     if (process[counter] !== generation || realpathSync(cwd) !== launch.cwd) return false;
@@ -45,8 +55,16 @@ export default function (pi) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    active = await report("bind", ctx);
+    if (managed && !await managed.bind(ctx)) return;
+    try {
+      closeDelivery = await startDelivery(launch.delivery, launch.runtime, generation, ctx,
+                                          () => active && process[counter] === generation && (!managed || managed.isReady(ctx)));
+    } catch {
+      // Pi remains usable if the private endpoint cannot be opened.
+    }
+    active = await report("bind", ctx, { delivery: !!closeDelivery });
     if (!active) {
+      await closeDelivery?.();
       if (launch.prompt) ctx.ui.notify("Guild could not bind this Pi session. Enter the initial prompt manually.", "error");
       return;
     }
@@ -62,15 +80,27 @@ export default function (pi) {
     setTimeout(async () => {
       if (!active || process[counter] !== generation) return;
       try {
+        startupText = text;
         await pi.sendUserMessage(text, { expandPromptTemplates: false });
       } catch {
+        startupText = undefined;
         await report("input_failed", ctx);
         ctx.ui.notify("Guild could not submit the initial Pi prompt.", "error");
       }
     }, 150);
   });
 
+  pi.on("input", (event) => {
+    startupInput = startupText !== undefined && event.source === "extension" &&
+      event.text === startupText;
+    if (!startupInput) startupText = undefined;
+  });
+
   pi.on("before_agent_start", (event) => {
+    startupTurn = turn === 0 && startupInput && startupText !== undefined &&
+      event.messageType === "user" && event.prompt === startupText;
+    startupText = undefined;
+    startupInput = false;
     if (active) return { systemPrompt: event.systemPrompt + "\n" + launch.instructions };
   });
 
@@ -79,15 +109,20 @@ export default function (pi) {
     if (!active || running) return;
     running = true;
     turn += 1;
-    await report("begin", ctx);
+    const startup = startupTurn;
+    startupTurn = false;
+    await report("begin", ctx, { startup });
   });
   pi.on("agent_settled", async (event, ctx) => {
     if (!active || !running) return;
     running = false;
+    if (managed) await managed.checkpoint(ctx);
     await report("settle", ctx, { aborted: event.aborted });
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     active = false;
+    managed?.suspend();
+    await closeDelivery?.();
     await report("unbind", ctx);
   });
 }

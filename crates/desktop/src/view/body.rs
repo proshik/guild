@@ -246,6 +246,7 @@ impl Root {
                 .min_h_0()
                 .child(view.clone())
                 .into_any_element(),
+            Body::PendingPi { focus, .. } => div().flex_1().track_focus(focus).into_any_element(),
             Body::Broken { reason, session } => div()
                 .flex()
                 .flex_col()

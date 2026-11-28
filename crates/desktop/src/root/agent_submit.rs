@@ -1,6 +1,6 @@
 //! One terminal submission path for authorized UI gestures and provenance-checked CLI requests.
 use super::command::{BEGIN_PATIENCE, Settles};
-use crate::Root;
+use crate::{Root, terminal::view::pi::delivery};
 use gpui::Context;
 use guild_session::{SessionId, command::Answer};
 /// Provenance-checked CLI input.
@@ -24,6 +24,117 @@ impl Origin {
 }
 
 impl Root {
+    pub(super) fn pi_live_target(
+        &self,
+        id: SessionId,
+        cx: &gpui::App,
+    ) -> Result<delivery::Target, String> {
+        let unavailable =
+            || "Pi live input is unavailable. Type directly in the Pi tab.".to_owned();
+        let record = self
+            .desk
+            .session(id)
+            .filter(|record| record.open)
+            .ok_or_else(unavailable)?;
+        let view = self.pi_terminal(id, cx).ok_or_else(unavailable)?;
+        let terminal = view.read(cx);
+        let binding = terminal
+            .pi_delivery_target(
+                record.harness_session.as_deref().ok_or_else(unavailable)?,
+                record.pi_session_file.as_deref().ok_or_else(unavailable)?,
+            )
+            .ok_or_else(unavailable)?;
+        if !matches!(
+            terminal.pi_status(),
+            Some("done" | "idle" | "failed" | "cancelled")
+        ) {
+            return Err("Pi is busy or waiting for input in its tab.".into());
+        }
+        if self.tabs.iter().any(|tab| {
+            tab.panes.bodies().iter().any(|(pane, body)| {
+                body.session() == Some(id)
+                    && (self
+                        .overlays
+                        .visible(&guild_session::overlay::Target::Session(id))
+                        .is_some()
+                        || self
+                            .overlays
+                            .visible(&guild_session::overlay::Target::Pane(*pane))
+                            .is_some())
+            })
+        }) {
+            return Err("Pi input is covered by an overlay.".into());
+        }
+        Ok(binding)
+    }
+
+    fn submit_pi_agent_prompt(
+        &mut self,
+        id: SessionId,
+        text: &str,
+        answer: std::sync::mpsc::Sender<Answer>,
+        cx: &mut Context<Self>,
+    ) {
+        let prepared = (|| {
+            let target = self.pi_live_target(id, cx)?;
+            if self.continuation_receipts.unresolved(
+                id,
+                guild_session::HarnessKind::Pi,
+                &target.binding.session_id,
+            )? {
+                return Err("An unresolved Pi continuation still owns delivery.".into());
+            }
+            Ok(target)
+        })();
+        let target = match prepared {
+            Ok(target) => target,
+            Err(because) => {
+                let _ = answer.send(Answer::Refused { because });
+                return;
+            }
+        };
+        let text = text.to_owned();
+        cx.spawn(async move |root, cx| {
+            let (target, outcome) = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome = delivery::submit(
+                        &target.socket,
+                        &target.binding,
+                        &SessionId::new().to_string(),
+                        &text,
+                    );
+                    (target, outcome)
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                let result = if outcome == delivery::Outcome::Started {
+                    root.confirm_pi_delivery_start(id, &target, cx);
+                    Answer::Sent {
+                        session: id.to_string(),
+                    }
+                } else {
+                    Answer::Refused {
+                        because: delivery::description(outcome).into(),
+                    }
+                };
+                let _ = answer.send(result);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn confirm_pi_delivery_start(
+        &self,
+        id: SessionId,
+        target: &delivery::Target,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.pi_terminal(id, cx) {
+            view.update(cx, |view, _| view.confirm_pi_delivery_start(target));
+        }
+    }
+
     pub(crate) fn submit_agent_prompt(
         &mut self,
         id: SessionId,
@@ -42,7 +153,7 @@ impl Root {
             return;
         };
         if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
-            refuse("Pi live input is unavailable. Type directly in the Pi tab.".into());
+            self.submit_pi_agent_prompt(id, text, answer, cx);
             return;
         }
         if !record.open {

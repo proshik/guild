@@ -11,10 +11,35 @@ pub(in crate::root::workflow) struct Native {
     pub status: String,
     pub holders: Vec<u32>,
     pub identity_qualified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_owner: Option<PiOwner>,
+}
+/// Correlates an owned Pi session generation with the kernel's process identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::root::workflow) struct PiOwner {
+    pub pid: u32,
+    pub birth: u64,
+    pub generation: u64,
 }
 pub(in crate::root::workflow) type Observations = Arc<RwLock<BTreeMap<String, Native>>>;
 
 impl Native {
+    pub(super) fn has_required_owner(&self) -> bool {
+        self.binding.harness != guild_session::HarnessKind::Pi
+            || self.pi_owner.as_ref().is_some_and(|owner| {
+                self.identity_qualified
+                    && self
+                        .binding
+                        .conversation
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty())
+                    && self.holders == [owner.pid]
+                    && owner.pid != 0
+                    && owner.birth != 0
+                    && owner.generation != 0
+            })
+    }
+
     fn assessment_basis(&self, origin: SessionId) -> Self {
         let mut basis = self.clone();
         if self.binding.session == origin
@@ -53,6 +78,7 @@ pub(in crate::root::workflow) fn check_native_permit(
             .map_err(|_| "workflow.reconcile: invalid native identity")?;
         if current
             .get(&id.to_string())
+            .filter(|native| native.has_required_owner())
             .and_then(|n| {
                 serde_json::to_value(
                     origin.map_or_else(|| n.clone(), |origin| n.assessment_basis(origin)),
@@ -235,7 +261,10 @@ pub(super) fn assessment(
                 Some(id),
             );
         }
-        if n.status == "Idle" && id != frozen.origin.session {
+        if n.status == "Idle"
+            && id != frozen.origin.session
+            && !(n.binding.harness == guild_session::HarnessKind::Pi && n.has_required_owner())
+        {
             blocked(&mut blockers, "status_unknown", Some(id));
         }
         if !n.identity_qualified || n.holders.len() > 1 {
@@ -751,6 +780,7 @@ mod tests {
                 status: "Working".into(),
                 holders: vec![100],
                 identity_qualified: true,
+                pi_owner: None,
             },
         );
         let path = root.join(".guild/workflow-runs").join(run.to_string());
@@ -791,7 +821,7 @@ mod tests {
         );
         assert!(matches!(reply, WorkflowReply::Receipt { .. }), "{reply:?}");
         assert!(
-            store.reserve_assignment(run).unwrap().is_none(),
+            store.reserve_assignment(run, None).unwrap().is_none(),
             "resume must gate the next unfinished effect"
         );
         (store, origin, run, path)
@@ -907,7 +937,7 @@ mod tests {
                 .unwrap()
                 .insert(origin.session.to_string(), changed);
             assert!(
-                store.reserve_assignment(run).unwrap().is_none(),
+                store.reserve_assignment(run, None).unwrap().is_none(),
                 "changed native fact {change} must guard effect admission"
             );
             assert!(
@@ -922,7 +952,7 @@ mod tests {
             .insert(origin.session.to_string(), original.clone());
         std::fs::write(dir.path().join("after-ack.txt"), "changed source").unwrap();
         assert!(
-            store.reserve_assignment(run).unwrap().is_none(),
+            store.reserve_assignment(run, None).unwrap().is_none(),
             "source changes still invalidate the acknowledgement"
         );
         std::fs::remove_file(dir.path().join("after-ack.txt")).unwrap();
@@ -965,7 +995,7 @@ mod tests {
             .unwrap();
         j.resolve(r.attempt,r.revision,serde_json::json!({"operation":"recovery_observed","recovery":{"phase":"origin_live_reused","resume_attempted":false}})).unwrap();
         let next = store
-            .reserve_assignment(run)
+            .reserve_assignment(run, None)
             .unwrap()
             .expect("actual next effect must be admitted");
         assert_eq!(next.plan.step, "worker");
@@ -975,7 +1005,7 @@ mod tests {
         ));
         assert_eq!(before_model.graph.nodes()[0].state, NodeState::Finished);
         assert!(
-            store.reserve_assignment(run).is_err(),
+            store.reserve_assignment(run, None).is_err(),
             "unresolved reservation cannot allocate another child"
         );
     }
@@ -1115,7 +1145,7 @@ mod tests {
             &[],
         );
         assert!(matches!(denied, WorkflowReply::Gap { .. }));
-        assert!(store.reserve_assignment(run).unwrap().is_none());
+        assert!(store.reserve_assignment(run, None).unwrap().is_none());
     }
     #[test]
     fn later_live_reveal_cannot_clear_an_older_unresolved_effect() {
@@ -1162,7 +1192,7 @@ mod tests {
         assert!(recovery::requires_reconciliation(
             &Journal::inspect(&path).unwrap()
         ));
-        assert!(store.reserve_assignment(run).is_err());
+        assert!(store.reserve_assignment(run, None).is_err());
     }
     #[test]
     fn orphan_private_owner_receipt_blocks_actual_parent_ack_before_any_review_launch() {
@@ -1192,7 +1222,7 @@ mod tests {
         );
         assert!(matches!(reply, WorkflowReply::Gap { .. }));
         assert_eq!(Journal::inspect(&path).unwrap().revision, revision);
-        assert!(store.reserve_assignment(run).unwrap().is_none());
+        assert!(store.reserve_assignment(run, None).unwrap().is_none());
     }
     #[test]
     fn native_change_after_ack_invalidates_admission_without_new_receipts_or_budget() {
@@ -1220,9 +1250,52 @@ mod tests {
             .get_mut(&origin.session.to_string())
             .unwrap()
             .holders = vec![101];
-        assert!(store.reserve_assignment(run).unwrap().is_none());
+        assert!(store.reserve_assignment(run, None).unwrap().is_none());
         assert_eq!(Journal::inspect(&path).unwrap().revision, revision);
     }
+    #[test]
+    fn pi_native_permit_requires_the_same_owned_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, origin, _, _) = setup(dir.path());
+        let key = origin.session.to_string();
+        let mut witness = serde_json::to_value(&store.observations.read().unwrap()[&key]).unwrap();
+        witness["binding"]["harness"] = "pi".into();
+        witness["pi_owner"] = serde_json::json!({"pid":100,"birth":500,"generation":2});
+        let expected = serde_json::json!({(key.clone()): witness.clone()});
+        let mut current = BTreeMap::new();
+        current.insert(
+            key.clone(),
+            serde_json::from_value(witness.clone()).unwrap(),
+        );
+        assert!(check_native_permit(&expected, &current).is_ok());
+
+        for (field, different) in [("birth", 501), ("generation", 3)] {
+            let mut replaced = witness.clone();
+            replaced["pi_owner"][field] = different.into();
+            current.insert(key.clone(), serde_json::from_value(replaced).unwrap());
+            assert!(check_native_permit(&expected, &current).is_err());
+        }
+
+        let mut unqualified = witness.clone();
+        unqualified["identity_qualified"] = false.into();
+        current.insert(
+            key.clone(),
+            serde_json::from_value(unqualified.clone()).unwrap(),
+        );
+        assert!(
+            check_native_permit(&serde_json::json!({(key.clone()): unqualified}), &current)
+                .is_err()
+        );
+
+        witness.as_object_mut().unwrap().remove("pi_owner");
+        current.insert(
+            key.clone(),
+            serde_json::from_value(witness.clone()).unwrap(),
+        );
+        let legacy = serde_json::json!({(key): witness});
+        assert!(check_native_permit(&legacy, &current).is_err());
+    }
+
     #[test]
     fn parent_reconciliation_is_a_public_owning_command() {
         let request = serde_json::from_value::<WorkflowCommand>(serde_json::json!({

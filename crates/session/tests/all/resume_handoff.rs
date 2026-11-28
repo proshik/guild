@@ -362,3 +362,42 @@ fn claude_conversation_provenance_cannot_be_reassigned_by_a_saved_foreign_id() {
         "a foreign conversation must not inherit this task's authority"
     );
 }
+
+#[test]
+fn stopped_pi_records_launch_and_input_separately_across_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("receipts.json");
+    let request = Attempt {
+        version: 2,
+        harness: Some(guild_session::HarnessKind::Pi),
+        path: Some(DeliveryPath::Startup),
+        ..attempt()
+    };
+
+    let mut ledger = Ledger::load(path.clone());
+    assert!(ledger.reserve(&request).unwrap().1);
+    ledger.mark_pi_launched(&request).unwrap();
+
+    let mut restarted = Ledger::load(path.clone());
+    let (receipt, fresh) = restarted.reserve(&request).unwrap();
+    assert!(!fresh);
+    assert!(receipt.pi_launched);
+    assert_eq!(receipt.state, State::DeliveryUnknown);
+    assert!(!receipt.turn_started);
+
+    let receipt = ledger
+        .finish_pi_startup(&request, PiDelivery::Unavailable)
+        .unwrap();
+    assert_eq!(receipt.state, State::Launched);
+    assert!(receipt.pi_launched);
+    assert_eq!(receipt.pi_delivery, Some(PiDelivery::Unavailable));
+    assert!(!receipt.turn_started);
+
+    let mut restarted = Ledger::load(path);
+    assert_eq!(restarted.reserve(&request).unwrap(), (receipt, false));
+    let next = Attempt {
+        request_id: "new-request".into(),
+        ..request
+    };
+    assert!(restarted.reserve(&next).unwrap().1);
+}

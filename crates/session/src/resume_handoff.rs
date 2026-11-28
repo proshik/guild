@@ -113,6 +113,9 @@ pub struct Receipt {
     /// A new lifecycle start was witnessed by the exact attempted runtime.
     #[serde(default, skip_serializing_if = "is_false")]
     pub turn_started: bool,
+    /// A process was created for this stopped Pi request.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pi_launched: bool,
     /// Native Pi disposition when a private delivery was attempted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_delivery: Option<PiDelivery>,
@@ -274,7 +277,9 @@ impl Ledger {
             (r.request.session == session
                 || (r.request.kind() == kind && r.request.conversation == conversation))
                 && (matches!(r.state, State::Reserved | State::DeliveryUnknown)
-                    || (matches!(r.state, State::Launched | State::Submitted) && !r.turn_started))
+                    || (matches!(r.state, State::Launched | State::Submitted)
+                        && !r.turn_started
+                        && r.pi_delivery.is_none()))
         }))
     }
     /// Reserve and synchronously persist. Only true grants one launch attempt.
@@ -292,6 +297,7 @@ impl Ledger {
             request: request.clone(),
             state: State::Reserved,
             turn_started: false,
+            pi_launched: false,
             pi_delivery: None,
         };
         self.saved.receipts.push(receipt.clone());
@@ -310,6 +316,44 @@ impl Ledger {
         let state = match disposition {
             PiDelivery::Started => State::Submitted,
             PiDelivery::Uncertain { .. } => State::DeliveryUnknown,
+            _ => State::FailedToStart,
+        };
+        self.finish_with_state(request, state, Some(disposition))
+    }
+
+    /// Persist process creation before dispatching any native input.
+    pub fn mark_pi_launched(&mut self, request: &Attempt) -> Result<(), String> {
+        self.healthy()?;
+        if request.kind() != HarnessKind::Pi || request.path != Some(DeliveryPath::Startup) {
+            return Err("Expected a stopped Pi continuation".into());
+        }
+        let receipt = self
+            .saved
+            .receipts
+            .iter_mut()
+            .find(|receipt| receipt.request == *request && receipt.state == State::Reserved)
+            .ok_or("No active continuation reservation")?;
+        receipt.pi_launched = true;
+        self.persist()
+    }
+
+    /// Persist native delivery independently of the recorded launch.
+    pub fn finish_pi_startup(
+        &mut self,
+        request: &Attempt,
+        disposition: PiDelivery,
+    ) -> Result<Receipt, String> {
+        if request.kind() != HarnessKind::Pi || request.path != Some(DeliveryPath::Startup) {
+            return Err("Expected a stopped Pi continuation".into());
+        }
+        let receipt = self.lookup(request.controller, request.session, &request.request_id)?;
+        let state = match disposition {
+            PiDelivery::Started if receipt.pi_launched => State::Submitted,
+            PiDelivery::Uncertain { .. } if receipt.pi_launched => State::DeliveryUnknown,
+            PiDelivery::Started | PiDelivery::Uncertain { .. } => {
+                return Err("Pi input requires a recorded launch".into());
+            }
+            _ if receipt.pi_launched => State::Launched,
             _ => State::FailedToStart,
         };
         self.finish_with_state(request, state, Some(disposition))
@@ -361,8 +405,7 @@ fn valid_attempt(r: &Attempt) -> bool {
             r.harness.is_some()
                 && r.path.is_some()
                 && match r.kind() {
-                    HarnessKind::Pi => r.path == Some(DeliveryPath::Live),
-                    HarnessKind::Codex => true,
+                    HarnessKind::Pi | HarnessKind::Codex => true,
                     _ => r.path != Some(DeliveryPath::Live),
                 }
         }

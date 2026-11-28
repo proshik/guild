@@ -38,6 +38,7 @@ pub(crate) enum Setting {
     ClaudePrefix,
     CodexPrefix,
     OpenCodePrefix,
+    PiPrefix,
     Reopen,
     AutoFastForward,
     GitLabMergeRequests,
@@ -89,6 +90,7 @@ impl Setting {
         Self::CodexPrefix,
         Self::OpenCodePermissions,
         Self::OpenCodePrefix,
+        Self::PiPrefix,
         Self::Reopen,
         Self::AutoFastForward,
         Self::GitLabMergeRequests,
@@ -306,6 +308,12 @@ impl Setting {
                 Text::LaunchPrefixes,
                 "opencode_launch_prefix",
             ),
+            Self::PiPrefix => (
+                Section::Sessions,
+                Text::AgentPi,
+                Text::LaunchPrefixes,
+                "pi_launch_prefix",
+            ),
             Self::Permissions => (
                 Section::Sessions,
                 Text::AgentClaudeCode,
@@ -396,7 +404,7 @@ impl Setting {
         let (section, group, title, key) = self.info();
         let launch_labels = if matches!(
             self,
-            Self::ClaudePrefix | Self::CodexPrefix | Self::OpenCodePrefix
+            Self::ClaudePrefix | Self::CodexPrefix | Self::OpenCodePrefix | Self::PiPrefix
         ) {
             format!(
                 "{} {}",
@@ -445,6 +453,7 @@ mod tests {
             ("codex_launch_prefix", "Codex"),
             ("opencode_permissions", "OpenCode"),
             ("opencode_launch_prefix", "OpenCode"),
+            ("pi_launch_prefix", "Pi"),
         ] {
             let setting = Setting::ALL.iter().find(|row| row.info().3 == key).unwrap();
             assert_eq!(setting.info().0, Section::Sessions);
@@ -458,6 +467,7 @@ mod tests {
             ("claude_launch_prefix", "Claude Code"),
             ("codex_launch_prefix", "Codex"),
             ("opencode_launch_prefix", "OpenCode"),
+            ("pi_launch_prefix", "Pi"),
         ] {
             let setting = Setting::ALL.iter().find(|row| row.info().3 == key).unwrap();
             assert_eq!(setting.info().0, Section::Sessions);
@@ -664,8 +674,8 @@ mod tests {
             keys.len(),
             // 44 with Customize theme; 45 with the
             // Sessions mode's Settled threshold; 46 with GitLab merge
-            // requests, GLD-063.
-            46 + usize::from(cfg!(all(
+            // requests, GLD-063; 47 with Pi launch command, GLD-097.
+            47 + usize::from(cfg!(all(
                 target_os = "macos",
                 feature = "adaptive-terminal-refresh"
             )))

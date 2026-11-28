@@ -27,6 +27,8 @@ use crate::Root;
 use crate::agents::Agent;
 use crate::usage::{self, Window, codex};
 
+mod pi;
+
 /// Where Claude Code's limits are asked.
 const ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
 /// The Keychain item Claude Code keeps its OAuth token in.
@@ -315,6 +317,7 @@ impl Provider {
 pub(crate) struct Usage {
     claude: Provider,
     codex: Provider,
+    pi: pi::PiUsage,
     /// Claude's token, held between requests.
     token: Option<String>,
 }
@@ -361,11 +364,14 @@ impl Root {
         let opening = !self.showing_usage;
         self.put_fields_away();
         self.showing_usage = opening;
-        if opening && self.usage.claude.due_on_opening() {
-            self.ask_claude();
-        }
-        if opening && self.usage.codex.due_on_opening() {
-            self.ask_codex();
+        self.poll_pi_usage(cx);
+        if opening && self.usage_front() != Agent::Pi {
+            if self.usage.claude.due_on_opening() {
+                self.ask_claude();
+            }
+            if self.usage.codex.due_on_opening() {
+                self.ask_codex();
+            }
         }
         cx.notify();
     }
@@ -387,6 +393,7 @@ impl Root {
     /// while a session's figures are fresh. `window_focused` is the
     /// activation observer's, never a paint's (docs/traps.md).
     pub(crate) fn poll_usage(&mut self, cx: &mut Context<Self>) {
+        self.poll_pi_usage(cx);
         if !self.integrations.external() {
             return;
         }
@@ -413,9 +420,52 @@ impl Root {
     /// inside a 429's pause: it is the person's own click, rare beside the
     /// clock, and a person who presses it wants to know now. A 429 it
     /// earns only lengthens the pause.
-    pub(crate) fn ask_usage(&mut self) {
+    pub(crate) fn ask_usage(&mut self, cx: &mut Context<Self>) {
+        if self.usage_front() == Agent::Pi {
+            self.usage.pi.refresh();
+            self.poll_pi_usage(cx);
+            return;
+        }
         self.ask_claude();
         self.ask_codex();
+    }
+
+    fn pi_usage_target(&self, cx: &gpui::App) -> Option<pi::Target> {
+        let crate::Body::Terminal { session, view, .. } = self.active_body()? else {
+            return None;
+        };
+        let record = self.desk.session(*session)?;
+        if record.runs.harness() != Some(guild_session::HarnessKind::Pi) {
+            return None;
+        }
+        let binding = view.read(cx).pi_usage_binding()?;
+        (record.harness_session.as_deref() == Some(binding.identity.id.as_str())
+            && record.pi_session_file.as_ref() == Some(&binding.identity.file))
+        .then(|| pi::Target {
+            pane: view.entity_id(),
+            binding,
+        })
+    }
+
+    pub(crate) fn pi_usage_totals(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<guild_session::history::pi::usage::Totals> {
+        self.usage.pi.totals(&self.pi_usage_target(cx)?)
+    }
+
+    fn poll_pi_usage(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .showing_usage
+            .then(|| self.pi_usage_target(cx))
+            .flatten();
+        if self
+            .usage
+            .pi
+            .poll(target, Instant::now(), pi::Target::start)
+        {
+            cx.notify();
+        }
     }
 
     /// What Guild's status line posted from the Claude sessions in the

@@ -105,6 +105,7 @@ impl Root {
             Setting::ClaudePrefix | Setting::CodexPrefix | Setting::OpenCodePrefix => {
                 return self.ui().text(Text::LaunchPrefixHint).to_owned();
             }
+            Setting::PiPrefix => Text::PiLaunchPrefixHint,
             Setting::Reopen => Text::ReopenLastHint,
             Setting::AutoFastForward => Text::AutoFastForwardHint,
             Setting::GitLabMergeRequests => Text::GitLabMrHint,
@@ -369,7 +370,10 @@ impl Root {
             Setting::DefaultTab => {
                 self.settings_choice("setting-defaulttab", Value::Tab(self.default_tab()), cx)
             }
-            Setting::ClaudePrefix | Setting::CodexPrefix | Setting::OpenCodePrefix => {
+            Setting::ClaudePrefix
+            | Setting::CodexPrefix
+            | Setting::OpenCodePrefix
+            | Setting::PiPrefix => {
                 let (harness, id) = match setting {
                     Setting::ClaudePrefix => (
                         guild_session::HarnessKind::Claude,
@@ -379,10 +383,11 @@ impl Root {
                         guild_session::HarnessKind::Codex,
                         "codex-launch-prefix-input",
                     ),
-                    _ => (
+                    Setting::OpenCodePrefix => (
                         guild_session::HarnessKind::OpenCode,
                         "opencode-launch-prefix-input",
                     ),
+                    _ => (guild_session::HarnessKind::Pi, "pi-launch-prefix-input"),
                 };
                 div()
                     .w(theme::settings::LABEL_MIN)
@@ -440,7 +445,16 @@ impl Root {
                                                 cx.notify();
                                             }),
                                         )
-                                        .placeholder(if arguments { "--model glm" } else { "pai" })
+                                        .placeholder(match (harness, arguments) {
+                                            (guild_session::HarnessKind::Pi, false) => {
+                                                "env NO_COLOR=1"
+                                            }
+                                            (guild_session::HarnessKind::Pi, true) => {
+                                                "--thinking high"
+                                            }
+                                            (_, false) => "pai",
+                                            (_, true) => "--model glm",
+                                        })
                                         .padded()
                                         .vertical_scroll()
                                         .on_key(

@@ -293,13 +293,13 @@ fn the_release_notes_cards_are_the_document_s() {
 
 /// The title bar's tools, M12.10: the usage chip at the branch button's
 /// height with 6 either side and a disc of 7, its card 360 wide with a
-/// fully rounded bar 5 high and one-line window rows,
-/// and Open In a button 22 square.
+/// fully rounded bar 5 high, one-line window rows and 22-point Pi metric rows.
+/// Open In is a 48×24 split capsule.
 #[test]
 fn the_title_bar_s_tools_are_the_document_s() {
     assert_eq!(
         row_numbers("Title bar tools"),
-        [18.0, 6.0, 7.0, 360.0, 5.0, 48.0, 24.0]
+        [18.0, 6.0, 7.0, 360.0, 5.0, 22.0, 48.0, 24.0]
     );
     let px = |rems: gpui::Rems| rems.0 * BASE;
     assert_eq!(px(space::TITLE_CHIP), 18.0);
@@ -307,6 +307,7 @@ fn the_title_bar_s_tools_are_the_document_s() {
     assert_eq!(px(space::DISC), 7.0);
     assert_eq!(px(space::USAGE_CARD), 360.0);
     assert_eq!(px(space::USAGE_BAR_HEIGHT), 5.0);
+    assert_eq!(px(space::USAGE_METRIC_ROW), 22.0);
     assert_eq!(px(space::STATUS_BUTTON) * 2.0, 48.0);
     assert_eq!(px(space::STATUS_BUTTON), 24.0);
 }

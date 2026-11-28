@@ -512,14 +512,7 @@ impl Root {
         // directory came from current_dir, everything ran in the same
         // place regardless of what was being worked on.
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
-        let body = if matches!(runs, Runs::Pi(_))
-            && self
-                .session_launch_settings(id)
-                .launch_prefixes
-                .get(guild_session::HarnessKind::Pi)
-                .trim()
-                .is_empty()
-        {
+        let body = if matches!(runs, Runs::Pi(_)) {
             self.pending_pi_body(id, cwd, first, super::pi_managed::PiSource::Fresh, None, cx)
         } else {
             Body::open(

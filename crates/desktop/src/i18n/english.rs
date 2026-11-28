@@ -617,6 +617,9 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::LaunchPrefixHint => {
             "Prefix and arguments apply to future launches. Shell quoting is supported; variables are not expanded. Guild flags follow."
         }
+        Text::PiLaunchPrefixHint => {
+            "Use env NAME=value and model, provider or thinking options for the next Pi launch."
+        }
         Text::SettingsNewSessions => "New tabs",
         Text::SettingsSessionList => "Session list",
         Text::SettleAfterTitle => "Settle sessions after",
@@ -1003,6 +1006,14 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::UsageNothingToRead => "no limits to read",
         Text::UsageRefresh => "Refresh",
         Text::UsageAsking => "asking…",
+        Text::PiUsageCurrentSession => "Current session",
+        Text::PiUsageInput => "Input tokens",
+        Text::PiUsageOutput => "Output tokens",
+        Text::PiUsageCacheRead => "Cache read",
+        Text::PiUsageCacheWrite => "Cache write",
+        Text::PiUsageCost => "Estimated cost",
+        Text::PiUsageEmpty => "No usage recorded for this session",
+        Text::PiUsageLocalSource => "Read from this session",
         Text::OpenSelectedApp => "Open",
         Text::OpenInAppsTitle => "Open In Apps",
         Text::OpenInAppsHint => "Choose installed apps, visibility and picker order.",

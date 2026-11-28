@@ -832,3 +832,15 @@ here; the comment beside the citation carries the rule it names.
       A linear tree supplies the sole saved branch. A multi-branch tree gets
       an explicit refusal because the last append cannot prove the selected
       branch. These reads provide no authority to start or resume Pi.
+    - **Pi launch settings are literal.** Guild applies approved environment
+      assignments directly and preserves its native launch path. Guild,
+      runtime, session-storage and Network selectors stay reserved. Pi
+      model and thinking flags take separate values. Explicit workflow
+      selection takes precedence over their Settings equivalents. Live Pi
+      continuation receipts keep the launch strings empty for compatibility.
+    - **Pi Usage reads the focused live binding.** A durable checkpoint
+      supplies the device and inode that qualify the transcript, including
+      after manual Refresh or a failed read. The reader counts the complete
+      saved tree and presents Pi's estimated USD cost when all counted
+      usage supplies cost. The read gives neither launch authority nor
+      account allowance.

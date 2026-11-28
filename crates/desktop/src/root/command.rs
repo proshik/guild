@@ -346,6 +346,7 @@ impl Root {
         if task.harness == guild_session::HarnessKind::Pi {
             guild_session::harness::PiHarness::validate_prompt(Some(&task.prompt))?;
             self.check_pi_version()?;
+            super::pi_managed::LaunchOptions::configured(&self.settings)?;
         }
         if task.harness == guild_session::HarnessKind::OpenCode && Self::opencode_floor_missed() {
             return Err(OPENCODE_FLOOR.to_owned());
@@ -901,6 +902,7 @@ impl Root {
         if harness == guild_session::HarnessKind::Pi {
             guild_session::harness::PiHarness::validate_prompt(prompt)?;
             self.check_pi_version()?;
+            super::pi_managed::LaunchOptions::configured(&self.settings)?;
         }
         // The `guild session new --harness opencode` door is the agent's
         // and the shell's opencode — an opencode below V2 would launch and

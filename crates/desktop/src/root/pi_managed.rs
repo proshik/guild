@@ -14,7 +14,9 @@ use std::time::Duration;
 use uuid::Uuid;
 
 mod binding;
+mod launch_options;
 use binding::BindingEndpoint;
+pub(crate) use launch_options::LaunchOptions;
 
 /// Private journal and transcript roots for one desktop's state.
 pub struct ManagedPi {
@@ -35,6 +37,17 @@ struct AcceptedIdentity {
     id: Uuid,
     path: PathBuf,
     cwd: PathBuf,
+    file_identity: Option<(u64, u64)>,
+}
+
+impl AcceptedIdentity {
+    fn matches(&self, pid: u32, generation: u64, id: Uuid, path: &Path, cwd: &Path) -> bool {
+        self.pid == pid
+            && self.generation == generation
+            && self.id == id
+            && self.path == path
+            && self.cwd == cwd
+    }
 }
 
 impl BindingAuthority {
@@ -77,14 +90,26 @@ impl BindingAuthority {
         cwd: &Path,
     ) -> bool {
         self.accepted.lock().is_ok_and(|accepted| {
-            accepted.as_ref().is_some_and(|accepted| {
-                accepted.pid == pid
-                    && accepted.generation == generation
-                    && accepted.id == id
-                    && accepted.path == path
-                    && accepted.cwd == cwd
-            })
+            accepted
+                .as_ref()
+                .is_some_and(|accepted| accepted.matches(pid, generation, id, path, cwd))
         })
+    }
+
+    pub(crate) fn usage_file_identity(
+        &self,
+        pid: u32,
+        generation: u64,
+        id: Uuid,
+        path: &Path,
+        cwd: &Path,
+    ) -> Option<(u64, u64)> {
+        let accepted = self.accepted.lock().ok()?;
+        let accepted = accepted.as_ref()?;
+        if !accepted.matches(pid, generation, id, path, cwd) {
+            return None;
+        }
+        accepted.file_identity
     }
 }
 
@@ -297,15 +322,15 @@ impl ManagedPi {
         })
     }
 
-    /// Persist an accepted report before returning its exact request receipt.
-    pub fn accept(
+    /// Persist the report and return the file identity of its accepted checkpoint.
+    fn accept(
         &self,
         session: SessionId,
         pid: u32,
         bind: bool,
         observation: &ObservedBinding<'_>,
         receipt: Uuid,
-    ) -> Result<Uuid, String> {
+    ) -> Result<Option<(u64, u64)>, String> {
         if receipt.is_nil() {
             return Err("Missing Pi binding receipt.".into());
         }
@@ -325,38 +350,11 @@ impl ManagedPi {
             }
             claim.checkpoint(&current, pid, observation)?;
         }
-        Ok(receipt)
+        Ok(claim.current().and_then(SavedBinding::file_identity))
     }
 }
 
 impl PiLaunch {
-    /// Managed storage and startup are owned by the reserved launch.
-    pub fn check_arguments(args: &[String]) -> Result<(), String> {
-        const RESERVED: &[&str] = &[
-            "--",
-            "--session",
-            "--session-dir",
-            "--session-id",
-            "--continue",
-            "-c",
-            "--resume",
-            "-r",
-            "--fork",
-            "--no-session",
-            "--export",
-            "--print",
-            "-p",
-            "--mode",
-        ];
-        if args.iter().any(|arg| {
-            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            RESERVED.contains(&flag)
-        }) {
-            return Err("Pi launch arguments override the managed interactive session.".into());
-        }
-        Ok(())
-    }
-
     pub fn binding_path(&self) -> &Path {
         self.binding.path()
     }
@@ -382,14 +380,7 @@ impl PiLaunch {
 
 impl crate::Root {
     pub(super) fn check_managed_pi_launch(&self, session: SessionId) -> Result<(), String> {
-        let settings = self.session_launch_settings(session);
-        let kind = guild_session::HarnessKind::Pi;
-        if !settings.launch_prefixes.get(kind).trim().is_empty() {
-            return Err("Managed Pi requires a direct launch to retain its runtime lease.".into());
-        }
-        let args = shell_words::split(settings.launch_arguments.get(kind))
-            .map_err(|error| format!("Invalid launch arguments: {error}"))?;
-        PiLaunch::check_arguments(&args)
+        LaunchOptions::configured(&self.session_launch_settings(session)).map(drop)
     }
 
     pub(super) fn pending_pi_body(
@@ -503,23 +494,6 @@ impl crate::Root {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn managed_storage_flags_cannot_be_overridden() {
-        for flag in [
-            "--session=/tmp/another.jsonl",
-            "--no-session",
-            "-r",
-            "--",
-            "--mode=rpc",
-        ] {
-            assert!(PiLaunch::check_arguments(&[flag.into()]).is_err());
-        }
-        assert!(
-            PiLaunch::check_arguments(&["--offline".into(), "--model".into(), "fixture".into()])
-                .is_ok()
-        );
-    }
 
     #[test]
     fn restore_refuses_legacy_records_and_can_retry_an_ungranted_reservation() {

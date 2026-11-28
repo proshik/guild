@@ -1,7 +1,107 @@
 use guild_session::history::pi;
 use serde_json::json;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
 const ID: &str = "bfb6eeed-199b-45c6-8f42-dd58727e2570";
+
+fn file_identity(file: &Path) -> (u64, u64) {
+    let metadata = std::fs::metadata(file).unwrap();
+    (metadata.dev(), metadata.ino())
+}
+
+#[test]
+fn pi_usage_counts_both_branches_and_each_recording_source() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cwd = scratch.path();
+    let file = cwd.join("usage.jsonl");
+    let header = json!({"type":"session","version":3,"id":ID,"cwd":cwd});
+    let usage = |n| json!({"input":n,"output":n,"cacheRead":n,"cacheWrite":n,"cost":{"total":n}});
+    let entries = [
+        json!({"type":"message","id":"a","parentId":null,"message":{"role":"assistant","usage":usage(1)}}),
+        json!({"type":"message","id":"b","parentId":"a","message":{"role":"toolResult","usage":usage(2)}}),
+        json!({"type":"compaction","id":"c","parentId":"b","usage":usage(4)}),
+        json!({"type":"branch_summary","id":"d","parentId":"a","usage":usage(8)}),
+        json!({"type":"usage","id":"e","parentId":"d","usage":usage(16)}),
+        json!({"type":"message","id":"f","parentId":"e","message":{"role":"user","usage":usage(32)}}),
+    ];
+    let saved = entries
+        .iter()
+        .fold(format!("{header}\n"), |mut saved, entry| {
+            saved.push_str(&format!("{entry}\n"));
+            saved
+        });
+    std::fs::write(&file, &saved).unwrap();
+    let identity = file_identity(&file);
+    let total = pi::usage::Snapshot::read(&file, ID, cwd, identity)
+        .unwrap()
+        .totals()
+        .unwrap();
+    assert_eq!(
+        (
+            total.input,
+            total.output,
+            total.cache_read,
+            total.cache_write
+        ),
+        (31, 31, 31, 31)
+    );
+    assert_eq!(total.cost_usd, Some(31.0));
+    assert!(pi::usage::Snapshot::read(&file, "other", cwd, identity).is_err());
+    let other_worktree = cwd.join("other-worktree");
+    std::fs::create_dir(&other_worktree).unwrap();
+    assert!(pi::usage::Snapshot::read(&file, ID, &other_worktree, identity).is_err());
+    let snapshot = pi::usage::Snapshot::read(&file, ID, cwd, identity).unwrap();
+    assert_eq!(snapshot.clone().refresh().unwrap().totals(), Some(total));
+    std::fs::write(&file, format!("{saved}{{\"type\":")).unwrap();
+    assert!(snapshot.refresh().is_err());
+    std::fs::write(&file, format!("{saved}{}\n", entries[4])).unwrap();
+    assert!(pi::usage::Snapshot::read(&file, ID, cwd, identity).is_err());
+    std::fs::write(&file, &saved).unwrap();
+    let snapshot = pi::usage::Snapshot::read(&file, ID, cwd, identity).unwrap();
+    let replacement = cwd.join("replaced.jsonl");
+    std::fs::write(&replacement, &saved).unwrap();
+    std::fs::rename(replacement, &file).unwrap();
+    assert!(snapshot.refresh().is_err());
+
+    assert!(pi::usage::Snapshot::read(&file, ID, cwd, identity).is_err());
+
+    let invalid =
+        json!({"type":"message","id":"g","parentId":"f","message":{"role":7,"usage":usage(64)}});
+    std::fs::write(&file, format!("{saved}{invalid}\n")).unwrap();
+    assert!(pi::usage::Snapshot::read(&file, ID, cwd, file_identity(&file)).is_err());
+}
+
+#[test]
+fn pi_usage_keeps_known_tokens_when_cost_is_missing_and_distinguishes_zero() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cwd = scratch.path();
+    let file = cwd.join("usage.jsonl");
+    let header = json!({"type":"session","version":3,"id":ID,"cwd":cwd});
+    std::fs::write(&file, format!("{header}\n")).unwrap();
+    let first = pi::usage::Snapshot::read(&file, ID, cwd, file_identity(&file)).unwrap();
+    assert!(first.totals().is_none());
+    let zero = json!({"type":"usage","id":"a","parentId":null,
+        "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}});
+    std::fs::write(&file, format!("{header}\n{zero}\n")).unwrap();
+    let snapshot = first.refresh().unwrap();
+    let total = snapshot.totals().unwrap();
+    assert_eq!((total.input, total.cost_usd), (0, Some(0.0)));
+    let unknown = json!({"type":"usage","id":"b","parentId":"a",
+        "usage":{"input":13,"output":7,"cacheRead":1,"cacheWrite":2,"cost":{}}});
+    std::fs::write(&file, format!("{header}\n{zero}\n{unknown}\n")).unwrap();
+    let total = snapshot.refresh().unwrap().totals().unwrap();
+    assert_eq!(
+        (
+            total.input,
+            total.output,
+            total.cache_read,
+            total.cache_write
+        ),
+        (13, 7, 1, 2)
+    );
+    assert_eq!(total.cost_usd, None);
+}
 
 #[test]
 fn pi_reads_exact_saved_text_and_refuses_ambiguous_or_replaced_history() {

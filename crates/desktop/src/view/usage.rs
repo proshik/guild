@@ -141,6 +141,70 @@ fn usage_body() -> gpui::Stateful<gpui::Div> {
         .overflow_y_scroll()
 }
 
+fn usage_status(theme: Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(theme::space::MENU_INSET)
+        .pt(px(6.0))
+        .pb(theme::space::CARD_GAP)
+        .text_size(theme::size::META)
+        .text_color(rgb(theme.text.faint))
+        .child(text.into())
+}
+
+fn pi_usage_row(theme: Theme, label: &'static str, value: String) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(theme::space::USAGE_METRIC_ROW)
+        .px(theme::space::MENU_INSET)
+        .child(
+            div()
+                .flex_1()
+                .text_color(rgb(theme.text.secondary))
+                .child(label),
+        )
+        .child(value)
+}
+
+fn usage_footer(
+    theme: Theme,
+    ui: crate::i18n::Ui,
+    detail: impl Into<gpui::SharedString>,
+    cx: &mut Context<Root>,
+) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(theme::space::MENU_ICON_GAP)
+        .h(theme::space::MENU_ROW)
+        .px(theme::space::MENU_INSET)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme::size::META)
+                .text_color(rgb(theme.text.faint))
+                .child(detail.into()),
+        )
+        .child(
+            div()
+                .id("usage-refresh")
+                .flex_none()
+                .cursor_pointer()
+                .text_color(rgb(theme.text.secondary))
+                .hover(|label| label.text_color(rgb(theme.text.primary)))
+                .child(ui.text(Text::UsageRefresh))
+                .on_click(cx.listener(|root, _event, _window, cx| {
+                    cx.stop_propagation();
+                    root.ask_usage(cx);
+                    cx.notify();
+                })),
+        )
+}
+
 /// Why a provider shows no windows, by its last failure.
 fn reason_text(failure: Option<&Failure>, answered: bool) -> Text {
     match failure {
@@ -281,11 +345,8 @@ impl Root {
         if !self.showing_usage {
             return None;
         }
-        let theme = self.theme;
-        let ui = self.ui();
         let viewport = self.viewport();
         let at = self.usage_at.get();
-        let now = time::OffsetDateTime::now_utc();
 
         let backdrop = deferred(
             anchored().position(gpui::Point::default()).child(
@@ -304,6 +365,21 @@ impl Root {
             ),
         );
 
+        let frame = self.usage_card(viewport.height, cx);
+        let list = deferred(
+            anchored()
+                .anchor(gpui::Anchor::TopRight)
+                .position(gpui::point(at.right(), at.bottom() + px(4.0)))
+                .snap_to_window_with_margin(px(theme::space::USAGE_WINDOW_MARGIN_PX))
+                .child(frame.occlude()),
+        )
+        .priority(1);
+        Some(div().child(backdrop).child(list).into_any_element())
+    }
+
+    fn usage_card(&self, height: gpui::Pixels, cx: &mut Context<Root>) -> gpui::Div {
+        let theme = self.theme;
+        let ui = self.ui();
         // A body-sized provider head with its harness mark.
         let head = |mark: guild_session::DefaultTab, name: &'static str, detail: Option<String>| {
             div()
@@ -331,6 +407,12 @@ impl Root {
         };
 
         let front = self.usage_front();
+        let name = |agent: Agent| crate::view::kind::default_tab_label(ui, agent.mark());
+        let mut card = usage_body().child(
+            head(front.mark(), name(front), None)
+                .debug_selector(move || format!("usage-primary-{}", name(front))),
+        );
+        let now = time::OffsetDateTime::now_utc();
         // Why a provider shows no windows, or `None` when it has some.
         let reason = |agent: Agent| -> Option<String> {
             let Some(provider) = self.usage.of(agent) else {
@@ -342,31 +424,43 @@ impl Root {
             let text = reason_text(provider.failure(), provider.answered());
             Some(ui.text(text).to_owned())
         };
-        let name = |agent: Agent| crate::view::kind::default_tab_label(ui, agent.mark());
 
-        let mut card = usage_body().child(
-            head(front.mark(), name(front), None)
-                .debug_selector(move || format!("usage-primary-{}", name(front))),
-        );
-
-        // The agent in front, in full — M12.10's rows.
-        match reason(front) {
-            Some(reason) => {
+        if front == Agent::Pi {
+            if let Some(total) = self.pi_usage_totals(cx) {
                 card = card.child(
                     div()
+                        .flex()
                         .flex_none()
+                        .items_center()
+                        .h(theme::space::USAGE_METRIC_ROW)
                         .px(theme::space::MENU_INSET)
-                        .pt(px(6.0))
-                        .pb(theme::space::CARD_GAP)
                         .text_size(theme::size::META)
                         .text_color(rgb(theme.text.faint))
-                        .child(reason),
+                        .child(ui.text(Text::PiUsageCurrentSession)),
                 );
-            }
-            None => {
-                for window in self.usage.shown(front).windows() {
-                    card = card.child(usage_window(window, ui, theme, now));
+                for (label, value) in [
+                    (Text::PiUsageInput, total.input),
+                    (Text::PiUsageOutput, total.output),
+                    (Text::PiUsageCacheRead, total.cache_read),
+                    (Text::PiUsageCacheWrite, total.cache_write),
+                ] {
+                    card = card.child(pi_usage_row(theme, ui.text(label), ui.usage_tokens(value)));
                 }
+                if let Some(cost) = total.cost_usd {
+                    card = card.child(pi_usage_row(
+                        theme,
+                        ui.text(Text::PiUsageCost),
+                        format!("${cost:.4}"),
+                    ));
+                }
+            } else {
+                card = card.child(usage_status(theme, ui.text(Text::PiUsageEmpty)));
+            }
+        } else if let Some(reason) = reason(front) {
+            card = card.child(usage_status(theme, reason));
+        } else {
+            for window in self.usage.shown(front).windows() {
+                card = card.child(usage_window(window, ui, theme, now));
             }
         }
 
@@ -423,62 +517,25 @@ impl Root {
                 }
             }
         }
-        let mut frame = usage_frame(theme, viewport.height)
+        let detail = if front == Agent::Pi {
+            ui.text(Text::PiUsageLocalSource).to_owned()
+        } else {
+            let shown = self.usage.shown(front);
+            refresh_detail(
+                ui,
+                &Shown {
+                    asking: shown.asking(),
+                    failure: shown.failure(),
+                    fetched_ago: shown.fetched_ago(),
+                    source: shown.source(),
+                    outdated: shown.outdated(now),
+                },
+            )
+        };
+        usage_frame(theme, height)
             .child(card)
-            .child(popup::separator(theme));
-
-        let shown = self.usage.shown(front);
-        let detail = refresh_detail(
-            ui,
-            &Shown {
-                asking: shown.asking(),
-                failure: shown.failure(),
-                fetched_ago: shown.fetched_ago(),
-                source: shown.source(),
-                outdated: shown.outdated(now),
-            },
-        );
-        frame = frame.child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(theme::space::MENU_ICON_GAP)
-                .h(theme::space::MENU_ROW)
-                .px(theme::space::MENU_INSET)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::size::META)
-                        .text_color(rgb(theme.text.faint))
-                        .child(detail),
-                )
-                .child(
-                    div()
-                        .id("usage-refresh")
-                        .flex_none()
-                        .cursor_pointer()
-                        .text_color(rgb(theme.text.secondary))
-                        .hover(|label| label.text_color(rgb(theme.text.primary)))
-                        .child(ui.text(Text::UsageRefresh))
-                        .on_click(cx.listener(|root, _event, _window, cx| {
-                            cx.stop_propagation();
-                            root.ask_usage();
-                            cx.notify();
-                        })),
-                ),
-        );
-
-        let list = deferred(
-            anchored()
-                .anchor(gpui::Anchor::TopRight)
-                .position(gpui::point(at.right(), at.bottom() + px(4.0)))
-                .snap_to_window_with_margin(px(theme::space::USAGE_WINDOW_MARGIN_PX))
-                .child(frame.occlude()),
-        )
-        .priority(1);
-        Some(div().child(backdrop).child(list).into_any_element())
+            .child(popup::separator(theme))
+            .child(usage_footer(theme, ui, detail, cx))
     }
 }
 

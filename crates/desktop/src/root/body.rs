@@ -440,6 +440,7 @@ mod tests {
                 claude: "dp_claude".into(),
                 codex: "dp".into(),
                 opencode: "dp_opencode".into(),
+                pi: String::new(),
             },
             ..Default::default()
         };

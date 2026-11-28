@@ -38,22 +38,22 @@ qualification.
       start screen, tab launcher and default-agent settings. A fresh automatic
       choice tries Pi after Claude Code, Codex and OpenCode and before Terminal.
       Previously saved choices and session records still load.
-- [ ] When Pi is unavailable, explicit launch gives a localized install or
+- [x] When Pi is unavailable, explicit launch gives a localized install or
       version notice before creating a session or worktree. Availability
       checks leave a Pi installation the person has never used alone.
-- [ ] From the UI or `guild session new --harness pi` and
+- [x] From the UI or `guild session new --harness pi` and
       `guild worktree create --harness pi --prompt …`, Pi opens its own TUI
       in the requested root. Explicit fresh CLI prompts reach that launch
       once as literal text, including from file or stdin and with embedded
       newlines. A prompt Pi cannot carry literally is refused with an
       actionable message. Agent status and exit are visible through `guild agent list`
       and `guild agent wait`.
-- [ ] A Pi tab launched by Guild can find the bundled `guild` command and
+- [x] A Pi tab launched by Guild can find the bundled `guild` command and
       use the same socket and session provenance as other Guild-owned
       sessions. Apply the scoped `SESSION_PROMPT` injection qualified in
       GLD-082, or record its deferral in this task and preserve Pi and
       project instructions.
-- [ ] Guild observes native OSC 7501 for the owned launch and binds the
+- [x] Guild observes native OSC 7501 for the owned launch and binds the
       exact Pi conversation with the qualified identity evidence.
       A stale, nested, foreign or mismatched event leaves the current status
       alone. A retry stays working through low-level run boundaries. A real
@@ -61,14 +61,14 @@ qualification.
       according to the verified signals, and closing or process exit follows
       the existing wait contract. Before reliable telemetry, status remains
       unknown.
-- [ ] Pi retains control of its native trust and permission prompts. Guild
+- [x] Pi retains control of its native trust and permission prompts. Guild
       reports a human wait only when it has a matching qualified event.
       The Pi extension loads only for launches Guild owns and leaves
       user and repository config unchanged. Commands requiring an
       unimplemented Pi capability give a stable, actionable refusal.
       Pi stays ineligible for generic OSC-based live send and prompt-bearing
       continuation even after an idle or completed turn.
-- [ ] Until GLD-084 ships, Guild keeps saved Pi records across close, restart
+- [x] Until GLD-084 ships, Guild keeps saved Pi records across close, restart
       and workspace changes. Automatic tab restore leaves those records
       available without launching a process. Explicit reopen explains the
       limitation. Both paths avoid launching a new Pi conversation or a
@@ -148,9 +148,21 @@ fixture project, Pi drew its native trust dialog and Guild kept the pending
 initial task at unknown, with no request to the fixture model. A standalone
 version probe created no files in its disposable agent directory.
 The exact Pi UUID and absolute session file were present in the saved
-project record. The cancellation returned a nonzero wait result with
+project record, including after terminating the dev window as soon as
+`agent list` returned the binding and restarting it. The cancellation returned a nonzero wait result with
 `cancelled`; reducer tests cover the absence of Done publication.
 Decision 60 records the launch, status and retention boundaries.
+
+Verified the wide start screen and its unavailable tile in an isolated
+native window. Key 4 opened Pi. Tests cover the narrow breakpoint and
+launcher ordinal. A visual pass through the narrow pane, launcher and
+Tabs & agents controls remains outstanding.
+
+Formatting, Clippy, boundaries, session and CLI tests passed. The desktop
+suites had intermittent failures in retained-PTY cleanup, legacy OpenCode
+continuation and the Git fetch-timeout fixture. Each passed on an isolated
+rerun. The Pi lifecycle tests passed, as did the final loopback check
+after moving identity persistence before the CLI response.
 
 ## Limits / non-goals
 

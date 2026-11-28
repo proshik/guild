@@ -283,6 +283,7 @@ impl Root {
             }
         }
         let mut pi_reports = Vec::new();
+        let mut pi_identity_changed = false;
         for body in self.tabs.iter().flat_map(Tab::bodies) {
             if let Body::Terminal { session, view, .. } = body
                 && view.read(cx).pi_status().is_some()
@@ -363,7 +364,7 @@ impl Root {
                         Witness::Bound(identity) => {
                             self.desk
                                 .record_pi_session(session, identity.id, identity.file);
-                            records_changed = true;
+                            pi_identity_changed = true;
                             pi_reports.push((session, None));
                         }
                         Witness::Unbound => pi_reports.push((session, None)),
@@ -661,6 +662,13 @@ impl Root {
                 records_changed = true;
                 changed = true;
             }
+        }
+
+        if pi_identity_changed {
+            // Persist the binding before agent list can publish it. The
+            // caller may close the window as soon as it receives the UUID.
+            self.save();
+            records_changed = false;
         }
 
         // What the `guild` command asked — M13. Answered here because

@@ -780,7 +780,8 @@ here; the comment beside the citation carries the rule it names.
     It leaves Pi and project settings alone.
     - **Identity and completion have separate witnesses.** The owned
       extension binds the exact session ID and file in the original working
-      directory. The terminal's Pi root OSC records drive the activity board.
+      directory. Guild saves the binding before replying to CLI observations.
+      The terminal's Pi root OSC records drive the activity board.
       A completed turn needs both native Done and a matching, non-aborted
       settled event. An idle status cannot complete a Pi wait.
     - **The saved identity preserves the record.** Reopen and managed

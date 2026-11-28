@@ -1,6 +1,6 @@
 ---
 id: GLD-084
-title: Browse, read and restore exact Pi conversations
+title: Browse and read exact Pi conversations
 kind: feature
 status: backlog
 priority: 2
@@ -31,8 +31,8 @@ created: "2026-11-28"
 ## Goal
 
 Show Pi conversations in existing worktree history, read the bound conversation
-through `guild agent read`, and restore it in a native Pi terminal. The design
-below is proposed pending agreement and the results of GLD-082.
+through `guild agent read`. GLD-082 qualified read-only access. Offer native
+restore only if a later investigation establishes writer exclusion.
 
 ## Acceptance
 
@@ -46,14 +46,10 @@ below is proposed pending agreement and the results of GLD-082.
       With two conversations in one worktree, or with branches in the
       same transcript, the answer comes from the selected conversation
       and branch. Failure to resolve either gets an explicit refusal.
-- [ ] Opening an entry, using ordinary `guild session resume SESSION`, or
-      restoring tabs after restart or workspace change uses the same exact
-      preflight and restores the saved conversation in its own worktree. Missing,
-      replaced or ambiguous history, a worktree mismatch and an existing
-      or uncertain writer get an actionable refusal. A recovery attempt
-      leaves the original session record intact and makes no replacement
-      conversation or fallback harness. Automatic restore keeps the retained
-      record available to reopen after the refusal is resolved.
+- [ ] History entries offer read-only access. Ordinary `guild session resume`
+      and automatic desktop or workspace restore report Pi restore as
+      unavailable. They retain the selected record and never create a
+      replacement conversation or start another harness.
 - [ ] Prior Claude Code, Codex and OpenCode records and historical
       selections still load and reopen through their existing paths.
 
@@ -63,20 +59,21 @@ Use the versioned Pi session header and, where the qualified format allows
 it, its entry-parent links to project the active branch. Treat an ID and
 a validated file location as parts of the same session identity. Limit
 reads and handle partial writes, unsupported versions and malformed files.
-Validate the exact transcript at launch and require the existing writer
-exclusion policy plus any Pi-specific witness qualified in GLD-082. Use
-the Pi invocation proven to open an existing session without falling back
-to a prefix match, fork or creation. Share the same preflight between
-automatic restore (`root/tabs.rs::restore_tab` and `continue_or_forget`) and
-the explicit history and CLI reopen path (`reopen_with`).
+GLD-082 found that Pi accepts a second writer, and its managed launcher
+hides session arguments from macOS process inspection. A process census and
+a preflight path check alone cannot establish a write lease.
+
+Leave write access unavailable across automatic restore
+(`root/tabs.rs::restore_tab` and `continue_or_forget`) and explicit history
+and CLI reopen (`reopen_with`). Any later restore implementation must
+revalidate the exact transcript, worktree and ownership at launch.
 
 ## Plan
 
 1. Use sanitized real Pi files from GLD-082 to pin versioned parsing, worktree
    matching and active branch projection.
-2. Reuse the history and transcript entry points. Pin exact restore and
-   external writer refusal, then connect the qualified restore path to all
-   three entry points.
+2. Reuse the history and transcript entry points. Pin Pi restore refusal
+   and record retention at all entry points.
 3. Check mixed history and persisted state in an isolated build. Apply the
    existing history design and obtain Penpot approval before any visual
    change. Update Unreleased, run `just check` and complete code review.
@@ -87,14 +84,13 @@ the explicit history and CLI reopen path (`reopen_with`).
 Use two real Pi conversations in one worktree plus a second worktree. Include
 a forked or switched branch, custom storage, an incomplete final entry, a
 removed or replaced session file and an external Pi writer. Check history,
-read and explicit restore. Repeat the missing-file and concurrent-writer
-cases during automatic restore on restart and workspace change, then
-verify the retained records can be reopened when the conflict is resolved.
+read and restore refusal. Repeat with a missing file and an existing
+writer during restart and workspace change, and verify record retention.
 
 ## Limits / non-goals
 
-Ordinary restore reopens the native terminal. Prompt-bearing restore and
-programmatic live input are covered by the research in GLD-085.
+Writable restore requires its own evidence and a follow-up task. GLD-085
+can investigate exact ownership and managed input separately.
 
 ## Context
 

@@ -81,6 +81,18 @@ Gate release on verified status and identity. Treat lifecycle
 evidence, submission readiness and successful process launch as separate
 facts. Follow the existing version-floor and localized notice patterns.
 
+Pi 1.7.0 is the initial supported floor. Use the qualified OSC 7501
+probe and root states. Before advertising `agent wait`, distinguish Pi's
+`working → idle` cancellation from the current generic settled result.
+If status alone cannot resolve the outcome, use a matching owned extension
+abort witness for wait semantics and keep native OSC as the status board's
+source. If the outcome is unqualified, return a refusal or an unavailable
+result rather than claim completion. Pass the startup payload to the owned extension as
+single-use launch data, then use `sendUserMessage` with expansion disabled
+after `session_start`. An argv prompt is unsafe for literal file and slash
+prefixes. Append the Guild instructions to the chained system prompt and
+leave Pi's trust prompt under Pi's control.
+
 ## Plan
 
 1. Approve the Penpot proposal for the Pi entries in the existing surfaces
@@ -98,7 +110,9 @@ facts. Follow the existing version-floor and localized notice patterns.
 
 Exercise UI launch and an actual CLI-started task in an isolated Guild dev
 window using the qualified real Pi build. Cover absent and old binaries,
-normal completion, retry, abort, process exit and simultaneous launches.
+normal completion, retry, process exit and simultaneous launches. Abort the
+first turn and check that wait reports no successful completion or Done
+notification.
 Close a Pi tab and restart Guild or switch workspaces to verify record
 retention and absence of a replacement launch.
 Check the old three harnesses and saved default settings with the same
@@ -106,7 +120,8 @@ entry points. Verify the final UI against the approved Penpot proposal.
 
 ## Limits / non-goals
 
-GLD-084 owns history, `guild agent read` and exact restore. GLD-085 evaluates
+GLD-084 owns history and `guild agent read`. Writable restore remains
+unavailable until separately qualified. GLD-085 evaluates
 automated continuation and live input. Workflow-managed Pi assignment, usage
 limits and an RPC or ACP UI are outside this task.
 

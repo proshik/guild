@@ -84,7 +84,7 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 fixture_extension = agent / "extensions" / "fixture-provenance.js"
 fixture_extension.write_text(
     """
-import {appendFileSync} from "node:fs";
+import {appendFileSync, existsSync, unlinkSync} from "node:fs";
 import {join} from "node:path";
 export default function(pi) {
   pi.on("session_start", () => {
@@ -92,6 +92,16 @@ export default function(pi) {
     appendFileSync(join(process.env.HOME, "provenance.jsonl"), JSON.stringify({
       session: process.env.GUILD_SESSION, pid: process.pid, argv: process.argv
     }) + "\n");
+    const kickoff = join(process.env.HOME, "origin-" + process.env.GUILD_SESSION);
+    const deadline = Date.now() + 15_000;
+    const timer = setInterval(() => {
+      if (Date.now() > deadline) clearInterval(timer);
+      if (!existsSync(kickoff)) return;
+      clearInterval(timer);
+      unlinkSync(kickoff);
+      pi.sendUserMessage("Workflow origin fixture");
+    }, 100);
+    timer.unref();
   });
 }
 """.replace('+ "\n"', '+ "\\n"')
@@ -220,7 +230,11 @@ try:
         "--json",
     )["session"]
     if case == "origin":
+        (root / f"origin-{parent}").touch()
         wait_for(lambda: listing()[parent].get("conversation"))
+        assert ok("agent", "wait", parent, "--timeout", "10", "--json")["status"] == "done"
+        assert len(calls) == 1
+    previous_calls = len(calls)
 
     def workflow(*args, body=None, caller=parent):
         p = subprocess.run(
@@ -304,10 +318,10 @@ try:
     status = workflow("status", run, caller=child)
     runpath = work / ".guild" / "workflow-runs" / run
     prompt = (runpath / "artifacts" / "contract-assignment.md").read_text()
-    assert len(calls) == 1 and calls[0]["messages"][-1]["content"] == [{"type": "text", "text": prompt}], len(
-        calls
-    )
-    assert calls[0]["model"] == "guild-fixture"
+    assert len(calls) == previous_calls + 1 and calls[-1]["messages"][-1]["content"] == [
+        {"type": "text", "text": prompt}
+    ], len(calls)
+    assert calls[-1]["model"] == "guild-fixture"
     argv = next(
         r["argv"]
         for r in map(json.loads, (root / "provenance.jsonl").read_text().splitlines())
@@ -389,7 +403,7 @@ try:
         }
         recovered = workflow("recover", run, body=control, caller=child)
         assert recovered["run"] == run, recovered
-        assert len(calls) == 1
+        assert len(calls) == previous_calls + 1
         print("Pi child recovered its existing workflow without replay", flush=True)
         raise SystemExit(0)
     saved = listing()[child]["conversation"]
@@ -414,7 +428,7 @@ try:
     assert any(
         (r.get("observation") or {}).get("operation") == "child_reported" for r in kept["snapshot"]["events"]
     )
-    assert len(calls) == 1
+    assert len(calls) == previous_calls + 1
     assert sum(a.get("conversation") == saved for a in listing().values()) == 1
     print(
         "Restart restored the same child conversation and report without replay",

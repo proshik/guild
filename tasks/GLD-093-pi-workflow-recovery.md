@@ -84,7 +84,9 @@ the source-qualified child checkpoint, then gets
 workflow command.
 
 The native permit regression fails first on the same-owner positive control
-because the base assessment drops Pi process generation evidence.
+because the base assessment drops Pi process generation evidence. All 28
+workflow store unit tests pass with the new permit contract and a private Cargo
+target.
 
 The built GLD-086 child control delivered one assignment to Pi, accepted its
 source-qualified checkpoint, refused workflow recovery before reservation, and

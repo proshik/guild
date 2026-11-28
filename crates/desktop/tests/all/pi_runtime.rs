@@ -94,6 +94,7 @@ fn gui_process_grants_exact_holder_and_only_then_commits_binding() {
         claim.bind_initial(&f.store, pid, &observed)?;
         assert_eq!(claim.current().unwrap().path, path);
         assert!(claim.resumable().is_none());
+        assert!(claim.check_stopped(claim.current()).is_err());
         assert!(
             claim
                 .reserve(claim.current().cloned().as_ref(), f.intent(&gate))
@@ -151,7 +152,7 @@ fn restored_binding_cannot_replace_the_previous_one_without_exact_evidence() {
         let head = serde_json::json!({"type":"session","version":3,"id":id,"cwd":cwd});
         fs::write(
             &path,
-            format!("{head}\n{{\"type\":\"message\",\"id\":\"first\",\"parentId\":null}}\n"),
+            format!("{head}\n{{\"type\":\"message\",\"id\":\"first\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"first turn\"}}}}\n"),
         )
         .unwrap();
         observed.leaf = "first";
@@ -166,6 +167,7 @@ fn restored_binding_cannot_replace_the_previous_one_without_exact_evidence() {
 
     let mut claim = f.control.claim(f.session).unwrap();
     let previous = claim.resumable().unwrap().clone();
+    claim.check_stopped(Some(&previous)).unwrap();
     let restore = LaunchGate::new(Uuid::new_v4()).unwrap();
     let transition = f
         .store
@@ -238,5 +240,16 @@ fn invalid_journal_and_missing_lifetime_lock_cannot_admit_another_owner() {
     fs::write(&journal, r#"{"version":1,"committed":null,"pending":null}"#).unwrap();
     assert!(f.control.claim(f.session).is_ok());
     fs::remove_file(lease).unwrap();
+    assert!(f.control.claim(f.session).is_err());
+}
+
+#[test]
+fn missing_previously_created_journal_cannot_begin_a_fresh_owner() {
+    let f = Fixture::new();
+    let claim = f.control.claim(f.session).unwrap();
+    let journal = claim.lease_path().with_file_name("owner.json");
+    assert!(journal.is_file());
+    drop(claim);
+    fs::remove_file(journal).unwrap();
     assert!(f.control.claim(f.session).is_err());
 }

@@ -47,8 +47,10 @@ launched, saves the pending association, and replies. Socket EOF or timeout
 without a grant leaves Pi unstarted. The child intentionally retains the
 lifetime lock across exec. Other descriptors retain close-on-exec.
 
-Admission and journaling use a separate, stable per-session claim. Journal
-writes are synchronized and renamed in the same private directory, off the
+Admission and journaling use a separate, stable per-session claim. The first use initializes its journal under the claim. Missing journal state
+alongside surviving lock files fails admission. The window can verify the
+previous owner stopped before allocating a snapshot; reservation repeats that
+check before mutating the journal. Journal writes are synchronized and renamed in the same private directory, off the
 window thread. The exact current and pending identities are compared before
 mutation. Failed or ambiguous transitions preserve both copies. Recovery uses
 the lifetime lock and an exact process birth witness, including the OS boot
@@ -65,9 +67,9 @@ identity. It does not infer a new binding or replay a prompt.
 
 ## Checks
 
-Four focused desktop checks passed. They use the real desktop helper through a
+Five focused desktop checks passed. They use the real desktop helper through a
 native PTY. They cover delayed exec until grant, cancellation without exec,
-contention, invalid ownership records, journal reattachment, and an exact
+contention, missing or invalid ownership records, journal reattachment, and an exact
 restored binding after a stale generation was refused.
 
 The product helper also started installed Pi 1.7.0 in an isolated PTY using a

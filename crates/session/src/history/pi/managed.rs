@@ -21,8 +21,8 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 const GENERATION_PREFIX: &str = "run-";
 const LEAF_MARKER: &str = "guild.managed-leaf-v1";
 
-/// The durable binding of a stopped private runtime. The leaf comes from
-/// the owned extension after it has committed any in-memory tree selection.
+/// The verified identity of a private runtime. A persisted checkpoint also
+/// carries the exact file identity and content of the observed leaf.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SavedBinding {
     /// Window-issued identity for the whole native process.
@@ -37,6 +37,29 @@ pub struct SavedBinding {
     pub cwd: PathBuf,
     /// Last committed leaf reported by the owned Pi adapter.
     pub leaf: String,
+    #[serde(default)]
+    seal: Option<Fingerprint>,
+}
+
+impl SavedBinding {
+    /// Whether the owned observation has a validated on-disk checkpoint.
+    pub fn is_sealed(&self) -> bool {
+        !self.leaf.is_empty() && self.seal.is_some()
+    }
+}
+
+impl From<&ObservedBinding<'_>> for SavedBinding {
+    fn from(observed: &ObservedBinding<'_>) -> Self {
+        Self {
+            runtime: observed.runtime,
+            generation: observed.generation,
+            id: observed.id,
+            path: observed.path.to_owned(),
+            cwd: observed.cwd.to_owned(),
+            leaf: observed.leaf.to_owned(),
+            seal: None,
+        }
+    }
 }
 
 /// The new runtime's first attested binding as observed by its owner.
@@ -104,7 +127,6 @@ pub struct Transition {
     source: SavedBinding,
     destination: PathBuf,
     runtime: Uuid,
-    source_file: Fingerprint,
     staged_file: Fingerprint,
 }
 
@@ -145,6 +167,38 @@ impl PrivateStore {
         Ok(UnreservedGeneration(directory))
     }
 
+    /// Seal a leaf from the owned active runtime before the caller persists it.
+    /// Continuing on the same file must preserve its inode and all previously
+    /// sealed bytes. An empty fresh session can be active without a checkpoint.
+    pub fn seal_checkpoint(
+        &self,
+        observed: &ObservedBinding<'_>,
+        before: Option<&SavedBinding>,
+    ) -> Result<SavedBinding, String> {
+        let mut binding = SavedBinding::from(observed);
+        let same_file = before.filter(|before| before.path == binding.path);
+        if binding.leaf.is_empty() {
+            if same_file.is_some_and(|before| !before.leaf.is_empty()) {
+                return Err("Pi cannot clear a saved leaf on the same file.".into());
+            }
+            return Ok(binding);
+        }
+
+        let (bytes, current) = self.snapshot(&binding.path, true)?;
+        validate(&bytes, &binding)?;
+        if let Some(before) = same_file
+            && (before.id != binding.id
+                || match &before.seal {
+                    Some(seal) => !seal.is_prefix_of(&current, &bytes),
+                    None => !before.leaf.is_empty(),
+                })
+        {
+            return Err("The active Pi file changed outside its saved append history.".into());
+        }
+        binding.seal = Some(current);
+        Ok(binding)
+    }
+
     /// Copy the complete authored tree into a new private generation before
     /// Pi may open its staged file. The caller resolves the source from the
     /// current managed record and guards against a live original child.
@@ -152,7 +206,13 @@ impl PrivateStore {
         if source.runtime == runtime || source.generation == 0 {
             return Err("Pi restoration requires a new runtime.".into());
         }
-        let (bytes, source_file) = self.snapshot(&source.path)?;
+        if !source.is_sealed() {
+            return Err("The Pi session has no durable transcript checkpoint.".into());
+        }
+        let (bytes, source_file) = self.snapshot(&source.path, false)?;
+        if source.seal.as_ref() != Some(&source_file) {
+            return Err("The Pi session file changed after its durable checkpoint.".into());
+        }
         validate(&bytes, source)?;
 
         let generation = self.allocate()?;
@@ -180,7 +240,6 @@ impl PrivateStore {
             source: source.clone(),
             destination,
             runtime,
-            source_file,
             staged_file,
         };
         Ok(StagedRestore {
@@ -195,7 +254,7 @@ impl PrivateStore {
         &self,
         transition: &Transition,
         observed: &ObservedBinding<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<SavedBinding, String> {
         let source = &transition.source;
         if source.runtime == transition.runtime
             || source.generation == 0
@@ -211,15 +270,18 @@ impl PrivateStore {
                 "Pi did not bind the staged conversation on its first runtime generation.".into(),
             );
         }
-        let (_, current_source) = self.snapshot(&source.path)?;
-        let (_, current_staged) = self.snapshot(&transition.destination)?;
-        if current_source != transition.source_file || current_staged != transition.staged_file {
+        let (_, current_source) = self.snapshot(&source.path, false)?;
+        let (_, current_staged) = self.snapshot(&transition.destination, false)?;
+        if source.seal.as_ref() != Some(&current_source) || current_staged != transition.staged_file
+        {
             return Err("A Pi session file changed after staging.".into());
         }
-        Ok(())
+        let mut binding = SavedBinding::from(observed);
+        binding.seal = Some(current_staged);
+        Ok(binding)
     }
 
-    fn snapshot(&self, path: &Path) -> Result<(Vec<u8>, Fingerprint), String> {
+    fn snapshot(&self, path: &Path, durable: bool) -> Result<(Vec<u8>, Fingerprint), String> {
         check_directory(&self.0)?;
         let parent = path.parent().ok_or("Missing Pi session directory.")?;
         let direct_child = parent.parent() == Some(self.0.as_path())
@@ -247,6 +309,11 @@ impl PrivateStore {
             .read_to_end(&mut bytes)
             .map_err(|error| format!("Cannot read a private Pi session: {error}"))?;
 
+        if durable {
+            file.sync_all()
+                .map_err(|error| format!("Cannot persist a private Pi checkpoint: {error}"))?;
+            sync_directory(parent)?;
+        }
         let fingerprint = Fingerprint::of(&original, &bytes);
         let after = file.metadata().map_err(|error| error.to_string())?;
         let at_path = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
@@ -260,7 +327,7 @@ impl PrivateStore {
     }
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Fingerprint {
     device: u64,
     inode: u64,
@@ -280,6 +347,15 @@ impl Fingerprint {
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             digest: Sha256::digest(bytes).into(),
         }
+    }
+
+    fn is_prefix_of(&self, current: &Self, bytes: &[u8]) -> bool {
+        let previous = usize::try_from(self.len)
+            .ok()
+            .and_then(|len| bytes.get(..len));
+        self.device == current.device
+            && self.inode == current.inode
+            && previous.is_some_and(|prefix| Sha256::digest(prefix)[..] == self.digest)
     }
 
     fn matches_metadata(&self, metadata: &fs::Metadata) -> bool {
@@ -370,6 +446,7 @@ fn validate(bytes: &[u8], source: &SavedBinding) -> Result<(), String> {
         {
             return Err(invalid());
         }
+        validate_payload(entry.kind, line).ok_or_else(invalid)?;
         if entry.custom_type == Some(LEAF_MARKER) {
             validate_marker(line, entry.parent_id).ok_or_else(invalid)?;
         }
@@ -398,4 +475,57 @@ fn validate_marker(line: &[u8], parent: Parent<'_>) -> Option<()> {
 
     let marker: Marker<'_> = serde_json::from_slice(line).ok()?;
     (marker.kind == "custom" && marker.data.parent.id() == parent.id()).then_some(())
+}
+
+fn validate_payload(kind: &str, line: &[u8]) -> Option<()> {
+    match kind {
+        "message" | "context_edit" | "custom_message" => {}
+        _ => return Some(()),
+    }
+    let row: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let named = |value: &serde_json::Value, name| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    };
+    let content = |value: &serde_json::Value, allow_string| {
+        if value.is_null() || (allow_string && value.is_string()) {
+            return true;
+        }
+        value
+            .as_array()
+            .is_some_and(|parts| parts.iter().all(|part| named(part, "type")))
+    };
+
+    match kind {
+        "message" => {
+            let message = row.get("message")?;
+            let role = message
+                .get("role")?
+                .as_str()
+                .filter(|role| !role.is_empty())?;
+            let body = &message["content"];
+            let supported = match role {
+                "system" | "user" | "custom" => content(body, true),
+                "assistant" | "toolResult" => content(body, false),
+                // Pi extensions can register messages with other payloads.
+                _ => true,
+            };
+            supported.then_some(())
+        }
+        "context_edit" => {
+            let replacement = row.get("replacement")?;
+            (named(&row, "targetId")
+                && (replacement.is_null()
+                    || replacement
+                        .get("content")
+                        .is_some_and(|value| content(value, true))))
+            .then_some(())
+        }
+        "custom_message" => {
+            (named(&row, "customType") && content(&row["content"], true)).then_some(())
+        }
+        _ => Some(()),
+    }
 }

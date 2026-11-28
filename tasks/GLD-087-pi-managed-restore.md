@@ -24,7 +24,7 @@ Guild reopens a conversation already owned by its private session store.
 ## Acceptance
 
 - [x] Validate the old private path, exact UUID, canonical worktree, and
-      durable last leaf evidence before staging. Reject ambiguous, invalid,
+      durable last leaf and byte/identity seal before staging. Reject ambiguous, invalid,
       replaced and incomplete input or a snapshot over 64 MiB.
 - [x] Stage byte-for-byte in an exclusive new generation, with private
       permissions. Preserve the previous file. Discard unreserved stages.
@@ -44,6 +44,14 @@ the final append. For a branch already containing later appends, the observed
 leaf names the latest append. If the durable evidence and final entry disagree
 after a crash, refuse the restore. Existing Pi stores provide read-only
 history and no managed ownership or leaf evidence.
+
+A managed checkpoint seals the file identity and bounded file contents
+at the observed leaf. The transcript and its directory are synchronized
+before the journal publishes that seal. A later checkpoint on that file must extend the same
+inode's sealed bytes. A pre-staging rewrite, unlink, or unacknowledged append
+does not become the saved state merely because the UUID and leaf still match.
+Tree validation checks message and context-edit essentials used by Pi and
+preserves extension-specific payload variants.
 
 The session crate stages the entire JSONL tree beneath the Guild-managed
 private store. Every prospective runtime gets a new directory. The old

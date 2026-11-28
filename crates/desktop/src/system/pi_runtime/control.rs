@@ -123,12 +123,22 @@ impl Coordinator {
             Err(error) => return Err(error.to_string()),
             Ok(_) => false,
         };
+        let lifetime_path = directory.join("lifetime.lock");
+        if new_record && (path_known(&coordinator_path)? || path_known(&lifetime_path)?) {
+            return Err("The Pi ownership journal is missing from an existing session.".into());
+        }
         let coordinator = file(&coordinator_path, new_record)?;
         if !lock(&coordinator)? {
             return Err("Another coordinator owns this Pi session.".into());
         }
         verify_named(&coordinator, &coordinator_path)?;
-        file(&directory.join("lifetime.lock"), new_record)?;
+        // A competing first claimant may have initialized and released
+        // the lock after our first stat. Recheck while holding the claim.
+        let initialize = new_record && !path_known(&record_path)?;
+        file(&lifetime_path, initialize)?;
+        if initialize {
+            write_record(&directory, &Record::default())?;
+        }
         // Also makes a rename durable if the previous writer lost its final
         // fsync acknowledgement after a successful atomic rename.
         sync_directory(&directory)?;
@@ -156,12 +166,18 @@ impl Claim {
 
     /// The previously observed persisted identity to qualify for restoration.
     pub fn resumable(&self) -> Option<&SavedBinding> {
-        self.current().filter(|binding| !binding.leaf.is_empty())
+        self.current().filter(|binding| binding.is_sealed())
     }
 
     /// Whether there is a pending reservation needing a bind or reconciliation.
     pub fn pending(&self) -> Option<&Intent> {
         self.record.pending.as_ref().map(|value| &value.intent)
+    }
+
+    /// Check before allocating a candidate. Reservation repeats the same
+    /// owner check and holds the free lifetime lease through its write.
+    pub fn check_stopped(&self, expected: Option<&SavedBinding>) -> Result<(), String> {
+        self.stopped(expected).map(drop)
     }
 
     /// Persist a fresh or restored intent before starting the wrapper.
@@ -170,19 +186,9 @@ impl Claim {
         expected: Option<&SavedBinding>,
         intent: Intent,
     ) -> Result<(), String> {
-        self.check()?;
-        if self.pending().is_some()
-            || self.current() != expected
-            || expected
-                .is_some_and(|before| before.runtime == intent.runtime || before.leaf.is_empty())
-        {
-            return Err("The current Pi binding changed or a launch is already reserved.".into());
-        }
-        let _free = self.free_lifetime()?;
-        if let Some(before) = &self.record.committed
-            && !before.owner.gone()?
-        {
-            return Err("The previous Pi runtime is still live.".into());
+        let _free = self.stopped(expected)?;
+        if expected.is_some_and(|before| before.runtime == intent.runtime || !before.is_sealed()) {
+            return Err("Pi requires a new runtime and a sealed saved binding.".into());
         }
         validate_intent(expected, &intent)?;
         self.record.pending = Some(Pending {
@@ -190,6 +196,20 @@ impl Claim {
             owner: None,
         });
         self.persist()
+    }
+
+    fn stopped(&self, expected: Option<&SavedBinding>) -> Result<File, String> {
+        self.check()?;
+        if self.pending().is_some() || self.current() != expected {
+            return Err("The current Pi binding changed or a launch is already reserved.".into());
+        }
+        let free = self.free_lifetime()?;
+        if let Some(before) = &self.record.committed
+            && !before.owner.gone()?
+        {
+            return Err("The previous Pi runtime is still live.".into());
+        }
+        Ok(free)
     }
 
     /// Persist the exact child process ownership before granting one exec.
@@ -248,30 +268,24 @@ impl Claim {
             return Err("Pi did not bind to its reserved launch and first instance.".into());
         }
         self.require_lifetime()?;
-        if let Some(restore) = &intent.restore {
+        let binding = if let Some(restore) = &intent.restore {
             if self.current() != Some(restore.source()) {
                 return Err("The stopped Pi binding changed after reservation.".into());
             }
-            store.verify_binding(restore, observed)?;
+            store.verify_binding(restore, observed)?
         } else {
             if self.current().is_some() || !observed.leaf.is_empty() {
                 return Err("Fresh Pi supplied an unexpected saved conversation.".into());
             }
             validate_path(&intent.directory, observed.path, false)?;
-        }
+            SavedBinding::from(observed)
+        };
         let pending = self.record.pending.take().ok_or("No reserved Pi launch.")?;
         let owner = pending
             .owner
             .ok_or("The Pi child was never granted an exec.")?;
         self.record.committed = Some(Committed {
-            binding: SavedBinding {
-                runtime: observed.runtime,
-                generation: observed.generation,
-                id: observed.id,
-                path: observed.path.to_owned(),
-                cwd: observed.cwd.to_owned(),
-                leaf: observed.leaf.to_owned(),
-            },
+            binding,
             directory: pending.intent.directory,
             owner,
         });
@@ -310,15 +324,19 @@ impl Claim {
         }
         validate_path(&current.directory, observed.path, !observed.leaf.is_empty())?;
         self.require_lifetime()?;
+        let store = PrivateStore::open(
+            current
+                .directory
+                .parent()
+                .ok_or("Missing private Pi session store.")?,
+        )?;
+        let binding = store.seal_checkpoint(observed, Some(expected))?;
         let current = self
             .record
             .committed
             .as_mut()
             .ok_or("No committed Pi binding.")?;
-        current.binding.generation = observed.generation;
-        current.binding.id = observed.id;
-        current.binding.path = observed.path.to_owned();
-        current.binding.leaf = observed.leaf.to_owned();
+        current.binding = binding;
         self.persist()
     }
 
@@ -428,12 +446,15 @@ fn validate_path(directory: &Path, path: &Path, persisted: bool) -> Result<(), S
     }
 }
 
-fn read_record(path: &Path) -> Result<Record, String> {
+fn path_known(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Record::default()),
-        Err(error) => return Err(error.to_string()),
-        Ok(_) => {}
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
     }
+}
+
+fn read_record(path: &Path) -> Result<Record, String> {
     let file = file(path, false)?;
     let mut bytes = Vec::new();
     (&file)

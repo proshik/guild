@@ -16,6 +16,7 @@ mod login_path;
 mod panes;
 mod parsing;
 mod pi_history;
+mod pi_managed_restore;
 mod picker;
 mod project_state;
 mod scratch;

@@ -13,6 +13,7 @@ touches:
   - crates/desktop/src/root/tabs.rs
   - crates/desktop/src/view/start.rs
   - scripts/test-pi-managed-session.mjs
+  - scripts/test-pi-managed-native.py
   - CHANGELOG.md
 harness: codex
 reviews: {spec: 1, code: 2}
@@ -75,9 +76,12 @@ separate from the changing native binding.
 
 ## Checks
 
-The Node adapter test covers receipt matching, blocked input and branch
-marker publication. An isolated Pi 1.7.0 PTY with the adapter and a
-localhost fixture model reopened a copied tree at a non-last branch.
+`node --test scripts/test-pi-managed-session.mjs` passed receipt matching,
+blocked input and branch marker publication. The controller test passed
+legacy refusal and retry after an ungranted reservation.
+`python3 scripts/test-pi-managed-native.py` ran Pi 1.7.0 in an isolated PTY
+with the adapter and a localhost fixture model and reopened a copied
+tree at a non-last branch.
 The model received the selected context, the unselected branch survived
 in JSONL, and native `/new` produced a distinct ID in the same private
 directory. The probe used an echoing receipt callback to isolate native

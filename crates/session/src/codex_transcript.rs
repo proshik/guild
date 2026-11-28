@@ -1,8 +1,12 @@
 //! Exact Codex rollout access. A directory is never a conversation identity.
 
+mod periodic;
+
 use crate::status::Signal;
+use periodic::Frame;
 use serde_json::Value;
 use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Find a rollout whose filename and metadata both name this conversation.
@@ -86,6 +90,15 @@ pub struct Evidence {
     pub signal: Signal,
     /// Only turn/tool identity; command and output content are excluded.
     pub payload: Value,
+    input_epoch: Option<u64>,
+    record_start: u64,
+}
+
+impl Evidence {
+    /// The exact input generation whose observed byte boundary precedes this record.
+    pub fn acknowledges_input(&self, epoch: u64) -> bool {
+        self.input_epoch == Some(epoch)
+    }
 }
 
 // Decode only routing policy; tool outputs can be megabytes and are not
@@ -102,21 +115,60 @@ struct PolicyPayload {
     approvals_reviewer: Option<Value>,
 }
 
+/// A regular rollout's byte boundary observed before acknowledging SessionStart.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionStartBoundary {
+    len: u64,
+    device: u64,
+    inode: u64,
+}
+
+impl SessionStartBoundary {
+    /// Observe the hook's absolute transcript path on its connection thread.
+    pub fn capture(path: &Path) -> Option<Self> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_file().then(|| Self {
+            len: meta.len(),
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+
+    fn offset_for(self, meta: &std::fs::Metadata) -> Option<u64> {
+        (meta.is_file()
+            && meta.dev() == self.device
+            && meta.ino() == self.inode
+            && meta.len() >= self.len)
+            .then_some(self.len)
+    }
+}
+
 /// A cursor owned by one terminal process, never persisted across resume.
 pub struct Probe {
     home: PathBuf,
+    revision: u64,
     id: Option<String>,
     path: Option<PathBuf>,
     offset: u64,
     baseline: bool,
     pending: Vec<(u64, Evidence)>,
+    frame: Frame,
+    confirm_at: Option<u64>,
+    switch_boundary: Option<SessionStartBoundary>,
+    switch_prefix: Option<u64>,
+    replay_prefix: Option<u64>,
+    input_floor: Option<(u64, u64)>,
     interrupt_boundary: Option<u64>,
     replay_turn: Option<String>,
     turn: Option<String>,
     awaiting_turn_start: bool,
     runtime_turn: Option<String>,
-    runtime_starts: Vec<String>,
+    runtime_starts: Vec<(String, Option<u64>)>,
     disk_start: Option<String>,
+    disk_start_epoch: Option<u64>,
     disk_completed: Option<String>,
     settled: bool,
     retired: std::collections::HashSet<String>,
@@ -136,11 +188,18 @@ impl Probe {
         let baseline = resumed.is_some() && path.is_none();
         Self {
             home,
+            revision: 0,
             id: resumed.map(str::to_owned),
             path,
             offset,
             baseline,
             pending: Vec::new(),
+            frame: Frame::default(),
+            confirm_at: None,
+            switch_boundary: None,
+            switch_prefix: None,
+            replay_prefix: None,
+            input_floor: None,
             interrupt_boundary: None,
             replay_turn: None,
             turn: None,
@@ -148,6 +207,7 @@ impl Probe {
             runtime_turn: None,
             runtime_starts: Vec::new(),
             disk_start: None,
+            disk_start_epoch: None,
             disk_completed: None,
             settled: false,
             retired: Default::default(),
@@ -175,21 +235,70 @@ impl Probe {
     /// The owning surface supplies its actual human-wait latch. Shared history
     /// cannot answer it or settle the cursor ahead of a local resolution hook.
     pub fn poll_runtime_evidence(&mut self, id: &str, human_wait: bool) -> Vec<Evidence> {
+        // An explicit send still takes its synchronous baseline. Its reader
+        // starts at the last complete boundary even if a periodic frame was partial.
+        let mut request = self.request(id);
+        request.offset = self.frame.start.unwrap_or(self.offset);
+        request.frame = Frame::default();
+        let read = request.read_sync();
+        self.apply(read, human_wait)
+    }
+
+    /// Prepare an owned read without touching the filesystem. Local hooks and
+    /// input can continue changing the reconciliation state while it runs.
+    pub fn request(&mut self, id: &str) -> ReadRequest {
         self.select(id);
-        if self.path.is_none() {
-            self.path = path(&self.home, id);
+        ReadRequest {
+            home: self.home.clone(),
+            id: id.to_owned(),
+            revision: self.revision,
+            path: self.path.clone(),
+            offset: self.offset,
+            baseline: self.baseline,
+            switch_boundary: self.switch_boundary,
+            frame: self.frame.clone(),
+            confirm_at: self.confirm_at,
+            input: None,
         }
-        let Some(path) = &self.path else {
+    }
+
+    /// Prepare a periodic read for the current input generation. The caller
+    /// supplies a known baseline only for explicitly baselined submissions.
+    pub fn request_for_input(&mut self, id: &str, epoch: u64, baselined: bool) -> ReadRequest {
+        let mut request = self.request(id);
+        let floor = self
+            .input_floor
+            .filter(|(known, _)| *known == epoch)
+            .map(|(_, floor)| floor)
+            .or_else(|| {
+                (baselined
+                    && !self.baseline
+                    && self.replay_prefix.is_none()
+                    && self.switch_prefix.is_none())
+                .then_some(self.offset)
+            });
+        request.input = Some((epoch, floor));
+        request
+    }
+
+    /// Reconcile a completed read against the current local lifecycle state.
+    pub fn apply(&mut self, read: ReadResult, human_wait: bool) -> Vec<Evidence> {
+        if self.revision != read.revision || self.id.as_deref() != Some(&read.id) {
+            return Vec::new();
+        }
+        self.revision += 1;
+        if self.path.is_none() {
+            self.path = read.path;
+        }
+        let Some(len) = read.len else {
             return Vec::new();
         };
-        let Ok(mut file) = std::fs::File::open(path) else {
-            return Vec::new();
-        };
-        let Ok(meta) = file.metadata() else {
-            return Vec::new();
-        };
+        if let Some((epoch, floor)) = read.input {
+            let floor = floor.filter(|_| len >= self.offset).unwrap_or(len);
+            self.input_floor = Some((epoch, floor));
+        }
         if let Some(boundary) = self.interrupt_boundary
-            && (meta.len() < self.offset || meta.len() < boundary)
+            && (len < self.offset || len < boundary)
         {
             self.interrupt_boundary = None;
             // Truncation invalidates byte positions for newly read starts,
@@ -202,87 +311,68 @@ impl Probe {
                 !old_start
             });
         }
-        if self.baseline || meta.len() < self.offset {
-            self.offset = meta.len();
+        if read.periodic {
+            self.switch_boundary = None;
+        }
+        if read.used_switch_boundary {
+            self.baseline = false;
+        }
+        if self.baseline || len < self.offset {
+            if self.baseline && read.periodic {
+                // The observation can postdate the switch. Only an exact
+                // local turn witness can recover lifecycle from this prefix.
+                self.switch_prefix = Some(len);
+            } else if len < self.offset {
+                self.switch_prefix = None;
+                self.replay_prefix = None;
+            }
+            self.offset = len;
+            self.frame = Frame::default();
+            self.confirm_at = None;
             self.baseline = false;
             self.pending.clear();
             return Vec::new();
         }
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return Vec::new();
+        self.offset = read.offset;
+        self.frame = read.frame;
+        if read.gap.is_some() {
+            // A skipped record might have started a newer turn. Drop
+            // provisional lifecycle through that gap, retaining fresh records.
+            self.pending.clear();
+            self.disk_start = None;
+            self.disk_start_epoch = None;
+            self.disk_completed = None;
         }
-        let mut reader = std::io::BufReader::new(file);
-        let mut bytes = Vec::new();
-        let start = self.offset;
-        // Bound each pass; a later pass continues from the last complete line.
-        while self.offset - start < 1024 * 1024 {
-            bytes.clear();
-            let Ok(n) = reader.read_until(b'\n', &mut bytes) else {
-                break;
-            };
-            if n == 0 || bytes.last() != Some(&b'\n') {
-                break;
-            }
-            self.offset += n as u64;
-            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            if v["type"] != "event_msg" {
-                continue;
-            }
-            let payload = &v["payload"];
-            // A hook-confirmed switch admits only that exact current turn from
-            // the existing file. Historical turns and usage are not replayed.
-            if self
-                .replay_turn
-                .as_deref()
-                .is_some_and(|turn| payload["turn_id"].as_str() != Some(turn))
-            {
-                continue;
-            }
-            let signal = match payload["type"].as_str() {
-                Some("task_started") => Some(Signal::PromptSubmitted),
-                Some("task_complete") => Some(Signal::TurnEnded),
-                Some("turn_aborted") => Some(Signal::Interrupted),
-                Some("item_completed")
-                    if payload["thread_id"].as_str() == Some(id)
-                        && matches!(
-                            payload["item"]["type"].as_str(),
-                            Some("CommandExecution" | "FileChange" | "McpToolCall")
-                        )
-                        && matches!(
-                            payload["item"]["status"].as_str(),
-                            Some("completed" | "failed" | "declined")
-                        )
-                        && payload["item"]["id"].as_str().is_some() =>
-                {
-                    Some(Signal::ToolFinished)
-                }
-                Some("token_count") => {
-                    self.keep_rate_limits(&v);
-                    None
-                }
-                _ => None,
-            };
-            if let Some(signal) = signal {
-                // Retain only routing, never the command or its private output.
-                let mut identity = serde_json::json!({"turn_id":payload["turn_id"]});
-                if signal == Signal::ToolFinished {
-                    identity["tool_use_id"] = payload["item"]["id"].clone();
-                }
-                self.pending.push((
-                    self.offset,
-                    Evidence {
-                        signal,
-                        payload: identity,
-                    },
-                ));
-            }
+        let replay = self.replay_turn.as_deref();
+        let prefix = self.replay_prefix;
+        self.pending
+            .extend(read.events.into_iter().filter(|(end, event)| {
+                read.gap.is_none_or(|gap| *end > gap)
+                    && (prefix.is_some_and(|prefix| event.record_start >= prefix)
+                        || replay
+                            .is_none_or(|turn| event.payload["turn_id"].as_str() == Some(turn)))
+            }));
+        if let Some((_, _, limits)) = read.limits.into_iter().rfind(|(start, turn, _)| {
+            prefix.is_some_and(|prefix| *start >= prefix)
+                || replay.is_none_or(|replay| turn.as_deref() == Some(replay))
+        }) {
+            self.rate_limits = Some(limits);
         }
         // Do not expose an old completion halfway through a large backlog
         // whose later records may already start the next turn.
-        if self.offset >= meta.len() {
+        let at_eof = self.offset >= len && self.frame.start.is_none();
+        let needs_confirmation = at_eof
+            && read.periodic
+            && !human_wait
+            && self
+                .pending
+                .iter()
+                .any(|(_, event)| event.signal == Signal::TurnEnded);
+        self.confirm_at = (at_eof && needs_confirmation).then_some(self.offset);
+        if at_eof && (!needs_confirmation || read.confirmed) {
+            self.confirm_at = None;
             self.replay_turn = None;
+            self.replay_prefix = None;
             let pending = std::mem::take(&mut self.pending);
             pending
                 .into_iter()
@@ -312,10 +402,12 @@ impl Probe {
                             if event.signal == Signal::PromptSubmitted {
                                 if self.disk_start.as_deref() != Some(turn) {
                                     self.disk_start = Some(turn.to_owned());
+                                    self.disk_start_epoch = event.input_epoch;
                                     self.disk_completed = None;
                                 }
                                 if self.owns_runtime_turn(turn) {
-                                    self.runtime_starts.push(turn.to_owned());
+                                    self.runtime_starts
+                                        .push((turn.to_owned(), self.disk_start_epoch));
                                 }
                             } else if !human_wait
                                 && !self.settled
@@ -345,27 +437,50 @@ impl Probe {
         }
     }
 
-    fn select(&mut self, id: &str) {
-        if self.id.as_deref() != Some(id) {
-            // A switch inside a live process may reach an old conversation.
-            self.baseline = self.id.is_some();
-            self.id = Some(id.to_owned());
-            self.path = None;
-            self.permission_offset = 0;
-            self.permission_context = None;
-            self.offset = 0;
-            self.pending.clear();
-            self.interrupt_boundary = None;
-            self.replay_turn = None;
-            self.turn = None;
-            self.awaiting_turn_start = false;
-            self.runtime_turn = None;
-            self.runtime_starts.clear();
-            self.disk_start = None;
-            self.disk_completed = None;
-            self.settled = false;
-            self.retired.clear();
+    /// Change the conversation and invalidate any outstanding read.
+    pub fn select(&mut self, id: &str) -> bool {
+        if self.id.as_deref() == Some(id) {
+            return false;
         }
+        // A switch inside a live process may reach an old conversation.
+        self.revision += 1;
+        self.baseline = self.id.is_some();
+        self.id = Some(id.to_owned());
+        self.path = None;
+        self.permission_offset = 0;
+        self.permission_context = None;
+        self.offset = 0;
+        self.pending.clear();
+        self.frame = Frame::default();
+        self.confirm_at = None;
+        self.switch_boundary = None;
+        self.switch_prefix = None;
+        self.replay_prefix = None;
+        self.input_floor = None;
+        self.rate_limits = None;
+        self.interrupt_boundary = None;
+        self.replay_turn = None;
+        self.turn = None;
+        self.awaiting_turn_start = false;
+        self.runtime_turn = None;
+        self.runtime_starts.clear();
+        self.disk_start = None;
+        self.disk_start_epoch = None;
+        self.disk_completed = None;
+        self.settled = false;
+        self.retired.clear();
+        true
+    }
+
+    /// Bind an admitted SessionStart to a switch that still needs a baseline.
+    /// A duplicate SessionStart cannot move the existing boundary forward.
+    pub fn admit_session_start_boundary(&mut self, boundary: SessionStartBoundary) -> bool {
+        if !self.baseline || self.switch_boundary.is_some() {
+            return false;
+        }
+        self.switch_boundary = Some(boundary);
+        self.revision += 1;
+        true
     }
 
     /// Record a hook without discarding lifecycle records that may already be
@@ -384,11 +499,10 @@ impl Probe {
         let Some(turn) = payload.get("turn_id").and_then(Value::as_str) else {
             return Some(signal);
         };
-        if self.baseline && self.turn.is_none() {
+        if (self.baseline || self.switch_prefix.is_some()) && self.turn.is_none() {
             // A live hook names current work even if its completion is already
             // in the resumed file. Retain the EOF baseline without this witness.
-            self.baseline = false;
-            self.replay_turn = Some(turn.to_owned());
+            self.admit_replay(turn);
         }
         if self.retired.contains(turn) {
             return None;
@@ -478,6 +592,20 @@ impl Probe {
             .is_some_and(|(id, auto)| id == turn && *auto)
     }
 
+    fn admit_replay(&mut self, turn: &str) {
+        if self.baseline || self.switch_prefix.is_some() {
+            self.revision += 1;
+            self.baseline = false;
+            self.switch_boundary = None;
+            self.replay_prefix = self.switch_prefix.take();
+            self.offset = 0;
+            self.frame = Frame::default();
+            self.confirm_at = None;
+            self.pending.clear();
+        }
+        self.replay_turn = Some(turn.to_owned());
+    }
+
     fn begin_turn(&mut self, turn: &str) {
         if self.replay_turn.is_some() {
             self.replay_turn = Some(turn.to_owned());
@@ -535,13 +663,13 @@ impl Probe {
         // A local Stop can be the first surviving hook of an echo-only turn.
         // Bind identity without publishing a status or resolving a human wait.
         if self.turn.is_none() {
-            self.baseline = false;
-            self.replay_turn = Some(turn.to_owned());
+            self.admit_replay(turn);
         }
         if self.turn.as_deref().is_none_or(|current| current == turn) {
             self.runtime_turn = Some(turn.to_owned());
             if self.disk_start.as_deref() == Some(turn) {
-                self.runtime_starts.push(turn.to_owned());
+                self.runtime_starts
+                    .push((turn.to_owned(), self.disk_start_epoch));
             }
         }
     }
@@ -559,7 +687,24 @@ impl Probe {
     /// Fresh matching disk starts, including status duplicates of tool-first hooks.
     pub fn take_runtime_starts(&mut self) -> Vec<String> {
         std::mem::take(&mut self.runtime_starts)
+            .into_iter()
+            .map(|(turn, _)| turn)
+            .collect()
     }
+
+    /// Drain managed start receipts belonging to the owning input generation.
+    pub fn take_runtime_starts_for(&mut self, epoch: u64) -> impl Iterator<Item = String> {
+        std::mem::take(&mut self.runtime_starts)
+            .into_iter()
+            .filter_map(move |(turn, stamp)| (stamp == Some(epoch)).then_some(turn))
+    }
+
+    /// Managed completion requires a start bound to the owning input.
+    pub fn runtime_completion_for(&self, epoch: u64) -> Option<&str> {
+        self.runtime_completion()
+            .filter(|_| self.disk_start_epoch == Some(epoch))
+    }
+
     /// A managed submission retires all previously observed turns. Delayed hooks
     /// from the same launch cannot bind an earlier turn to its new input epoch.
     pub fn baseline_managed(&mut self, id: &str) {
@@ -578,25 +723,13 @@ impl Probe {
         self.rate_limits.take()
     }
 
-    /// Only the plan's own limit: another `limit_id` is a bucket of its
-    /// own, and would put its figures in the plan's place.
-    fn keep_rate_limits(&mut self, record: &Value) {
-        let limits = &record["payload"]["rate_limits"];
-        if !limits.is_object() || limits["limit_id"].as_str().is_some_and(|id| id != "codex") {
-            return;
-        }
-        if let Some(at) = record["timestamp"].as_str() {
-            self.rate_limits = Some(RateLimits {
-                limits: limits.clone(),
-                at: at.to_owned(),
-            });
-        }
-    }
-
     /// Snapshot exact rollout bytes already written when local Escape/Ctrl-C
     /// is observed. Complete starts before this boundary cannot undo interrupt;
     /// later starts and explicit newer hooks remain available as new work.
     pub fn local_interrupt(&mut self) {
+        // A length sampled before Escape can look like truncation when
+        // compared with its newer interrupt boundary. Read again instead.
+        self.revision += 1;
         self.disk_completed = None;
         self.interrupt_boundary = self
             .id
@@ -610,12 +743,19 @@ impl Probe {
     /// Hooks use hook_signal instead; they must not discard fresh completions.
     pub fn baseline(&mut self, id: &str) {
         let _ = self.poll(id);
+        self.revision += 1;
         if let Some(path) = &self.path
             && let Ok(meta) = std::fs::metadata(path)
         {
             self.offset = meta.len();
         }
         self.pending.clear();
+        self.frame = Frame::default();
+        self.confirm_at = None;
+        self.switch_boundary = None;
+        self.switch_prefix = None;
+        self.replay_prefix = None;
+        self.input_floor = None;
         self.interrupt_boundary = None;
         self.replay_turn = None;
         self.turn = None;
@@ -623,8 +763,210 @@ impl Probe {
         self.runtime_turn = None;
         self.runtime_starts.clear();
         self.disk_start = None;
+        self.disk_start_epoch = None;
         self.disk_completed = None;
         self.settled = false;
         self.retired.clear();
     }
+}
+
+/// The disk cursor snapshot for one background read.
+pub struct ReadRequest {
+    home: PathBuf,
+    id: String,
+    revision: u64,
+    path: Option<PathBuf>,
+    offset: u64,
+    baseline: bool,
+    switch_boundary: Option<SessionStartBoundary>,
+    frame: Frame,
+    confirm_at: Option<u64>,
+    input: Option<(u64, Option<u64>)>,
+}
+
+/// Parsed evidence and cursor progress, still subject to local reconciliation.
+pub struct ReadResult {
+    id: String,
+    revision: u64,
+    path: Option<PathBuf>,
+    len: Option<u64>,
+    offset: u64,
+    events: Vec<(u64, Evidence)>,
+    limits: Vec<(u64, Option<String>, RateLimits)>,
+    frame: Frame,
+    periodic: bool,
+    confirmed: bool,
+    used_switch_boundary: bool,
+    gap: Option<u64>,
+    input: Option<(u64, Option<u64>)>,
+}
+
+impl ReadRequest {
+    /// Resolve, open and parse the exact rollout off the window thread.
+    pub fn read(self) -> ReadResult {
+        self.read_impl(true)
+    }
+
+    fn read_sync(self) -> ReadResult {
+        self.read_impl(false)
+    }
+
+    /// Reservation key. The configured home and exact conversation identify
+    /// the source before any filesystem lookup can begin.
+    pub fn source(&self) -> (&Path, &str) {
+        (&self.home, &self.id)
+    }
+
+    fn read_impl(self, periodic: bool) -> ReadResult {
+        // Leave one byte to check whether the observed boundary splits a line.
+        let mut budget = periodic::PASS_BYTES
+            - u64::from(
+                periodic
+                    && self
+                        .switch_boundary
+                        .is_some_and(|boundary| boundary.len > 0),
+            );
+        let (path, file) = if periodic && (self.path.is_none() || self.switch_boundary.is_some()) {
+            periodic::open_exact(&self.home, &self.id, &mut budget)
+                .map_or((None, None), |(path, file)| (Some(path), Some(file)))
+        } else {
+            let path = self.path.or_else(|| path(&self.home, &self.id));
+            let file = path
+                .as_ref()
+                .and_then(|path| std::fs::File::open(path).ok());
+            (path, file)
+        };
+        let mut result = ReadResult {
+            path,
+            id: self.id,
+            revision: self.revision,
+            len: None,
+            offset: self.offset,
+            events: Vec::new(),
+            limits: Vec::new(),
+            frame: self.frame,
+            periodic,
+            confirmed: false,
+            used_switch_boundary: false,
+            gap: None,
+            input: self.input,
+        };
+        if let Some(file) = file
+            && let Ok(meta) = file.metadata()
+        {
+            let len = meta.len();
+            result.len = Some(len);
+            // This observation happens in a later job. It is deliberately
+            // conservative about growth before the check. A writer can still
+            // append after the check and before the window sees the result.
+            result.confirmed = self.confirm_at == Some(len) && self.offset == len;
+            if periodic
+                && self.baseline
+                && let Some(boundary) = self.switch_boundary
+            {
+                result.used_switch_boundary = result.start_at(&file, &meta, boundary);
+            }
+            if (!self.baseline || result.used_switch_boundary) && len >= result.offset {
+                if periodic {
+                    result.read_bounded(file, budget.min(len - result.offset));
+                } else {
+                    result.read_sync_lines(file);
+                }
+            }
+        }
+        result
+    }
+}
+
+impl ReadResult {
+    fn read_sync_lines(&mut self, mut file: std::fs::File) {
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut reader = std::io::BufReader::new(file);
+        let mut bytes = Vec::new();
+        let start = self.offset;
+        while self.offset - start < periodic::PASS_BYTES {
+            bytes.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut bytes) else {
+                break;
+            };
+            if n == 0 || bytes.last() != Some(&b'\n') {
+                break;
+            }
+            let record_start = self.offset;
+            self.offset += n as u64;
+            self.decode_line(&bytes, record_start);
+        }
+    }
+
+    fn decode_line(&mut self, bytes: &[u8], start: u64) {
+        let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+            return;
+        };
+        if v["type"] != "event_msg" {
+            return;
+        }
+        let payload = &v["payload"];
+        let signal = match payload["type"].as_str() {
+            Some("task_started") => Some(Signal::PromptSubmitted),
+            Some("task_complete") => Some(Signal::TurnEnded),
+            Some("turn_aborted") => Some(Signal::Interrupted),
+            Some("item_completed")
+                if payload["thread_id"].as_str() == Some(self.id.as_str())
+                    && matches!(
+                        payload["item"]["type"].as_str(),
+                        Some("CommandExecution" | "FileChange" | "McpToolCall")
+                    )
+                    && matches!(
+                        payload["item"]["status"].as_str(),
+                        Some("completed" | "failed" | "declined")
+                    )
+                    && payload["item"]["id"].as_str().is_some() =>
+            {
+                Some(Signal::ToolFinished)
+            }
+            Some("token_count") => {
+                if let Some(limits) = rate_limits(&v) {
+                    self.limits.push((
+                        start,
+                        payload["turn_id"].as_str().map(str::to_owned),
+                        limits,
+                    ));
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(signal) = signal {
+            // Retain only routing, never the command or its private output.
+            let mut identity = serde_json::json!({"turn_id":payload["turn_id"]});
+            if signal == Signal::ToolFinished {
+                identity["tool_use_id"] = payload["item"]["id"].clone();
+            }
+            self.events.push((
+                self.offset,
+                Evidence {
+                    signal,
+                    payload: identity,
+                    record_start: start,
+                    input_epoch: self.input.and_then(|(epoch, floor)| {
+                        floor.filter(|floor| start >= *floor).map(|_| epoch)
+                    }),
+                },
+            ));
+        }
+    }
+}
+
+// Other limit IDs are separate buckets and cannot replace the plan's limits.
+fn rate_limits(record: &Value) -> Option<RateLimits> {
+    let limits = &record["payload"]["rate_limits"];
+    if !limits.is_object() || limits["limit_id"].as_str().is_some_and(|id| id != "codex") {
+        return None;
+    }
+    Some(RateLimits {
+        limits: limits.clone(),
+        at: record["timestamp"].as_str()?.to_owned(),
+    })
 }

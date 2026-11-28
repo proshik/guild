@@ -2,6 +2,7 @@
 
 #[cfg(feature = "adaptive-terminal-refresh")]
 mod adaptive;
+pub(crate) mod codex_rollout;
 mod commands;
 mod drawing;
 mod find_bar;
@@ -192,6 +193,8 @@ pub struct TerminalTab {
     /// output is resolved against it first — M5.12's decision 12.
     cwd: PathBuf,
     codex_probe: Option<guild_session::codex_transcript::Probe>,
+    codex_read: Option<codex_rollout::Pending>,
+    codex_baseline_epoch: Option<u64>,
     pub(crate) discovery_diagnostics: Vec<String>,
     /// Saved before hangup, when the program still owns its last screen.
     screen_cache: Option<restore::Cache>,
@@ -289,6 +292,8 @@ impl TerminalTab {
             hover: hover::Hover::default(),
             cwd,
             codex_probe: None,
+            codex_read: None,
+            codex_baseline_epoch: None,
             discovery_diagnostics: Vec::new(),
             screen_cache: None,
             restoring: None,
@@ -316,30 +321,90 @@ impl TerminalTab {
         &mut self,
         conversation: &str,
         human_wait: bool,
-    ) -> Vec<guild_session::codex_transcript::Evidence> {
+    ) -> (Vec<guild_session::codex_transcript::Evidence>, bool) {
         if let Some(cache) = &mut self.screen_cache {
             cache.conversation = Some(conversation.to_owned());
         }
         // Legacy command terminals have no runtime provenance and cannot enter
         // managed live recovery. Keep their ordinary status policy unchanged.
         let protect_wait = human_wait && self.runtime_identity.is_some();
-        let signals = self.codex_probe.as_mut().map_or_else(Vec::new, |probe| {
-            probe.poll_runtime_evidence(conversation, protect_wait)
+        self.select_codex_conversation(conversation, None);
+        let read = self
+            .codex_read
+            .as_ref()
+            .and_then(codex_rollout::Pending::take);
+        let mut signals = Vec::new();
+        if let Some(read) = read {
+            self.codex_read = None;
+            if let Some(probe) = &mut self.codex_probe {
+                signals = probe.apply(read, protect_wait);
+            }
+        }
+        let programmatic = self.programmatic_epoch == Some(self.input_epoch);
+        if (!programmatic || self.runtime_identity.is_none())
+            && signals.iter().any(|event| {
+                event.signal == guild_session::status::Signal::PromptSubmitted
+                    && event.acknowledges_input(self.input_epoch)
+            })
+        {
+            self.prompt_submitted();
+        }
+        let owned_start = self.codex_probe.as_mut().is_some_and(|probe| {
+            probe
+                .take_runtime_starts_for(self.input_epoch)
+                .any(|turn| Some(turn.as_str()) == self.managed_codex_turn.as_deref())
         });
-        let starts = self
-            .codex_probe
-            .as_mut()
-            .map_or_else(Vec::new, |probe| probe.take_runtime_starts());
-        self.managed_codex_started |= starts
-            .iter()
-            .any(|turn| Some(turn.as_str()) == self.managed_codex_turn.as_deref());
+        self.managed_codex_started |= programmatic && owned_start;
         self.managed_codex_completed = self
             .codex_probe
             .as_ref()
-            .and_then(|probe| probe.runtime_completion())
+            .and_then(|probe| probe.runtime_completion_for(self.input_epoch))
             .filter(|turn| Some(*turn) == self.managed_codex_turn.as_deref())
             .map(str::to_owned);
-        signals
+        (
+            signals,
+            self.codex_probe.is_some() && self.codex_read.is_none(),
+        )
+    }
+
+    pub(crate) fn queue_codex_read(&mut self, conversation: &str) -> bool {
+        let Some(probe) = &mut self.codex_probe else {
+            return true;
+        };
+        let request = probe.request_for_input(
+            conversation,
+            self.input_epoch,
+            self.codex_baseline_epoch == Some(self.input_epoch),
+        );
+        let Ok(pending) = codex_rollout::Pending::start(request) else {
+            return false;
+        };
+        self.codex_read = pending;
+        true
+    }
+
+    pub(crate) fn select_codex_conversation(
+        &mut self,
+        conversation: &str,
+        boundary: Option<guild_session::codex_transcript::SessionStartBoundary>,
+    ) {
+        let Some(probe) = &mut self.codex_probe else {
+            return;
+        };
+        if probe.select(conversation) {
+            self.codex_read = None;
+            self.managed_codex_turn = None;
+            self.managed_codex_completed = None;
+            self.managed_codex_started = false;
+        }
+        if boundary.is_some_and(|boundary| probe.admit_session_start_boundary(boundary)) {
+            self.codex_read = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_codex_read_pending(&self) -> bool {
+        self.codex_read.as_ref().is_some_and(|read| !read.ready())
     }
 
     /// Reconcile a source hook with this process's exact rollout cursor.
@@ -381,7 +446,7 @@ impl TerminalTab {
                 self.managed_codex_completed = self
                     .codex_probe
                     .as_ref()
-                    .and_then(|probe| probe.runtime_completion())
+                    .and_then(|probe| probe.runtime_completion_for(self.input_epoch))
                     .filter(|completed| *completed == turn)
                     .map(str::to_owned);
             }
@@ -631,6 +696,7 @@ impl TerminalTab {
         self.restoring = None;
         self.emulator.scroll_to_bottom();
         self.programmatic_input();
+        self.codex_baseline_epoch = baseline.is_some().then_some(self.input_epoch);
         self.prompt_input = true;
         self.awaiting_prompt = true;
         cx.notify();
@@ -1601,6 +1667,7 @@ pub fn open_with_selection(
         view.prompt_input = first.is_some();
         if first.is_some() {
             view.programmatic_input();
+            view.codex_baseline_epoch = Some(view.input_epoch);
         }
         view.codex_probe = probe;
         view.screen_cache = cache;

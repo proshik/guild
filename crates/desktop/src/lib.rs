@@ -513,6 +513,7 @@ pub struct Root {
     /// either could not be made; the window works without them, and its
     /// terminal tabs simply say nothing about their agents.
     hooks: Option<root::status::HookState>,
+    next_codex_read: Option<gpui::EntityId>,
     /// What the Dock's badge was last told, so AppKit hears only when the
     /// number moves. M5.10.
     dock_badge: usize,
@@ -1283,6 +1284,7 @@ impl Root {
             active_groups: Default::default(),
             sound_player: Default::default(),
             hooks: None,
+            next_codex_read: None,
             dock_badge: 0,
             worktrees: std::collections::HashMap::new(),
             worktrees_asked: None,

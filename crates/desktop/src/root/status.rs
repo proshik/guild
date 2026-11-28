@@ -13,11 +13,15 @@ use gpui::Context;
 use guild_session::SessionId;
 use guild_session::status::{Signal, Status};
 
-use crate::hooks::{self, server::Receiver};
+use crate::hooks::{
+    self,
+    server::{ObservedHook, Receiver},
+};
+use crate::terminal::view::codex_rollout;
 use crate::{Body, Root, Tab};
 
 enum LifecycleEvent {
-    Hook(serde_json::Value),
+    Hook(ObservedHook),
     Interrupted(SessionId),
 }
 
@@ -258,10 +262,10 @@ impl Root {
         let mut events: Vec<_> = self
             .hooks
             .as_ref()
-            .map(|state| state.receiver.poll_observed())
+            .map(|state| state.receiver.poll_admitted())
             .unwrap_or_default()
             .into_iter()
-            .map(|(at, payload)| (at, LifecycleEvent::Hook(payload)))
+            .map(|hook| (hook.at, LifecycleEvent::Hook(hook)))
             .collect();
         for body in self.tabs.iter().flat_map(crate::Tab::bodies) {
             if let Body::Terminal { session, view, .. } = body
@@ -273,8 +277,8 @@ impl Root {
         events.sort_by_key(|(at, _)| *at);
         let mut managed_starts = Vec::new();
         for (_, event) in events {
-            let payload = match event {
-                LifecycleEvent::Hook(payload) => payload,
+            let (payload, session_start) = match event {
+                LifecycleEvent::Hook(hook) => (hook.payload, hook.session_start),
                 LifecycleEvent::Interrupted(session) => {
                     // Esc is no status: the program says what it does next.
                     self.latch.apply(session, Signal::Interrupted);
@@ -387,6 +391,24 @@ impl Root {
                         .desk
                         .session(session)
                         .and_then(|s| s.harness_session.clone());
+                    // SessionStart can switch away and back before a poll.
+                    // Revoke old evidence at each admitted identity change.
+                    if matches && kind == guild_session::HarnessKind::Codex {
+                        for body in self.tabs.iter().flat_map(Tab::bodies) {
+                            if let Body::Terminal {
+                                session: shown,
+                                view,
+                                ..
+                            } = body
+                                && *shown == session
+                            {
+                                view.update(cx, |view, _| {
+                                    view.select_codex_conversation(id, session_start)
+                                });
+                                break;
+                            }
+                        }
+                    }
                     if matches && known.as_deref() != Some(id) {
                         self.desk.record_harness_session(session, id.to_owned());
                         self.conversation_admitted(session);
@@ -487,13 +509,14 @@ impl Root {
         // The plan's limits ride on the same pass — the Codex row's
         // primary source since 2026-10-03.
         let mut rollout_limits = Vec::new();
+        let mut rollout_reads = Vec::new();
         for body in self.tabs.iter().flat_map(Tab::bodies) {
             if let Body::Terminal { session, view, .. } = body
                 && let Some(record) = self.desk.session(*session)
                 && record.runs.harness() == Some(guild_session::HarnessKind::Codex)
                 && let Some(conversation) = record.harness_session.as_deref()
             {
-                let (signals, limits, started) = view.update(cx, |view, _| {
+                let ((signals, needs_read), limits, started) = view.update(cx, |view, _| {
                     (
                         view.codex_signals(
                             conversation,
@@ -503,6 +526,9 @@ impl Root {
                         view.take_managed_codex_start(),
                     )
                 });
+                if needs_read {
+                    rollout_reads.push((view.entity_id(), (view, conversation)));
+                }
                 if started {
                     view.update(cx, |v, _| v.prompt_submitted());
                     managed_starts.push((*session, view.entity_id(), view.read(cx).input_epoch()));
@@ -511,6 +537,10 @@ impl Root {
                 rollout_limits.extend(limits);
             }
         }
+        // Rotate admission under pressure while applying results in tab order.
+        codex_rollout::admit_reads(&mut self.next_codex_read, rollout_reads, |(view, id)| {
+            view.update(cx, |view, _| view.queue_codex_read(id))
+        });
         for limits in rollout_limits {
             changed |= self.heard_codex_limits(&limits);
         }
@@ -521,19 +551,6 @@ impl Root {
                 evidence.signal
             };
             self.latch.apply_payload(session, signal, &evidence.payload);
-            if signal == Signal::PromptSubmitted {
-                for body in self.tabs.iter().flat_map(Tab::bodies) {
-                    if let Body::Terminal {
-                        session: held,
-                        view,
-                        ..
-                    } = body
-                        && *held == session
-                    {
-                        view.update(cx, |v, _| v.prompt_submitted());
-                    }
-                }
-            }
         }
 
         for (session, entity, epoch) in managed_starts {

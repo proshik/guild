@@ -27,7 +27,13 @@ impl Native {
     pub(super) fn has_required_owner(&self) -> bool {
         self.binding.harness != guild_session::HarnessKind::Pi
             || self.pi_owner.as_ref().is_some_and(|owner| {
-                self.holders == [owner.pid]
+                self.identity_qualified
+                    && self
+                        .binding
+                        .conversation
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty())
+                    && self.holders == [owner.pid]
                     && owner.pid != 0
                     && owner.birth != 0
                     && owner.generation != 0
@@ -1266,6 +1272,17 @@ mod tests {
             current.insert(key.clone(), serde_json::from_value(replaced).unwrap());
             assert!(check_native_permit(&expected, &current).is_err());
         }
+
+        let mut unqualified = witness.clone();
+        unqualified["identity_qualified"] = false.into();
+        current.insert(
+            key.clone(),
+            serde_json::from_value(unqualified.clone()).unwrap(),
+        );
+        assert!(
+            check_native_permit(&serde_json::json!({(key.clone()): unqualified}), &current)
+                .is_err()
+        );
 
         witness.as_object_mut().unwrap().remove("pi_owner");
         current.insert(

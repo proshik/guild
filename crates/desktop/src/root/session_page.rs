@@ -234,11 +234,7 @@ impl Root {
                     return;
                 };
                 if let Some(session) = found.managed_pi {
-                    if !self.go_to_session_in_workspace(session, cx) {
-                        self.reopen(session, cx);
-                    }
-                    self.focusing_front = true;
-                    self.refocus(window, cx);
+                    self.resume_managed_pi_row(session, &found.past.id, None, window, cx);
                     return;
                 }
                 // Its own project goes in front once it can start: the start

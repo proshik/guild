@@ -927,6 +927,7 @@ pub struct Root {
     start: crate::start::Start,
     /// The history read on a thread, and whose folder it is for.
     start_reading: root::start::StartReading,
+    pi_launching: std::collections::HashSet<SessionId>,
     /// The Sessions mode's Settled history, read on a thread.
     settled: root::settled::SettledReading,
     /// What the Sessions mode's filter menu has unticked.
@@ -1527,6 +1528,7 @@ impl Root {
             start_focus: cx.focus_handle(),
             start: Default::default(),
             start_reading: Default::default(),
+            pi_launching: Default::default(),
             settled: Default::default(),
             session_filter: Default::default(),
             session_cursor: None,

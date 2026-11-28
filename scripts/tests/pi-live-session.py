@@ -2,6 +2,7 @@
 
 On macOS the Guild app and descendants can access only localhost on IP.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import signal
@@ -190,8 +191,8 @@ def new_path(sid, before, generation=1):
         current = listing().get(sid, {})
         candidate = current.get('pi_session_file')
         journal = bound(sid)
-        if candidate and candidate != str(before) and journal and journal['generation'] == generation:
-            assert journal['path'] == candidate
+        if (candidate and candidate != str(before) and journal
+                and journal['generation'] == generation and journal['path'] == candidate):
             return Path(candidate)
     return wait_for(ready, 15)
 
@@ -213,7 +214,10 @@ def restore_scenario(sid, receipt, request, resumed):
     # retry from the retired physical path.
     raw = source.read_bytes()
     ok('agent', 'stop', sid, '--json')
-    ok('session', 'resume', sid, '--front', '--json')
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        replies = list(callers.map(
+            lambda _: command('session', 'resume', sid, '--front', '--json'), range(2)))
+    assert sorted(reply.returncode for reply in replies) == [0, 1], replies
     opened = new_path(sid, source)
     assert opened.read_bytes() == raw == source.read_bytes()
     assert listing()[sid]['conversation'] == cid

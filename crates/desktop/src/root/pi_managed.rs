@@ -1,14 +1,15 @@
 //! The disk half of a managed Pi launch, called by the window off its UI thread.
 
-use crate::system::pi_runtime::{Coordinator, Intent, LaunchGate};
+use crate::system::pi_runtime::{Claim, Coordinator, Intent, LaunchGate};
 use gpui::AppContext as _;
-use guild_session::SessionId;
 use guild_session::history::pi::managed::{ObservedBinding, PrivateStore, SavedBinding};
+use guild_session::{SessionId, command::Answer};
 use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -48,6 +49,14 @@ impl BindingAuthority {
         ))
     }
 
+    pub(crate) fn native_id(&self) -> Option<Uuid> {
+        self.accepted
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|accepted| accepted.id)
+    }
+
     pub(crate) fn permits(
         &self,
         pid: u32,
@@ -68,28 +77,76 @@ impl BindingAuthority {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PiSource {
+    Fresh,
+    Restore(Option<Uuid>),
+}
+
 pub(crate) struct PreparedPi {
     pub managed: ManagedPi,
     pub session: SessionId,
     pub launch: PiLaunch,
     pub require_guarded: bool,
+    pub(super) reply: Option<Sender<Answer>>,
 }
 
 impl PreparedPi {
-    pub(super) fn prepare(session: SessionId, cwd: &Path, restoring: bool) -> Result<Self, String> {
-        if restoring
+    pub(super) fn prepare(
+        session: SessionId,
+        cwd: &Path,
+        source: PiSource,
+    ) -> Result<Self, String> {
+        if matches!(source, PiSource::Restore(_))
             && !crate::terminal::retiring::wait_gone(&session.to_string(), Duration::from_secs(3))
         {
             return Err("The Pi session is still closing its previous process.".into());
         }
         let managed = ManagedPi::open(&crate::paths::state_dir())?;
-        let launch = managed.prepare(session, cwd, restoring)?;
+        let launch = managed.prepare(session, cwd, source)?;
         Ok(Self {
             managed,
             session,
             launch,
             require_guarded: false,
+            reply: None,
         })
+    }
+    /// Grant exec to the exact PTY peer, then keep its binding door alive.
+    pub(crate) fn run(
+        self,
+        pid: u32,
+        owner: std::sync::Weak<BindingAuthority>,
+        stop: UnixStream,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let PiLaunch {
+            gate,
+            binding,
+            mut claim,
+            cwd,
+            ..
+        } = self.launch;
+        let granted = gate
+            .accept(timeout)
+            .and_then(|child| claim.grant(child, |peer| peer == pid && owner.strong_count() != 0));
+        // Native binding takes a new claim against the durable process owner.
+        drop(claim);
+        if let Some(reply) = self.reply {
+            let answer = match &granted {
+                Ok(()) => Answer::Resumed {
+                    session: self.session.to_string(),
+                    worktree: cwd,
+                },
+                Err(because) => Answer::Refused {
+                    because: because.clone(),
+                },
+            };
+            let _ = reply.send(answer);
+        }
+        granted?;
+        binding.serve(self.managed, self.session, gate.runtime(), pid, owner, stop);
+        Ok(())
     }
 }
 
@@ -103,6 +160,7 @@ pub struct PiLaunch {
     pub(super) leaf: Option<String>,
     file: Option<PathBuf>,
     binding: BindingEndpoint,
+    claim: Claim,
 }
 
 impl ManagedPi {
@@ -135,11 +193,11 @@ impl ManagedPi {
 
     /// Prepare a fresh launch or stage the current stopped conversation.
     /// Legacy records have no journal binding and cannot take the restore path.
-    pub fn prepare(
+    pub(super) fn prepare(
         &self,
         session: SessionId,
         cwd: &Path,
-        restoring: bool,
+        source: PiSource,
     ) -> Result<PiLaunch, String> {
         let cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
         let runtime = Uuid::new_v4();
@@ -149,11 +207,14 @@ impl ManagedPi {
         claim.reconcile_pending()?;
         let before = claim.current().cloned();
         claim.check_stopped(before.as_ref())?;
-        let (id, directory, restore, leaf) = if restoring {
+        let (id, directory, restore, leaf) = if let PiSource::Restore(expected_id) = source {
             let saved = claim
                 .resumable()
                 .filter(|saved| saved.cwd == cwd)
                 .ok_or("There is no saved managed Pi conversation for this worktree.")?;
+            if expected_id.is_some_and(|id| saved.id != id) {
+                return Err("The selected Pi conversation is no longer current.".into());
+            }
             let stage = self.store.stage(saved, runtime)?;
             let transition = stage.reserve()?;
             let directory = transition
@@ -198,19 +259,8 @@ impl ManagedPi {
             leaf,
             file,
             binding,
+            claim,
         })
-    }
-
-    /// Grant the child only after the window identifies the exact PTY peer.
-    pub fn grant(
-        &self,
-        session: SessionId,
-        launch: &PiLaunch,
-        timeout: Duration,
-        owns_peer: impl FnOnce(u32) -> bool,
-    ) -> Result<(), String> {
-        let child = launch.gate.accept(timeout)?;
-        self.journal.claim(session)?.grant(child, owns_peer)
     }
 
     /// Persist an accepted report before returning its exact request receipt.
@@ -277,25 +327,6 @@ impl PiLaunch {
         self.binding.path()
     }
 
-    /// On the launch worker, confirm the waiting child and serve its durable
-    /// reports while the window keeps the terminal's ownership token.
-    pub(crate) fn run(
-        self,
-        managed: ManagedPi,
-        session: SessionId,
-        pid: u32,
-        owner: std::sync::Weak<BindingAuthority>,
-        stop: UnixStream,
-        timeout: Duration,
-    ) -> Result<(), String> {
-        managed.grant(session, &self, timeout, |peer| {
-            peer == pid && owner.strong_count() != 0
-        })?;
-        self.binding
-            .serve(managed, session, self.gate.runtime(), pid, owner, stop);
-        Ok(())
-    }
-
     pub(super) fn conversation(&self) -> guild_session::Conversation {
         if self.file.is_some() {
             guild_session::Conversation::Resume(self.id.to_string())
@@ -316,18 +347,40 @@ impl PiLaunch {
 }
 
 impl crate::Root {
+    pub(super) fn check_managed_pi_launch(&self, session: SessionId) -> Result<(), String> {
+        let settings = self.session_launch_settings(session);
+        let kind = guild_session::HarnessKind::Pi;
+        if !settings.launch_prefixes.get(kind).trim().is_empty() {
+            return Err("Managed Pi requires a direct launch to retain its runtime lease.".into());
+        }
+        let args = shell_words::split(settings.launch_arguments.get(kind))
+            .map_err(|error| format!("Invalid launch arguments: {error}"))?;
+        PiLaunch::check_arguments(&args)
+    }
+
     pub(super) fn pending_pi_body(
-        &self,
+        &mut self,
         session: SessionId,
         cwd: PathBuf,
         first: Option<String>,
-        restoring: bool,
+        source: PiSource,
         prepared: Option<PreparedPi>,
         cx: &mut gpui::Context<Self>,
     ) -> crate::Body {
+        if prepared.is_none() {
+            if let Err(reason) = self.check_managed_pi_launch(session) {
+                return crate::Body::Broken { session, reason };
+            }
+            if !self.pi_launching.insert(session) {
+                return crate::Body::Broken {
+                    session,
+                    reason: "This Pi session already has a pending launch.".into(),
+                };
+            }
+        }
         let ticket = Uuid::new_v4();
         let work = cx.background_spawn(async move {
-            prepared.map_or_else(|| PreparedPi::prepare(session, &cwd, restoring), Ok)
+            prepared.map_or_else(|| PreparedPi::prepare(session, &cwd, source), Ok)
         });
         cx.spawn(async move |root, cx| {
             let prepared = work.await;
@@ -352,13 +405,25 @@ impl crate::Root {
         cx: &mut gpui::Context<Self>,
     ) {
         use crate::Body;
+        self.pi_launching.remove(&session);
+        let reply = prepared
+            .as_ref()
+            .ok()
+            .and_then(|prepared| prepared.reply.clone());
+        let refused = || Answer::Refused {
+            because: "The Pi tab was closed before the launch completed.".into(),
+        };
         let Some((index, pane)) = self.tabs.iter().enumerate().find_map(|(index, tab)| {
             tab.panes.find(|body| matches!(body, Body::PendingPi { ticket: pending, .. } if *pending == ticket))
                 .map(|pane| (index, pane))
         }) else {
+            if let Some(reply) = reply { let _ = reply.send(refused()); }
             return;
         };
         let Some(record) = self.desk.session(session) else {
+            if let Some(reply) = reply {
+                let _ = reply.send(refused());
+            }
             return;
         };
         let new_body = match prepared {
@@ -386,6 +451,11 @@ impl crate::Root {
         };
         if let Body::Broken { reason, .. } = &new_body {
             self.warn(reason.clone());
+            if let Some(reply) = reply {
+                let _ = reply.send(Answer::Refused {
+                    because: reason.clone(),
+                });
+            }
         }
         let tab = &mut self.tabs[index];
         if let Some(Body::PendingPi { focus, .. }) = tab.panes.take(pane) {
@@ -423,18 +493,36 @@ mod tests {
         let managed = ManagedPi::open(state.path()).unwrap();
         let session = SessionId::new();
 
-        assert!(managed.prepare(session, state.path(), true).is_err());
+        assert!(
+            managed
+                .prepare(session, state.path(), PiSource::Restore(None))
+                .is_err()
+        );
 
-        let cancelled = managed.prepare(session, state.path(), false).unwrap();
+        let cancelled = managed
+            .prepare(session, state.path(), PiSource::Fresh)
+            .unwrap();
+        assert!(
+            managed
+                .prepare(session, state.path(), PiSource::Fresh)
+                .is_err(),
+            "a second coordinator cannot steal an in-flight launch before its child starts"
+        );
         let retired_directory = cancelled.directory.clone();
         let retired_runtime = cancelled.gate.runtime();
         drop(cancelled);
 
-        let retry = managed.prepare(session, state.path(), false).unwrap();
+        let retry = managed
+            .prepare(session, state.path(), PiSource::Fresh)
+            .unwrap();
         assert_ne!(retry.gate.runtime(), retired_runtime);
         assert_ne!(retry.directory, retired_directory);
         assert!(retired_directory.is_dir());
-        assert!(managed.prepare(session, state.path(), true).is_err());
+        assert!(
+            managed
+                .prepare(session, state.path(), PiSource::Restore(None))
+                .is_err()
+        );
         assert_eq!(retry.session_args()[2], "--session-id");
     }
 }

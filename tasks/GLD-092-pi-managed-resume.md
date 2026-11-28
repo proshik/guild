@@ -132,7 +132,15 @@ is refused by CLI. The next local model request sees the selected
 context. Native `/new` retains the old file and binds a new ID in its
 private directory. Both deferred workspace restore and immediate
 desktop startup restore reopen the saved native conversation. The
-Recent screenshot shows **Resume ↵** on the managed row.
+Recent screenshot shows **Resume ↵** on the managed row. Two concurrent
+CLI resumes are also exercised against the same closed record.
+
+A local code review identified early CLI success, a competing preparation
+that could replace an ungranted reservation, and stale GUI row identity.
+The CLI now answers after durable exec grant or reports the launch
+failure. The coordinator claim stays held from reservation until grant.
+The selected row preserves its native UUID at restore and only focuses a
+running tab that has the same attested UUID in the current workspace.
 
 ## Limits / non-goals
 

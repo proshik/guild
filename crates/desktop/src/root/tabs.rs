@@ -520,7 +520,7 @@ impl Root {
                 .trim()
                 .is_empty()
         {
-            self.pending_pi_body(id, cwd, first, false, None, cx)
+            self.pending_pi_body(id, cwd, first, super::pi_managed::PiSource::Fresh, None, cx)
         } else {
             Body::open(
                 id,
@@ -567,7 +567,7 @@ impl Root {
         // A closed record a saved strip still names — a task stopped in a
         // workspace not shown — stays closed: a restart reopens what was
         // open, and nothing else.
-        if !record.open {
+        if !record.open || self.pi_launching.contains(&id) {
             return;
         }
         let (runs, project, workspace, cwd) = (
@@ -594,7 +594,14 @@ impl Root {
         // A session coming back is never asked its first prompt again:
         // that turn is already in its transcript.
         let body = if matches!(runs, Runs::Pi(_)) {
-            self.pending_pi_body(id, cwd, None, true, None, cx)
+            self.pending_pi_body(
+                id,
+                cwd,
+                None,
+                super::pi_managed::PiSource::Restore(None),
+                None,
+                cx,
+            )
         } else {
             Body::open(
                 id,
@@ -1363,7 +1370,9 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> Option<TabId> {
         let record = self.desk.session(id)?;
-        if matches!(record.runs, Runs::Pi(_)) && first.is_some() {
+        if matches!(record.runs, Runs::Pi(_))
+            && (first.is_some() || (prepared.is_none() && self.pi_launching.contains(&id)))
+        {
             return None;
         }
         let (runs, project, workspace, cwd) = (
@@ -1443,7 +1452,20 @@ impl Root {
                     cx,
                 )
             } else {
-                self.pending_pi_body(id, cwd, None, true, prepared, cx)
+                let expected = conversation
+                    .as_ref()
+                    .and_then(|conversation| match conversation {
+                        Conversation::Resume(id) => uuid::Uuid::parse_str(id).ok(),
+                        _ => None,
+                    });
+                self.pending_pi_body(
+                    id,
+                    cwd,
+                    None,
+                    super::pi_managed::PiSource::Restore(expected),
+                    prepared,
+                    cx,
+                )
             }
         } else {
             Body::open(

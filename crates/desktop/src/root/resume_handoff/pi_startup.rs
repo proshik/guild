@@ -1,5 +1,5 @@
 use super::{Attempt, Root, Runtime, reply};
-use crate::root::pi_managed::{PiLaunch, PreparedPi};
+use crate::root::pi_managed::{PiSource, PreparedPi};
 use crate::terminal::view::pi::delivery::{self, Outcome};
 use gpui::Context;
 use guild_session::command::Answer;
@@ -28,26 +28,23 @@ impl Root {
                 .session(attempt.session)
                 .ok_or("Task disappeared")?;
             self.continuation_launch_admission(record)?;
-            let settings = self.session_launch_settings(attempt.session);
-            let kind = guild_session::HarnessKind::Pi;
-            if !settings.launch_prefixes.get(kind).trim().is_empty()
-                || Self::harness_missing(record.runs).is_some()
-                || Self::pi_floor_missed()
-            {
+            self.check_managed_pi_launch(attempt.session)?;
+            if Self::harness_missing(record.runs).is_some() || Self::pi_floor_missed() {
                 return Err("Pi continuation requires an available direct Pi launch.".into());
             }
-            PiLaunch::check_arguments(
-                &shell_words::split(settings.launch_arguments.get(kind))
-                    .map_err(|error| error.to_string())?,
-            )?;
+            if self.pi_launching.contains(&attempt.session) {
+                return Err("This Pi session already has a pending launch.".into());
+            }
+            let native_id = uuid::Uuid::parse_str(&attempt.conversation)
+                .map_err(|_| "Invalid managed Pi conversation UUID")?;
             if record.workflow_run.is_some() {
                 return Err("workflow_owned: use the retained workflow delivery route".into());
             }
             let record = record.clone();
             let (receipt, fresh) = self.continuation_receipts.reserve(&attempt)?;
-            Ok((runtime, record, receipt, fresh))
+            Ok((runtime, record, native_id, receipt, fresh))
         })();
-        let (runtime, record, receipt, fresh) = match admitted {
+        let (runtime, record, native_id, receipt, fresh) = match admitted {
             Ok(admitted) => admitted,
             Err(error) => {
                 let _ = answer.send(reply(Err(error)));
@@ -58,6 +55,7 @@ impl Root {
             let _ = answer.send(reply(Ok(receipt)));
             return;
         }
+        self.pi_launching.insert(attempt.session);
         let prompt = prompt.to_owned();
         cx.spawn(async move |root, cx| {
             let session = attempt.session;
@@ -107,11 +105,12 @@ impl Root {
                     if Instant::now() >= deadline {
                         return Err("Pi continuation expired before preparation.".into());
                     }
-                    PreparedPi::prepare(session, &record.cwd, true)
+                    PreparedPi::prepare(session, &record.cwd, PiSource::Restore(Some(native_id)))
                 })
                 .await;
             let launch = root.update(cx, |root, cx| -> Result<_, String> {
                 let mut prepared = prepared?;
+                root.check_managed_pi_launch(session)?;
                 let record = root.desk.session(session).ok_or("Task disappeared")?;
                 root.continuation_launch_admission(record)?;
                 if record.workflow_run.is_some() || root.workflow_holds_task(session) {
@@ -182,6 +181,7 @@ impl Root {
                 root.continuation_receipts.mark_pi_launched(&attempt)?;
                 Ok((nonce, leaf))
             });
+            let _ = root.update(cx, |root, _| root.pi_launching.remove(&session));
             let (nonce, leaf) = match launch {
                 Ok(Ok(launch)) => launch,
                 Ok(Err(error)) => {

@@ -527,6 +527,10 @@ impl TerminalTab {
             .foreground_process()
             .and_then(|pid| u32::try_from(pid).ok())
     }
+    pub(crate) fn accepted_pi_id(&self) -> Option<uuid::Uuid> {
+        self.pi_owner.as_ref()?.native_id()
+    }
+
     pub(crate) fn pi_event(&mut self, runtime: &str, event: pi::Event) -> pi::Witness {
         if self.runtime_identity() != Some(runtime)
             || !self.emulator.owns_foreground_pid(event.pid)
@@ -1797,14 +1801,7 @@ pub(crate) fn open_prepared(
         std::thread::Builder::new()
             .name("guild-pi-binding".into())
             .spawn(move || {
-                if let Err(error) = prepared.launch.run(
-                    prepared.managed,
-                    prepared.session,
-                    pid,
-                    weak,
-                    stop,
-                    managed_timeout,
-                ) {
+                if let Err(error) = prepared.run(pid, weak, stop, managed_timeout) {
                     tracing::warn!(%error, "Managed Pi launch stopped");
                 }
             })

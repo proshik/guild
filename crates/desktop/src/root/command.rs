@@ -517,27 +517,41 @@ impl Root {
         if let Some(record) = self.desk.session(id)
             && record.runs.harness() == Some(guild_session::HarnessKind::Pi)
         {
+            if let Err(because) = self.check_managed_pi_launch(id) {
+                let _ = answer.send(Answer::Refused { because });
+                return;
+            }
+            if !self.pi_launching.insert(id) {
+                let _ = answer.send(Answer::Refused {
+                    because: "This Pi session already has a pending launch.".into(),
+                });
+                return;
+            }
             let cwd = record.cwd.clone();
             let session = session.to_owned();
             let caller = caller.map(str::to_owned);
-            let worktree = cwd.clone();
-            let work = cx
-                .background_executor()
-                .spawn(async move { super::pi_managed::PreparedPi::prepare(id, &cwd, true) });
+            let work = cx.background_executor().spawn(async move {
+                super::pi_managed::PreparedPi::prepare(
+                    id,
+                    &cwd,
+                    super::pi_managed::PiSource::Restore(None),
+                )
+            });
             cx.spawn(async move |root, cx| {
                 let prepared = work.await;
                 let _ = root.update(cx, |root, cx| {
-                    let reply = match prepared.and_then(|prepared| {
+                    let result = prepared.and_then(|mut prepared| {
                         root.resumable(&session, caller.as_deref())?;
+                        root.check_managed_pi_launch(id)?;
+                        prepared.reply = Some(answer.clone());
                         root.reopen_with_prepared_pi(id, None, None, front, Some(prepared), cx)
                             .ok_or("The Pi session is no longer available.")?;
-                        root.save();
-                        Ok(Answer::Resumed { session, worktree })
-                    }) {
-                        Ok(reply) => reply,
-                        Err(because) => Answer::Refused { because },
-                    };
-                    let _ = answer.send(reply);
+                        Ok(())
+                    });
+                    if let Err(because) = result {
+                        root.pi_launching.remove(&id);
+                        let _ = answer.send(Answer::Refused { because });
+                    }
                 });
             })
             .detach();

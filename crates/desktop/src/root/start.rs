@@ -212,6 +212,7 @@ impl Root {
             .sessions()
             .filter(|record| {
                 Some(record.project) == self.active_project
+                    && record.workspace == self.active_workspace
                     && record.runs.harness() == Some(HarnessKind::Pi)
             })
             .map(|record| {
@@ -390,19 +391,7 @@ impl Root {
             let Some(id) = self.managed_pi_row(&past) else {
                 return self.open_pi_read(past, window, cx);
             };
-            let into = self.empty_pane_in_front();
-            let before = self.tab_ids_if(into);
-            if self
-                .tabs
-                .iter()
-                .any(|tab| tab.sessions().any(|held| held == id))
-            {
-                self.go_to_session_in_workspace(id, cx);
-            } else {
-                self.reopen(id, cx);
-                self.pour_opened(into, &before, window, cx);
-            }
-            self.focus_resumed(window, cx);
+            self.resume_managed_pi_row(id, &past.id, self.empty_pane_in_front(), window, cx);
             return;
         }
         let into = self.empty_pane_in_front();
@@ -725,6 +714,46 @@ impl Root {
             }
         }
         self.pour_opened(from.into, &before, window, cx);
+        self.focus_resumed(window, cx);
+    }
+
+    pub(super) fn resume_managed_pi_row(
+        &mut self,
+        session: SessionId,
+        expected: &str,
+        into: Option<(crate::TabId, guild_session::PaneId)>,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if !self
+            .desk
+            .session(session)
+            .is_some_and(|record| record.workspace == self.active_workspace)
+        {
+            return;
+        }
+        let Ok(native_id) = uuid::Uuid::parse_str(expected) else {
+            return;
+        };
+        let before = self.tab_ids_if(into);
+        let held = self
+            .tabs
+            .iter()
+            .flat_map(crate::Tab::bodies)
+            .find(|body| body.session() == Some(session));
+        if let Some(held) = held {
+            if !matches!(held, crate::Body::Terminal { view, .. }
+                if view.read(cx).accepted_pi_id() == Some(native_id))
+            {
+                self.warn("The selected Pi conversation is no longer current.".into());
+                cx.notify();
+                return;
+            }
+            self.go_to_session_in_workspace(session, cx);
+        } else {
+            self.reopen_with(session, Some(Conversation::Resume(expected.to_owned())), cx);
+            self.pour_opened(into, &before, window, cx);
+        }
         self.focus_resumed(window, cx);
     }
 

@@ -94,6 +94,7 @@ fn the_sessions_page_lists_by_urgency_settles_and_takes_keys(cx: &mut TestAppCon
             r.settled.pasts.push(crate::root::settled::SettledPast {
                 project,
                 past: guild_session::history::Past {
+                    pi_file: None,
                     harness: guild_session::HarnessKind::Claude,
                     id: "closed-1".into(),
                     title: "Migrate the CI cache".into(),
@@ -173,6 +174,7 @@ fn the_sessions_page_lists_by_urgency_settles_and_takes_keys(cx: &mut TestAppCon
                 r.settled.pasts.push(crate::root::settled::SettledPast {
                     project: r.active_project.unwrap(),
                     past: guild_session::history::Past {
+                        pi_file: None,
                         harness: guild_session::HarnessKind::Claude,
                         id: format!("long-{n}"),
                         title: format!("Old work {n}"),
@@ -515,6 +517,7 @@ fn continuing_a_settled_conversation_selects_its_project_and_names_filter_apart(
             r.settled.pasts.push(crate::root::settled::SettledPast {
                 project: b,
                 past: guild_session::history::Past {
+                    pi_file: None,
                     harness: guild_session::HarnessKind::Claude,
                     id: "6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f".into(),
                     title: "Migrate the CI cache".into(),
@@ -650,6 +653,7 @@ fn continuing_waits_for_the_previous_process_and_never_starts_a_second(cx: &mut 
             r.settled.pasts.push(crate::root::settled::SettledPast {
                 project,
                 past: guild_session::history::Past {
+                    pi_file: None,
                     harness: guild_session::HarnessKind::Claude,
                     id: settled.to_string(),
                     title: "Settled one".into(),
@@ -717,6 +721,7 @@ fn continuing_waits_for_the_previous_process_and_never_starts_a_second(cx: &mut 
             r.start_deed(
                 crate::start::Deed::Resume {
                     past: guild_session::history::Past {
+                        pi_file: None,
                         harness: guild_session::HarnessKind::Claude,
                         id: recent.to_string(),
                         title: "Recent one".into(),
@@ -741,6 +746,7 @@ fn continuing_waits_for_the_previous_process_and_never_starts_a_second(cx: &mut 
             r.start_deed(
                 crate::start::Deed::Resume {
                     past: guild_session::history::Past {
+                        pi_file: None,
                         harness: guild_session::HarnessKind::Claude,
                         id: recent.to_string(),
                         title: "Recent one".into(),

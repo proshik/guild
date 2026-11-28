@@ -577,18 +577,31 @@ fn read_agent(session: &str, count: usize, json: bool) -> ExitCode {
             "the window has no harness identity for this session — update Guild if it is an older window",
         );
     };
-    if harness == guild_session::HarnessKind::Pi {
-        return refuse_locally(
-            "Use the Pi tab to read this conversation. Guild does not yet support reading Pi sessions.",
-        );
-    }
     let Some(conversation) = agent.conversation.as_deref().filter(|id| !id.is_empty()) else {
         return refuse_locally(
             "the window has not observed this harness's conversation identity yet — inspect its tab; no conversation will be guessed",
         );
     };
     let replies = match harness {
-        guild_session::HarnessKind::Pi => unreachable!("Pi read was refused above"),
+        guild_session::HarnessKind::Pi => {
+            let Some(file) = agent.pi_session_file.as_deref() else {
+                return refuse_locally("Guild has no bound Pi session file for this conversation.");
+            };
+            match guild_session::history::pi::read(file, conversation, &agent.worktree) {
+                Ok(messages) => {
+                    let mut replies: Vec<_> = messages
+                        .into_iter()
+                        .rev()
+                        .filter(|message| message.assistant)
+                        .take(count)
+                        .map(|message| message.text)
+                        .collect();
+                    replies.reverse();
+                    replies
+                }
+                Err(err) => return refuse_locally(&err),
+            }
+        }
         guild_session::HarnessKind::Claude => {
             let Some(path) = guild_session::transcript::path(
                 &guild_session::transcript::projects_dir(),

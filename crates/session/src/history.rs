@@ -7,6 +7,7 @@
 pub mod claude;
 pub mod codex;
 pub mod opencode;
+pub mod pi;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,8 @@ pub struct Past {
     pub title: String,
     /// When the session was last written to.
     pub touched: SystemTime,
+    /// Exact file for read-only Pi rows.
+    pub pi_file: Option<PathBuf>,
 }
 
 /// Where each store is — the real ones from `Stores::home`, a test's own
@@ -47,6 +50,8 @@ pub struct Stores {
     /// opencode's data directory: while it does not exist opencode has no
     /// sessions and is not run to say so — GLD-078.
     pub opencode: PathBuf,
+    /// Pi agent directory, containing the default session store and settings.
+    pub pi: PathBuf,
 }
 
 impl Stores {
@@ -55,6 +60,7 @@ impl Stores {
         Self {
             claude: crate::transcript::projects_dir(),
             codex: crate::harness::CodexHarness::home(),
+            pi: pi::agent_dir(),
             path,
             opencode: crate::harness::OpenCodeHarness::data_dir(),
         }
@@ -80,7 +86,19 @@ impl History {
     /// Every harness's sessions of `folder`, newest first, at most `limit`.
     /// A store that cannot be read gives nothing and the others still answer.
     pub fn recent(&mut self, stores: &Stores, folder: &Path, limit: usize) -> Vec<Past> {
+        self.recent_with_pi_files(stores, folder, &[], limit)
+    }
+
+    /// Recent sessions including Pi files and exact IDs already known to the caller.
+    pub fn recent_with_pi_files(
+        &mut self,
+        stores: &Stores,
+        folder: &Path,
+        bound: &[(PathBuf, String)],
+        limit: usize,
+    ) -> Vec<Past> {
         let mut all = self.claude(stores, folder, limit, None);
+        all.extend(pi::recent(&stores.pi, folder, bound, limit));
         all.extend(codex::recent(&mut self.codex, &stores.codex, folder, limit));
         all.extend(opencode::recent(stores, folder, limit));
         all.sort_by_key(|p| std::cmp::Reverse(p.touched));
@@ -141,6 +159,7 @@ impl History {
                             Some((
                                 cwd,
                                 Past {
+                                    pi_file: None,
                                     harness: HarnessKind::Claude,
                                     id,
                                     title: one_line(&title),
@@ -185,6 +204,7 @@ mod tests {
         let stores = Stores {
             claude: root.join("projects"),
             codex: root.join("codex"),
+            pi: root.join("pi"),
             path: root.join("bin").into_os_string(),
             opencode: root.join("opencode"),
         };

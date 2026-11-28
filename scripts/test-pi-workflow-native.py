@@ -407,6 +407,8 @@ try:
         print("Pi child recovered its existing workflow without replay", flush=True)
         raise SystemExit(0)
     saved = listing()[child]["conversation"]
+    ok("agent", "stop", child, "--json")
+    wait_for(lambda: not listing()[child]["tab"])
     app.terminate()
     app.wait(8)
     app = subprocess.Popen(

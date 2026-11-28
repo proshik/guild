@@ -189,6 +189,15 @@ writer during restart and workspace change, and verify record retention.
   was created by the gesture. Exact CLI reads, replacement refusal,
   branch refusal and restart retention passed in the same live run.
 
+### Final independent review
+
+The final independent review confirmed that all three findings were resolved
+and reported no blockers. The parent session ran
+`GUILD_NO_GLOBAL_HOOKS=1 just check` on final code `2691a37`. It exited 0.
+The desktop library passed 1,188 tests, desktop integration passed 1,554,
+and session integration passed 640. There were zero failures, and the
+standard ignored tests remained ignored.
+
 ## Limits / non-goals
 
 Independent code review and integration are owned by the parent session.

@@ -169,9 +169,22 @@ Decision 60 records the launch, status and retention boundaries.
 The visual comparison in isolated dev windows verified the wide start
 screen and key 4, Terminal at launcher ordinal 4 and Pi at ordinal 5,
 Pi selected and persisted as the Tabs & agents default, and an actual
-narrow split with 3+2 tiles and Pi's missing-on-PATH notice. Penpot
-promotion is still required to complete the design handoff after any
-authorized merge.
+narrow split with 3+2 tiles and Pi's missing-on-PATH notice.
+
+After merge `260ceba`, Guild — Library gained the shipped Pi SVG as
+`icon / mark-pi` and a narrow 3+2 start-body reference with Pi unavailable.
+Both wide start bodies place Pi before Terminal. The launcher and the
+Tabs & agents order keep Terminal at 4 and append Pi at 5. The settings
+reference shows Pi selected as the default. Guild — Screens relinks both
+wide start screens, the launcher, and the three Tabs & agents boards.
+The narrow approved body is shown as a focused reference on its own
+presentation board. Server-side PNG exports verified the updated wide
+start, launcher, top settings and narrow boards. All four Pi proposals
+were removed from Proposals after these checks.
+
+The counts and FNV-1a hashes from `python3 -I scripts/penpot-tokens.py .`
+match both Penpot files: common 541 (`d290bc98`), Light 74 (`c8726182`),
+and Dark 74 (`56a32fc0`).
 
 Independent code review resolved launcher key 5, the native trust path,
 and the fallback install hints. Earlier runs passed formatting, Clippy,

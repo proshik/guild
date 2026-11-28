@@ -205,11 +205,16 @@ Guild — Library now shows the Pi filter chip and a highlighted Pi row with
 shows a title, Pi read-only label, close control, and plain-text messages
 attributed to You and Pi. Server PNG exports verified both components.
 
-Guild — Screens stayed on the loading screen after navigating to Screens,
-opening Proposals directly, and reloading. Relinking the history screen,
-adding the transcript example, and comparing the saved token catalogs
-remain open. The script still produces 541 common tokens and 74 for each
-palette. Both approved proposal boards remain available.
+Guild — Screens relinks `Start screen — with history` to the updated
+Library body. The new `Start screen — Pi transcript` board uses that body
+and the linked Library transcript card. The card sits above the selected
+row, as in the isolated native window. Server PNG exports verified the
+two 1180 × 760 screens. Removed both approved Pi-history proposals after
+verifying the saved screens.
+
+Both live token catalogs match `python3 -I scripts/penpot-tokens.py .`
+by count and FNV-1a hash. Common has 541 tokens (`d290bc98`), Light has 74
+(`c8726182`), and Dark has 74 (`56a32fc0`).
 
 ## Limits / non-goals
 

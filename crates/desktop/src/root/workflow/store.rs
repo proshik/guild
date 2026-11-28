@@ -1551,6 +1551,7 @@ mod tests {
                             vec![]
                         },
                         identity_qualified: true,
+                        pi_owner: None,
                     },
                 );
             }

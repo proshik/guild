@@ -1,6 +1,6 @@
 """Run the native Pi workflow acceptance fixture with a loopback-only model.
 
-Usage: python3 scripts/test-pi-workflow-native.py BUILD_BIN_DIR PI_BINARY origin|child
+Usage: python3 scripts/test-pi-workflow-native.py BUILD_BIN_DIR PI_BINARY origin|child|recover
 """
 import json, os, re, shlex, subprocess, sys, tempfile, threading, time
 from pathlib import Path
@@ -16,7 +16,7 @@ shell_dir=root/'shell'; shell_dir.mkdir()
 (root/'logs').mkdir()
 target = Path(sys.argv[1]).resolve(strict=True)
 case = sys.argv[3]
-assert case in {'origin', 'child'}
+assert case in {'origin', 'child', 'recover'}
 calls=[]
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
@@ -149,6 +149,14 @@ try:
     reported=workflow('checkpoint',run,body=report_request,caller=child)
     assert any((r.get('observation') or {}).get('operation')=='child_reported' for r in reported['snapshot']['events'])
     print('Pi child checkpoint persisted',flush=True)
+    if case == 'recover':
+        control = {'version': 1, 'request_id': 'pi-recover',
+                   'expected_revision': reported['revision']}
+        recovered = workflow('recover', run, body=control, caller=child)
+        assert recovered['run'] == run, recovered
+        assert len(calls) == 1
+        print('Pi child recovered its existing workflow without replay', flush=True)
+        raise SystemExit(0)
     saved=listing()[child]['conversation']
     app.terminate()
     app.wait(8)

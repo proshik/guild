@@ -752,6 +752,7 @@ impl Root {
                     status: format!("{:?}", self.status_of(record.id)),
                     holders,
                     identity_qualified: qualified,
+                    pi_owner: None,
                 },
             );
         }

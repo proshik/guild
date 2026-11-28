@@ -11,10 +11,29 @@ pub(in crate::root::workflow) struct Native {
     pub status: String,
     pub holders: Vec<u32>,
     pub identity_qualified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_owner: Option<PiOwner>,
+}
+/// Correlates an owned Pi session generation with the kernel's process identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::root::workflow) struct PiOwner {
+    pub pid: u32,
+    pub birth: u64,
+    pub generation: u64,
 }
 pub(in crate::root::workflow) type Observations = Arc<RwLock<BTreeMap<String, Native>>>;
 
 impl Native {
+    fn has_required_owner(&self) -> bool {
+        self.binding.harness != guild_session::HarnessKind::Pi
+            || self.pi_owner.as_ref().is_some_and(|owner| {
+                self.holders == [owner.pid]
+                    && owner.pid != 0
+                    && owner.birth != 0
+                    && owner.generation != 0
+            })
+    }
+
     fn assessment_basis(&self, origin: SessionId) -> Self {
         let mut basis = self.clone();
         if self.binding.session == origin
@@ -53,6 +72,7 @@ pub(in crate::root::workflow) fn check_native_permit(
             .map_err(|_| "workflow.reconcile: invalid native identity")?;
         if current
             .get(&id.to_string())
+            .filter(|native| native.has_required_owner())
             .and_then(|n| {
                 serde_json::to_value(
                     origin.map_or_else(|| n.clone(), |origin| n.assessment_basis(origin)),
@@ -751,6 +771,7 @@ mod tests {
                 status: "Working".into(),
                 holders: vec![100],
                 identity_qualified: true,
+                pi_owner: None,
             },
         );
         let path = root.join(".guild/workflow-runs").join(run.to_string());
@@ -1223,6 +1244,38 @@ mod tests {
         assert!(store.reserve_assignment(run, None).unwrap().is_none());
         assert_eq!(Journal::inspect(&path).unwrap().revision, revision);
     }
+    #[test]
+    fn pi_native_permit_requires_the_same_owned_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, origin, _, _) = setup(dir.path());
+        let key = origin.session.to_string();
+        let mut witness = serde_json::to_value(&store.observations.read().unwrap()[&key]).unwrap();
+        witness["binding"]["harness"] = "pi".into();
+        witness["pi_owner"] = serde_json::json!({"pid":100,"birth":500,"generation":2});
+        let expected = serde_json::json!({(key.clone()): witness.clone()});
+        let mut current = BTreeMap::new();
+        current.insert(
+            key.clone(),
+            serde_json::from_value(witness.clone()).unwrap(),
+        );
+        assert!(check_native_permit(&expected, &current).is_ok());
+
+        for (field, different) in [("birth", 501), ("generation", 3)] {
+            let mut replaced = witness.clone();
+            replaced["pi_owner"][field] = different.into();
+            current.insert(key.clone(), serde_json::from_value(replaced).unwrap());
+            assert!(check_native_permit(&expected, &current).is_err());
+        }
+
+        witness.as_object_mut().unwrap().remove("pi_owner");
+        current.insert(
+            key.clone(),
+            serde_json::from_value(witness.clone()).unwrap(),
+        );
+        let legacy = serde_json::json!({(key): witness});
+        assert!(check_native_permit(&legacy, &current).is_err());
+    }
+
     #[test]
     fn parent_reconciliation_is_a_public_owning_command() {
         let request = serde_json::from_value::<WorkflowCommand>(serde_json::json!({

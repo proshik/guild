@@ -488,6 +488,7 @@ mod tests {
             status: "Done".into(),
             holders: vec![123],
             identity_qualified: true,
+            pi_owner: None,
         };
         let safe = Prompt {
             native,

@@ -45,6 +45,18 @@ native owners. Treat an accepted restore and an observed live owner as distinct
 states. Keep the established workflow authority and recovery paths for other
 harnesses.
 
+### Native effect contracts
+
+| Effect observation | Workflow journal | Later request |
+| --- | --- | --- |
+| Exact PID, process birth, runtime generation, CID and checkout match | Eligible for the existing native permit after source checks | Revalidate at the effect |
+| Same PID with a different birth or runtime generation, or missing lease evidence | No live-owner permit | Inspect the retained run |
+| Restore reserved, launcher accepted, owner proof pending | Retain an unresolved restore barrier | Reconcile the lease before any further restore |
+| Restore witnessed with the same CID and owned new generation | Record the restored holder of the existing assignment or origin | Continue only on the original run |
+| Correction denied before admission with no possible write | Record a definite refusal | Apply the existing correction budget rules |
+| Correction response correlates to the reserved attempt and the exact Pi owner | Record observed delivery after Pi reports start | Return the existing receipt on retry |
+| Correction response lost, mismatched or handled without a qualified start | Retain uncertainty and the consumed reservation | Inspect the existing turn and report evidence without sending again |
+
 ## Plan
 
 1. Pin the missing behavior on a built GLD-086 native workflow against an
@@ -66,7 +78,13 @@ The native fixture's origin case reaches a bound Pi CID, then fails with
 `workflow.origin: Pi is supported for managed child roles only`. Its child
 case reaches a saved report and exact CID, then fails with
 `Pi sessions cannot yet be reopened in Guild.` Both failures were reproduced
-with Pi 1.7.0 against a loopback-only model.
+with Pi 1.7.0 against a loopback-only model. The recover case also reaches
+the source-qualified child checkpoint, then gets
+`workflow.recovery: Pi managed session recovery is unavailable` from the public
+workflow command.
+
+The native permit regression fails first on the same-owner positive control
+because the base assessment drops Pi process generation evidence.
 
 The built GLD-086 child control delivered one assignment to Pi, accepted its
 source-qualified checkpoint, refused workflow recovery before reservation, and

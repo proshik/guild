@@ -452,3 +452,9 @@ mod tests {
         assert_eq!(tracker.status(), "unknown");
     }
 }
+
+// The managed-input integration wires these doors into the window.
+#[allow(dead_code)]
+pub(crate) mod compatible;
+#[allow(dead_code)]
+pub(crate) mod delivery;

@@ -144,7 +144,7 @@ function install({ AgentSession, AgentSessionRuntime, ExtensionRunner, Interacti
     const guard = () =>
       mode.session === session && session.extensionRunner === runner && runner.uiContext === ui &&
       manager.getSessionId() === sessionId && manager.getSessionFile() === sessionFile &&
-      manager.getLeafId() === leaf && revision() === initialRevision &&
+      (manager.getLeafId() ?? null) === leaf && revision() === initialRevision &&
       !transitions.get(mode.runtimeHost) && !transitions.get(session) &&
       session.isIdle && !session.pendingMessageCount && !session.agent.hasQueuedMessages() &&
       !session._promptPreflightCount && !session._isEmittingAgentSettled && pristine();

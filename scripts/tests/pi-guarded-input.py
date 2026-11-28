@@ -3,6 +3,7 @@
 import json
 import os
 import select
+import socket
 import pty
 import subprocess
 import sys
@@ -13,22 +14,29 @@ from pathlib import Path
 from threading import Thread
 
 
-BRIDGE = Path(__file__).resolve().parents[2] / "crates/desktop/assets/hooks/pi-guarded-runtime.mjs"
+HOOKS = Path(__file__).resolve().parents[2] / "crates/desktop/assets/hooks"
+BRIDGE = HOOKS / "pi-guarded-runtime.mjs"
 EXTENSION = r"""
 import { appendFileSync, existsSync, readFileSync, unlinkSync } from "node:fs";
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const { PROBE_LOG: log, PROBE_REQUEST: path } = process.env;
+const { PROBE_LOG: log, PROBE_REQUEST: path, PROBE_SOCKET, PROBE_DELIVERY } = process.env;
+const delivery = PROBE_DELIVERY ? await import(PROBE_DELIVERY) : undefined;
 const mark = (event, extra = {}) => appendFileSync(log, JSON.stringify({ event, ...extra }) + "\n");
 export default function (pi) {
   let timer;
-  pi.on("session_start", (_, ctx) => {
+  let close;
+  const generationKey = Symbol.for("guild.pi.test-generation");
+  const generation = (process[generationKey] ?? 0) + 1;
+  process[generationKey] = generation;
+  pi.on("session_start", async (_, ctx) => {
     const manager = ctx.sessionManager;
     const identity = {
       sessionId: manager.getSessionId(),
       sessionFile: manager.getSessionFile(),
       leaf: manager.getLeafId(),
     };
-    mark("bound", identity);
+    if (delivery) close = await delivery.startDelivery(PROBE_SOCKET, "fixture", generation, ctx);
+    mark("bound", { ...identity, generation });
     timer = setInterval(async () => {
       if (!existsSync(path)) return;
       const request = JSON.parse(readFileSync(path, "utf8"));
@@ -42,7 +50,10 @@ export default function (pi) {
         ctx.ui, { ...target, ...request }, (reply) => mark("receipt", reply));
     }, 20);
   });
-  pi.on("session_shutdown", () => clearInterval(timer));
+  pi.on("session_shutdown", async () => {
+    clearInterval(timer);
+    await close?.();
+  });
   pi.on("input", async (event) => {
     if (event.text === "early" || event.text === "overlap") {
       mark("preparing", { text: event.text });
@@ -79,7 +90,18 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(f"data: {json.dumps(response)}\n\ndata: [DONE]\n\n".encode())
 
 
-def check(cli: Path):
+def frames(path, message):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(6)
+        peer.connect(path)
+        peer.sendall(json.dumps(message).encode() + b"\n")
+        peer.shutdown(socket.SHUT_WR)
+        with peer.makefile("r", encoding="utf-8") as lines:
+            for line in lines:
+                yield json.loads(line)
+
+
+def check(cli: Path, transport=False):
     with tempfile.TemporaryDirectory(prefix="guild-pi-admission-") as name:
         root = Path(name)
         log = root / "events"
@@ -101,6 +123,10 @@ def check(cli: Path):
         env = {"HOME": name, "PI_CODING_AGENT_DIR": str(config),
                "PATH": os.environ["PATH"], "TERM": "xterm-256color",
                "PROBE_LOG": str(log), "PROBE_REQUEST": str(request)}
+        socket_path = root / "r.sock"
+        if transport:
+            env.update(PROBE_SOCKET=str(socket_path),
+                       PROBE_DELIVERY=(HOOKS / "pi-delivery.mjs").as_uri())
         argv = ["node", str(BRIDGE)]
         try:
             verified = subprocess.run([*argv, "--check", str(cli)], check=True,
@@ -125,6 +151,12 @@ def check(cli: Path):
                      "--session-dir", str(store), "--extension", str(extension)],
                     stdin=slave, stdout=slave, stderr=slave, env=env, cwd=root)
                 terminal = bytearray()
+                replies = []
+                clients = []
+
+                def events():
+                    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
                 def drain():
                     while select.select([master], [], [], 0)[0]:
                         try:
@@ -136,8 +168,7 @@ def check(cli: Path):
                         deadline = time.monotonic() + 8
                         while time.monotonic() < deadline:
                             drain()
-                            events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-                            for entry in events:
+                            for entry in [*events(), *replies]:
                                 if entry["event"] == event and all(entry.get(k) == v for k, v in facts.items()):
                                     return entry
                             assert process.poll() is None, terminal.decode(errors="replace")
@@ -145,11 +176,45 @@ def check(cli: Path):
                         raise AssertionError((event, facts, log.read_text(), terminal.decode(errors="replace")[-2000:]))
 
                     def send(id, text="", **identity):
+                        if transport and id != "sample":
+                            latest = next(entry for entry in reversed(events()) if entry["event"] == "bound")
+                            binding = {key: identity.get(key, latest[key])
+                                       for key in ["generation", "sessionId", "sessionFile"]}
+                            binding["runtime"] = "fixture"
+
+                            def deliver():
+                                try:
+                                    inspected = list(frames(str(socket_path), {"op": "inspect", "binding": binding}))
+                                    if inspected == [{"op": "refused"}]:
+                                        replies.append({"event": "receipt", "id": id, "disposition": "refused"})
+                                        return
+                                    assert len(inspected) == 1 and inspected[0]["binding"] == binding, inspected
+                                    for frame in frames(str(socket_path), {
+                                        "op": "submit", "binding": binding, "leaf": inspected[0]["leaf"],
+                                        "id": id, "text": text,
+                                    }):
+                                        assert frame["op"] == "delivery"
+                                        replies.append({"event": "receipt", **frame})
+                                except (OSError, AssertionError, KeyError) as error:
+                                    replies.append({"event": "transport error", "id": id, "error": str(error)})
+
+                            client = Thread(target=deliver)
+                            client.start()
+                            clients.append(client)
+                            return
                         temporary = root / "request-next"
                         temporary.write_text(json.dumps({"id": id, "text": text, **identity}))
                         temporary.rename(request)
 
                     first = wait("bound")
+                    if transport:
+                        pinned = {key: first[key] for key in ["generation", "sessionId", "sessionFile"]}
+                        pinned["runtime"] = "fixture"
+                        stale = list(frames(str(socket_path), {
+                            "op": "submit", "binding": pinned, "leaf": "stale entry",
+                            "id": "wrong leaf", "text": "do not submit this",
+                        }))
+                        assert stale == [{"op": "delivery", "id": "wrong leaf", "disposition": "refused"}]
                     time.sleep(0.5)
                     os.write(master, b"/model\r")
                     time.sleep(0.3)
@@ -179,7 +244,10 @@ def check(cli: Path):
                     wait("settled", turn=2)
                     assert provider.turns == ["overlap", "/literal\n@file café"], provider.turns
                     os.write(master, b"\x15/new\r")
-                    time.sleep(0.6)
+                    wait("bound", generation=2)
+                    if transport:
+                        send("old generation", "stale generation", generation=1)
+                        wait("receipt", id="old generation", disposition="refused")
                     send("old", "old conversation", sessionId=first["sessionId"],
                          sessionFile=first["sessionFile"], leaf=first["leaf"])
                     wait("receipt", id="old", disposition="refused")
@@ -187,7 +255,8 @@ def check(cli: Path):
                              if '"bound"' in line]
                     assert len(bound) == 2 and bound[-1]["sessionId"] != first["sessionId"], bound
                     os.write(master, b"/reload\r")
-                    time.sleep(0.8)
+                    wait("bound", generation=3)
+                    time.sleep(0.3)
                     send("after reload", "early", sessionId=bound[-1]["sessionId"])
                     wait("receipt", id="after reload", disposition="admitted")
                     wait("receipt", id="after reload", disposition="started")
@@ -203,6 +272,8 @@ def check(cli: Path):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+                    for client in clients:
+                        client.join()
             finally:
                 os.close(master)
                 os.close(slave)
@@ -213,4 +284,4 @@ def check(cli: Path):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).resolve())
+    check(Path(sys.argv[1]).resolve(), transport="--transport" in sys.argv[2:])

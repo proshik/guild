@@ -37,6 +37,7 @@ pub mod log;
 pub mod lsp;
 pub mod menu;
 pub mod panels;
+pub mod pi_managed;
 pub mod picker;
 pub mod preview;
 pub mod problems;

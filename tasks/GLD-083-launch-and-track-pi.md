@@ -34,7 +34,7 @@ qualification.
 
 ## Acceptance
 
-- [ ] When Pi is installed and compatible, a person can select it in the
+- [x] When Pi is installed and compatible, a person can select it in the
       start screen, tab launcher and default-agent settings. A fresh automatic
       choice tries Pi after Claude Code, Codex and OpenCode and before Terminal.
       Previously saved choices and session records still load.
@@ -93,7 +93,9 @@ status board. Use native OSC 7501 for status and attach a Guild-owned
 extension by absolute path for session identity where GLD-082 requires it.
 Gate release on verified status and identity. Treat lifecycle
 evidence, submission readiness and successful process launch as separate
-facts. Follow the existing version-floor and localized notice patterns.
+facts. Follow the existing version-floor and localized notice patterns. The
+version probe is synchronous and bounded, following the existing launch
+preflight pattern.
 
 Pi 1.7.0 is the initial supported floor. Use the qualified OSC 7501
 probe and root states. Before advertising `agent wait`, distinguish Pi's
@@ -137,35 +139,45 @@ entry points. Verify the final UI against the approved Penpot proposal.
 
 ## Verification
 
-The catalog and wait regressions failed against the old behavior: Pi was
-an unknown choice and an idle Pi record with a previous turn finished a
-wait. The isolated dev window used Pi 1.7.0 with a loopback SSE fixture
-and a fixture key. It exercised concurrent sessions, literal Unicode and
-multiline input, a retry after 429, permanent failure after 401, Escape
-cancellation, missing and old binaries, a fresh CLI worktree task,
-unsupported command refusals and retention of both closed and previously
-open records after restart. A fixture extension invoked the bundled CLI
-from Pi with the assigned Guild socket and session environment.
-Stopping the owned Pi process returned wait exit code 6. With an untrusted
-fixture project, Pi drew its native trust dialog and Guild kept the pending
-initial task at unknown, with no request to the fixture model. A standalone
-version probe created no files in its disposable agent directory.
-The exact Pi UUID and absolute session file were present in the saved
-project record, including after terminating the dev window as soon as
-`agent list` returned the binding and restarting it. The cancellation returned a nonzero wait result with
-`cancelled`; reducer tests cover the absence of Done publication.
+The catalog and wait regressions reproduced the old behavior. Pi was an
+unknown choice, and an idle record with a previous turn finished a wait.
+A standalone version probe created no files in its disposable agent
+directory.
+
+After rebuilding the integrated revision `77760b4`, isolated dev windows
+used real Pi 1.7.0, a loopback model with fixture credentials, and the real
+Guild socket. The checks covered normal completion, retry after 429,
+failure after 401, concurrent sessions with distinct exact IDs, literal
+Unicode and multiline input, missing and old binary refusals, a fresh CLI
+worktree task, and wait exit code 6 after process exit. Restart retained
+the exact identity of closed and previously open sessions without
+launching a replacement. Explicit reopen was refused. A fixture extension
+also invoked the bundled CLI with the assigned Guild socket and session
+environment. The saved project record contained the exact Pi UUID and
+absolute session file, including after stopping the window immediately
+after `agent list` returned the binding.
+
+With native project trust pending, public `guild agent wait --json`
+returned `status: waiting` and `kind: permission` before a conversation
+was bound. No request reached the fixture model. The native abort check
+on `453974a` returned `cancelled` and a nonzero exit code. The updated
+tracker tests passed, including checks against false Done publication.
 Decision 60 records the launch, status and retention boundaries.
 
-Verified the wide start screen and its unavailable tile in an isolated
-native window. Key 4 opened Pi. Tests cover the narrow breakpoint and
-launcher ordinal. A visual pass through the narrow pane, launcher and
-Tabs & agents controls remains outstanding.
+The visual comparison in isolated dev windows verified the wide start
+screen and key 4, Terminal at launcher ordinal 4 and Pi at ordinal 5,
+Pi selected and persisted as the Tabs & agents default, and an actual
+narrow split with 3+2 tiles and Pi's missing-on-PATH notice. Penpot
+promotion is still required to complete the design handoff after any
+authorized merge.
 
-Formatting, Clippy, boundaries, session and CLI tests passed. The desktop
-suites had intermittent failures in retained-PTY cleanup, legacy OpenCode
-continuation and the Git fetch-timeout fixture. Each passed on an isolated
-rerun. The Pi lifecycle tests passed, as did the final loopback check
-after moving identity persistence before the CLI response.
+Independent code review resolved launcher key 5, the native trust path,
+and the fallback install hints. Earlier runs passed formatting, Clippy,
+boundaries, session tests and CLI tests. Retained PTY cleanup, legacy
+OpenCode continuation and the Git fetch-timeout fixture failed
+intermittently in the desktop suites and each passed on an isolated
+rerun. The parent session is running `GUILD_NO_GLOBAL_HOOKS=1 just check`
+on `77760b4`; the full result is pending.
 
 ## Limits / non-goals
 

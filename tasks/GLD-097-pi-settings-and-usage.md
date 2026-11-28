@@ -92,8 +92,9 @@ only when all counted usage records supply it.
 
 The boards are on **Guild — Screens → Proposals**, page
 `f8703b5a-600a-8013-8008-faa7b6c797d7`. The Settings board is
-`811aeb02-1724-80c0-8009-04495c3c652a`. The Usage board is
-`811aeb02-1724-80c0-8009-04495c70a37d`. [Penpot workflow](../docs/penpot.md)
+`811aeb02-1724-80c0-8009-04495c3c652a`. The Usage totals and empty-state
+boards are `811aeb02-1724-80c0-8009-04495c70a37d` and
+`811aeb02-1724-80c0-8009-044a005ab447`. [Penpot workflow](../docs/penpot.md)
 
 ## Plan
 
@@ -128,10 +129,23 @@ Usage history tests cover all five native usage sources across branches,
 known zero and unknown cost, exact file identity and worktree, incomplete
 writes, duplicate entries, and replacement of a cached transcript. The
 desktop fixture exercises delayed readings across focus and generation changes.
-A native Pi 1.7.0 session used a deterministic local model in an isolated
-window. On `73874d7` the visible Pi totals, mixed-cost state, branch totals
-and empty state matched the fixture. The final workspace check and native
-rerun follow the review fixes. Penpot promotion follows merge.
+
+The isolated native run on `08f890c` opened Pi, delivered a prompt through a
+local model and reopened the same conversation in its next managed generation.
+Tabs & agents exposed the Pi fields through the native Settings sidebar.
+Stock Pi 1.7.0 RPC and the rendered card agreed on recorded token counts and
+estimated cost after the fresh launch, restore and a turn on another branch.
+The first turn showed 1,160 input, 257 output, 71 cache read and 76 cache write
+tokens and $0.2191. A record with unknown cost preserved the accumulated token
+counts and hid the price. Pi's `/new` showed the empty state. An atomic
+replacement with the same session header was refused on both the periodic
+check and manual Refresh.
+
+The Settings row matched the approved position and fields. Its argument hint
+includes the supported provider option. The Usage card matched the 22-point
+metric rows, four-decimal USD presentation, empty state and shared All
+providers section. Formatting, Clippy and workspace boundaries passed.
+Workspace test results and Penpot promotion are pending.
 
 ## Limits / non-goals
 

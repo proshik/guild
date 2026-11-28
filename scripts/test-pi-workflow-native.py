@@ -406,7 +406,8 @@ try:
         assert len(calls) == previous_calls + 1
         print("Pi child recovered its existing workflow without replay", flush=True)
         raise SystemExit(0)
-    saved = listing()[child]["conversation"]
+    before = listing()[child]
+    saved = before["conversation"]
     ok("agent", "stop", child, "--json")
     wait_for(lambda: not listing()[child]["tab"])
     app.terminate()
@@ -424,8 +425,16 @@ try:
     assert "FIXTURE_ANSWER" in json.dumps(ok("agent", "read", child, "--json"))
     retry = command("session", "resume", child, "--json")
     assert retry.returncode == 0, (retry.stdout, retry.stderr)
-    wait_for(lambda: listing()[child]["tab"])
-    assert listing()[child]["conversation"] == saved
+
+    def restored_generation():
+        current = listing()[child]
+        path = current.get("pi_session_file")
+        return current if current["tab"] and path and path != before["pi_session_file"] else None
+
+    restored = wait_for(restored_generation)
+    assert restored["conversation"] == saved
+    repeated = workflow("checkpoint", run, body=report_request, caller=child)
+    assert repeated["attempt"] == reported["attempt"]
     kept = workflow("status", run, caller=child)
     assert any(
         (r.get("observation") or {}).get("operation") == "child_reported" for r in kept["snapshot"]["events"]

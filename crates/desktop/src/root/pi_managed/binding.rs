@@ -154,7 +154,7 @@ fn handle(
         return Err("Incomplete Pi binding request or retired terminal.".into());
     }
     let request: Request = serde_json::from_slice(&report).map_err(|error| error.to_string())?;
-    let receipt = managed.accept(
+    let file_identity = managed.accept(
         session,
         pid,
         matches!(request.event, Event::Bind),
@@ -171,17 +171,24 @@ fn handle(
     let owner = owner
         .upgrade()
         .ok_or("The Pi terminal retired before acknowledgment.")?;
+    let mut accepted = owner
+        .accepted
+        .lock()
+        .map_err(|_| "The Pi binding witness is unavailable.")?;
     if matches!(request.event, Event::Bind) {
-        *owner
-            .accepted
-            .lock()
-            .map_err(|_| "The Pi binding witness is unavailable.")? = Some(AcceptedIdentity {
+        *accepted = Some(AcceptedIdentity {
             pid,
             generation: request.generation,
             id: request.id,
             path: request.file,
             cwd: request.cwd,
+            file_identity,
         });
+    } else if let Some(accepted) = accepted.as_mut() {
+        // The journal accepted a checkpoint only for this process's current
+        // generation and file. Its first checkpoint gives Usage a file identity.
+        accepted.file_identity = file_identity;
     }
-    writeln!(stream, "{receipt}").map_err(|error| error.to_string())
+    drop(accepted);
+    writeln!(stream, "{}", request.receipt).map_err(|error| error.to_string())
 }

@@ -25,7 +25,12 @@ impl Target {
                 let result = if let Some(snapshot) = snapshot {
                     snapshot.refresh()
                 } else {
-                    Snapshot::read(&binding.identity.file, &binding.identity.id, &binding.cwd)
+                    Snapshot::read(
+                        &binding.identity.file,
+                        &binding.identity.id,
+                        &binding.cwd,
+                        binding.file_identity,
+                    )
                 };
                 let _ = send.send(result.ok());
             })
@@ -106,25 +111,37 @@ mod tests {
     use crate::terminal::view::pi::Identity;
     use gpui::AppContext as _;
     use serde_json::json;
+    use std::os::unix::fs::MetadataExt as _;
 
     #[gpui::test]
     fn a_delayed_read_cannot_cross_panes_or_runtime_generations(cx: &mut gpui::TestAppContext) {
         let (pane, other_pane) = cx.update(|cx| (cx.new(|_| ()), cx.new(|_| ())));
         let scratch = tempfile::tempdir().unwrap();
         let id = "same-native-id";
-        let target = |pane, generation| Target {
-            pane,
-            binding: UsageBinding {
-                runtime: "runtime".into(),
-                generation,
-                identity: Identity {
-                    id: id.into(),
-                    file: scratch
-                        .path()
-                        .join(format!("generation-{generation}.jsonl")),
+        let path = |generation| {
+            scratch
+                .path()
+                .join(format!("generation-{generation}.jsonl"))
+        };
+        for generation in [1, 2] {
+            std::fs::File::create(path(generation)).unwrap();
+        }
+        let target = |pane, generation| {
+            let file = path(generation);
+            let metadata = std::fs::metadata(&file).unwrap();
+            Target {
+                pane,
+                binding: UsageBinding {
+                    runtime: "runtime".into(),
+                    generation,
+                    identity: Identity {
+                        id: id.into(),
+                        file,
+                    },
+                    cwd: scratch.path().to_path_buf(),
+                    file_identity: (metadata.dev(), metadata.ino()),
                 },
-                cwd: scratch.path().to_path_buf(),
-            },
+            }
         };
         let old = || target(pane.entity_id(), 1);
         let other = || target(other_pane.entity_id(), 1);
@@ -137,7 +154,7 @@ mod tests {
                 "usage":{"input":input,"output":0,"cacheRead":0,"cacheWrite":0}});
             let file = &target.binding.identity.file;
             std::fs::write(file, format!("{header}\n{record}\n")).unwrap();
-            Some(Snapshot::read(file, id, scratch.path()).unwrap())
+            Some(Snapshot::read(file, id, scratch.path(), target.binding.file_identity).unwrap())
         };
         let mut usage = PiUsage::default();
         let (send, receive) = mpsc::channel();

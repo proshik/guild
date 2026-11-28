@@ -88,8 +88,13 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Read the full bounded tree from the exact conversation.
-    pub fn read(file: &Path, id: &str, cwd: &Path) -> Result<Self, String> {
-        let (totals, signature) = read_file(file, id, cwd)?;
+    pub fn read(
+        file: &Path,
+        id: &str,
+        cwd: &Path,
+        file_identity: (u64, u64),
+    ) -> Result<Self, String> {
+        let (totals, signature) = read_file(file, id, cwd, file_identity)?;
         Ok(Self {
             file: file.to_owned(),
             id: id.to_owned(),
@@ -107,7 +112,12 @@ impl Snapshot {
         if current == Some(self.signature) {
             return Ok(self);
         }
-        Self::read(&self.file, &self.id, &self.cwd)
+        Self::read(
+            &self.file,
+            &self.id,
+            &self.cwd,
+            (self.signature.device, self.signature.inode),
+        )
     }
 
     /// Totals from the verified file, when any usage has been recorded.
@@ -116,11 +126,19 @@ impl Snapshot {
     }
 }
 
-fn read_file(file: &Path, id: &str, cwd: &Path) -> Result<(Option<Totals>, Signature), String> {
+fn read_file(
+    file: &Path,
+    id: &str,
+    cwd: &Path,
+    file_identity: (u64, u64),
+) -> Result<(Option<Totals>, Signature), String> {
     let cwd = fs::canonicalize(cwd).map_err(|error| error.to_string())?;
     let stream = open(file)?;
     let original = Signature::of(&stream.metadata().map_err(|error| error.to_string())?)
         .ok_or("The Pi session path is not a regular file.")?;
+    if (original.device, original.inode) != file_identity {
+        return Err("The accepted Pi session file was replaced.".into());
+    }
     if original.len > MAX_SNAPSHOT_BYTES {
         return Err("The Pi session exceeds the usage read limit.".into());
     }
@@ -172,9 +190,13 @@ fn sum(bytes: &[u8], id: &str, cwd: &Path) -> Result<Option<Totals>, String> {
         let usage = match entry["type"].as_str().ok_or_else(invalid)? {
             "usage" => Some(entry.get("usage").ok_or_else(invalid)?),
             "compaction" | "branch_summary" => entry.get("usage"),
-            "message" => match entry["message"]["role"].as_str() {
-                Some("assistant") => Some(entry["message"].get("usage").ok_or_else(invalid)?),
-                Some("toolResult") => entry["message"].get("usage"),
+            "message" => match entry["message"]["role"]
+                .as_str()
+                .filter(|role| !role.is_empty())
+                .ok_or_else(invalid)?
+            {
+                "assistant" => Some(entry["message"].get("usage").ok_or_else(invalid)?),
+                "toolResult" => entry["message"].get("usage"),
                 _ => None,
             },
             _ => None,

@@ -37,6 +37,17 @@ struct AcceptedIdentity {
     id: Uuid,
     path: PathBuf,
     cwd: PathBuf,
+    file_identity: Option<(u64, u64)>,
+}
+
+impl AcceptedIdentity {
+    fn matches(&self, pid: u32, generation: u64, id: Uuid, path: &Path, cwd: &Path) -> bool {
+        self.pid == pid
+            && self.generation == generation
+            && self.id == id
+            && self.path == path
+            && self.cwd == cwd
+    }
 }
 
 impl BindingAuthority {
@@ -79,14 +90,26 @@ impl BindingAuthority {
         cwd: &Path,
     ) -> bool {
         self.accepted.lock().is_ok_and(|accepted| {
-            accepted.as_ref().is_some_and(|accepted| {
-                accepted.pid == pid
-                    && accepted.generation == generation
-                    && accepted.id == id
-                    && accepted.path == path
-                    && accepted.cwd == cwd
-            })
+            accepted
+                .as_ref()
+                .is_some_and(|accepted| accepted.matches(pid, generation, id, path, cwd))
         })
+    }
+
+    pub(crate) fn usage_file_identity(
+        &self,
+        pid: u32,
+        generation: u64,
+        id: Uuid,
+        path: &Path,
+        cwd: &Path,
+    ) -> Option<(u64, u64)> {
+        let accepted = self.accepted.lock().ok()?;
+        let accepted = accepted.as_ref()?;
+        if !accepted.matches(pid, generation, id, path, cwd) {
+            return None;
+        }
+        accepted.file_identity
     }
 }
 
@@ -299,15 +322,15 @@ impl ManagedPi {
         })
     }
 
-    /// Persist an accepted report before returning its exact request receipt.
-    pub fn accept(
+    /// Persist the report and return the file identity of its accepted checkpoint.
+    fn accept(
         &self,
         session: SessionId,
         pid: u32,
         bind: bool,
         observation: &ObservedBinding<'_>,
         receipt: Uuid,
-    ) -> Result<Uuid, String> {
+    ) -> Result<Option<(u64, u64)>, String> {
         if receipt.is_nil() {
             return Err("Missing Pi binding receipt.".into());
         }
@@ -327,7 +350,7 @@ impl ManagedPi {
             }
             claim.checkpoint(&current, pid, observation)?;
         }
-        Ok(receipt)
+        Ok(claim.current().and_then(SavedBinding::file_identity))
     }
 }
 

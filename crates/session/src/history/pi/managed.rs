@@ -42,6 +42,11 @@ pub struct SavedBinding {
 }
 
 impl SavedBinding {
+    /// Device and inode of the durably accepted file, when a checkpoint exists.
+    pub fn file_identity(&self) -> Option<(u64, u64)> {
+        self.seal.as_ref().map(|seal| (seal.device, seal.inode))
+    }
+
     /// Whether the owned observation has a validated on-disk checkpoint.
     pub fn is_sealed(&self) -> bool {
         !self.leaf.is_empty() && self.seal.is_some()

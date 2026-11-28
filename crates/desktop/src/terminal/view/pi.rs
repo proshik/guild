@@ -75,6 +75,7 @@ pub(crate) struct UsageBinding {
     pub generation: u64,
     pub identity: Identity,
     pub cwd: PathBuf,
+    pub file_identity: (u64, u64),
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,14 +289,15 @@ impl Tracker {
     ) -> Option<UsageBinding> {
         let identity = self.identity.as_ref()?;
         let id = uuid::Uuid::parse_str(&identity.id).ok()?;
-        owner
-            .permits(self.pid?, self.generation, id, &identity.file, &self.cwd)
-            .then(|| UsageBinding {
-                runtime: runtime.to_owned(),
-                generation: self.generation,
-                identity: identity.clone(),
-                cwd: self.cwd.clone(),
-            })
+        let file_identity =
+            owner.usage_file_identity(self.pid?, self.generation, id, &identity.file, &self.cwd)?;
+        Some(UsageBinding {
+            runtime: runtime.to_owned(),
+            generation: self.generation,
+            identity: identity.clone(),
+            cwd: self.cwd.clone(),
+            file_identity,
+        })
     }
 
     pub(super) fn take_startup_turn(&mut self) -> bool {

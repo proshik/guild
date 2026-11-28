@@ -10,6 +10,7 @@ touches:
   - crates/desktop/src/i18n/**
   - crates/desktop/src/root/pi_managed.rs
   - crates/desktop/src/root/pi_managed/**
+  - crates/desktop/src/root/resume_handoff.rs
   - crates/desktop/src/root/command.rs
   - crates/desktop/src/root/body.rs
   - crates/desktop/src/root/usage.rs
@@ -38,26 +39,26 @@ The user approved the Settings and Usage boards in Penpot on 2026-11-29.
 
 ## Acceptance
 
-- [ ] When a person opens Tabs & agents, the common Launch command setting
+- [x] When a person opens Tabs & agents, the common Launch command setting
       includes Pi. Its values persist independently and apply on the next Pi
       launch, including a managed reopen.
-- [ ] When the Pi prefix is empty or contains `env NAME=value` with one or
+- [x] When the Pi prefix is empty or contains `env NAME=value` with one or
       more literal assignments, Guild starts the same owned native Pi
       process. Values are passed literally in its environment. Commands,
       wrappers and overrides of reserved runtime, session and Network
       settings are refused before launch.
-- [ ] When a person provides launch arguments, Guild accepts the reviewed
+- [x] When a person provides launch arguments, Guild accepts the reviewed
       value forms for `--model`, `--provider`, `--models` and `--thinking`.
       It refuses malformed options, free positional input and flags that
       change the launch mode or session storage before starting Pi. Native
       project trust and workflow task initiation still use their existing
       paths.
-- [ ] When Usage opens from a focused Pi pane with an exact session binding,
+- [x] When Usage opens from a focused Pi pane with an exact session binding,
       it shows that conversation's cumulative input, output, cache read and
       cache write tokens and its estimated USD cost when known. A different
       pane or conversation invalidates the displayed result. Missing data
       has its own state, distinct from a reported zero.
-- [ ] When the local source is unavailable, changing or mismatched, Usage
+- [x] When the local source is unavailable, changing or mismatched, Usage
       has no values for that conversation until an exact result is available.
       Refresh leaves the window responsive. Pi Usage displays session
       totals without account allowance, reset windows or credential access.
@@ -74,13 +75,17 @@ separate values. An explicit workflow model takes precedence over the
 Settings provider and model, and explicit workflow thinking takes
 precedence over Settings thinking. With no explicit option for a restored
 choice, native Pi reads the model or thinking level from the saved branch.
+An existing Pi live-delivery receipt keeps its request identity when these
+next-launch settings change. Startup deliveries keep the launch options in
+their identity.
 
 Read a bounded snapshot of the live binding's exact JSONL transcript on
 one background worker. Validate the header against the native ID and
 canonical original worktree. Accept results only for the same focused pane,
 owner runtime and generation, and bound file. While the card is open, check
 again about every two seconds and reuse an unchanged snapshot by file identity,
-size and timestamps. Refresh rereads the file. Pi gestures ask only for local
+size and timestamps. The accepted checkpoint pins the device and inode even
+after a failed read. Refresh rereads the file. Pi gestures ask only for local
 usage. Count assistant, tool result, standalone usage, compaction and branch
 summary records across the saved tree as Pi 1.7.0 does. Show the estimated cost
 only when all counted usage records supply it.
@@ -94,17 +99,16 @@ The boards are on **Guild — Screens → Proposals**, page
 
 1. [x] Obtain approval for the Settings and Usage boards. Review the launch
    grammar, environment ownership and candidate read-only usage source.
-2. [ ] Pin allowed and refused launches with tests. Wire the Pi row and
+2. [x] Pin allowed and refused launches with tests. Wire the Pi row and
    settings into native launch, then verify saved values, fresh launch and
    exact managed reopen in a disposable window.
-3. [ ] Pin usage totals and identity changes with tests. Connect the worker
+3. [x] Pin usage totals and identity changes with tests. Connect the worker
    and Pi Usage UI, then compare real Pi totals against a deterministic
    local-model session and exercise missing data and scope changes.
 4. [ ] Run the project checks and review. Compare the window with the
    approved boards, update the changelog, and sync the Penpot Library and
    Screens as directed by the project's design workflow.
-5. [ ] Record lasting launch or usage rules in decisions, or record that no
-   additional rule arose.
+5. [x] Record lasting launch and usage rules in decision 60.
 
 ## Checks
 
@@ -112,8 +116,7 @@ The existing native Pi integration already passed end-to-end Network checks
 for Direct, Proxy and Follow policy. A Pi-originated Terminal Job ran through
 Guild, retained its exit code and receipt, reopened its output, and refused
 reuse of the request ID with a different descriptor. These are baseline
-checks for existing behavior. The proposed Settings and Usage changes still
-need their own checks.
+checks for existing behavior.
 
 The Settings checks launched native Pi with a literal Unicode environment value
 and a thinking option, then reopened the exact managed conversation with those
@@ -125,7 +128,10 @@ Usage history tests cover all five native usage sources across branches,
 known zero and unknown cost, exact file identity and worktree, incomplete
 writes, duplicate entries, and replacement of a cached transcript. The
 desktop fixture exercises delayed readings across focus and generation changes.
-The combined native Usage and approved-board comparison remain to be run.
+A native Pi 1.7.0 session used a deterministic local model in an isolated
+window. On `73874d7` the visible Pi totals, mixed-cost state, branch totals
+and empty state matched the fixture. The final workspace check and native
+rerun follow the review fixes. Penpot promotion follows merge.
 
 ## Limits / non-goals
 

@@ -27,7 +27,9 @@ impl LaunchOptions {
     /// otherwise use when resolving that model.
     pub(crate) fn arguments_for(self, selection: Option<&LaunchSelection>) -> Vec<String> {
         self.arguments
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .filter(|pair| {
                 !selection.is_some_and(|selection| match pair[0].as_str() {
                     "--model" | "--provider" => selection.model.is_some(),
@@ -103,8 +105,8 @@ fn protected_environment(name: &str) -> bool {
 fn native_arguments(arguments: &str) -> Result<Vec<String>, String> {
     const SYNTAX: &str = "Pi launch arguments accept --model, --provider, --models and --thinking with separate values.";
     let args = shell_words::split(arguments).map_err(|_| SYNTAX)?;
-    let pairs = args.chunks_exact(2);
-    if !pairs.remainder().is_empty() {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(SYNTAX.into());
     }
     let mut provider = false;

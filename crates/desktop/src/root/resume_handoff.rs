@@ -201,10 +201,21 @@ impl Root {
                     // Only the effective harness launch configuration belongs to
                     // request identity; window/repository preferences do not.
                     let settings = self.session_launch_settings(id);
+                    let (prefix, arguments) =
+                        if kind == guild_session::HarnessKind::Pi && path == DeliveryPath::Live {
+                            // A live Pi turn uses the running process. Keep the
+                            // empty launch strings used by existing v2 receipts.
+                            (String::new(), String::new())
+                        } else {
+                            (
+                                settings.launch_prefixes.get(kind).to_owned(),
+                                super::body::launch_arguments(&settings, kind).into_owned(),
+                            )
+                        };
                     (
                         settings.permission_mode,
-                        settings.launch_prefixes.get(kind).to_owned(),
-                        super::body::launch_arguments(&settings, kind).into_owned(),
+                        prefix,
+                        arguments,
                         crate::network::snapshot()
                             .agent_environment(kind)
                             .map_err(str::to_owned)?,
@@ -1333,6 +1344,89 @@ pub(super) fn checked_holders(
 mod tests {
     use super::*;
     use gpui::AppContext;
+
+    #[gpui::test]
+    fn pi_live_receipt_is_reused_after_next_launch_settings_change(cx: &mut gpui::TestAppContext) {
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::pi_live_receipt_is_reused_after_next_launch_settings_change"
+        )) {
+            return;
+        }
+        use guild_session::{Desk, HarnessKind, Runs, SessionMode, SessionRecord};
+        use resume_handoff::{DeliveryPath, PiDelivery};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut desk = Desk::default();
+        desk.normalise();
+        let project = desk.open_in(desk.active_workspace(), dir.path());
+        let mut record = SessionRecord::new(
+            "Pi task".into(),
+            project,
+            dir.path().into(),
+            Runs::Pi(SessionMode::Terminal),
+        );
+        record.task = true;
+        record.harness_session = Some(uuid::Uuid::new_v4().to_string());
+        let id = desk.add_session(record);
+        let root = cx.new(|cx| Root::from_state(Default::default(), desk, cx));
+        root.update(cx, |root, cx| {
+            root.continuation_receipts = resume_handoff::Ledger::load(dir.path().join("receipts"));
+            let session = id.to_string();
+            let prompt = "Continue";
+            let mut live = root
+                .continuation_attempt(&session, "live", prompt, None, false)
+                .unwrap();
+            live.path = Some(DeliveryPath::Live);
+            let record = root.desk.session(id).unwrap();
+            // Pi v2 before the Settings row used empty prefix and arguments.
+            live.fingerprint = resume_handoff::fingerprint(&(
+                2,
+                HarnessKind::Pi,
+                DeliveryPath::Live,
+                prompt,
+                false,
+                &live.conversation,
+                record.project,
+                record.workspace,
+                &record.cwd,
+                &record.launch_selection,
+                &record.launch_permission,
+                root.desk.project(record.project).map(|p| &p.path),
+                (
+                    root.session_launch_settings(id).permission_mode,
+                    "",
+                    "",
+                    crate::network::snapshot()
+                        .agent_environment(HarnessKind::Pi)
+                        .unwrap(),
+                ),
+            ))
+            .unwrap();
+            root.continuation_receipts.reserve(&live).unwrap();
+            let expected = root
+                .continuation_receipts
+                .finish_pi_live(&live, PiDelivery::Started)
+                .unwrap();
+            let startup = root
+                .continuation_attempt(&session, "startup", prompt, None, false)
+                .unwrap();
+
+            root.settings.launch_prefixes.pi = "env PI_TEST=next-launch".into();
+            root.settings.launch_arguments.pi = "--thinking high".into();
+            let (answer, received) = std::sync::mpsc::channel();
+            root.command_resume_task(&session, "live", prompt, None, false, None, answer, cx);
+            let Answer::SessionContinuation { receipt } = received.try_recv().unwrap() else {
+                panic!("the recorded Pi live continuation should be returned");
+            };
+            assert_eq!(*receipt, expected);
+            let changed = root
+                .continuation_attempt(&session, "startup", prompt, None, false)
+                .unwrap();
+            assert_ne!(changed.fingerprint, startup.fingerprint);
+        });
+    }
+
     #[test]
     fn unrelated_codex_process_is_not_a_target_conversation_holder() {
         // The actual target rollout is checked separately using kernel file holders.

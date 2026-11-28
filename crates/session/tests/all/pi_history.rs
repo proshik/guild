@@ -1,7 +1,14 @@
 use guild_session::history::pi;
 use serde_json::json;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
 const ID: &str = "bfb6eeed-199b-45c6-8f42-dd58727e2570";
+
+fn file_identity(file: &Path) -> (u64, u64) {
+    let metadata = std::fs::metadata(file).unwrap();
+    (metadata.dev(), metadata.ino())
+}
 
 #[test]
 fn pi_usage_counts_both_branches_and_each_recording_source() {
@@ -25,7 +32,8 @@ fn pi_usage_counts_both_branches_and_each_recording_source() {
             saved
         });
     std::fs::write(&file, &saved).unwrap();
-    let total = pi::usage::Snapshot::read(&file, ID, cwd)
+    let identity = file_identity(&file);
+    let total = pi::usage::Snapshot::read(&file, ID, cwd, identity)
         .unwrap()
         .totals()
         .unwrap();
@@ -39,23 +47,29 @@ fn pi_usage_counts_both_branches_and_each_recording_source() {
         (31, 31, 31, 31)
     );
     assert_eq!(total.cost_usd, Some(31.0));
-    assert!(pi::usage::Snapshot::read(&file, "other", cwd).is_err());
+    assert!(pi::usage::Snapshot::read(&file, "other", cwd, identity).is_err());
     let other_worktree = cwd.join("other-worktree");
     std::fs::create_dir(&other_worktree).unwrap();
-    assert!(pi::usage::Snapshot::read(&file, ID, &other_worktree).is_err());
-    let snapshot = pi::usage::Snapshot::read(&file, ID, cwd).unwrap();
+    assert!(pi::usage::Snapshot::read(&file, ID, &other_worktree, identity).is_err());
+    let snapshot = pi::usage::Snapshot::read(&file, ID, cwd, identity).unwrap();
     assert_eq!(snapshot.clone().refresh().unwrap().totals(), Some(total));
     std::fs::write(&file, format!("{saved}{{\"type\":")).unwrap();
     assert!(snapshot.refresh().is_err());
     std::fs::write(&file, format!("{saved}{}\n", entries[4])).unwrap();
-    assert!(pi::usage::Snapshot::read(&file, ID, cwd).is_err());
+    assert!(pi::usage::Snapshot::read(&file, ID, cwd, identity).is_err());
     std::fs::write(&file, &saved).unwrap();
-    let snapshot = pi::usage::Snapshot::read(&file, ID, cwd).unwrap();
+    let snapshot = pi::usage::Snapshot::read(&file, ID, cwd, identity).unwrap();
     let replacement = cwd.join("replaced.jsonl");
-    let other = json!({"type":"session","version":3,"id":"a-different-id","cwd":cwd});
-    std::fs::write(&replacement, format!("{other}\n")).unwrap();
+    std::fs::write(&replacement, &saved).unwrap();
     std::fs::rename(replacement, &file).unwrap();
     assert!(snapshot.refresh().is_err());
+
+    assert!(pi::usage::Snapshot::read(&file, ID, cwd, identity).is_err());
+
+    let invalid =
+        json!({"type":"message","id":"g","parentId":"f","message":{"role":7,"usage":usage(64)}});
+    std::fs::write(&file, format!("{saved}{invalid}\n")).unwrap();
+    assert!(pi::usage::Snapshot::read(&file, ID, cwd, file_identity(&file)).is_err());
 }
 
 #[test]
@@ -65,7 +79,7 @@ fn pi_usage_keeps_known_tokens_when_cost_is_missing_and_distinguishes_zero() {
     let file = cwd.join("usage.jsonl");
     let header = json!({"type":"session","version":3,"id":ID,"cwd":cwd});
     std::fs::write(&file, format!("{header}\n")).unwrap();
-    let first = pi::usage::Snapshot::read(&file, ID, cwd).unwrap();
+    let first = pi::usage::Snapshot::read(&file, ID, cwd, file_identity(&file)).unwrap();
     assert!(first.totals().is_none());
     let zero = json!({"type":"usage","id":"a","parentId":null,
         "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}});

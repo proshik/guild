@@ -27,6 +27,8 @@ target = Path(sys.argv[1]).resolve()
 real_pi = Path(sys.argv[2]).resolve()
 preloaded = '--preload' in sys.argv[3:]
 restore = '--restore' in sys.argv[3:]
+stopped = '--stopped' in sys.argv[3:]
+metadata = '--metadata' in sys.argv[3:]
 winctl = os.environ.get('GUILD_TEST_WINCTL')
 if restore:
     assert winctl, 'GUILD_TEST_WINCTL must name the PID-targeted window tool'
@@ -63,6 +65,7 @@ threading.Thread(target=server.serve_forever,daemon=True).start()
 (agent/'settings.json').write_text(json.dumps({
     'defaultProvider': 'fixture', 'defaultModel': 'guild-fixture',
     'quietStartup': True, 'retry': {'enabled': False},
+    'compaction': {'enabled': False, 'keepRecentTokens': 1},
 }))
 (agent/'extensions').mkdir()
 (agent/'extensions'/'fixture.js').write_text(r"""
@@ -334,6 +337,106 @@ def restore_scenario(sid, receipt, request, resumed):
     print('Pi CLI, Recent, Sessions, crash/retry, legacy refusal, /new and desktop/workspace reopen passed')
 
 
+def stopped_scenario(sid):
+    global app, sock
+    initial = listing()[sid]
+    cid = initial['conversation']
+    source = Path(initial['pi_session_file'])
+    raw = source.read_bytes()
+
+    def continuation(key, text):
+        request = ('session', 'resume', sid, '--request-id', key,
+                   '--from-file', '-', '--front', '--json')
+        receipt = ok(*request, text=text)['receipt']
+        assert receipt['request']['path'] == 'startup', receipt
+        assert receipt['pi_launched'] and receipt['turn_started'], receipt
+        assert receipt['pi_delivery'] == 'started', receipt
+        assert ok(*request, text=text)['receipt'] == receipt
+        completed(sid)
+        assert listing()[sid]['conversation'] == cid
+        assert prompts.count(text) == 1, prompts
+        return receipt
+
+    ok('agent', 'stop', sid, '--json')
+    first = continuation('closed-fixture', '/literal stopped\n@witness Привет')
+    opened = new_path(sid, source)
+    assert opened.read_bytes().startswith(raw)
+    assert source.read_bytes() == raw
+
+    if metadata:
+        assert winctl, 'GUILD_TEST_WINCTL must name the PID-targeted window tool'
+        for command_text, kind, values in [
+            ('/name retained title', 'session_info', {'name': 'retained title'}),
+            ('/model', 'model_change', {'modelId': 'guild-fixture'}),
+            ('/compact', 'compaction', {}),
+        ]:
+            old_leaf = bound(sid)['leaf']
+            time.sleep(.45)
+            native(command_text)
+            if kind == 'model_change':
+                time.sleep(.4)
+                window_key(36)
+            def accepted():
+                latest = json.loads(opened.read_text().splitlines()[-1])
+                return (latest if latest.get('type') == kind
+                        and latest.get('id') != old_leaf
+                        and all(latest.get(k) == v for k, v in values.items())
+                        and bound(sid)['leaf'] == latest['id'] else None)
+            try:
+                observed = wait_for(accepted)
+            except AssertionError as error:
+                window_shot(kind + '-timeout.png')
+                raise AssertionError((command_text, listing()[sid], bound(sid))) from error
+            # Close on the first observed durable acknowledgement.
+            ok('agent', 'stop', sid, '--json')
+            snapshot = opened.read_bytes()
+            ok('session', 'resume', sid, '--front', '--json')
+            reopened = new_path(sid, opened)
+            assert reopened.read_bytes() == snapshot
+            assert bound(sid)['leaf'] == observed['id']
+            opened = reopened
+
+        tab = listing()[sid]['tab']
+        time.sleep(.45)
+        native('/quit')
+        wait_for(lambda: listing()[sid]['exited'])
+        continuation('retained-fixture', 'RETAINED_FIXTURE')
+        assert listing()[sid]['tab'] == tab
+
+    ok('agent', 'stop', sid, '--json')
+    wait_for(lambda: any(row['id'] == sid and not row['open'] for row in
+                        json.loads((work / '.guild/state.json').read_text())['sessions']))
+    app.terminate()
+    app.wait(timeout=8)
+    app, sock = start_app()
+    wait_for(lambda: sock.exists(), 12)
+    lookup = ok('session', 'continuation-status', sid, '--request-id',
+                'closed-fixture', '--json')['receipt']
+    assert lookup == first
+    if metadata:
+        project_extension = work / '.pi' / 'extensions' / 'trust.js'
+        project_extension.parent.mkdir(parents=True)
+        project_extension.write_text('export default function (pi) {}')
+        before = list(prompts)
+        previous = Path(bound(sid)['path'])
+        request = ('session', 'resume', sid, '--request-id', 'trust-expiry',
+                   '--from-file', '-', '--front', '--json')
+        receipt = ok(*request, text='EXPIRED_TRUST_FIXTURE')['receipt']
+        assert receipt['state'] == 'launched' and receipt['pi_launched'], receipt
+        assert receipt['pi_delivery'] == 'unavailable' and not receipt.get('turn_started')
+        assert listing()[sid]['status'] == 'waiting'
+        window_key(36)
+        new_path(sid, previous)
+        time.sleep(.6)
+        assert prompts == before
+        assert ok(*request, text='EXPIRED_TRUST_FIXTURE')['receipt'] == receipt
+        ok('agent', 'send', sid, '--from-file', '-', '--json', text='AFTER_TRUST_FIXTURE')
+        completed(sid)
+        assert prompts == [*before, 'AFTER_TRUST_FIXTURE']
+
+    print('Stopped Pi guarded continuation and restart lookup passed')
+
+
 def completed(sid):
     result = ok('agent', 'wait', sid, '--timeout', '10', '--json')
     assert result['status'] == 'done', result
@@ -387,6 +490,10 @@ try:
     if restore:
         restore_scenario(sid, first, request, resumed)
         raise SystemExit(0)
+    if stopped:
+        stopped_scenario(sid)
+        raise SystemExit(0)
+
 
 
     for name, state, expected in [

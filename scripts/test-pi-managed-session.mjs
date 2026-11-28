@@ -54,6 +54,7 @@ test("a managed bind needs an exact receipt and a tree selection reports the app
     defer = new Promise((resolve) => { reply = resolve; });
     const checkpoint = managed.checkpoint(ctx);
     assert.equal(handlers.get("input")(), undefined);
+    await Promise.resolve();
     leaf = "concurrent";
     reply();
     assert.equal(await checkpoint, false);

@@ -8,7 +8,7 @@ use std::{
         unix::net::UnixStream,
     },
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,8 @@ enum Request<'a> {
         leaf: Option<&'a str>,
         id: &'a str,
         text: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires: Option<u64>,
     },
 }
 
@@ -92,6 +94,41 @@ enum Disposition {
 }
 
 pub(crate) fn submit(socket: &Path, expected: &Binding, id: &str, text: &str) -> Outcome {
+    submit_bounded(
+        socket,
+        expected,
+        id,
+        text,
+        None,
+        Instant::now() + 2 * DEADLINE,
+    )
+}
+
+pub(crate) fn submit_restored(
+    target: &Target,
+    leaf: Option<&str>,
+    id: &str,
+    text: &str,
+    deadline: Instant,
+) -> Outcome {
+    submit_bounded(
+        &target.socket,
+        &target.binding,
+        id,
+        text,
+        Some(leaf),
+        deadline,
+    )
+}
+
+fn submit_bounded(
+    socket: &Path,
+    expected: &Binding,
+    id: &str,
+    text: &str,
+    restored_leaf: Option<Option<&str>>,
+    deadline: Instant,
+) -> Outcome {
     if id.is_empty()
         || id.len() > 128
         || text.len() > guild_session::resume_handoff::MAX_PROMPT_BYTES
@@ -101,28 +138,42 @@ pub(crate) fn submit(socket: &Path, expected: &Binding, id: &str, text: &str) ->
         return Outcome::Refused;
     }
     let inspect = Request::Inspect { binding: expected };
-    let reply = connect(socket).and_then(|mut link| {
+    let reply = connect_until(socket, deadline).and_then(|mut link| {
         send(&mut link, &inspect)?;
-        read(&mut link, Instant::now() + DEADLINE)
+        read(&mut link, deadline.min(Instant::now() + DEADLINE))
     });
     let leaf = match reply {
         Ok(Reply::Snapshot { binding, leaf }) if binding == *expected => leaf,
         Ok(Reply::Refused | Reply::Snapshot { .. }) => return Outcome::Refused,
         _ => return Outcome::Unavailable,
     };
+    if restored_leaf.is_some_and(|expected| leaf.as_deref() != expected) {
+        return Outcome::Refused;
+    }
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Outcome::Unavailable;
+    };
+    let expires = SystemTime::now()
+        .checked_add(remaining)
+        .and_then(|end| end.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64);
     let request = Request::Submit {
         binding: expected,
         leaf: leaf.as_deref(),
         id,
         text,
+        expires,
     };
-    let Ok(mut link) = connect(socket) else {
+    let Ok(mut link) = connect_until(socket, deadline) else {
         return Outcome::Unavailable;
     };
+    if Instant::now() >= deadline {
+        return Outcome::Unavailable;
+    }
     if send(&mut link, &request).is_err() {
         return Outcome::Uncertain { admitted: false };
     }
-    let until = Instant::now() + DEADLINE;
+    let until = deadline.min(Instant::now() + DEADLINE);
     let mut admitted = false;
     while let Ok(Reply::Delivery {
         id: reply_id,
@@ -144,11 +195,18 @@ pub(crate) fn submit(socket: &Path, expected: &Binding, id: &str, text: &str) ->
     Outcome::Uncertain { admitted }
 }
 
-fn connect(path: &Path) -> io::Result<BufReader<UnixStream>> {
+fn connect_until(path: &Path, deadline: Instant) -> io::Result<BufReader<UnixStream>> {
+    let timeout = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .map(|duration| duration.min(DEADLINE))
+            .ok_or(io::ErrorKind::TimedOut)
+    };
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    socket.connect_timeout(&SockAddr::unix(path)?, DEADLINE)?;
+    socket.connect_timeout(&SockAddr::unix(path)?, timeout()?)?;
     let stream = UnixStream::from(OwnedFd::from(socket));
-    stream.set_write_timeout(Some(DEADLINE))?;
+    stream.set_write_timeout(Some(timeout()?))?;
     Ok(BufReader::new(stream))
 }
 
@@ -268,6 +326,27 @@ mod tests {
             session_id: "pi-conversation".into(),
             session_file: "/fixture/transcript.jsonl".into(),
         }
+    }
+
+    #[test]
+    fn stopped_delivery_never_connects_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("r.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = Target {
+            socket,
+            binding: binding(),
+            turn: 0,
+        };
+        assert_eq!(
+            submit_restored(&target, Some("entry"), "request", "literal", Instant::now()),
+            Outcome::Unavailable
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

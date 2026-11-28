@@ -87,8 +87,11 @@ export async function startDelivery(path, runtime, generation, ctx, ownsGenerati
       }
       const report = (disposition) => reply(socket, { op: "delivery", id, disposition },
                                             disposition !== "admitted");
-      const { text } = request;
-      if (!current || !sameBinding(request.binding, binding) || request.leaf !== leaf || busy ||
+      const { text, expires } = request;
+      const admittedInTime = () => isCurrent() && (expires === undefined ||
+        (Number.isSafeInteger(expires) && Date.now() < expires));
+
+      if (!current || !admittedInTime() || !sameBinding(request.binding, binding) || request.leaf !== leaf || busy ||
           typeof text !== "string" || !text.trim() || text.includes("\0") ||
           Buffer.byteLength(text) > MAX_TEXT_BYTES) {
         report("refused");
@@ -102,7 +105,7 @@ export async function startDelivery(path, runtime, generation, ctx, ownsGenerati
         return;
       }
       busy = true;
-      void process[guarded](ui, { ...binding, leaf, id, text, isCurrent }, ({ id: response, disposition }) => {
+      void process[guarded](ui, { ...binding, leaf, id, text, isCurrent: admittedInTime }, ({ id: response, disposition }) => {
         if (response === id) report(disposition);
       }).catch(() => {
         // Dispatch was attempted. A closed channel represents unknown delivery.

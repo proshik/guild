@@ -70,9 +70,15 @@ pub fn pi_launch_helper(args: &[OsString]) -> Option<io::Error> {
         command.args(argv);
         if let Some(qualified) = qualified {
             qualified.apply(&mut command);
+        } else if std::env::var_os("GUILD_PI_REQUIRE_GUARDED").is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Stopped Pi continuation requires the qualified guarded runtime",
+            ));
         }
         let mut native = Command::new(&command.get_argv()[0]);
         native.args(&command.get_argv()[1..]);
+        native.env_remove("GUILD_PI_REQUIRE_GUARDED");
         for key in ["PATH", "PI_MANAGED_INSTALL_ROOT"] {
             if let Some(value) = command.get_env(key) {
                 native.env(key, value);

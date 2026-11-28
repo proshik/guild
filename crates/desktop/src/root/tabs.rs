@@ -1265,9 +1265,10 @@ impl Root {
         &mut self,
         id: SessionId,
         entity: gpui::EntityId,
-        leader: u32,
+        leader: Option<u32>,
         conversation: &str,
-        first: String,
+        first: Option<String>,
+        prepared: Option<super::pi_managed::PreparedPi>,
         front: bool,
         cx: &mut Context<Root>,
     ) -> Result<bool, String> {
@@ -1286,22 +1287,33 @@ impl Root {
             })
             .ok_or("Retained task body disappeared")?;
         let record = self.desk.session(id).ok_or("Task disappeared")?.clone();
-        if matches!(record.runs, Runs::Pi(_)) {
+        if matches!(record.runs, Runs::Pi(_)) && prepared.is_none() {
             return Err(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
         }
-        view.update(cx, |v, _| v.release_quiescent(leader))?;
-        let body = Body::open(
+        // A prepared Pi restore already reaped the proven-quiescent leader
+        // before taking the stopped-source journal reservation.
+        if prepared.is_none() {
+            view.update(cx, |v, _| {
+                v.release_quiescent(leader.ok_or("Retained owner disappeared")?)
+            })?;
+        }
+        let cwd = prepared
+            .as_ref()
+            .map_or(&record.cwd, |prepared| &prepared.launch.cwd)
+            .clone();
+        let body = Body::open_prepared(
             id,
             record.runs,
-            &record.cwd,
+            &cwd,
             Some(Conversation::Resume(conversation.into())),
             &self.session_launch_settings(id),
             self.theme,
             self.ide_port(),
             self.hook_launch(),
-            Some(first),
+            first,
             record.launch_selection.as_ref(),
             &self.start_size,
+            prepared,
             cx,
         );
         let launched = matches!(body, Body::Terminal { .. });
@@ -1407,7 +1419,32 @@ impl Root {
         };
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
         let body = if matches!(runs, Runs::Pi(_)) {
-            self.pending_pi_body(id, cwd, None, true, prepared, cx)
+            if prepared
+                .as_ref()
+                .is_some_and(|prepared| prepared.require_guarded)
+            {
+                let prepared = prepared.expect("guarded launch was prepared");
+                let cwd = prepared.launch.cwd.clone();
+                Body::open_prepared(
+                    id,
+                    runs,
+                    &cwd,
+                    Some(prepared.launch.conversation()),
+                    &self.session_launch_settings(id),
+                    self.theme,
+                    ide,
+                    hooks,
+                    None,
+                    self.desk
+                        .session(id)
+                        .and_then(|record| record.launch_selection.as_ref()),
+                    &self.start_size,
+                    Some(prepared),
+                    cx,
+                )
+            } else {
+                self.pending_pi_body(id, cwd, None, true, prepared, cx)
+            }
         } else {
             Body::open(
                 id,

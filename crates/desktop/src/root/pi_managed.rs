@@ -72,6 +72,7 @@ pub(crate) struct PreparedPi {
     pub managed: ManagedPi,
     pub session: SessionId,
     pub launch: PiLaunch,
+    pub require_guarded: bool,
 }
 
 impl PreparedPi {
@@ -87,6 +88,7 @@ impl PreparedPi {
             managed,
             session,
             launch,
+            require_guarded: false,
         })
     }
 }
@@ -97,7 +99,8 @@ pub struct PiLaunch {
     pub directory: PathBuf,
     pub cwd: PathBuf,
     pub lease: PathBuf,
-    id: Uuid,
+    pub(super) id: Uuid,
+    pub(super) leaf: Option<String>,
     file: Option<PathBuf>,
     binding: BindingEndpoint,
 }
@@ -146,7 +149,7 @@ impl ManagedPi {
         claim.reconcile_pending()?;
         let before = claim.current().cloned();
         claim.check_stopped(before.as_ref())?;
-        let (id, directory, restore) = if restoring {
+        let (id, directory, restore, leaf) = if restoring {
             let saved = claim
                 .resumable()
                 .filter(|saved| saved.cwd == cwd)
@@ -158,12 +161,22 @@ impl ManagedPi {
                 .parent()
                 .ok_or("Missing Pi generation directory.")?
                 .to_owned();
-            (saved.id, directory, Some(transition))
+            (
+                saved.id,
+                directory,
+                Some(transition),
+                Some(saved.leaf.clone()),
+            )
         } else {
             if before.is_some() {
                 return Err("This Guild session already owns a Pi conversation.".into());
             }
-            (Uuid::new_v4(), self.store.allocate()?.reserve()?, None)
+            (
+                Uuid::new_v4(),
+                self.store.allocate()?.reserve()?,
+                None,
+                None,
+            )
         };
         let file = restore.as_ref().map(|stage| stage.destination().to_owned());
         claim.reserve(
@@ -182,6 +195,7 @@ impl ManagedPi {
             cwd,
             lease: claim.lease_path(),
             id,
+            leaf,
             file,
             binding,
         })
@@ -282,7 +296,7 @@ impl PiLaunch {
         Ok(())
     }
 
-    fn conversation(&self) -> guild_session::Conversation {
+    pub(super) fn conversation(&self) -> guild_session::Conversation {
         if self.file.is_some() {
             guild_session::Conversation::Resume(self.id.to_string())
         } else {

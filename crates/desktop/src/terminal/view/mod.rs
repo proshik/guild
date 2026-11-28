@@ -1761,6 +1761,14 @@ pub(crate) fn open_prepared(
     {
         pi::compatible::wrap_launch(&mut command, material.path());
     }
+    if managed_pi
+        .as_ref()
+        .is_some_and(|prepared| prepared.require_guarded)
+    {
+        command.env("GUILD_PI_REQUIRE_GUARDED", "1");
+    } else {
+        command.env_remove("GUILD_PI_REQUIRE_GUARDED");
+    }
     let managed_timeout = std::time::Duration::from_secs(12);
     if let Some(prepared) = &managed_pi {
         let helper = std::env::current_exe().map_err(|error| TerminalError::Pty(error.into()))?;

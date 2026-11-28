@@ -212,6 +212,7 @@ impl Root {
                 prompt,
                 caller,
                 front,
+                deadline,
             } => {
                 self.command_resume_task(
                     session,
@@ -219,6 +220,7 @@ impl Root {
                     prompt,
                     caller.as_deref(),
                     *front,
+                    *deadline,
                     answer,
                     cx,
                 );

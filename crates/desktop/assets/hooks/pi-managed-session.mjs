@@ -17,6 +17,33 @@ export function managedSession(pi, launch, post) {
   let accepted;
   let ready = false;
   let revision = 0;
+  let subscription;
+  let queue = Promise.resolve();
+
+  let queued;
+  function checkpoint(ctx) {
+    if (!accepted) return Promise.resolve(false);
+    ready = false;
+    const generation = revision;
+    if (queued?.generation === generation) return queued.next;
+    const next = queue.then(() => {
+      if (queued?.next === next) queued = undefined;
+      if (generation !== revision || !accepted) return false;
+      return publish("checkpoint", ctx);
+    });
+    queued = { generation, next };
+    queue = next.catch(() => {});
+    return next;
+  }
+
+  function suspend() {
+    subscription?.();
+    subscription = undefined;
+    revision += 1;
+    accepted = undefined;
+    ready = false;
+  }
+
 
   function observe(ctx, binding = false) {
     const id = ctx.sessionManager.getSessionId();
@@ -33,7 +60,7 @@ export function managedSession(pi, launch, post) {
 
   async function publish(event, ctx) {
     ready = false;
-    const publishing = ++revision;
+    const publishing = revision;
     const binding = event === "bind";
     if (binding) accepted = undefined;
     try {
@@ -72,15 +99,23 @@ export function managedSession(pi, launch, post) {
       const { leaf } = observe(ctx);
       pi.appendEntry("guild.managed-leaf-v1", { parent: leaf || null });
       if (observe(ctx).leaf === leaf) throw new Error("Pi did not append its selected branch marker.");
-      await publish("checkpoint", ctx);
+      await checkpoint(ctx);
     } catch (error) {
       ctx.ui.notify(error.message, "error");
     }
   });
 
   return {
-    bind: (ctx) => publish("bind", ctx),
-    checkpoint: (ctx) => publish("checkpoint", ctx),
+    async bind(ctx) {
+      suspend();
+      const binding = revision;
+      await queue;
+      if (binding !== revision || !await publish("bind", ctx) || binding !== revision) return false;
+      const subscribe = process[Symbol.for("guild.pi.session-writes.v1")];
+      subscription = subscribe?.(ctx.sessionManager, () => checkpoint(ctx));
+      return true;
+    },
+    checkpoint,
     isReady(ctx) {
       if (!ready || !accepted) return false;
       try {
@@ -91,11 +126,7 @@ export function managedSession(pi, launch, post) {
         return false;
       }
     },
-    suspend() {
-      revision += 1;
-      accepted = undefined;
-      ready = false;
-    },
+    suspend,
   };
 }
 

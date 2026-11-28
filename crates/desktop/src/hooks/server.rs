@@ -143,7 +143,7 @@ pub fn parse(buf: &[u8]) -> Parsed {
 /// timeout: a shell that waits for ever is worse than one told nobody
 /// replied.
 fn answer_command(stream: &mut UnixStream, body: &[u8], commands: &mpsc::Sender<Asked>) {
-    let command = match serde_json::from_slice::<Command>(body) {
+    let mut command = match serde_json::from_slice::<Command>(body) {
         Ok(command) => command,
         // A command this window does not know is a newer `guild` talking
         // to an older window, and saying so is more use than `400`.
@@ -159,6 +159,10 @@ fn answer_command(stream: &mut UnixStream, body: &[u8], commands: &mpsc::Sender<
         }
     };
 
+    let expires = Instant::now() + ANSWER_PATIENCE;
+    if let Command::SessionResumeTask { deadline, .. } = &mut command {
+        *deadline = Some(expires);
+    }
     let (answering, answered) = mpsc::channel();
     if commands
         .send(Asked {
@@ -177,7 +181,7 @@ fn answer_command(stream: &mut UnixStream, body: &[u8], commands: &mpsc::Sender<
         return;
     }
 
-    match answered.recv_timeout(ANSWER_PATIENCE) {
+    match answered.recv_timeout(expires.saturating_duration_since(Instant::now())) {
         Ok(answer) => said(stream, 200, &answer),
         // **Not *failed*: unanswered.** A command that waits on git — a
         // worktree on a large repository — may still finish after the

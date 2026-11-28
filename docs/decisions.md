@@ -815,6 +815,16 @@ here; the comment beside the citation carries the rule it names.
       The logical conversation stays in the descriptor and dispatch pins the
       current physical file. A changed descriptor conflicts. A lost response
       remains uncertain and excludes another continuation.
+    - **Stopped task prompts use the same native admission.** Flush the
+      continuation reservation before preparing the stopped-source journal.
+      Record PTY process creation separately from native input. Dispatch once
+      after the exact new runtime binds its staged conversation and leaf, with
+      the admission deadline carried into Pi. Expiry leaves no deferred input.
+      The durable receipt survives restart and does not authorize replay.
+    - **Native metadata uses the managed checkpoint.** A qualified Pi runtime
+      observes persisted session metadata, including same-model selections.
+      Metadata, tree and settled reports serialize through the same private
+      checkpoint. Retirement cancels queued callbacks from that generation.
     - **Pi history reads only the saved conversation.** Match the exact session
       ID, bound file and canonical original worktree. History accepts Pi
       custom IDs. Guild-owned launch bindings require UUIDs. The v3 append-only

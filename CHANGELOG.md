@@ -16,6 +16,8 @@ would notice adds its line under `Unreleased` in its own branch.
 
 - Resume managed Pi conversations from Recent, Sessions, or `guild session resume`. Guild reopens the same conversation at its selected branch after a restart, with the rest of the tree available in Pi. Older external transcripts remain readable.
 
+- Continue a stopped managed Pi task with a prompt and look up its original delivery receipt after restarting Guild. Pi session names, model changes and compaction are saved for the next reopen.
+
 ## [v0.1.0] - 2026-11-28
 
 ### Fixed

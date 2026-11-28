@@ -533,6 +533,7 @@ fn public_cli_fixture(cx: &mut TestAppContext) {
                     prompt,
                     Some(&operator.to_string()),
                     false,
+                    None,
                     send,
                     cx,
                 )

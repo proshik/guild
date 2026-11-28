@@ -142,6 +142,11 @@ failure. The coordinator claim stays held from reservation until grant.
 The selected row preserves its native UUID at restore and only focuses a
 running tab that has the same attested UUID in the current workspace.
 
+The final `just check` passed with a private Cargo target and
+`GUILD_NO_GLOBAL_HOOKS=1`. The composed GLD-091 live fixture also passed
+the guarded send and receipt scenarios, wrapper fallback, and native
+startup with a custom Node preload.
+
 ## Limits / non-goals
 
 Use disposable state only. Live user windows, provider accounts, and

@@ -13,12 +13,15 @@ touches:
   - crates/desktop/src/root/command.rs
   - crates/desktop/src/root/body.rs
   - crates/desktop/src/root/usage.rs
+  - crates/desktop/src/root/usage/**
   - crates/desktop/src/terminal/view/**
+  - crates/desktop/src/theme/mod.rs
   - crates/desktop/src/view/settings/**
   - crates/desktop/src/view/usage.rs
   - crates/session/src/history/pi/**
   - crates/session/src/settings.rs
   - docs/decisions.md
+  - docs/design-system.md
   - tasks/GLD-097-pi-settings-and-usage.md
 harness: any
 reviews: {spec: 1, code: 1}
@@ -72,13 +75,15 @@ Settings provider and model, and explicit workflow thinking takes
 precedence over Settings thinking. With no explicit option for a restored
 choice, native Pi reads the model or thinking level from the saved branch.
 
-Use a bounded read-only source on a background worker. Identify the exact Pi
-conversation by its current binding and discard results when that binding
-changes. Match Pi's cumulative usage semantics for the full conversation,
-including entries before compaction and on saved branches. Check token
-and cost attribution against Pi's own session statistics before choosing the
-reader. Pi's session statistics are separate from the subscription quota
-windows shown for other harnesses.
+Read a bounded snapshot of the live binding's exact JSONL transcript on
+one background worker. Validate the header against the native ID and
+canonical original worktree. Accept results only for the same focused pane,
+owner runtime and generation, and bound file. While the card is open, check
+again about every two seconds and reuse an unchanged snapshot by file identity,
+size and timestamps. Refresh rereads the file. Pi gestures ask only for local
+usage. Count assistant, tool result, standalone usage, compaction and branch
+summary records across the saved tree as Pi 1.7.0 does. Show the estimated cost
+only when all counted usage records supply it.
 
 The boards are on **Guild — Screens → Proposals**, page
 `f8703b5a-600a-8013-8008-faa7b6c797d7`. The Settings board is
@@ -109,6 +114,18 @@ Guild, retained its exit code and receipt, reopened its output, and refused
 reuse of the request ID with a different descriptor. These are baseline
 checks for existing behavior. The proposed Settings and Usage changes still
 need their own checks.
+
+The Settings checks launched native Pi with a literal Unicode environment value
+and a thinking option, then reopened the exact managed conversation with those
+settings. A reserved environment variable was refused before launch. Direct,
+Proxy and Follow were exercised with a configured Pi prefix. The Settings
+review findings were addressed.
+
+Usage history tests cover all five native usage sources across branches,
+known zero and unknown cost, exact file identity and worktree, incomplete
+writes, duplicate entries, and replacement of a cached transcript. The
+desktop fixture exercises delayed readings across focus and generation changes.
+The combined native Usage and approved-board comparison remain to be run.
 
 ## Limits / non-goals
 

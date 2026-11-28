@@ -813,6 +813,8 @@ pub mod space {
     pub const USAGE_WINDOW_MARGIN_PX: f32 = 8.0;
     /// Usage bars follow the measured five-point rounded reference.
     pub const USAGE_BAR_HEIGHT: Rems = from_px(5.0);
+    /// The compact metric rows in the Pi Usage card.
+    pub const USAGE_METRIC_ROW: Rems = from_px(22.0);
     /// The usage card's width — the language servers' list's. Section 5.
     pub const USAGE_CARD: Rems = from_px(360.0);
     /// The column *All providers* says a reset in — `3d 11h` at `meta`

@@ -667,6 +667,15 @@ impl TerminalTab {
                 .is_some_and(|tracker| tracker.is_bound_to(id))
     }
 
+    pub(crate) fn pi_usage_binding(&self) -> Option<pi::UsageBinding> {
+        if self.exited() {
+            return None;
+        }
+        self.pi
+            .as_ref()?
+            .usage_binding(self.runtime_identity()?, self.pi_owner.as_deref()?)
+    }
+
     pub(crate) fn take_pi_startup_turn(&mut self) -> bool {
         self.pi.as_mut().is_some_and(pi::Tracker::take_startup_turn)
     }

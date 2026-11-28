@@ -419,7 +419,7 @@ The halo around the dot is the device that enlivens the indicators the most. Do 
 | Language server state | detail cut at 240, a bar 48 by 3, its list 360 wide |
 | Update control | 24 high; 7 either side; card surface, divider outline, neutral interaction hover |
 | Release notes | the card over Update 360 wide with at most 8 entries; What's new 460 wide, its list up to 440 |
-| Title bar tools | the usage chip 18 high, 6 either side, a disc of 7; its card 360 wide, a window's rounded bar 5 high, one-line name/share/reset rows; Open In a split capsule 48×24 |
+| Title bar tools | the usage chip 18 high, 6 either side, a disc of 7; its card 360 wide, a window's rounded bar 5 high, one-line name/share/reset rows, Pi session metric rows 22 high; Open In a split capsule 48×24 |
 | Start screen | a column at most 560 wide; the default card 60 high with a disc of 32; a tile 84 high, 8 apart; a row 32 |
 | Area and pane | at least 320 across and 160 down |
 | Pane outline | radius 6, 2 in |

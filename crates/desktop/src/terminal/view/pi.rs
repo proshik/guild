@@ -68,6 +68,15 @@ pub(crate) struct Identity {
     pub file: PathBuf,
 }
 
+/// Read-only identity of the current Pi generation. It carries no input authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UsageBinding {
+    pub runtime: String,
+    pub generation: u64,
+    pub identity: Identity,
+    pub cwd: PathBuf,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct Event {
     event: String,
@@ -270,6 +279,23 @@ impl Tracker {
         self.identity
             .as_ref()
             .is_some_and(|identity| identity.id == id)
+    }
+
+    pub(super) fn usage_binding(
+        &self,
+        runtime: &str,
+        owner: &crate::root::pi_managed::BindingAuthority,
+    ) -> Option<UsageBinding> {
+        let identity = self.identity.as_ref()?;
+        let id = uuid::Uuid::parse_str(&identity.id).ok()?;
+        owner
+            .permits(self.pid?, self.generation, id, &identity.file, &self.cwd)
+            .then(|| UsageBinding {
+                runtime: runtime.to_owned(),
+                generation: self.generation,
+                identity: identity.clone(),
+                cwd: self.cwd.clone(),
+            })
     }
 
     pub(super) fn take_startup_turn(&mut self) -> bool {

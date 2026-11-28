@@ -863,6 +863,14 @@ labels! {
     UsageNotSignedIn,
     UsageRefresh,
     UsageAsking,
+    PiUsageCurrentSession,
+    PiUsageInput,
+    PiUsageOutput,
+    PiUsageCacheRead,
+    PiUsageCacheWrite,
+    PiUsageCost,
+    PiUsageEmpty,
+    PiUsageLocalSource,
     /// The Open In button's tooltip — M12.10.
     OpenInButton,
     OpenInAppsTitle,
@@ -2655,6 +2663,22 @@ impl Ui {
             Language::English => format!("{left}% left"),
             Language::Russian => format!("осталось {left}%"),
         }
+    }
+
+    pub(crate) fn usage_tokens(self, tokens: u64) -> String {
+        let separator = match self.0 {
+            Language::English => ',',
+            Language::Russian => '\u{a0}',
+        };
+        let digits = tokens.to_string();
+        let mut formatted = String::new();
+        for (index, digit) in digits.chars().enumerate() {
+            if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                formatted.push(separator);
+            }
+            formatted.push(digit);
+        }
+        formatted
     }
 
     /// A duration as the usage card says it: *4d 11h*, *4д 11ч*.

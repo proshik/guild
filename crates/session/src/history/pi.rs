@@ -1,6 +1,7 @@
 //! Read-only Pi v3 history. The on-disk tree cannot witness a live /tree selection.
 
 pub mod managed;
+pub mod usage;
 
 use super::{Past, one_line};
 use crate::HarnessKind;

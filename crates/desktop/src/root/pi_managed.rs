@@ -2,11 +2,14 @@
 
 use crate::system::pi_runtime::{Coordinator, Intent, LaunchGate};
 use guild_session::SessionId;
-use guild_session::history::pi::managed::{ObservedBinding, PrivateStore};
+use guild_session::history::pi::managed::{ObservedBinding, PrivateStore, SavedBinding};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
+
+mod binding;
+use binding::BindingEndpoint;
 
 /// Private journal and transcript roots for one desktop's state.
 pub struct ManagedPi {
@@ -23,6 +26,7 @@ pub struct PiLaunch {
     pub lease: PathBuf,
     id: Uuid,
     file: Option<PathBuf>,
+    binding: BindingEndpoint,
 }
 
 impl ManagedPi {
@@ -39,28 +43,18 @@ impl ManagedPi {
         })
     }
 
-    /// Identify a Recent row by its exact durable native file, not by UUID
-    /// alone. The launch transaction rechecks the snapshot and lease.
-    pub fn owns_history_row(
-        &self,
-        session: SessionId,
-        cwd: &Path,
-        file: &Path,
-        native_id: Uuid,
-    ) -> bool {
+    /// Resolve a record's sealed journal binding. The launch transaction
+    /// checks the source and lease again before allocating a generation.
+    pub fn saved_binding(&self, session: SessionId) -> Option<SavedBinding> {
         if !self
             .ownership
             .join(session.to_string())
             .join("owner.json")
             .is_file()
         {
-            return false;
+            return None;
         }
-        self.journal.claim(session).is_ok_and(|claim| {
-            claim.resumable().is_some_and(|binding| {
-                binding.cwd == cwd && binding.path == file && binding.id == native_id
-            })
-        })
+        self.journal.claim(session).ok()?.resumable().cloned()
     }
 
     /// Prepare a fresh launch or stage the current stopped conversation.
@@ -74,9 +68,11 @@ impl ManagedPi {
         let cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
         let runtime = Uuid::new_v4();
         let gate = LaunchGate::new(runtime)?;
+        let binding = BindingEndpoint::new().map_err(|error| error.to_string())?;
         let mut claim = self.journal.claim(session)?;
         claim.reconcile_pending()?;
         let before = claim.current().cloned();
+        claim.check_stopped(before.as_ref())?;
         let (id, directory, restore) = if restoring {
             let saved = claim
                 .resumable()
@@ -114,6 +110,7 @@ impl ManagedPi {
             lease: claim.lease_path(),
             id,
             file,
+            binding,
         })
     }
 
@@ -162,6 +159,55 @@ impl ManagedPi {
 }
 
 impl PiLaunch {
+    /// Managed storage and startup are owned by the reserved launch.
+    pub fn check_arguments(args: &[String]) -> Result<(), String> {
+        const RESERVED: &[&str] = &[
+            "--",
+            "--session",
+            "--session-dir",
+            "--session-id",
+            "--continue",
+            "-c",
+            "--resume",
+            "-r",
+            "--fork",
+            "--no-session",
+            "--export",
+            "--print",
+            "-p",
+            "--mode",
+        ];
+        if args.iter().any(|arg| {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            RESERVED.contains(&flag)
+        }) {
+            return Err("Pi launch arguments override the managed interactive session.".into());
+        }
+        Ok(())
+    }
+
+    pub fn binding_path(&self) -> &Path {
+        self.binding.path()
+    }
+
+    /// On the launch worker, confirm the waiting child and serve its durable
+    /// reports while the window keeps the terminal's ownership token.
+    pub fn run(
+        self,
+        managed: ManagedPi,
+        session: SessionId,
+        pid: u32,
+        owner: std::sync::Weak<()>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        managed.grant(session, &self, timeout, |peer| {
+            peer == pid && owner.strong_count() != 0
+        })?;
+        self.binding
+            .serve(managed, session, self.gate.runtime(), pid, owner);
+        Ok(())
+    }
+
     pub fn session_args(&self) -> Vec<OsString> {
         let mut args = vec!["--session-dir".into(), self.directory.as_os_str().into()];
         if let Some(file) = &self.file {
@@ -176,6 +222,23 @@ impl PiLaunch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_storage_flags_cannot_be_overridden() {
+        for flag in [
+            "--session=/tmp/another.jsonl",
+            "--no-session",
+            "-r",
+            "--",
+            "--mode=rpc",
+        ] {
+            assert!(PiLaunch::check_arguments(&[flag.into()]).is_err());
+        }
+        assert!(
+            PiLaunch::check_arguments(&["--offline".into(), "--model".into(), "fixture".into()])
+                .is_ok()
+        );
+    }
 
     #[test]
     fn restore_refuses_legacy_records_and_can_retry_an_ungranted_reservation() {

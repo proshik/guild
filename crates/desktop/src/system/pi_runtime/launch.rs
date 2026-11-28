@@ -217,7 +217,7 @@ fn parse<T: std::str::FromStr>(value: &OsStr) -> Result<T, String> {
         .ok_or_else(|| "Invalid Pi launch arguments.".into())
 }
 
-fn peer_pid(stream: &UnixStream) -> Result<u32, String> {
+pub(crate) fn peer_pid(stream: &UnixStream) -> Result<u32, String> {
     let mut pid: libc::pid_t = 0;
     let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
     // SAFETY: pid and len are initialized writable storage for LOCAL_PEERPID.

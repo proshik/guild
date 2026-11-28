@@ -4,6 +4,7 @@ mod control;
 mod launch;
 
 pub use control::{Claim, Coordinator, Intent};
+pub(crate) use launch::peer_pid;
 pub use launch::{LaunchGate, WaitingChild, entry};
 
 use std::fs::{self, File, OpenOptions, Permissions};

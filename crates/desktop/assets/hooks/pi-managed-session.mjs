@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, openSync } from "node:fs";
+import { createConnection } from "node:net";
 import { dirname, extname } from "node:path";
 
 function syncPath(path) {
@@ -17,29 +18,29 @@ export function managedSession(pi, launch, post) {
   let ready = false;
   let revision = 0;
 
-  function observe(ctx) {
+  function observe(ctx, binding = false) {
     const id = ctx.sessionManager.getSessionId();
     const file = ctx.sessionManager.getSessionFile();
-    const leaf = ctx.sessionManager.getLeafId() ?? "";
+    let leaf = ctx.sessionManager.getLeafId() ?? "";
     if (ctx.cwd !== launch.cwd || !id || !file ||
         dirname(file) !== launch.directory || extname(file) !== ".jsonl") {
       throw new Error("Pi switched outside its reserved conversation directory.");
     }
+    // A fresh session can have in-memory entries before Pi creates its file.
+    if (binding && !lstatSync(file, { throwIfNoEntry: false })) leaf = "";
     return { id, file, leaf };
   }
 
   async function publish(event, ctx) {
     ready = false;
     const publishing = ++revision;
+    const binding = event === "bind";
+    if (binding) accepted = undefined;
     try {
-      const observed = observe(ctx);
+      const observed = observe(ctx, binding);
       if (event === "checkpoint" &&
           (observed.id !== accepted?.id || observed.file !== accepted?.file)) {
         throw new Error("Pi changed its conversation before binding it.");
-      }
-      // Pi can have in-memory startup entries before it creates the JSONL.
-      if (event === "bind" && !lstatSync(observed.file, { throwIfNoEntry: false })) {
-        observed.leaf = "";
       }
       if (observed.leaf) {
         syncPath(observed.file);
@@ -50,19 +51,22 @@ export function managedSession(pi, launch, post) {
         throw new Error("Guild did not accept this Pi binding.");
       }
       if (publishing !== revision) return false;
+      const current = observe(ctx, binding);
+      if (current.id !== observed.id || current.file !== observed.file ||
+          current.leaf !== observed.leaf) return false;
       accepted = observed;
       ready = true;
     } catch (error) {
       ctx.ui.notify(error.message, "error");
     }
-    return ready;
+    return publishing === revision && ready;
   }
 
   pi.on("input", () => {
-    if (!ready) return { action: "handled" };
+    if (!accepted) return { action: "handled" };
   });
   pi.on("session_tree", async (_event, ctx) => {
-    if (!ready) return;
+    if (!accepted) return;
     ready = false;
     try {
       const { leaf } = observe(ctx);
@@ -77,9 +81,34 @@ export function managedSession(pi, launch, post) {
   return {
     bind: (ctx) => publish("bind", ctx),
     checkpoint: (ctx) => publish("checkpoint", ctx),
+    isReady: () => ready,
     suspend() {
       revision += 1;
+      accepted = undefined;
       ready = false;
     },
   };
+}
+
+// The private socket identifies the window's process reservation. The echoed
+// nonce is sent only after the coordinator flushes the new binding.
+export function postManagedBinding(socket, message) {
+  return new Promise((resolve) => {
+    const client = createConnection(socket);
+    let reply = "";
+    function finish(value) {
+      resolve(value);
+      client.destroy();
+    }
+    client.setTimeout(5000, () => finish(undefined));
+    client.setEncoding("utf8");
+    client.on("error", () => finish(undefined));
+    client.on("close", () => finish(undefined));
+    client.on("data", (chunk) => {
+      reply += chunk;
+      if (reply.length > 37) finish(undefined);
+      else if (reply.endsWith("\n")) finish(reply.slice(0, -1));
+    });
+    client.on("connect", () => client.write(JSON.stringify(message) + "\n"));
+  });
 }

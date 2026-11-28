@@ -572,11 +572,28 @@ impl Runs {
         caller: Option<SessionId>,
         origin: OriginBinding,
     ) -> Result<WorkflowReply, String> {
-        if origin.harness == guild_session::HarnessKind::Pi {
-            return Err("workflow.origin: Pi is supported for managed child roles only".into());
-        }
         if caller.is_some_and(|id| id != origin.session) {
             return Err("workflow.authority: only the actual origin initiates".into());
+        }
+        if origin.harness == guild_session::HarnessKind::Pi {
+            let mut expected = origin.clone();
+            expected.area = None;
+            let observations = self.observations.read().unwrap_or_else(|e| e.into_inner());
+            if !observations
+                .get(&origin.session.to_string())
+                .is_some_and(|native| {
+                    let mut binding = native.binding.clone();
+                    binding.area = None;
+                    binding == expected
+                        && !native.task
+                        && native.identity_qualified
+                        && native.has_required_owner()
+                })
+            {
+                return Err(
+                    "workflow.origin: Pi requires the exact owned native runtime generation".into(),
+                );
+            }
         }
         if origin.conversation.as_deref().is_none_or(str::is_empty) {
             return Err("workflow.origin: exact conversation is not yet qualified; wait for the native identity hook before starting".into());
@@ -1513,6 +1530,49 @@ mod tests {
             "{reply:?}"
         );
     }
+    #[test]
+    fn pi_origin_requires_an_owned_generation_before_reserving_a_run() {
+        for qualified in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spec, mut binding) = fixture(dir.path());
+            binding.harness = guild_session::HarnessKind::Pi;
+            binding.conversation = Some(uuid::Uuid::new_v4().to_string());
+            let mut runs = Runs {
+                entry_enabled: true,
+                ..Runs::default()
+            };
+            runs.observations.write().unwrap().insert(
+                binding.session.to_string(),
+                reconciliation::Native {
+                    binding: binding.clone(),
+                    task: false,
+                    selection: None,
+                    permission: Some(guild_session::PermissionMode::Manual),
+                    status: "Done".into(),
+                    holders: vec![42],
+                    identity_qualified: true,
+                    pi_owner: qualified.then_some(reconciliation::PiOwner {
+                        pid: 42,
+                        birth: 100,
+                        generation: 1,
+                    }),
+                },
+            );
+            let reply = runs.execute(
+                &WorkflowCommand::Start { spec },
+                Some(binding.session),
+                Some(binding),
+                &[],
+            );
+            if qualified {
+                assert!(matches!(reply, WorkflowReply::Receipt { .. }), "{reply:?}");
+            } else {
+                assert!(matches!(reply, WorkflowReply::Gap { .. }), "{reply:?}");
+                assert!(!dir.path().join(".guild/workflow-runs").exists());
+            }
+        }
+    }
+
     #[test]
     fn configured_capabilities_replay_qualified_positive_negative_and_unknown_host_observations() {
         for (native_support, expected_support, ambiguous) in [

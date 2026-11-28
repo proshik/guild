@@ -24,7 +24,7 @@ pub(in crate::root::workflow) struct PiOwner {
 pub(in crate::root::workflow) type Observations = Arc<RwLock<BTreeMap<String, Native>>>;
 
 impl Native {
-    fn has_required_owner(&self) -> bool {
+    pub(super) fn has_required_owner(&self) -> bool {
         self.binding.harness != guild_session::HarnessKind::Pi
             || self.pi_owner.as_ref().is_some_and(|owner| {
                 self.holders == [owner.pid]

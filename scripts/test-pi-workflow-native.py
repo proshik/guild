@@ -19,11 +19,10 @@ root = Path(tempfile.mkdtemp(prefix="gld093-live-", dir="/tmp")).resolve()
 print(root, flush=True)
 agent = root / "pi-agent"
 work = root / "work"
-storage = root / "storage"
 bindir = root / "bin"
 state = root / "state"
 shell_dir = root / "shell"
-for directory in (agent, work, storage, bindir, state, shell_dir):
+for directory in (agent, work, bindir, state, shell_dir):
     directory.mkdir(mode=0o700)
 target = Path(sys.argv[1]).resolve(strict=True)
 case = sys.argv[3]
@@ -82,16 +81,16 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
     )
 )
 (agent / "extensions").mkdir()
-fixture_extension = agent / "extensions" / "fixture-provenance.mjs"
+fixture_extension = agent / "extensions" / "fixture-provenance.js"
 fixture_extension.write_text(
     """
 import {appendFileSync} from "node:fs";
-import {execFileSync} from "node:child_process";
+import {join} from "node:path";
 export default function(pi) {
   pi.on("session_start", () => {
-    const status = JSON.parse(execFileSync("guild",["agent","list","--json"], {encoding:"utf8"}));
-    appendFileSync(process.env.GLD093_PROVENANCE, JSON.stringify({
-      session: process.env.GUILD_SESSION, socket: process.env.GUILD_SOCKET, agents: status.agents.length, pid: process.pid, argv: process.argv
+    if (!process.env.GUILD_SESSION) return;
+    appendFileSync(join(process.env.HOME, "provenance.jsonl"), JSON.stringify({
+      session: process.env.GUILD_SESSION, pid: process.pid, argv: process.argv
     }) + "\n");
   });
 }
@@ -100,41 +99,24 @@ export default function(pi) {
 (agent / "settings.json").write_text(
     json.dumps(
         {
-            "retry": {
-                "enabled": True,
-                "maxRetries": 1,
-                "baseDelayMs": 200,
-                "maxDelayMs": 1000,
-            },
+            "defaultProvider": "fixture",
+            "defaultModel": "guild-fixture",
+            "retry": {"enabled": False},
             "quietStartup": True,
         }
     )
 )
 (work / "AGENTS.md").write_text("GLD093_PROJECT_MARKER\n")
 (work / "witness").write_text("GLD093_FILE_CONTENT\n")
-subprocess.run(["/usr/bin/git", "init", "-q", work], check=True)
-subprocess.run(
-    [
-        "/usr/bin/git",
-        "-C",
-        work,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "--allow-empty",
-        "-qm",
-        "Fixture root",
-    ],
-    check=True,
-)
-pi = bindir / "pi"
+git_env = {
+    "HOME": str(root),
+    "PATH": "/usr/bin:/bin",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+}
+subprocess.run(["/usr/bin/git", "init", "--template=", "-q", work], env=git_env, check=True)
 real_pi = Path(sys.argv[2]).resolve(strict=True)
-pi.write_text(
-    f'#!/bin/sh\nexec {shlex.quote(str(real_pi))} --offline --no-mcp --session-dir {shlex.quote(str(storage))} --extension {shlex.quote(str(fixture_extension))} "$@"\n'
-)
-pi.chmod(0o755)
+(bindir / "pi").symlink_to(real_pi)
 path = f"{bindir}:{target}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"]:
     (shell_dir / name).write_text(f"export PATH={shlex.quote(path)}\n")
@@ -143,7 +125,7 @@ sandbox.write_text(
     '(version 1)\n(allow default)\n(deny network-outbound (remote ip))\n(allow network-outbound (remote ip "localhost:*"))\n(deny process-exec (literal "/usr/bin/security"))\n'
 )
 env = {
-    "HOME": str(root),
+    **git_env,
     "PATH": path,
     "SHELL": "/bin/zsh",
     "ZDOTDIR": str(shell_dir),
@@ -154,12 +136,13 @@ env = {
     "CODEX_HOME": str(root / "empty-codex"),
     "CLAUDE_CONFIG_DIR": str(root / "empty-claude"),
     "XDG_CONFIG_HOME": str(root / "conf"),
-    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "XDG_DATA_HOME": str(root / "share"),
     "RUST_LOG": "warn",
-    "GLD093_PROVENANCE": str(root / "provenance.jsonl"),
 }
 (work / "task.md").write_text("Fixture contract\n")
-subprocess.run(["/usr/bin/git", "-C", work, "add", "task.md", "AGENTS.md", "witness"], check=True)
+subprocess.run(
+    ["/usr/bin/git", "-C", work, "add", "task.md", "AGENTS.md", "witness"], env=git_env, check=True
+)
 subprocess.run(
     [
         "/usr/bin/git",
@@ -173,6 +156,7 @@ subprocess.run(
         "-qm",
         "Fixture contract",
     ],
+    env=git_env,
     check=True,
 )
 (state / "settings.json").write_text(json.dumps({"development_workflows": True}))

@@ -149,9 +149,11 @@ used real Pi 1.7.0, a loopback model with fixture credentials, and the real
 Guild socket. The checks covered normal completion, retry after 429,
 failure after 401, concurrent sessions with distinct exact IDs, literal
 Unicode and multiline input, missing and old binary refusals, a fresh CLI
-worktree task, and wait exit code 6 after process exit. Restart retained
-the exact identity of closed and previously open sessions without
-launching a replacement. Explicit reopen was refused. A fixture extension
+worktree task, and wait exit code 6 after process exit. Switching away from the workspace and back over the real Guild socket
+preserved the exact conversation and the original Pi launch PID. The
+subsequent restart retained the record without launching a replacement.
+Restart also retained the exact identity of closed and previously open
+sessions. Explicit reopen was refused. A fixture extension
 also invoked the bundled CLI with the assigned Guild socket and session
 environment. The saved project record contained the exact Pi UUID and
 absolute session file, including after stopping the window immediately
@@ -176,8 +178,13 @@ and the fallback install hints. Earlier runs passed formatting, Clippy,
 boundaries, session tests and CLI tests. Retained PTY cleanup, legacy
 OpenCode continuation and the Git fetch-timeout fixture failed
 intermittently in the desktop suites and each passed on an isolated
-rerun. The parent session is running `GUILD_NO_GLOBAL_HOOKS=1 just check`
-on `77760b4`; the full result is pending.
+rerun. On `77760b4`, `GUILD_NO_GLOBAL_HOOKS=1 just check` stopped
+after the desktop library suite reported 1,187 passes and one failure.
+`root::resume_handoff::tests::continuation_waits_for_a_wrapped_owned_rollout_holder`
+timed out waiting for its inspector and passed in isolation on both the
+baseline and integrated builds. The desktop integration suite ran
+separately with `--test-threads=2` and reported 1,553 passed, 9 ignored,
+and zero failures.
 
 ## Limits / non-goals
 

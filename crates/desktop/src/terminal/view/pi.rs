@@ -62,7 +62,7 @@ pub(crate) struct Event {
     turn: u64,
     aborted: Option<bool>,
     #[serde(flatten)]
-    identity: Identity,
+    identity: Option<Identity>,
 }
 
 pub(crate) enum Witness {
@@ -80,6 +80,7 @@ pub(super) struct Tracker {
     generation: u64,
     sequence: u64,
     turn: u64,
+    trust_pending: bool,
     live_turn: bool,
     early_working: bool,
     native_working: bool,
@@ -104,15 +105,36 @@ impl Tracker {
             || self.pid.is_some_and(|known| known != pid)
             || generation == 0
             || sequence == 0
-            || !identity.file.is_absolute()
-            || identity.file.extension().is_none_or(|ext| ext != "jsonl")
-            || uuid::Uuid::parse_str(&identity.id).is_err()
             || generation < self.generation
             || (generation == self.generation && sequence <= self.sequence)
         {
             return Witness::Ignored;
         }
-        if name == "bind" && generation > self.generation && turn == 0 {
+        if name == "project_trust"
+            && identity.is_none()
+            && self.identity.is_none()
+            && generation > self.generation
+            && turn == 0
+        {
+            // The extension can see the trust check before Pi has a session ID.
+            // The terminal's following Blocked report says if Pi actually asked.
+            self.discontinuity();
+            self.trust_pending = true;
+            self.pid = Some(pid);
+            self.generation = generation;
+            self.sequence = sequence;
+            return Witness::Ignored;
+        }
+        let Some(identity) = identity else {
+            return Witness::Ignored;
+        };
+        if !identity.file.is_absolute()
+            || identity.file.extension().is_none_or(|ext| ext != "jsonl")
+            || uuid::Uuid::parse_str(&identity.id).is_err()
+        {
+            return Witness::Ignored;
+        }
+        if name == "bind" && (generation > self.generation || self.trust_pending) && turn == 0 {
             self.discontinuity();
             self.identity = Some(identity.clone());
             self.pid = Some(pid);
@@ -166,8 +188,25 @@ impl Tracker {
     }
 
     pub(super) fn report(&mut self, report: Option<&Report>) -> Option<Reported> {
-        let report = report?;
-        if self.identity.is_none() || report.app.as_deref() != Some("pi") {
+        let Some(report) = report else {
+            if self.status == Some("waiting") {
+                self.status = None;
+                return Some(Reported::Idle);
+            }
+            return None;
+        };
+        if report.app.as_deref() != Some("pi") || report.id.is_some() {
+            return None;
+        }
+        if report.state == State::Blocked && (self.identity.is_some() || self.trust_pending) {
+            self.status = Some("waiting");
+            return Some(Reported::Blocked(report.kind));
+        }
+        if self.identity.is_none() {
+            if self.status == Some("waiting") && report.state == State::Idle {
+                self.status = None;
+                return Some(Reported::Idle);
+            }
             return None;
         }
         match report.state {
@@ -192,7 +231,9 @@ impl Tracker {
                     self.native_working = false;
                     self.native_done = false;
                     self.status = None;
-                } else if self.turn == 0 && self.status.is_none() {
+                } else if self.status == Some("waiting")
+                    || (self.turn == 0 && self.status.is_none())
+                {
                     self.status = Some("idle");
                 }
                 Some(Reported::Idle)
@@ -222,6 +263,7 @@ impl Tracker {
     }
 
     pub(super) fn discontinuity(&mut self) {
+        self.trust_pending = false;
         self.live_turn = false;
         self.early_working = false;
         self.native_working = false;
@@ -252,10 +294,10 @@ mod tests {
             cwd: CWD.into(),
             turn,
             aborted: None,
-            identity: Identity {
+            identity: Some(Identity {
                 id: ID.into(),
                 file: FILE.into(),
-            },
+            }),
         }
     }
 
@@ -281,6 +323,65 @@ mod tests {
             Witness::Bound(identity) if identity.id == ID && identity.file == Path::new(FILE)
         ));
         tracker
+    }
+
+    #[test]
+    fn trust_wait_needs_the_owned_launch_and_bind_replaces_it() {
+        let mut tracker = Tracker {
+            cwd: CWD.into(),
+            ..Tracker::default()
+        };
+        let blocked = native(State::Blocked, "pi");
+        assert_eq!(tracker.report(Some(&blocked)), None);
+        let foreign = serde_json::json!({
+            "event":"project_trust", "pid":10, "generation":1, "sequence":1,
+            "cwd":"/other", "turn":0
+        });
+        let trust = serde_json::json!({
+            "event":"project_trust", "pid":10, "generation":1, "sequence":1,
+            "cwd":CWD, "turn":0
+        });
+        assert!(matches!(
+            tracker.witness(serde_json::from_value(foreign).unwrap()),
+            Witness::Ignored
+        ));
+        assert_eq!(tracker.report(Some(&blocked)), None);
+        tracker.witness(serde_json::from_value(trust.clone()).unwrap());
+        assert_eq!(tracker.status(), "unknown");
+        assert_eq!(
+            tracker.report(Some(&blocked)),
+            Some(Reported::Blocked(None))
+        );
+        assert_eq!(tracker.status(), "waiting");
+        assert!(matches!(
+            tracker.witness(event("bind", 2, 0)),
+            Witness::Bound(_)
+        ));
+        assert_eq!(tracker.status(), "unknown");
+        assert!(matches!(
+            tracker.witness(serde_json::from_value(trust).unwrap()),
+            Witness::Ignored
+        ));
+        assert_eq!(tracker.report(Some(&native(State::Done, "pi"))), None);
+
+        tracker.witness(event("begin", 3, 1));
+        assert_eq!(
+            tracker.report(Some(&native(State::Working, "pi"))),
+            Some(Reported::Working)
+        );
+        let mut question = blocked;
+        question.kind = Some(guild_session::status::Kind::Question);
+        assert_eq!(
+            tracker.report(Some(&question)),
+            Some(Reported::Blocked(question.kind))
+        );
+        assert_eq!(tracker.status(), "waiting");
+        assert_eq!(
+            tracker.report(Some(&native(State::Working, "pi"))),
+            Some(Reported::Working)
+        );
+        assert_eq!(tracker.report(Some(&native(State::Done, "pi"))), None);
+        assert_eq!(tracker.status(), "working");
     }
 
     #[test]
@@ -327,7 +428,7 @@ mod tests {
         nested.aborted = Some(false);
         assert!(matches!(tracker.witness(nested), Witness::Ignored));
         let mut foreign = event("settle", 3, 1);
-        foreign.identity.file = "/fixture/other.jsonl".into();
+        foreign.identity.as_mut().unwrap().file = "/fixture/other.jsonl".into();
         foreign.aborted = Some(false);
         assert!(matches!(tracker.witness(foreign), Witness::Ignored));
         assert_eq!(

@@ -782,6 +782,9 @@ here; the comment beside the citation carries the rule it names.
       extension binds the exact session ID and file in the original working
       directory. Guild saves the binding before replying to CLI observations.
       The terminal's Pi root OSC records drive the activity board.
+      Before a session ID exists, the owned extension's project trust event
+      can qualify the terminal's root Blocked report. Binding the session
+      replaces this provisional trust state.
       A completed turn needs both native Done and a matching, non-aborted
       settled event. An idle status cannot complete a Pi wait.
     - **The saved identity preserves the record.** Reopen and managed

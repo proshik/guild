@@ -2,7 +2,7 @@
 id: GLD-083
 title: Launch and track Pi sessions in Guild
 kind: feature
-status: in_progress
+status: backlog
 priority: 2
 component: desktop
 depends_on: [GLD-082]
@@ -105,7 +105,10 @@ result rather than claim completion. Pass the startup payload to the owned exten
 single-use launch data, then use `sendUserMessage` with expansion disabled
 after `session_start`. An argv prompt is unsafe for literal file and slash
 prefixes. Append the Guild instructions to the chained system prompt and
-leave Pi's trust prompt under Pi's control.
+leave Pi's trust prompt under Pi's control. Match Pi's pre-bind trust hook
+to the owned launch and working directory, then use its native root Blocked
+report to show a human wait. Binding the session replaces the provisional
+trust state.
 
 ## Plan
 

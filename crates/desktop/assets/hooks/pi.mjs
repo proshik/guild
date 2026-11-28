@@ -11,15 +11,12 @@ export default function (pi) {
   let turn = 0;
   let active = false;
 
-  async function report(event, ctx, extra = {}) {
-    if (process[counter] !== generation || realpathSync(ctx.cwd) !== launch.cwd) return false;
-    const id = ctx.sessionManager.getSessionId();
-    const file = ctx.sessionManager.getSessionFile();
-    if (!id || !file) return false;
+  async function post(event, cwd, extra = {}) {
+    if (process[counter] !== generation || realpathSync(cwd) !== launch.cwd) return false;
     const body = JSON.stringify({
       guild_session: launch.session, guild_runtime: launch.runtime,
       pi_event: { event, generation, sequence: ++sequence, pid: process.pid,
-        id, file, cwd: launch.cwd, turn, ...extra },
+        cwd: launch.cwd, turn, ...extra },
     });
     return new Promise((resolve) => {
       const req = request({
@@ -35,6 +32,17 @@ export default function (pi) {
       req.end(body);
     });
   }
+
+  function report(event, ctx, extra = {}) {
+    const id = ctx.sessionManager.getSessionId();
+    const file = ctx.sessionManager.getSessionFile();
+    if (!id || !file) return false;
+    return post(event, ctx.cwd, { id, file, ...extra });
+  }
+
+  pi.on("project_trust", async (_event, ctx) => {
+    await post("project_trust", ctx.cwd);
+  });
 
   pi.on("session_start", async (_event, ctx) => {
     active = await report("bind", ctx);

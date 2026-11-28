@@ -78,6 +78,7 @@ fn gui_process_grants_exact_holder_and_only_then_commits_binding() {
     let pid = child.process_id().unwrap();
     let result = (|| {
         let waiter = gate.accept(Duration::from_secs(12))?;
+        assert_eq!(waiter.pid(), pid);
         assert!(!sentinel.exists());
         assert!(f.control.claim(f.session).is_err());
         claim.grant(waiter, |peer| peer == pid)?;

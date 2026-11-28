@@ -117,6 +117,11 @@ impl LaunchGate {
 }
 
 impl WaitingChild {
+    /// Kernel-reported PID for the window to check against its PTY owner.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub(super) fn grant(mut self) -> Result<(), String> {
         self.stream
             .write_all(&[GRANTED])

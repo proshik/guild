@@ -674,8 +674,8 @@ mod tests {
             keys.len(),
             // 44 with Customize theme; 45 with the
             // Sessions mode's Settled threshold; 46 with GitLab merge
-            // requests, GLD-063.
-            46 + usize::from(cfg!(all(
+            // requests, GLD-063; 47 with Pi launch command, GLD-097.
+            47 + usize::from(cfg!(all(
                 target_os = "macos",
                 feature = "adaptive-terminal-refresh"
             )))

@@ -62,7 +62,10 @@ impl Root {
                 }
                 _ => false,
             });
-        if !live {
+        if !live
+            || origin.harness == guild_session::HarnessKind::Pi
+                && self.workflow_pi_owner(origin.session, cx).is_none()
+        {
             return Err("workflow.origin: live owning parent runtime is unavailable; recover before dispatch".into());
         }
         if self.hook_launch().is_none() {

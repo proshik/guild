@@ -260,6 +260,11 @@ impl Runs {
             return Ok(None);
         };
         let frozen = read_frozen(&path)?;
+        // Exact Pi restore exposes the existing workflow for explicit reconciliation.
+        // Automatic startup handoff is a separate input effect.
+        if frozen.origin.harness == guild_session::HarnessKind::Pi {
+            return Ok(None);
+        }
         let history = History {
             run,
             revision: journal.revision(),

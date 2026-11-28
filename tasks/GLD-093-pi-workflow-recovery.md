@@ -41,8 +41,10 @@ Use the existing workflow journal and its serialized reservation and observation
 paths. Correction authorization comes from the workflow reservation and current
 native binding. Pass it to the managed input API only after the existing source
 and reconciliation checks. Keep Pi runtime lease and restore operations in their
-native owners. Treat an accepted restore and an observed live owner as distinct
-states. Keep the established workflow authority and recovery paths for other
+native owners. The workflow effect records restore success after the reserved
+runtime publishes an accepted binding for the original CID. The recovered Pi
+parent uses the existing explicit reconciliation action to continue the run.
+The restore leaves the prompt empty. Keep the established workflow authority and recovery paths for other
 harnesses.
 
 ### Native effect contracts
@@ -69,8 +71,8 @@ harnesses.
 4. Exercise built Guild and Pi 1.7.0 with isolated state and a loopback-only
    model. Check same-conversation recovery, exact-once correction and qualified
    refusals. Run targeted tests, lint and independent local review.
-5. Record verification and any lasting decision. Add the release note and
-   commit locally.
+5. Record verification and add the release note. Decision 60 already covers
+   the managed continuation boundary. Commit locally.
 
 ## Checks
 
@@ -87,12 +89,27 @@ The native permit regression fails first on the same-owner positive control
 because the base assessment drops Pi process generation evidence. All 29
 workflow store unit tests pass with a private Cargo target. The new tests
 cover permit invalidation and start admission with and without an exact owner.
-The desktop still needs the managed runtime API to supply this witness.
+The desktop obtains that witness from the accepted managed Pi binding and the active process.
 
 The built GLD-086 child control delivered one assignment to Pi, accepted its
 source-qualified checkpoint, refused workflow recovery before reservation, and
 retained the exact conversation and report across restart. Reopening at that
 revision refused without a further model request.
+
+The composed test build uses GLD-092 commit `8818186`, including GLD-091.
+With real Pi 1.7.0 and a loopback-only model, the workflow origin started a
+run, the assigned Pi child resumed on its original CID, and the same report
+request returned the retained receipt from the new process. The Process
+control restored a stopped Pi origin, then the original parent acknowledged
+the current source and native owner. Live recovery reused the original owner.
+A retained transcript with its fixture ownership journal removed remained
+readable and refused reopen. A checked correction delivered once, and a
+correction with a deliberately delayed result retained its unknown outcome.
+
+Independent read-only review identified four issues. The follow-up confirmed
+the fixes for the unknown launch barrier, source revalidation after lease
+acquisition, positive pre-admission correction refusal, and suppression of
+automatic startup input during Pi recovery.
 
 ## Limits / non-goals
 

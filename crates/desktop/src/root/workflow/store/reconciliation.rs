@@ -261,7 +261,10 @@ pub(super) fn assessment(
                 Some(id),
             );
         }
-        if n.status == "Idle" && id != frozen.origin.session {
+        if n.status == "Idle"
+            && id != frozen.origin.session
+            && !(n.binding.harness == guild_session::HarnessKind::Pi && n.has_required_owner())
+        {
             blocked(&mut blockers, "status_unknown", Some(id));
         }
         if !n.identity_qualified || n.holders.len() > 1 {

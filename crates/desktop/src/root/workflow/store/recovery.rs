@@ -64,6 +64,8 @@ pub(in crate::root::workflow) struct Reserved {
     pub caller: SessionId,
     pub peer: OriginBinding,
     pub peer_pid: Option<u32>,
+    pub peer_pi_owner: Option<reconciliation::PiOwner>,
+    pub origin_pi_owner: Option<reconciliation::PiOwner>,
     pub request_epoch: u64,
     pub inspected: bool,
     pub stopped_qualified: bool,
@@ -90,9 +92,6 @@ impl Runs {
             .ok_or(
                 "workflow.recovery: saved origin record is unavailable; no new-session fallback",
             )?;
-        if record.runs.harness() == Some(HarnessKind::Pi) {
-            return Err("workflow.recovery: Pi managed session restore is unavailable".into());
-        }
         let binding = Binding::from_record(record, None)?;
         if binding.origin.harness != frozen.origin.harness
             || binding.origin.cwd != frozen.origin.cwd
@@ -169,6 +168,9 @@ impl Runs {
         if !journal.unresolved().is_empty() {
             return Err("workflow.recovery: unresolved effect/launch receipt; delivery unknown, automatic replay refused".into());
         }
+        if binding.origin.harness == HarnessKind::Pi && unknown_pi_launch(journal.receipts()) {
+            return Err("workflow.recovery: a prior Pi launch is delivery-unknown; reconcile the actual owner before another restore".into());
+        }
         let source =
             super::super::source::capture(&frozen.start.target, frozen.source.base.as_deref())?;
         let history = History {
@@ -177,8 +179,23 @@ impl Runs {
             receipts: journal.receipts().to_vec(),
         };
         let reconciliation = reconciliation(frozen, &history, &source)?;
+        let (peer_pi_owner, origin_pi_owner) = {
+            let rows = self
+                .observations
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            let owner = |session: SessionId| {
+                rows.get(&session.to_string())
+                    .filter(|native| native.has_required_owner())
+                    .and_then(|native| native.pi_owner.clone())
+            };
+            (owner(peer.session), owner(binding.origin.session))
+        };
+        if peer.harness == HarnessKind::Pi && peer_pi_owner.is_none() {
+            return Err("workflow.recovery: Pi caller has no owned runtime witness".into());
+        }
         let startup = startup_summary(frozen, &history, &self.observations)?;
-        let context = serde_json::json!({"operation":"origin_recovery","authorization":if self.trusted_navigation {"native_process_navigation"} else {"original_parent_request"},"handoff_intent":true,"startup":startup.as_ref().map(|s|serde_json::json!({"path":"startup","digest":digest(s.text.as_bytes()),"assessment":s.fingerprint,"ready":false,"continued":false})),"phase":"resume_reserved","binding":binding,"caller":caller,"peer":peer,"peer_pid":self.recovery_caller_pid,"source":source.sha256,"reconciliation":reconciliation,"spec":spec,"continued":false});
+        let context = serde_json::json!({"operation":"origin_recovery","authorization":if self.trusted_navigation {"native_process_navigation"} else {"original_parent_request"},"handoff_intent":true,"startup":startup.as_ref().map(|s|serde_json::json!({"path":"startup","digest":digest(s.text.as_bytes()),"assessment":s.fingerprint,"ready":false,"continued":false})),"phase":"resume_reserved","binding":binding,"caller":caller,"peer":peer,"peer_pid":self.recovery_caller_pid,"peer_pi_owner":peer_pi_owner,"origin_pi_owner":origin_pi_owner,"source":source.sha256,"reconciliation":reconciliation,"spec":spec,"continued":false});
         let mutation = Mutation::new(&spec.request_id, spec.expected_revision, context)?;
         let (receipt, fresh) = journal.reserve(&mutation)?;
         if fresh {
@@ -196,6 +213,8 @@ impl Runs {
                 caller,
                 peer,
                 peer_pid: self.recovery_caller_pid,
+                peer_pi_owner,
+                origin_pi_owner,
                 request_epoch: 0,
                 inspected: false,
                 stopped_qualified: false,
@@ -311,9 +330,12 @@ fn startup_summary(
     history: &History,
     observations: &reconciliation::Observations,
 ) -> Result<Option<Startup>, String> {
-    // OpenCode does not provide qualified empty-input readiness. Restore only;
-    // neither reserve nor supply a startup payload that could bypass that policy.
-    if frozen.origin.harness == guild_session::HarnessKind::OpenCode || handoff::uncertain(history)
+    // OpenCode has no qualified empty-input readiness. Pi's leased restore
+    // publishes the new owner before accepting any separate continuation.
+    if matches!(
+        frozen.origin.harness,
+        HarnessKind::OpenCode | HarnessKind::Pi
+    ) || handoff::uncertain(history)
     {
         return Ok(None);
     }
@@ -360,6 +382,19 @@ fn startup_summary(
 /// Navigation alone adds no continuation barrier. Every actual or uncertain
 /// resume remains a barrier, even after a later successful live-view reveal.
 /// Unknown legacy observations fail closed; only native no-launch facts waive it.
+fn unknown_pi_launch(receipts: &[EventReceipt]) -> bool {
+    receipts
+        .iter()
+        .rev()
+        .filter_map(|receipt| receipt.observation.as_ref())
+        .take_while(|observation| observation["operation"] != "parent_reconciled")
+        .any(|observation| {
+            observation["operation"] == "recovery_observed"
+                && observation["recovery"]["phase"] == "recovery_gap"
+                && observation["recovery"]["resume_attempted"] == true
+        })
+}
+
 pub(super) fn has_resume_barrier(history: &History) -> bool {
     history
         .receipts
@@ -525,6 +560,7 @@ mod tests {
                 .unwrap();
             let history = Journal::inspect(&path).unwrap();
             assert_eq!(requires_reconciliation(&history), expected);
+            assert_eq!(unknown_pi_launch(&history.receipts), index >= 2);
             assert_eq!(
                 view(&history)["state"]["parent_attention_required"],
                 expected

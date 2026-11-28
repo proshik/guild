@@ -1,10 +1,12 @@
 """Run the native Pi workflow acceptance fixture with a loopback-only model.
 
-Usage: python3 scripts/test-pi-workflow-native.py BUILD_BIN_DIR PI_BINARY origin|child|recover
+Usage: python3 scripts/test-pi-workflow-native.py BUILD_BIN_DIR PI_BINARY origin|child|legacy|recover|origin-recover|correction|correction-unknown [REVUST_PACKAGE_OR_WINCTL]
 """
 
 import hashlib
 import json
+import os
+import signal
 import shlex
 import subprocess
 import sys
@@ -26,7 +28,9 @@ for directory in (agent, work, bindir, state, shell_dir):
     directory.mkdir(mode=0o700)
 target = Path(sys.argv[1]).resolve(strict=True)
 case = sys.argv[3]
-assert case in {"origin", "child", "recover"}
+assert case in {"origin", "child", "legacy", "recover", "origin-recover", "correction", "correction-unknown"}
+pi_origin = case not in {"child", "legacy"}
+correction_case = case in {"correction", "correction-unknown"}
 calls = []
 
 
@@ -87,6 +91,13 @@ fixture_extension.write_text(
 import {appendFileSync, existsSync, unlinkSync} from "node:fs";
 import {join} from "node:path";
 export default function(pi) {
+  pi.on("input", async ({text}) => {
+    const witness = join(process.env.HOME, "hold-correction");
+    if (!text.startsWith("Correction for existing workflow") || !existsSync(witness)) return;
+    appendFileSync(witness, "attempt\\n");
+    await new Promise((resolve) => setTimeout(resolve, 4500));
+    return { action: "handled" };
+  });
   pi.on("session_start", () => {
     if (!process.env.GUILD_SESSION) return;
     appendFileSync(join(process.env.HOME, "provenance.jsonl"), JSON.stringify({
@@ -224,19 +235,19 @@ try:
         "session",
         "new",
         "--harness",
-        "pi" if case == "origin" else "claude",
+        "pi" if pi_origin else "claude",
         "--worktree",
         work,
         "--json",
     )["session"]
-    if case == "origin":
+    if pi_origin:
         (root / f"origin-{parent}").touch()
         wait_for(lambda: listing()[parent].get("conversation"))
         assert ok("agent", "wait", parent, "--timeout", "10", "--json")["status"] == "done"
         assert len(calls) == 1
     previous_calls = len(calls)
 
-    def workflow(*args, body=None, caller=parent):
+    def workflow(*args, body=None, caller=parent, expect_gap=False):
         p = subprocess.run(
             [
                 str(target / "guild"),
@@ -252,7 +263,7 @@ try:
             capture_output=True,
             timeout=15,
         )
-        assert p.returncode == 0, (args, p.stdout, p.stderr)
+        assert (p.returncode != 0) == expect_gap, (args, p.stdout, p.stderr)
         return json.loads(p.stdout)["reply"]
 
     request = {
@@ -295,6 +306,21 @@ try:
     for name in shipped["outcomes"]:
         if name != "contract":
             request["overrides"]["outcomes"][name] = {"required": False}
+    if correction_case:
+        overrides = request["overrides"]
+        overrides["steps"].append(
+            {
+                "id": "plan-review",
+                "label": "Review contract",
+                "action": "review.request",
+                "role": "reviewer",
+                "depends_on": ["contract"],
+                "outcomes": ["plan-review"],
+            }
+        )
+        overrides["outcomes"]["plan-review"] = {"validator": "external_review", "required": True}
+        overrides["corrections"] = [{"from": "plan-review", "to": "contract", "max_rounds": 1}]
+        overrides["limits"] = {"review_calls": 1, "correction_rounds": 1}
     start = workflow("start", body=request)
     print("start", start.get("run"), flush=True)
     run = start["run"]
@@ -395,14 +421,194 @@ try:
         for r in reported["snapshot"]["events"]
     )
     print("Pi child checkpoint persisted", flush=True)
-    if case == "recover":
+    if correction_case:
+        config = root / "review-config"
+        profiles = config / "prompts" / "profiles"
+        profiles.mkdir(parents=True)
+        provider = config / "provider.py"
+        provider.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, sys\nsys.stdin.read()\n"
+            "print(json.dumps({'findings': [{'file': 'task.md', 'line': 1, 'severity': 'major', "
+            "'confidence': 100, 'title': 'Correct the fixture contract', 'body': 'Specify the local check.', "
+            "'fix': 'Name the local check.', 'lenses': ['bugs']}]}))\n"
+        )
+        provider.chmod(0o700)
+        (config / "config").write_text("profile = workflow-fixture\nstagger-delay = 0s\n")
+        (profiles / "workflow-fixture.md").write_text(
+            "---\ndescription: Deterministic findings\nmodel: codex/fixture:high\nagents:\n"
+            "  - name: logic\n    lenses: [bugs]\n---\nInspect {{SCOPE}} with {{CONTEXT}} in {{WORKDIR}}.\n"
+        )
+        (config / "extensions.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "policy": {
+                        "executors": {
+                            name: {"executable": str(provider)} for name in ("claude", "codex", "opencode")
+                        },
+                        "budget": {"max_calls": 1},
+                        "stages": {"synthesis": {"enabled": False}, "verify": {"enabled": False}},
+                    },
+                }
+            )
+        )
+        accepted = workflow(
+            "checkpoint",
+            run,
+            body={
+                **report_request,
+                "request_id": "parent-accept",
+                "expected_revision": reported["revision"],
+            },
+        )
+        review = workflow(
+            "review",
+            run,
+            body={
+                "version": 1,
+                "request_id": "local-findings",
+                "expected_revision": accepted["revision"],
+                "step": "plan-review",
+                "package": str(Path(sys.argv[4]).resolve(strict=True)),
+                "config_dir": str(config),
+                "profile": "workflow-fixture",
+                "scope": "Inspect task.md",
+                "allowance": 1,
+            },
+        )
+
+        def findings():
+            state = workflow("status", run)
+            return (
+                state
+                if any(
+                    (row.get("job") or {}).get("state") == "exited"
+                and (row.get("result") or {}).get("archive", {}).get("classification") == "findings"
+                    for row in state["snapshot"]["reviews"]
+                )
+                else None
+            )
+
+        reviewed = wait_for(findings, 25)
+        control = {
+            "version": 1,
+            "request_id": "pi-correction",
+            "expected_revision": reviewed["revision"],
+            "attempt": review["attempt"],
+        }
+        hold = root / "hold-correction"
+        if case == "correction-unknown":
+            hold.touch()
+        corrected = workflow("retry", run, body=control)
+
+        def delivered_correction():
+            state = workflow("status", run)
+            return any(
+                (event.get("observation") or {}).get("stage")
+                == ("unknown" if case == "correction-unknown" else "observed")
+                and (event.get("observation") or {}).get("correction") == corrected["attempt"]
+                for event in state["snapshot"]["events"]
+            )
+
+        wait_for(delivered_correction, 15)
+        if case == "correction-unknown":
+            assert workflow("retry", run, body=control)["attempt"] == corrected["attempt"]
+            current = workflow("status", run)
+            refusal = workflow(
+                "retry",
+                run,
+                body={
+                    **control,
+                    "request_id": "pi-correction-again",
+                    "expected_revision": current["revision"],
+                },
+                expect_gap=True,
+            )
+            assert "never replay" in refusal["message"], refusal
+            assert hold.read_text() == "attempt\n"
+            assert len(calls) == previous_calls + 1
+            print("Pi correction with an unknown result stayed reserved and never replayed", flush=True)
+            raise SystemExit(0)
+        assert ok("agent", "wait", child, "--timeout", "10", "--json")["status"] == "done"
+        repeated = workflow("retry", run, body=control)
+        assert repeated["attempt"] == corrected["attempt"]
+        assert len(calls) == previous_calls + 2
+        assert "Correction for existing workflow" in str(calls[-1]["messages"][-1]["content"])
+        assert listing()[child]["conversation"] == event["binding"]["conversation"]
+        print("Pi correction reached the exact conversation once and replay returned its receipt", flush=True)
+        raise SystemExit(0)
+    if case in {"recover", "origin-recover"}:
+        stopped_origin = case == "origin-recover"
+        if stopped_origin:
+            original = listing()[parent]
+            provenance = [json.loads(line) for line in (root / "provenance.jsonl").read_text().splitlines()]
+            origin_pid = next(row["pid"] for row in provenance if row["session"] == parent)
+            os.kill(origin_pid, signal.SIGTERM)
+            wait_for(lambda: listing()[parent]["exited"])
         control = {
             "version": 1,
             "request_id": "pi-recover",
             "expected_revision": reported["revision"],
         }
-        recovered = workflow("recover", run, body=control, caller=child)
-        assert recovered["run"] == run, recovered
+        if stopped_origin:
+            ok("worktree", "open", checkout, "--json")
+            # The isolated standard-size window shows the assigned child's Process button here.
+            winctl = str(Path(sys.argv[4]).resolve(strict=True))
+            subprocess.run([winctl, "click", str(app.pid), "493", "53"], check=True, timeout=12)
+        else:
+            recovered = workflow("recover", run, body=control)
+            assert recovered["run"] == run, recovered
+
+        def observed_recovery():
+            view = workflow("status", run, caller=child)
+            return next(
+                (
+                    event["observation"]["recovery"]
+                    for event in view["snapshot"]["events"]
+                    if (event.get("observation") or {}).get("operation") == "recovery_observed"
+                ),
+                None,
+            )
+
+        observation = wait_for(observed_recovery)
+        assert observation["phase"] == ("resume_launched" if stopped_origin else "origin_live_reused"), (
+            observation
+        )
+        if stopped_origin:
+            wait_for(lambda: listing()[parent]["pi_session_file"] != original["pi_session_file"])
+            assert listing()[parent]["conversation"] == original["conversation"]
+            assert observation["pi_owner"]["pid"] > 0
+            current = workflow("status", run)
+            inspection = workflow(
+                "reconcile",
+                run,
+                body={
+                    "version": 1,
+                    "request_id": "inspect-pi-owner",
+                    "expected_revision": current["revision"],
+                    "assessment": None,
+                },
+            )
+            assessment = inspection["snapshot"]["reconciliation"]
+            assert assessment["clear"], assessment["blockers"]
+            reconciled = workflow(
+                "reconcile",
+                run,
+                body={
+                    "version": 1,
+                    "request_id": "acknowledge-pi-owner",
+                    "expected_revision": inspection["revision"],
+                    "assessment": assessment["fingerprint"],
+                },
+            )
+            assert any(
+                (row.get("observation") or {}).get("operation") == "parent_reconciled"
+                for row in reconciled["snapshot"]["events"]
+            )
+        else:
+            retried = workflow("recover", run, body=control)
+            assert retried["attempt"] == recovered["attempt"]
         assert len(calls) == previous_calls + 1
         print("Pi child recovered its existing workflow without replay", flush=True)
         raise SystemExit(0)
@@ -410,8 +616,14 @@ try:
     saved = before["conversation"]
     ok("agent", "stop", child, "--json")
     wait_for(lambda: not listing()[child]["tab"])
-    app.terminate()
+    if case == "legacy":
+        app.kill()
+    else:
+        app.terminate()
     app.wait(8)
+    if case == "legacy":
+        journal = state / "pi-ownership" / child / "owner.json"
+        journal.rename(journal.with_suffix(".saved-fixture"))
     app = subprocess.Popen(
         ["/usr/bin/sandbox-exec", "-f", str(sandbox), str(target / "guild-desktop")],
         cwd=work,
@@ -424,6 +636,13 @@ try:
     assert listing()[child]["conversation"] == saved and not listing()[child]["tab"]
     assert "FIXTURE_ANSWER" in json.dumps(ok("agent", "read", child, "--json"))
     retry = command("session", "resume", child, "--json")
+    if case == "legacy":
+        assert retry.returncode and "Pi ownership journal is missing" in retry.stdout, retry.stdout
+        assert listing()[child]["conversation"] == saved and not listing()[child]["tab"]
+        assert workflow("status", run, caller=child)["revision"] == reported["revision"]
+        assert len(calls) == previous_calls + 1
+        print("Unqualified retained Pi file stayed readable and could not restart the workflow", flush=True)
+        raise SystemExit(0)
     assert retry.returncode == 0, (retry.stdout, retry.stderr)
 
     def restored_generation():

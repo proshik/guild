@@ -31,7 +31,11 @@ impl Root {
                             clean: terminal.initial_prompt(),
                             draft: terminal.has_draft(),
                             turned: self.desk.session(*session).is_some_and(|r| r.had_turn),
-                            transport: terminal.accepts_submission(),
+                            transport: if n.binding.harness == guild_session::HarnessKind::Pi {
+                                n.pi_owner.is_some() && self.pi_live_target(*session, cx).is_ok()
+                            } else {
+                                terminal.accepts_submission()
+                            },
                             observed: self.board.observed_status(*session).into(),
                             covered,
                             pending: terminal.input_pending()
@@ -111,31 +115,31 @@ impl Root {
         };
         let mut index = 0;
         while index < q.corrections.len() {
-            let result = match q.corrections[index].1.try_recv() {
-                Ok(answer) => Some(matches!(answer, Answer::Sent { .. })),
-                Err(mpsc::TryRecvError::Disconnected) => Some(false),
-                Err(mpsc::TryRecvError::Empty) => None,
-            };
-            let Some(mut observed) = result else {
+            let Some(mut result) = q.corrections[index].1.poll() else {
                 index += 1;
                 continue;
             };
             let (e, _) = q.corrections.remove(index);
-            observed &= q
-                .prompts
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&e.prompt.native.binding.session.to_string())
-                .is_some_and(|p| {
-                    p.generation == e.prompt.generation
-                        && p.native.binding == e.prompt.native.binding
-                        && p.native.holders == e.prompt.native.holders
-                        && p.native.identity_qualified
-                        && p.native.task
-                        && p.native.selection == e.prompt.native.selection
-                        && p.native.permission == e.prompt.native.permission
-                });
-            q.correction_outcomes.push_back((e, observed));
+            if result == super::correction::Delivery::Observed
+                && !q
+                    .prompts
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&e.prompt.native.binding.session.to_string())
+                    .is_some_and(|p| {
+                        p.generation == e.prompt.generation
+                            && p.native.binding == e.prompt.native.binding
+                            && p.native.holders == e.prompt.native.holders
+                            && p.native.pi_owner == e.prompt.native.pi_owner
+                            && p.native.identity_qualified
+                            && p.native.task
+                            && p.native.selection == e.prompt.native.selection
+                            && p.native.permission == e.prompt.native.permission
+                    })
+            {
+                result = super::correction::Delivery::Unknown;
+            }
+            q.correction_outcomes.push_back((e, result));
         }
         let mut index = 0;
         while index < q.startups.len() {

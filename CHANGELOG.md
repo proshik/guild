@@ -9,6 +9,7 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ### Added
 
+- Start and recover workflows from managed Pi conversations. Guild keeps their reports with the original run and delivers checked corrections to the same assigned conversation.
 - Open Pi sessions from the start screen, tab launcher or `guild session new --harness pi`. Choose Pi as your default in Tabs & agents and follow its turn status in Guild.
 - Read saved Pi conversations from Recent or use `guild agent read` for a Pi session Guild tracked.
 - Assign a managed workflow role to Pi, optionally choosing its model and thinking level. The assignment opens in Pi’s terminal tab and the child can submit its workflow report.

@@ -1,4 +1,5 @@
 //! Native operational navigation through the existing session reopen owner.
+use super::super::pi_managed::{ManagedPi, PiSource, PreparedPi};
 use super::*;
 use crate::Body;
 use crate::root::command::Settles;
@@ -47,6 +48,11 @@ impl Root {
                 "workflow.recovery: requesting native runtime closed or changed during inspection"
                     .into(),
             );
+        }
+        if peer.harness == HarnessKind::Pi
+            && self.workflow_pi_owner(effect.caller, cx).as_ref() != effect.peer_pi_owner.as_ref()
+        {
+            return Err("workflow.recovery: Pi caller generation changed during inspection".into());
         }
         if peer.session != effect.peer.session
             || peer.harness != effect.peer.harness
@@ -116,6 +122,15 @@ impl Root {
                 "workflow.recovery: exact conversation belongs to another native record".into(),
             );
         }
+        if origin.harness == HarnessKind::Pi {
+            let current = self.workflow_pi_owner(origin.session, cx);
+            if living == 1 && current.is_none() || current != effect.origin_pi_owner {
+                return Err(
+                    "workflow.recovery: Pi origin generation changed or lacks an owned binding"
+                        .into(),
+                );
+            }
+        }
         if living == 1 {
             return Ok(true);
         }
@@ -133,14 +148,19 @@ impl Root {
     pub(super) fn perform_workflow_recovery(
         &mut self,
         effect: Reserved,
-        previous: Completed,
+        prepared: Option<PreparedPi>,
+        mut previous: Completed,
         cx: &mut Context<Self>,
     ) {
         if effect.inspected {
             let mut resume_attempted = false;
+            let pi_runtime = prepared
+                .as_ref()
+                .map(|prepared| prepared.launch.gate.runtime().to_string());
             let observation = match self.finish_workflow_recovery(
                 &effect,
                 &mut resume_attempted,
+                prepared,
                 cx,
             ) {
                 Ok(value) => value,
@@ -153,22 +173,39 @@ impl Root {
                     serde_json::json!({"phase":"recovery_gap","reason":reason,"ready":false,"continued":false,"resume_attempted":resume_attempted,"parent_attention_required":resume_attempted})
                 }
             };
-            if let Some(queue) = self.workflows.as_mut()
-                && queue
-                    .send
-                    .try_send(Work::RecoveryObserved {
-                        previous: Box::new(previous),
-                        observation,
-                    })
-                    .is_err()
+            if let Some(runtime) = pi_runtime
+                && observation["phase"] == "resume_launched"
             {
-                tracing::error!("recovery observation undelivered; reservation remains uncertain");
+                self.observe_restored_workflow_pi(
+                    effect.binding.origin,
+                    runtime,
+                    previous,
+                    observation,
+                    cx,
+                );
+            } else {
+                self.publish_workflow_recovery(previous, observation);
             }
             return;
         }
         let admitted = self
             .recovery_binding(&effect, cx)
+            .and_then(|_| {
+                if effect.original.harness == HarnessKind::Pi {
+                    self.check_recovery_epoch(&effect)
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|_| self.recovery_live_origin(&effect, cx));
+        if matches!(admitted, Ok(false)) && effect.original.harness == HarnessKind::Pi {
+            // A stopped pane can still retain the PTY leader for group cleanup.
+            // Release that stopped view before claiming the new native lease.
+            self.close_stopped_workflow_origin(effect.original.session, cx);
+            if let Some(Effect::Recovery(reserved, _)) = previous.effect.as_mut() {
+                reserved.request_epoch = self.processes.epoch;
+            }
+        }
         // The owning workflow worker performs bounded external probes, while the
         // native callback rechecks identity before touching a terminal.
         if let Some(queue) = self.workflows.as_mut()
@@ -183,18 +220,58 @@ impl Root {
             tracing::error!("recovery probe undelivered; reservation remains uncertain");
         }
     }
-    fn finish_workflow_recovery(
-        &mut self,
-        effect: &Reserved,
-        resume_attempted: &mut bool,
+    fn publish_workflow_recovery(&mut self, previous: Completed, observation: serde_json::Value) {
+        if let Some(queue) = self.workflows.as_mut()
+            && queue
+                .send
+                .try_send(Work::RecoveryObserved {
+                    previous: Box::new(previous),
+                    observation,
+                })
+                .is_err()
+        {
+            tracing::error!("recovery observation undelivered; reservation remains uncertain");
+        }
+    }
+
+    fn observe_restored_workflow_pi(
+        &self,
+        origin: OriginBinding,
+        runtime: String,
+        previous: Completed,
+        mut observation: serde_json::Value,
         cx: &mut Context<Self>,
-    ) -> Result<serde_json::Value, String> {
-        effect
-            .inspection
-            .as_ref()
-            .ok_or("workflow.recovery: holder inspection absent")?
-            .clone()?;
-        self.recovery_binding(effect, cx)?;
+    ) {
+        cx.spawn(async move |root, cx| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                match root.update(cx, |root, cx| {
+                    root.workflow_parent_binding(&origin, cx).ok()?;
+                    let view = root.pi_terminal(origin.session, cx)?;
+                    if view.read(cx).runtime_identity() != Some(runtime.as_str()) {
+                        return None;
+                    }
+                    root.workflow_pi_owner(origin.session, cx)
+                }) {
+                    Ok(Some(owner)) => {
+                        observation["pid"] = owner.pid.into();
+                        observation["pi_owner"] = serde_json::json!(owner);
+                        break;
+                    }
+                    Err(_) => return,
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        observation["phase"] = "recovery_gap".into();
+                        observation["reason"] = "workflow.recovery: Pi launch has no qualified owner yet; inspect without replay".into();
+                        break;
+                    }
+                    Ok(None) => cx.background_executor().timer(std::time::Duration::from_millis(50)).await,
+                }
+            }
+            let _ = root.update(cx, |root, _| root.publish_workflow_recovery(previous, observation));
+        }).detach();
+    }
+
+    fn check_recovery_epoch(&self, effect: &Reserved) -> Result<(), String> {
         if self
             .processes
             .closed_at
@@ -206,6 +283,41 @@ impl Root {
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    fn close_stopped_workflow_origin(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        let targets: Vec<_> = self
+            .tabs
+            .iter()
+            .flat_map(|tab| {
+                tab.panes
+                    .bodies()
+                    .into_iter()
+                    .filter_map(move |(pane, body)| {
+                        (body.session() == Some(session)).then_some((tab.id, pane))
+                    })
+            })
+            .collect();
+        for (tab, pane) in targets {
+            self.close_pane(tab, pane, cx);
+        }
+    }
+
+    fn finish_workflow_recovery(
+        &mut self,
+        effect: &Reserved,
+        resume_attempted: &mut bool,
+        prepared: Option<PreparedPi>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        effect
+            .inspection
+            .as_ref()
+            .ok_or("workflow.recovery: holder inspection absent")?
+            .clone()?;
+        self.recovery_binding(effect, cx)?;
+        self.check_recovery_epoch(effect)?;
         let live = self.recovery_live_origin(effect, cx)?;
         let origin = &effect.binding.origin;
         let mut placement = serde_json::Value::Null;
@@ -277,19 +389,11 @@ impl Root {
                     return Err("workflow.recovery: child/runtime snapshot changed before startup; no launch".into());
                 }
             }
-            // A stopped body must not be mistaken for the newly resumed one.
-            let targets: Vec<_> = self
-                .tabs
-                .iter()
-                .flat_map(|t| {
-                    t.panes.bodies().into_iter().filter_map(move |(p, b)| {
-                        (b.session() == Some(origin.session)).then_some((t.id, p))
-                    })
-                })
-                .collect();
-            for (tab, pane) in targets {
-                self.close_pane(tab, pane, cx);
+            if origin.harness == HarnessKind::Pi && prepared.is_none() {
+                return Err("workflow.recovery: exact Pi restore lease is unavailable".into());
             }
+            // A stopped body must not be mistaken for the newly resumed one.
+            self.close_stopped_workflow_origin(origin.session, cx);
             let conversation = origin
                 .conversation
                 .clone()
@@ -298,19 +402,29 @@ impl Root {
             // have created a holder. Keep its continuation fail-closed.
             *resume_attempted = true;
             self.forget_status(origin.session);
-            let tab = self
-                .reopen_prompt(
+            let tab = if origin.harness == HarnessKind::Pi {
+                self.reopen_with_prepared_pi(
+                    origin.session,
+                    Some(Conversation::Resume(conversation)),
+                    None,
+                    false,
+                    prepared,
+                    cx,
+                )
+            } else {
+                self.reopen_prompt(
                     origin.session,
                     Some(Conversation::Resume(conversation)),
                     effect.startup.as_ref().map(|s| s.text.clone()),
                     false,
                     cx,
                 )
-                .ok_or("workflow.recovery: native reopen refused")?;
+            }
+            .ok_or("workflow.recovery: native reopen refused")?;
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) {
                 tab.area = area;
             }
-            if !self.recovery_live_origin(effect, cx)? {
+            if origin.harness != HarnessKind::Pi && !self.recovery_live_origin(effect, cx)? {
                 return Err("workflow.recovery: launcher failed; no ready/continued claim; inspect original surface".into());
             }
             if effect.startup.is_some() {
@@ -411,6 +525,42 @@ pub(super) fn inspect_origin(binding: &Binding) -> Result<(), String> {
     inspect_origin_with(binding, process_snapshot)
 }
 
+fn inspect_pi_origin(managed: &ManagedPi, binding: &Binding) -> Result<(), String> {
+    let current = managed
+        .saved_binding(binding.origin.session)
+        .ok_or("workflow.recovery: no sealed managed Pi conversation for the origin")?;
+    let expected = binding
+        .origin
+        .conversation
+        .as_deref()
+        .ok_or("workflow.recovery: exact Pi conversation missing")?;
+    if current.id.to_string() != expected
+        || current.cwd
+            != binding
+                .origin
+                .cwd
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+    {
+        return Err("workflow.recovery: managed Pi conversation or checkout changed".into());
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_pi_origin(binding: &Binding) -> Result<PreparedPi, String> {
+    let expected = binding
+        .origin
+        .conversation
+        .as_deref()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or("workflow.recovery: exact Pi conversation missing")?;
+    PreparedPi::prepare(
+        binding.origin.session,
+        &binding.origin.cwd,
+        PiSource::Restore(Some(expected)),
+    )
+}
+
 pub(super) fn process_snapshot() -> Result<String, String> {
     let mut command = std::process::Command::new("/bin/ps");
     command.args(["-axww", "-o", "pid=,ppid=,args="]);
@@ -472,7 +622,7 @@ fn inspect_origin_with(
     }
     match origin.harness {
         HarnessKind::Pi => {
-            Err("workflow.recovery: Pi managed session restore is unavailable".into())
+            inspect_pi_origin(&ManagedPi::open(&crate::paths::state_dir())?, binding)
         }
         HarnessKind::Claude => {
             let projects = crate::paths::claude_projects_dir();

@@ -65,7 +65,47 @@ function trackTransitions(prototype, methods, transitions) {
   }
 }
 
-function install({ AgentSession, AgentSessionRuntime, ExtensionRunner, InteractiveMode }) {
+function observeSessionWrites(SessionManager) {
+  const metadata = new Set(["session_info", "compaction", "model_change", "thinking_level_change", "label"]);
+  const subscriptions = new WeakMap();
+  process[Symbol.for("guild.pi.session-writes.v1")] = (manager, checkpoint) => {
+    if (!(manager instanceof SessionManager) || typeof checkpoint !== "function") return;
+    const subscription = { checkpoint, pending: false, running: false };
+    subscriptions.set(manager, subscription);
+    return () => {
+      if (subscriptions.get(manager) === subscription) subscriptions.delete(manager);
+    };
+  };
+
+  const append = SessionManager.prototype._appendEntry;
+  SessionManager.prototype._appendEntry = function (entry) {
+    const result = append.call(this, entry);
+    const subscription = subscriptions.get(this);
+    // Pi keeps setup entries in memory until the first conversation message.
+    if (!subscription || !metadata.has(entry.type) || !this.persist ||
+        !this.flushed || !this.getSessionFile()) return result;
+
+    subscription.pending = true;
+    if (!subscription.running) {
+      subscription.running = true;
+      queueMicrotask(async () => {
+        while (subscription.pending && subscriptions.get(this) === subscription) {
+          subscription.pending = false;
+          try {
+            await subscription.checkpoint();
+          } catch (error) {
+            process.emitWarning(String(error));
+          }
+        }
+        subscription.running = false;
+      });
+    }
+    return result;
+  };
+}
+
+function install({ AgentSession, AgentSessionRuntime, ExtensionRunner, InteractiveMode, SessionManager }) {
+  observeSessionWrites(SessionManager);
   const requestOption = Symbol("guarded input request");
   const modes = new WeakMap();
   const contexts = new WeakMap();

@@ -12,6 +12,7 @@ use guild_session::history::{self, History, Stores};
 
 fn stores(dir: &Scratch) -> Stores {
     Stores {
+        pi: dir.join("pi"),
         claude: dir.join("claude-projects"),
         codex: dir.join("codex"),
         path: dir.join("bin").into_os_string(),

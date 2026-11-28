@@ -28,6 +28,7 @@ use crate::start::{Deed, Filter, Fits, Lit, harness_of, tile_key};
 use crate::theme;
 use crate::view::kind::{Shade, default_tab_text, harness_mark};
 use crate::view::settings::Section;
+use crate::view::tooltip::Hint as _;
 
 impl Root {
     /// The start screen, in place of the hints whenever a project is in
@@ -55,7 +56,9 @@ impl Root {
         _window: &Window,
         cx: &mut Context<Root>,
     ) -> AnyElement {
+        let transcript = focused.then(|| self.pi_reading()).flatten();
         div()
+            .relative()
             .flex()
             .flex_1()
             .min_w_0()
@@ -124,7 +127,114 @@ impl Root {
                     })
                     .when(fits.foot, |column| column.child(self.start_foot(cx))),
             )
+            .children(transcript.map(|reading| self.pi_transcript_card(reading, cx)))
             .into_any_element()
+    }
+
+    fn pi_transcript_card(
+        &self,
+        reading: &crate::root::start::PiReading,
+        cx: &mut Context<Root>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let ui = self.ui();
+        let body = div()
+            .id("pi-transcript-messages")
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(theme::space::CARD_INNER_GAP)
+            .overflow_y_scroll()
+            .p(theme::space::CARD_GAP)
+            .text_size(theme::size::BODY)
+            .text_color(rgb(theme.text.secondary));
+        let body = match &reading.result {
+            None => body.child(ui.text(Text::PiReadLoading)),
+            Some(Ok(messages)) if messages.is_empty() => body.child(ui.text(Text::PiReadEmpty)),
+            Some(Ok(messages)) => body.children(messages.iter().map(|message| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(theme::space::CARD_GAP)
+                    .child(
+                        div()
+                            .text_size(theme::size::META)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(ui.text(if message.assistant {
+                                Text::AgentPi
+                            } else {
+                                Text::PiReadYou
+                            })),
+                    )
+                    .child(div().min_w_0().child(message.text.clone()))
+            })),
+            Some(Err(reason)) => body
+                .child(ui.text(Text::PiReadFailed))
+                .child(reason.clone()),
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(theme::space::START_GAP)
+            .child(
+                crate::view::popup::card_look(theme)
+                    .w_full()
+                    .max_w(theme::space::START_COLUMN)
+                    .max_h_full()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .gap(theme::space::PANEL_PADDING)
+                    .p(theme::space::CARD_PADDING)
+                    .text_color(rgb(theme.text.primary))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_start()
+                            .gap(theme::space::CARD_GAP)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme::space::MENU_RULE)
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(theme::size::CARD_TITLE)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(reading.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::size::META)
+                                            .text_color(rgb(theme.text.tertiary))
+                                            .child(format!("Pi · {}", ui.text(Text::PiReadOnly))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("pi-transcript-close")
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .px(theme::space::CARD_GAP)
+                                    .text_color(rgb(theme.accent.brass))
+                                    .hint(ui.text(Text::PiReadClose), theme)
+                                    .child("×")
+                                    .on_click(cx.listener(|root, _, window, cx| {
+                                        root.close_pi_read(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(body),
+            )
     }
 
     /// The folder every copy of the screen is about: the project in
@@ -614,6 +724,7 @@ impl Root {
         let ui = self.ui();
         // The focused copy's alone, as the card's is.
         let lit = focused && self.start.lit == Lit::Row(index);
+        let pi_selection = (past.harness == HarnessKind::Pi).then(|| past.clone());
         // OpenCode names an untitled session *New session* in English;
         // that is its data, and this is where it becomes a word of ours.
         let title = if past.harness == HarnessKind::OpenCode && past.title == "New session" {
@@ -622,7 +733,14 @@ impl Root {
             past.title.clone()
         };
         let right = if lit {
-            format!("{} ↵", ui.text(Text::StartResume))
+            format!(
+                "{} ↵",
+                ui.text(if past.harness == HarnessKind::Pi {
+                    Text::StartRead
+                } else {
+                    Text::StartResume
+                })
+            )
         } else {
             age
         };
@@ -678,7 +796,17 @@ impl Root {
                 )
             })
             .on_click(cx.listener(move |root, _event: &ClickEvent, window, cx| {
-                if let Some(deed) = root.start.take(Lit::Row(index)) {
+                if let Some(past) = &pi_selection {
+                    let current = root.start.shown().iter().position(|row| {
+                        row.harness == past.harness
+                            && row.id == past.id
+                            && row.pi_file == past.pi_file
+                    });
+                    if let Some(current) = current {
+                        root.start_point(Lit::Row(current), cx);
+                        root.start_deed(Deed::ReadPi { past: past.clone() }, window, cx);
+                    }
+                } else if let Some(deed @ Deed::Resume { .. }) = root.start.take(Lit::Row(index)) {
                     root.start_deed(deed, window, cx);
                 }
             }))

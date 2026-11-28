@@ -215,7 +215,7 @@ A window on your Mac around the agent CLIs you already use. Nothing in it needs 
 
 - macOS 13 or later, on Apple silicon.
 - At least one agent CLI. Guild reads each agent's status from its CLI, which needs **Claude Code 2.1.295**, **Codex 0.163.0**, **OpenCode 2.2** or **Pi 1.7.0** or later. Each comes from its own install page: [Claude Code](https://code.claude.com/docs/en/setup), [Codex](https://github.com/openai/codex), [OpenCode](https://opencode.ai/docs), [Pi](https://docs.pi.dev/latest/quickstart). Until you choose a default agent in Settings, a new tab tries Claude Code, Codex, OpenCode and Pi in that order, then opens a Terminal.
-- For Pi, start a fresh session with `guild session new --harness pi` or from the launcher. Pi handles its own trust prompts. Guild tracks Pi turns and preserves the session record. Read and continue the conversation in Pi itself.
+- For Pi, start a fresh session with `guild session new --harness pi` or from the launcher. Pi handles its own trust prompts. Guild tracks Pi turns and preserves the session record. Read saved Pi history from Recent or use `guild agent read` for a conversation Guild tracked. Continue it in Pi itself.
 
 ### Download
 

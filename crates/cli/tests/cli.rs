@@ -971,6 +971,7 @@ fn windows(listener: UnixListener, answers: Vec<Answer>) -> std::thread::JoinHan
 
 fn agent(status: &str, turned: bool) -> Agent {
     Agent {
+        pi_session_file: None,
         session: "0b6b0a52-8f1e-4b41-9d6e-0f1c2a3b4c5d".to_owned(),
         harness: Some(guild_session::HarnessKind::Claude),
         conversation: None,
@@ -1573,12 +1574,7 @@ fn agent_read_refuses_missing_mapping_and_unknown_telemetry_does_not_finish_wait
             if args[1] == "wait" {
                 assert_eq!(out.status.code(), Some(5));
             } else {
-                let expected = if harness == guild_session::HarnessKind::Pi {
-                    "Use the Pi tab"
-                } else {
-                    "conversation identity"
-                };
-                assert!(String::from_utf8_lossy(&out.stderr).contains(expected));
+                assert!(String::from_utf8_lossy(&out.stderr).contains("conversation identity"));
             }
             asked.join().unwrap();
             std::fs::remove_file(&socket).unwrap();

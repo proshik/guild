@@ -128,6 +128,8 @@ pub enum Deed {
     Tile { tab: DefaultTab },
     /// A row, resumed in a new tab.
     Resume { past: Past },
+    /// Read the exact bound Pi file in this pane.
+    ReadPi { past: Past },
 }
 
 /// The start screen's state: pure, so `key` and a click can be tested
@@ -154,14 +156,14 @@ impl Start {
     /// again every [`AGAIN`] and sorted newest first, so a session written
     /// elsewhere moves up and shifts the ones below it: an index kept
     /// would light another session under the person's keys, and `enter`
-    /// would resume that one. It stays on the same harness and id while
+    /// would resume that one. It stays on the same harness, id and bound file while
     /// that row is shown; only a row gone keeps the index, clamped.
     pub fn set_rows(&mut self, rows: Vec<Past>) {
         let lit = match self.lit {
             Lit::Row(index) => self
                 .shown()
                 .get(index)
-                .map(|past| (past.harness, past.id.clone())),
+                .map(|past| (past.harness, past.id.clone(), past.pi_file.clone())),
             Lit::Card => None,
         };
         self.rows = rows;
@@ -173,10 +175,10 @@ impl Start {
         }
         let shown = self.shown();
         let len = shown.len();
-        let found = lit.and_then(|(harness, id)| {
+        let found = lit.and_then(|(harness, id, file)| {
             shown
                 .iter()
-                .position(|past| past.harness == harness && past.id == id)
+                .position(|past| past.harness == harness && past.id == id && past.pi_file == file)
         });
         self.lit = match (self.lit, found) {
             (Lit::Card, _) => Lit::Card,
@@ -202,7 +204,7 @@ impl Start {
 
     /// The chips: *All* and one per harness with at least one row, in
     /// `HarnessKind::ALL`'s order — `vec![]` when fewer than two
-    /// harnesses have any, because a single chip filters nothing.
+    /// harnesses have any. Pi also shows its chip in a Pi-only list.
     pub fn chips(&self) -> Vec<(Filter, usize)> {
         let per_harness: Vec<(HarnessKind, usize)> = HarnessKind::ALL
             .into_iter()
@@ -212,7 +214,7 @@ impl Start {
             })
             .filter(|(_, count)| *count > 0)
             .collect();
-        if per_harness.len() < 2 {
+        if per_harness.len() < 2 && !per_harness.iter().any(|(kind, _)| *kind == HarnessKind::Pi) {
             return vec![];
         }
         std::iter::once((Filter::All, self.rows.len()))
@@ -290,8 +292,13 @@ impl Start {
     pub fn take(&self, lit: Lit) -> Option<Deed> {
         match lit {
             Lit::Card => Some(Deed::Default),
-            Lit::Row(index) => self.shown().get(index).map(|past| Deed::Resume {
-                past: (*past).clone(),
+            Lit::Row(index) => self.shown().get(index).map(|past| {
+                let past = (*past).clone();
+                if past.harness == HarnessKind::Pi {
+                    Deed::ReadPi { past }
+                } else {
+                    Deed::Resume { past }
+                }
             }),
         }
     }

@@ -561,6 +561,7 @@ impl Root {
         }
         if matches!(record.runs, Runs::Pi(_)) {
             self.desk.close_session(id);
+            self.warn(self.ui().text(crate::i18n::Text::PiCannotReopen).into());
             return;
         }
         let (runs, project, workspace, cwd) = (

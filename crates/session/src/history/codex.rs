@@ -112,6 +112,7 @@ fn read(path: &Path, touched: std::time::SystemTime) -> Option<(PathBuf, Past)> 
     Some((
         cwd,
         Past {
+            pi_file: None,
             harness: HarnessKind::Codex,
             id,
             title: one_line(said.as_deref().unwrap_or("")),

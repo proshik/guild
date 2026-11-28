@@ -6,7 +6,7 @@
 //! `open_harness_tab`, so OpenCode's floor holds here without being
 //! written twice; a row is `go_to_session_in_workspace`, `reopen_with` or
 //! `open_record`, the same halves the Sessions panel and the command line
-//! reach. What is decided without a window — which of the three a row
+//! reach. A Pi row reads its saved file in this pane. What is decided without a window — which of the three a row
 //! comes to, which strokes are the screen's, when a read is due and
 //! whether its answer changes the picture — is `crate::start`, and tested
 //! there.
@@ -20,6 +20,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use gpui::{Context, KeyDownEvent, Window};
+use guild_session::history::pi;
 use guild_session::history::{History, LIMIT, Past, Stores};
 use guild_session::{Conversation, HarnessKind, ProjectId, Runs, SessionRecord};
 
@@ -41,6 +42,23 @@ pub(crate) struct StartReading {
     /// one listing — so a worktree switch and back costs no re-reading.
     history: Option<History>,
     answer: Option<Receiver<Read>>,
+    transcript: Option<PiReading>,
+}
+
+type PiResult = Result<Vec<pi::Message>, String>;
+
+type PiPlace = (
+    guild_session::WorkspaceId,
+    ProjectId,
+    Option<guild_session::AreaId>,
+    Option<(crate::TabId, guild_session::PaneId)>,
+);
+
+pub(crate) struct PiReading {
+    pub(crate) title: String,
+    pub(crate) result: Option<PiResult>,
+    answer: Receiver<PiResult>,
+    place: PiPlace,
 }
 
 /// A thread's answer, with the folder it was asked for: the person may
@@ -52,6 +70,80 @@ struct Read {
 }
 
 impl Root {
+    fn pi_reading_place(&self) -> Option<PiPlace> {
+        self.start_showing()?;
+        Some((
+            self.active_workspace,
+            self.active_project?,
+            self.focused_area(),
+            self.empty_pane_in_front(),
+        ))
+    }
+
+    pub(crate) fn pi_reading(&self) -> Option<&PiReading> {
+        self.start_reading
+            .transcript
+            .as_ref()
+            .filter(|reading| Some(reading.place) == self.pi_reading_place())
+    }
+
+    fn open_pi_read(&mut self, past: Past, window: &mut Window, cx: &mut Context<Root>) {
+        let Some(place) = self.pi_reading_place() else {
+            return;
+        };
+        let Some(cwd) = self.start_showing().filter(|cwd| self.start_rows_for(cwd)) else {
+            return;
+        };
+        let title = past.title.clone();
+        if self.pi_reading().is_some() {
+            return;
+        }
+        let (send, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = match past.pi_file {
+                Some(file) => pi::read(&file, &past.id, &cwd),
+                None => Err("The Pi history row has no bound file.".into()),
+            };
+            let _ = send.send(result);
+        });
+        self.start_reading.transcript = Some(PiReading {
+            title,
+            result: None,
+            answer,
+            place,
+        });
+        self.start_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_pi_read(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        self.start_reading.transcript = None;
+        self.start_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn poll_pi_read(&mut self) -> bool {
+        let place = self.pi_reading_place();
+        let Some(reading) = self.start_reading.transcript.as_mut() else {
+            return false;
+        };
+        if Some(reading.place) != place {
+            self.start_reading.transcript = None;
+            return true;
+        }
+        if reading.result.is_some() {
+            return false;
+        }
+        reading.result = match reading.answer.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("The Pi transcript reader stopped.".into()))
+            }
+            Err(TryRecvError::Empty) => None,
+        };
+        reading.result.is_some()
+    }
+
     /// The folder the start screen is drawn for — the active project's —
     /// or `None` when something else fills the middle: a tab, the
     /// window's Settings page, the Sessions panel, or no project at all.
@@ -75,7 +167,7 @@ impl Root {
     /// An answer for a folder the person has left is dropped, its caches
     /// kept.
     pub(crate) fn poll_start(&mut self, cx: &mut Context<Root>) {
-        let mut changed = self.settle_start();
+        let mut changed = self.settle_start() | self.poll_pi_read();
         let showing = self.start_showing();
         if let Some(folder) = &showing
             && self.start_reading.folder.as_ref() != Some(folder)
@@ -110,6 +202,15 @@ impl Root {
         }
         self.start_reading.asked_at = Some(Instant::now());
         let mut history = self.start_reading.history.take().unwrap_or_default();
+        let bound: Vec<_> = self
+            .desk
+            .sessions()
+            .filter(|record| {
+                Some(record.project) == self.active_project
+                    && record.runs.harness() == Some(HarnessKind::Pi)
+            })
+            .filter_map(|record| record.pi_session_file.clone())
+            .collect();
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {
             // Asked here, not on the window's thread: the login shell's
@@ -118,7 +219,7 @@ impl Root {
             // clock with or without the screen.
             let path = guild_session::login_path::path_or_inherited();
             let stores = Stores::home(path.into());
-            let rows = history.recent(&stores, &folder, LIMIT);
+            let rows = history.recent_with_pi_files(&stores, &folder, &bound, LIMIT);
             let _ = send.send(Read {
                 folder,
                 history,
@@ -195,6 +296,13 @@ impl Root {
         let modifiers = stroke.modifiers;
         let key = stroke.key.as_str();
         let cmd = modifiers.platform;
+        if self.pi_reading().is_some() {
+            if key == "escape" {
+                self.close_pi_read(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if !hears(
             key,
             cmd,
@@ -229,6 +337,9 @@ impl Root {
     /// row that brings forward a tab already open pours nothing — that tab
     /// was not opened here.
     pub(crate) fn start_deed(&mut self, deed: Deed, window: &mut Window, cx: &mut Context<Root>) {
+        if let Deed::ReadPi { past } = deed {
+            return self.open_pi_read(past, window, cx);
+        }
         let into = self.empty_pane_in_front();
         // A resume reads the disk on a thread first, and pours what it
         // opened when it comes back.
@@ -285,6 +396,7 @@ impl Root {
             return;
         };
         match deed {
+            Deed::ReadPi { .. } => {}
             Deed::Default => {
                 // A missing harness is refused, with its install page, in
                 // `open_harness_tab`, where every new-tab gesture meets.
@@ -339,6 +451,11 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
+        if past.harness == HarnessKind::Pi {
+            self.warn(self.ui().text(Text::PiCannotReopen).into());
+            cx.notify();
+            return;
+        }
         let runs = self.runs_for_pick(past.harness);
         let mut resolved = resuming(&past, &self.resume_records());
         if let Resuming::Front(id) = resolved {

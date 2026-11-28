@@ -464,6 +464,9 @@ pub struct Agent {
     /// Exact harness conversation, resolved by the window, never by cwd.
     #[serde(default)]
     pub conversation: Option<String>,
+    /// Exact file observed for a Pi conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_session_file: Option<PathBuf>,
     /// The root it runs in.
     pub worktree: PathBuf,
     /// The workspace owning the session.

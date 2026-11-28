@@ -54,6 +54,7 @@ pub fn parse(json: &[u8], folder: &Path) -> Vec<Past> {
                 title
             };
             Some(Past {
+                pi_file: None,
                 harness: HarnessKind::OpenCode,
                 id: row.get("id")?.as_str()?.to_owned(),
                 title: one_line(title),

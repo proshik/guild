@@ -12,6 +12,7 @@ use guild_session::{DefaultTab, HarnessKind, SessionId};
 
 fn past(harness: HarnessKind, id: &str, age: u64) -> Past {
     Past {
+        pi_file: None,
         harness,
         id: id.into(),
         title: id.into(),
@@ -537,4 +538,17 @@ fn a_missing_agent_s_notice_says_where_to_install_it() {
             format!("{name} не установлен: установите по инструкции {page}")
         );
     }
+}
+
+#[test]
+fn pi_only_history_filters_and_enter_reads_even_without_pi_installed() {
+    let mut row = past(HarnessKind::Pi, "exact", 1);
+    row.pi_file = Some("/session space/история.jsonl".into());
+    let mut start = start(vec![row.clone()]);
+    assert_eq!(
+        start.chips(),
+        [(Filter::All, 1), (Filter::Only(HarnessKind::Pi), 1)]
+    );
+    start.key("right", &[]);
+    assert_eq!(start.key("enter", &[]), Some(Deed::ReadPi { past: row }));
 }

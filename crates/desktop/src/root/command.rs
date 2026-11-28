@@ -395,11 +395,15 @@ impl Root {
             .sessions()
             .map(|record| guild_session::command::Agent {
                 session: record.id.to_string(),
-                worktree: self
-                    .desk
-                    .project(record.project)
-                    .map(|project| project.path.clone())
-                    .unwrap_or_else(|| record.cwd.clone()),
+                pi_session_file: record.pi_session_file.clone(),
+                worktree: if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
+                    record.cwd.clone()
+                } else {
+                    self.desk
+                        .project(record.project)
+                        .map(|project| project.path.clone())
+                        .unwrap_or_else(|| record.cwd.clone())
+                },
                 harness: record.runs.harness(),
                 conversation: match record.runs.harness() {
                     Some(guild_session::HarnessKind::Claude) => Some(record.id.to_string()),

@@ -282,6 +282,7 @@ fn a_wait_ends_on_a_finished_turn_a_closed_tab_or_an_ended_process() {
     use guild_session::command::{Agent, Waited, waited};
 
     let agent = |status: &str, turned: bool, open: bool, exited: bool| Agent {
+        pi_session_file: None,
         session: "s".to_owned(),
         harness: Some(guild_session::HarnessKind::Claude),
         conversation: None,
@@ -551,6 +552,7 @@ fn obsolete_native_review_wire_requests_are_unsupported() {
 fn a_waiting_reason_rides_beside_the_status_word() {
     use guild_session::command::Agent;
     let agent = |kind: Option<&str>| Agent {
+        pi_session_file: None,
         session: "s".to_owned(),
         harness: Some(guild_session::HarnessKind::Codex),
         conversation: None,

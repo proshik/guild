@@ -2118,3 +2118,6 @@ mod transport;
 mod source_occurrences;
 
 pub mod source_snippet;
+
+#[doc(hidden)]
+pub use terminal::view::pi::compatible::{pi_launch_helper, register_pi_launch_helper};

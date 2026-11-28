@@ -56,6 +56,43 @@ fn durable_reservation_precedes_one_attempt_and_retries_do_not_repeat_it() {
 }
 
 #[test]
+fn native_pi_outcomes_survive_reload_and_cannot_authorize_replay() {
+    use guild_session::HarnessKind;
+
+    for (disposition, state) in [
+        (PiDelivery::Started, State::Submitted),
+        (PiDelivery::Refused, State::FailedToStart),
+        (
+            PiDelivery::Uncertain { admitted: true },
+            State::DeliveryUnknown,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger");
+        let request = Attempt {
+            version: 2,
+            harness: Some(HarnessKind::Pi),
+            path: Some(DeliveryPath::Live),
+            ..attempt()
+        };
+        let mut ledger = Ledger::load(path.clone());
+        assert!(ledger.reserve(&request).unwrap().1);
+        let expected = ledger.finish_pi_live(&request, disposition).unwrap();
+        assert_eq!(expected.state, state);
+        assert_eq!(expected.turn_started, disposition == PiDelivery::Started);
+
+        let mut reloaded = Ledger::load(path);
+        assert_eq!(reloaded.reserve(&request).unwrap(), (expected, false));
+        let mut changed = request;
+        changed.request_id = "different-key".into();
+        assert_eq!(
+            reloaded.reserve(&changed).is_err(),
+            state == State::DeliveryUnknown
+        );
+    }
+}
+
+#[test]
 fn crash_storage_failure_and_corruption_never_authorize_replay() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger");

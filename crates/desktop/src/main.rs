@@ -19,6 +19,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(result) = guild_desktop::update::helper::entry(&private_args) {
         return result.map_err(|failure| anyhow::anyhow!("update helper stopped: {failure:?}"));
     }
+    if let Some(error) = guild_desktop::pi_launch_helper(&private_args) {
+        return Err(error.into());
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        guild_desktop::register_pi_launch_helper(executable);
+    }
     if std::env::args_os()
         .skip(1)
         .any(|arg| !arg.to_string_lossy().starts_with("-psn_"))

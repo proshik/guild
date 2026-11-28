@@ -163,7 +163,7 @@ impl Root {
         }
         let legacy = previous.as_ref().is_some_and(|r| r.request.version == 1);
         let path=previous.as_ref().and_then(|r|r.request.path).unwrap_or_else(|| {
-            if self.tabs.iter().flat_map(crate::Tab::bodies).any(|b|matches!(b,Body::Terminal {session,facts,..} if *session==id && !facts.exited())) {DeliveryPath::Live} else {DeliveryPath::Startup}
+            if kind == guild_session::HarnessKind::Pi || self.tabs.iter().flat_map(crate::Tab::bodies).any(|b|matches!(b,Body::Terminal {session,facts,..} if *session==id && !facts.exited())) {DeliveryPath::Live} else {DeliveryPath::Startup}
         });
         let fingerprint = if legacy {
             resume_handoff::fingerprint(&(
@@ -204,6 +204,12 @@ impl Root {
             ))
         }
         .map_err(|_| "Could not fingerprint continuation")?;
+        let fingerprint = if kind == guild_session::HarnessKind::Pi {
+            resume_handoff::fingerprint(&(fingerprint, &record.pi_session_file))
+                .map_err(|_| "Could not fingerprint Pi continuation")?
+        } else {
+            fingerprint
+        };
         Ok(Attempt {
             controller,
             session: id,
@@ -331,6 +337,12 @@ impl Root {
         cx: &gpui::App,
     ) -> Result<Runtime, String> {
         let record = self.desk.session(id).ok_or("Task is not in this window")?;
+        if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
+            self.pi_live_target(id, cx)?;
+            return Err(
+                "pi_native_admission: Pi checks its composer when the request is delivered".into(),
+            );
+        }
         self.continuation_launch_admission(record)?;
         self.continuation_runtime(id, cx)
     }
@@ -376,6 +388,9 @@ impl Root {
             if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
                 return Ok((attempt, None, Some(receipt)));
             }
+            if attempt.kind() == guild_session::HarnessKind::Pi {
+                return Ok((attempt, None, None));
+            }
             let runtime = self.continuation_runtime(attempt.session, cx)?;
             self.continuation_admission(&attempt, &runtime, cx)?;
             Ok((attempt, Some(runtime), None))
@@ -389,6 +404,10 @@ impl Root {
         };
         if let Some(receipt) = previous {
             let _ = answer.send(reply(Ok(receipt)));
+            return;
+        }
+        if attempt.kind() == guild_session::HarnessKind::Pi {
+            self.resume_live_pi(attempt, prompt, answer, cx);
             return;
         }
         let runtime = runtime.expect("fresh attempt captures runtime");
@@ -477,6 +496,69 @@ impl Root {
         settings.launch_prefixes.get(kind).is_empty()
             && settings.launch_arguments.get(kind).is_empty()
     }
+    fn resume_live_pi(
+        &mut self,
+        attempt: Attempt,
+        prompt: &str,
+        answer: std::sync::mpsc::Sender<Answer>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::terminal::view::pi::delivery;
+
+        let prepared = (|| {
+            let record = self
+                .desk
+                .session(attempt.session)
+                .ok_or("Task is not in this window")?;
+            if record.workflow_run.is_some() {
+                return Err("workflow_owned: use the retained workflow delivery route".into());
+            }
+            self.continuation_launch_admission(record)?;
+            let runtime = self.continuation_runtime(attempt.session, cx)?;
+            if !matches!(runtime, Runtime::Live { .. }) {
+                return Err("Pi continuation requires a live tab.".into());
+            }
+            let target = self.pi_live_target(attempt.session, cx)?;
+            if target.binding.session_id != attempt.conversation {
+                return Err("The Pi conversation changed before delivery.".into());
+            }
+            let (receipt, fresh) = self.continuation_receipts.reserve(&attempt)?;
+            Ok((target, receipt, fresh))
+        })();
+        let (target, receipt, fresh) = match prepared {
+            Ok(value) => value,
+            Err(because) => {
+                let _ = answer.send(reply(Err(because)));
+                return;
+            }
+        };
+        if !fresh {
+            let _ = answer.send(reply(Ok(receipt)));
+            return;
+        }
+
+        let prompt = prompt.to_owned();
+        let request_id = attempt.request_id.clone();
+        cx.spawn(async move |root, cx| {
+            let (target, outcome) = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome =
+                        delivery::submit(&target.socket, &target.binding, &request_id, &prompt);
+                    (target, outcome)
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                if outcome == delivery::Outcome::Started {
+                    root.confirm_pi_delivery_start(attempt.session, &target, cx);
+                }
+                let receipt = root.continuation_receipts.finish_pi_live(&attempt, outcome);
+                let _ = answer.send(reply(receipt));
+            });
+        })
+        .detach();
+    }
+
     fn continuation_context(
         &self,
         attempt: &Attempt,

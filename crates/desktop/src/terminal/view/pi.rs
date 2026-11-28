@@ -1,5 +1,6 @@
 //! Per-launch material and identity for the native Pi terminal.
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use guild_session::status::Reported;
@@ -16,9 +17,14 @@ pub(super) fn prepare(
     prompt: Option<&str>,
 ) -> io::Result<(tempfile::TempDir, Tracker)> {
     let cwd = cwd.canonicalize()?;
-    let dir = tempfile::Builder::new().prefix("guild-pi-").tempdir()?;
+    let dir = tempfile::Builder::new()
+        .prefix("guild-pi-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let launch_path = dir.path().canonicalize()?;
     let input = launch_path.join("input");
+    let delivery_socket = launch_path.join(delivery::SOCKET);
+    std::fs::write(launch_path.join("delivery.mjs"), delivery::EXTENSION)?;
     if let Some(prompt) = prompt {
         std::fs::write(&input, prompt)?;
     }
@@ -28,6 +34,7 @@ pub(super) fn prepare(
         "session": session,
         "runtime": runtime,
         "prompt": prompt.map(|_| input),
+        "delivery": delivery_socket,
         "instructions": guild_session::command::SESSION_PROMPT,
     }))?;
     let extension = launch_path.join("guild.mjs");
@@ -41,6 +48,7 @@ pub(super) fn prepare(
         dir,
         Tracker {
             cwd,
+            delivery_socket,
             ..Tracker::default()
         },
     ))
@@ -63,6 +71,8 @@ pub(crate) struct Event {
     aborted: Option<bool>,
     #[serde(default)]
     startup: bool,
+    #[serde(default)]
+    delivery: bool,
     #[serde(flatten)]
     identity: Option<Identity>,
 }
@@ -77,6 +87,8 @@ pub(crate) enum Witness {
 #[derive(Default)]
 pub(super) struct Tracker {
     cwd: PathBuf,
+    delivery_socket: PathBuf,
+    delivery_ready: bool,
     identity: Option<Identity>,
     pid: Option<u32>,
     generation: u64,
@@ -103,6 +115,7 @@ impl Tracker {
             turn,
             aborted,
             startup,
+            delivery,
             identity,
         } = event;
         if cwd != self.cwd
@@ -141,6 +154,7 @@ impl Tracker {
         if name == "bind" && (generation > self.generation || self.trust_pending) && turn == 0 {
             self.discontinuity();
             self.identity = Some(identity.clone());
+            self.delivery_ready = delivery;
             self.pid = Some(pid);
             self.generation = generation;
             self.sequence = sequence;
@@ -190,6 +204,42 @@ impl Tracker {
         };
         self.sequence = sequence;
         effect
+    }
+
+    pub(super) fn delivery_target(
+        &self,
+        runtime: &str,
+        id: &str,
+        file: &Path,
+    ) -> Option<delivery::Target> {
+        let identity = self.identity.as_ref()?;
+        if !self.delivery_ready || identity.id != id || identity.file != file {
+            return None;
+        }
+        Some(delivery::Target {
+            socket: self.delivery_socket.clone(),
+            binding: delivery::Binding {
+                runtime: runtime.to_owned(),
+                generation: self.generation,
+                session_id: identity.id.clone(),
+                session_file: identity.file.clone(),
+            },
+            turn: self.turn,
+        })
+    }
+
+    pub(super) fn confirm_delivery_start(&mut self, target: &delivery::Target) {
+        if self.generation == target.binding.generation
+            && self.turn == target.turn
+            && self.identity.as_ref().is_some_and(|identity| {
+                identity.id == target.binding.session_id
+                    && identity.file == target.binding.session_file
+            })
+        {
+            // The request's prepared start can arrive ahead of the native
+            // agents list update. A subsequent wait must not see the old Done.
+            self.status = Some("working");
+        }
     }
 
     pub(super) fn is_bound_to(&self, id: &str) -> bool {
@@ -311,6 +361,7 @@ mod tests {
             turn,
             aborted: None,
             startup: false,
+            delivery: false,
             identity: Some(Identity {
                 id: ID.into(),
                 file: FILE.into(),
@@ -501,8 +552,5 @@ mod tests {
     }
 }
 
-// The managed-input integration wires these doors into the window.
-#[allow(dead_code)]
 pub(crate) mod compatible;
-#[allow(dead_code)]
 pub(crate) mod delivery;

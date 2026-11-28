@@ -117,7 +117,7 @@ function install({ AgentSession, AgentSessionRuntime, ExtensionRunner, Interacti
     await run;
   };
 
-  process[Symbol.for("guild.pi.guarded-input.v1")] = async (ui, { id, text, sessionId, sessionFile, leaf }, reply) => {
+  process[Symbol.for("guild.pi.guarded-input.v1")] = async (ui, { id, text, sessionId, sessionFile, leaf, isCurrent = () => true }, reply) => {
     const context = contexts.get(ui);
     let admitted = false;
     const report = (disposition) => {
@@ -142,7 +142,7 @@ function install({ AgentSession, AgentSessionRuntime, ExtensionRunner, Interacti
       mode.editor === mode.defaultEditor && mode.ui.getFocusedComponent() === mode.defaultEditor &&
       !mode.defaultEditor.isShowingAutocomplete() && ui.getEditorText() === "";
     const guard = () =>
-      mode.session === session && session.extensionRunner === runner && runner.uiContext === ui &&
+      isCurrent() && mode.session === session && session.extensionRunner === runner && runner.uiContext === ui &&
       manager.getSessionId() === sessionId && manager.getSessionFile() === sessionFile &&
       (manager.getLeafId() ?? null) === leaf && revision() === initialRevision &&
       !transitions.get(mode.runtimeHost) && !transitions.get(session) &&

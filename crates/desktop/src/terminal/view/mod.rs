@@ -547,6 +547,23 @@ impl TerminalTab {
         }
     }
 
+    pub(crate) fn pi_delivery_target(&self, id: &str, file: &Path) -> Option<pi::delivery::Target> {
+        if self.exited() {
+            return None;
+        }
+        self.pi
+            .as_ref()?
+            .delivery_target(self.runtime_identity()?, id, file)
+    }
+
+    pub(crate) fn confirm_pi_delivery_start(&mut self, target: &pi::delivery::Target) {
+        if self.runtime_identity() == Some(target.binding.runtime.as_str())
+            && let Some(tracker) = &mut self.pi
+        {
+            tracker.confirm_delivery_start(target);
+        }
+    }
+
     pub(crate) fn pi_bound_to(&self, id: &str) -> bool {
         !self.exited()
             && self
@@ -1655,6 +1672,11 @@ pub fn open_with_selection(
         .agent_environment(harness)
         .map_err(|e| TerminalError::Pty(anyhow::anyhow!("{e}")))?;
     crate::network::apply_pty_environment(&mut command, &network);
+    if prefix.trim().is_empty()
+        && let Some(material) = &pi_material
+    {
+        pi::compatible::wrap_launch(&mut command, material.path());
+    }
     let emulator = Emulator::spawn_harness(command, cwd, start.get(), prefix, &network)?;
     let start = Some(start.clone());
     let view = cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, cx));

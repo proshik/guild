@@ -13,6 +13,76 @@ use guild_session::process::ProcessGroup;
 use portable_pty::CommandBuilder;
 use sha2::{Digest, Sha256};
 
+const HELPER_ARG: &str = "--guild-private-pi-launch";
+static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn register_pi_launch_helper(executable: PathBuf) {
+    let _ = HELPER.set(executable);
+}
+
+/// The helper owns resolution and qualification after the PTY has started.
+/// It then replaces itself, preserving the PTY leader and native exit status.
+pub(crate) fn wrap_launch(command: &mut CommandBuilder, launch_dir: &Path) {
+    if let Some(helper) = HELPER.get() {
+        command.get_argv_mut().splice(
+            0..0,
+            [
+                helper.as_os_str().to_owned(),
+                HELPER_ARG.into(),
+                launch_dir.into(),
+            ],
+        );
+    }
+}
+
+#[doc(hidden)]
+pub fn pi_launch_helper(args: &[OsString]) -> Option<io::Error> {
+    use std::os::unix::process::CommandExt;
+    if args.first().is_none_or(|arg| arg != HELPER_ARG) {
+        return None;
+    }
+    let run = || -> io::Result<()> {
+        let [_, dir, program, argv @ ..] = args else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing Pi launch arguments",
+            ));
+        };
+        if program != "pi" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid Pi launch program",
+            ));
+        }
+        let cwd = std::env::current_dir()?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let qualified = if std::env::var_os("NODE_OPTIONS").is_none_or(|value| value.is_empty()) {
+            home.as_deref()
+                .and_then(|home| Runtime::discover(&path, &cwd, home, data_home.as_deref()))
+                .and_then(|runtime| runtime.qualify(Path::new(dir), &path, &cwd))
+        } else {
+            None
+        };
+        let mut command = CommandBuilder::new(program);
+        command.args(argv);
+        if let Some(qualified) = qualified {
+            qualified.apply(&mut command);
+        }
+        let mut native = Command::new(&command.get_argv()[0]);
+        native.args(&command.get_argv()[1..]);
+        for key in ["PATH", "PI_MANAGED_INSTALL_ROOT"] {
+            if let Some(value) = command.get_env(key) {
+                native.env(key, value);
+            }
+        }
+        Err(native.exec())
+    };
+    Some(run().unwrap_err())
+}
+
 const PROBE_OUTPUT: &[u8] = b"guild-pi-guarded-input-v1\n";
 const MANAGED_LAUNCHER: &str = "da0c6a49fe94aadc9765cc7afc6ba6b17e553eed0247d0385c160bc188f5cfbb";
 const RUNTIME: &str = include_str!("../../../../assets/hooks/pi-guarded-runtime.mjs");

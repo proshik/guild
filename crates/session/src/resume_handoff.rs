@@ -74,13 +74,34 @@ pub enum State {
     Reserved,
     /// Process creation succeeded, not a model delivery acknowledgement.
     Launched,
-    /// Terminal bytes were submitted; not an execution acknowledgement.
+    /// Live input was dispatched. See the receipt for any turn-start evidence.
     Submitted,
     /// Process creation demonstrably failed; retries still do not launch again.
     FailedToStart,
     /// A prior lifetime or storage error cannot establish delivery. Never retry automatically.
     DeliveryUnknown,
 }
+/// The final request-correlated result of native Pi delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiDelivery {
+    /// No prompt reached the private transport.
+    Unavailable,
+    /// Pi rejected the exact binding or declined native admission.
+    Refused,
+    /// An input extension handled the request without starting a turn.
+    Handled,
+    /// Pi reported a failure before claiming input.
+    FailedBeforeAdmission,
+    /// Pi acknowledged that the requested turn had finished preparation.
+    Started,
+    /// The request may have started before the channel closed.
+    Uncertain {
+        /// Pi acknowledged admission before the response was lost.
+        admitted: bool,
+    },
+}
+
 /// A durable response that can be looked up after a lost reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +113,9 @@ pub struct Receipt {
     /// A new lifecycle start was witnessed by the exact attempted runtime.
     #[serde(default, skip_serializing_if = "is_false")]
     pub turn_started: bool,
+    /// Native Pi disposition when a private delivery was attempted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_delivery: Option<PiDelivery>,
 }
 fn is_false(value: &bool) -> bool {
     !value
@@ -268,34 +292,63 @@ impl Ledger {
             request: request.clone(),
             state: State::Reserved,
             turn_started: false,
+            pi_delivery: None,
         };
         self.saved.receipts.push(receipt.clone());
         self.persist()?;
         Ok((receipt, true))
     }
+    /// Persist the request-bound native result and its start witness together.
+    pub fn finish_pi_live(
+        &mut self,
+        request: &Attempt,
+        disposition: PiDelivery,
+    ) -> Result<Receipt, String> {
+        if request.kind() != HarnessKind::Pi || request.path != Some(DeliveryPath::Live) {
+            return Err("Expected a Pi live continuation".into());
+        }
+        let state = match disposition {
+            PiDelivery::Started => State::Submitted,
+            PiDelivery::Uncertain { .. } => State::DeliveryUnknown,
+            _ => State::FailedToStart,
+        };
+        self.finish_with_state(request, state, Some(disposition))
+    }
+
     /// Save the outcome. Storage uncertainty never authorizes another attempt.
     pub fn finish(&mut self, request: &Attempt, launched: bool) -> Result<Receipt, String> {
+        let state = if !launched {
+            State::FailedToStart
+        } else if request.path == Some(DeliveryPath::Live) {
+            State::Submitted
+        } else {
+            State::Launched
+        };
+        self.finish_with_state(request, state, None)
+    }
+
+    fn finish_with_state(
+        &mut self,
+        request: &Attempt,
+        state: State,
+        pi_delivery: Option<PiDelivery>,
+    ) -> Result<Receipt, String> {
         self.healthy()?;
-        let index = self
+        let receipt = self
             .saved
             .receipts
-            .iter()
-            .position(|r| &r.request == request)
+            .iter_mut()
+            .find(|receipt| receipt.request == *request)
             .ok_or("No continuation reservation")?;
-        if self.saved.receipts[index].state != State::Reserved {
+        if receipt.state != State::Reserved {
             return Err("Continuation already attempted".into());
         }
-        self.saved.receipts[index].state = if launched {
-            if request.path == Some(DeliveryPath::Live) {
-                State::Submitted
-            } else {
-                State::Launched
-            }
-        } else {
-            State::FailedToStart
-        };
+        receipt.state = state;
+        receipt.turn_started = pi_delivery == Some(PiDelivery::Started);
+        receipt.pi_delivery = pi_delivery;
+        let receipt = receipt.clone();
         self.persist()?;
-        Ok(self.saved.receipts[index].clone())
+        Ok(receipt)
     }
 }
 fn same_key(a: &Attempt, b: &Attempt) -> bool {
@@ -307,7 +360,11 @@ fn valid_attempt(r: &Attempt) -> bool {
         2 => {
             r.harness.is_some()
                 && r.path.is_some()
-                && (r.path != Some(DeliveryPath::Live) || r.kind() == HarnessKind::Codex)
+                && match r.kind() {
+                    HarnessKind::Pi => r.path == Some(DeliveryPath::Live),
+                    HarnessKind::Codex => true,
+                    _ => r.path != Some(DeliveryPath::Live),
+                }
         }
         _ => false,
     };
@@ -380,17 +437,13 @@ pub fn admit_target(record: &crate::SessionRecord, in_tab: bool) -> Result<Strin
 }
 /// Validate immutable task provenance even when reading a receipt for an open retry.
 pub fn target_conversation(record: &crate::SessionRecord) -> Result<String, String> {
-    if matches!(record.runs, crate::Runs::Pi(_)) {
-        return Err(
-            "Pi managed continuation is unavailable. Continue manually in the Pi tab.".into(),
-        );
-    }
     if !record.task
         || !matches!(
             record.runs,
             crate::Runs::Claude(crate::SessionMode::Terminal)
                 | crate::Runs::Codex(crate::SessionMode::Terminal)
                 | crate::Runs::OpenCode(crate::SessionMode::Terminal)
+                | crate::Runs::Pi(crate::SessionMode::Terminal)
         )
     {
         return Err("Continuation resume supports only window-owned terminal tasks".into());

@@ -1,4 +1,5 @@
 import { realpathSync, readFileSync, unlinkSync } from "node:fs";
+import { startDelivery } from "./delivery.mjs";
 import { request } from "node:http";
 
 const launch = __GUILD_PI_LAUNCH__;
@@ -10,6 +11,7 @@ export default function (pi) {
   let sequence = 0;
   let turn = 0;
   let active = false;
+  let closeDelivery;
   let startupText;
   let startupTurn = false;
   let startupInput = false;
@@ -48,8 +50,15 @@ export default function (pi) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    active = await report("bind", ctx);
+    try {
+      closeDelivery = await startDelivery(launch.delivery, launch.runtime, generation, ctx,
+                                          () => active && process[counter] === generation);
+    } catch {
+      // Pi remains usable if the private endpoint cannot be opened.
+    }
+    active = await report("bind", ctx, { delivery: !!closeDelivery });
     if (!active) {
+      await closeDelivery?.();
       if (launch.prompt) ctx.ui.notify("Guild could not bind this Pi session. Enter the initial prompt manually.", "error");
       return;
     }
@@ -105,6 +114,7 @@ export default function (pi) {
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     active = false;
+    await closeDelivery?.();
     await report("unbind", ctx);
   });
 }

@@ -6,6 +6,7 @@ const guarded = Symbol.for("guild.pi.guarded-input.v1");
 const MAX_TEXT_BYTES = 32 * 1024;
 const MAX_FRAME_BYTES = 6 * MAX_TEXT_BYTES + 8192;
 const SOCKET_TIMEOUT_MS = 5000;
+const ADMISSION_TIMEOUT_MS = 4000;
 
 function sameBinding(a, b) {
   return a?.runtime === b.runtime && a.generation === b.generation &&
@@ -20,7 +21,7 @@ function reply(socket, message, last = true) {
 }
 
 /** Own the socket for one bound extension instance. Await close before rebinding. */
-export async function startDelivery(path, runtime, generation, ctx) {
+export async function startDelivery(path, runtime, generation, ctx, ownsGeneration = () => true) {
   if (typeof process[guarded] !== "function") return;
   const parent = lstatSync(dirname(path));
   if (!parent.isDirectory() || parent.uid !== process.getuid() || (parent.mode & 0o777) !== 0o700) {
@@ -37,6 +38,9 @@ export async function startDelivery(path, runtime, generation, ctx) {
   const sockets = new Set();
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
+    const admissionDeadline = performance.now() + ADMISSION_TIMEOUT_MS;
+    const isCurrent = () => !closing && !socket.destroyed && ownsGeneration() &&
+      performance.now() < admissionDeadline;
     const timeout = setTimeout(() => socket.destroy(), SOCKET_TIMEOUT_MS);
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {
@@ -68,7 +72,7 @@ export async function startDelivery(path, runtime, generation, ctx) {
       } finally {
         chunks = [];
       }
-      const current = !closing && manager.getSessionId() === binding.sessionId &&
+      const current = isCurrent() && manager.getSessionId() === binding.sessionId &&
         manager.getSessionFile() === binding.sessionFile;
       const leaf = manager.getLeafId() ?? null;
       if (request?.op === "inspect") {
@@ -98,7 +102,7 @@ export async function startDelivery(path, runtime, generation, ctx) {
         return;
       }
       busy = true;
-      void process[guarded](ui, { ...binding, leaf, id, text }, ({ id: response, disposition }) => {
+      void process[guarded](ui, { ...binding, leaf, id, text, isCurrent }, ({ id: response, disposition }) => {
         if (response === id) report(disposition);
       }).catch(() => {
         // Dispatch was attempted. A closed channel represents unknown delivery.

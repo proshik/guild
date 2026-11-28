@@ -791,6 +791,16 @@ here; the comment beside the citation carries the rule it names.
       continuation require separate qualification. Guild keeps the record
       without launching Pi on restore or treating an idle TUI as an input
       destination.
+    - **Live delivery requires native admission.** Resolve and qualify the
+      npm Pi runtime in the PTY launch helper, then exec Pi with its original
+      arguments and environment. Custom wrappers, Node preloads and unsupported
+      runtimes keep the ordinary launch. The private endpoint binds the launch
+      nonce, extension generation, conversation ID and file. Its request pins
+      Pi's current leaf and completes through Pi's composer admission, without
+      writing terminal input. Persist a continuation reservation before
+      delivery and record the request's outcome and start witness together.
+      An identical retry returns that receipt. A changed descriptor conflicts.
+      A lost response remains uncertain and excludes another continuation.
     - **Pi history reads only the saved conversation.** Match the exact session
       ID, bound file and canonical original worktree. History accepts Pi
       custom IDs. Guild-owned launch bindings require UUIDs. The v3 append-only

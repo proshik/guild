@@ -3,7 +3,10 @@
 use std::{
     io::{self, BufRead, BufReader, Write},
     net::Shutdown,
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -26,19 +29,27 @@ pub(crate) struct Binding {
     pub session_file: PathBuf,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    /// The peer was unavailable or sent malformed data before any prompt bytes
-    /// were handed to the transport.
-    Unavailable,
-    Refused,
-    Handled,
-    FailedBeforeAdmission,
-    Started,
-    /// The reserved request might have run. No automatic replay is possible.
-    Uncertain {
-        admitted: bool,
-    },
+pub(crate) struct Target {
+    pub socket: PathBuf,
+    pub binding: Binding,
+    pub turn: u64,
+}
+
+pub(crate) use guild_session::resume_handoff::PiDelivery as Outcome;
+
+pub(crate) fn description(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Unavailable => "Pi live input is unavailable. Type directly in the Pi tab.",
+        Outcome::Refused => {
+            "Pi refused live input. Check the draft, modal or active turn in its tab."
+        }
+        Outcome::Handled => "A Pi extension handled the input without starting a turn.",
+        Outcome::FailedBeforeAdmission => "Pi failed before admitting the input.",
+        Outcome::Started => "Pi started the requested turn.",
+        Outcome::Uncertain { .. } => {
+            "Pi live delivery is uncertain. Check the Pi tab before sending again."
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -146,18 +157,25 @@ fn send(link: &mut BufReader<UnixStream>, request: &Request<'_>) -> io::Result<(
     let mut stream = link.get_ref();
     stream.write_all(&frame)?;
     stream.write_all(b"\n")?;
-    stream.shutdown(Shutdown::Write)
+    stream.shutdown(Shutdown::Write)?;
+    stream.set_nonblocking(true)
 }
 
 fn read(link: &mut BufReader<UnixStream>, until: Instant) -> io::Result<Reply> {
     let mut frame = Vec::new();
     loop {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= until {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        link.get_ref().set_read_timeout(Some(remaining))?;
-        let bytes = link.fill_buf()?;
+        let bytes = match link.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_readable(link.get_ref(), until)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if bytes.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -170,6 +188,34 @@ fn read(link: &mut BufReader<UnixStream>, until: Instant) -> io::Result<Reply> {
         link.consume(count);
         if end.is_some() {
             return Ok(serde_json::from_slice(&frame)?);
+        }
+    }
+}
+
+// macOS can reject SO_RCVTIMEO after a peer replies and closes. Poll the
+// nonblocking socket with the request's deadline so buffered replies survive.
+fn wait_readable(stream: &UnixStream, until: Instant) -> io::Result<()> {
+    let remaining = until.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let millis = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // The stream owns this FD and the pollfd lives for the entire call.
+    match unsafe { libc::poll(&mut descriptor, 1, millis) } {
+        0 => Err(io::ErrorKind::TimedOut.into()),
+        n if n > 0 => Ok(()),
+        _ => {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                Ok(())
+            } else {
+                Err(error)
+            }
         }
     }
 }

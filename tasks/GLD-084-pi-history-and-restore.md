@@ -198,6 +198,19 @@ The desktop library passed 1,188 tests, desktop integration passed 1,554,
 and session integration passed 640. There were zero failures, and the
 standard ignored tests remained ignored.
 
+## Penpot after merge
+
+Guild — Library now shows the Pi filter chip and a highlighted Pi row with
+`Read ↵` in `start / body history`. The new `transcript / card` component
+shows a title, Pi read-only label, close control, and plain-text messages
+attributed to You and Pi. Server PNG exports verified both components.
+
+Guild — Screens stayed on the loading screen after navigating to Screens,
+opening Proposals directly, and reloading. Relinking the history screen,
+adding the transcript example, and comparing the saved token catalogs
+remain open. The script still produces 541 common tokens and 74 for each
+palette. Both approved proposal boards remain available.
+
 ## Limits / non-goals
 
 Independent code review and integration are owned by the parent session.

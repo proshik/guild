@@ -33,8 +33,10 @@ test("a managed bind needs an exact receipt and a tree selection reports the app
     };
     const reports = [];
     let matching = false;
+    let defer;
     const managed = managedSession(pi, { directory, cwd: directory }, async (event, cwd, data) => {
       reports.push({ event, cwd, data });
+      if (defer) await defer;
       return matching ? data.receipt : "unrelated";
     });
     assert.equal(await managed.bind(ctx), false);
@@ -46,6 +48,14 @@ test("a managed bind needs an exact receipt and a tree selection reports the app
     await handlers.get("session_tree")({}, ctx);
     assert.equal(reports.at(-1).event, "checkpoint");
     assert.equal(reports.at(-1).data.leaf, "marker");
+
+    let reply;
+    defer = new Promise((resolve) => { reply = resolve; });
+    const checkpoint = managed.checkpoint(ctx);
+    managed.suspend();
+    reply();
+    assert.equal(await checkpoint, false);
+    assert.equal(handlers.get("input")().action, "handled");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

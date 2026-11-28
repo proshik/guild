@@ -11,6 +11,7 @@ use uuid::Uuid;
 /// Private journal and transcript roots for one desktop's state.
 pub struct ManagedPi {
     journal: Coordinator,
+    ownership: PathBuf,
     store: PrivateStore,
 }
 
@@ -26,11 +27,40 @@ pub struct PiLaunch {
 
 impl ManagedPi {
     pub fn open(state: &Path) -> Result<Self, String> {
-        let journal = Coordinator::open(&state.join("pi-ownership"))?;
+        let ownership = state.join("pi-ownership");
+        let journal = Coordinator::open(&ownership)?;
         // Use the same private creation and parent fsync as the journal.
         Coordinator::open(&state.join("pi-transcripts"))?;
         let store = PrivateStore::open(&state.join("pi-transcripts"))?;
-        Ok(Self { journal, store })
+        Ok(Self {
+            journal,
+            ownership,
+            store,
+        })
+    }
+
+    /// Identify a Recent row by its exact durable native file, not by UUID
+    /// alone. The launch transaction rechecks the snapshot and lease.
+    pub fn owns_history_row(
+        &self,
+        session: SessionId,
+        cwd: &Path,
+        file: &Path,
+        native_id: Uuid,
+    ) -> bool {
+        if !self
+            .ownership
+            .join(session.to_string())
+            .join("owner.json")
+            .is_file()
+        {
+            return false;
+        }
+        self.journal.claim(session).is_ok_and(|claim| {
+            claim.resumable().is_some_and(|binding| {
+                binding.cwd == cwd && binding.path == file && binding.id == native_id
+            })
+        })
     }
 
     /// Prepare a fresh launch or stage the current stopped conversation.
@@ -140,5 +170,31 @@ impl PiLaunch {
             args.extend([OsString::from("--session-id"), self.id.to_string().into()]);
         }
         args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_refuses_legacy_records_and_can_retry_an_ungranted_reservation() {
+        let state = tempfile::tempdir().unwrap();
+        let managed = ManagedPi::open(state.path()).unwrap();
+        let session = SessionId::new();
+
+        assert!(managed.prepare(session, state.path(), true).is_err());
+
+        let cancelled = managed.prepare(session, state.path(), false).unwrap();
+        let retired_directory = cancelled.directory.clone();
+        let retired_runtime = cancelled.gate.runtime();
+        drop(cancelled);
+
+        let retry = managed.prepare(session, state.path(), false).unwrap();
+        assert_ne!(retry.gate.runtime(), retired_runtime);
+        assert_ne!(retry.directory, retired_directory);
+        assert!(retired_directory.is_dir());
+        assert!(managed.prepare(session, state.path(), true).is_err());
+        assert_eq!(retry.session_args()[2], "--session-id");
     }
 }

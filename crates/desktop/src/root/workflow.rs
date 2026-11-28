@@ -161,6 +161,7 @@ impl Queue {
                     if stopping.load(Ordering::Acquire) {
                         break;
                     }
+                    let mut checkout_observed_now = None;
                     let (mut completion, admit) = match work {
                         Work::CorrectionPermitted {mut previous}=>{
                             if let Some(Effect::Correction(e))=previous.effect.as_mut() {
@@ -436,7 +437,12 @@ impl Queue {
                                 .ok_or("workflow.assignment: native reservation missing".into())
                                 .and_then(|effect| match effect {
                                     Effect::Assignment(effect) => {
-                                        store.observe_assignment(effect, observed)
+                                        let checkout = matches!(&observed, Observed::CheckoutCreated { .. });
+                                        store.observe_assignment(effect, observed)?;
+                                        if checkout {
+                                            checkout_observed_now = Some(effect.attempt);
+                                        }
+                                        Ok(())
                                     }
                                     _ => Err("workflow: mismatched native callback".into()),
                                 });
@@ -472,7 +478,7 @@ impl Queue {
                             _ => None,
                         };
                         if let Some(run) = run {
-                            match store.reserve_assignment(run) {
+                            match store.reserve_assignment(run, checkout_observed_now) {
                                 Ok(effect) => {
                                     completion.effect =
                                         effect.map(|e| Effect::Assignment(Box::new(e)))
@@ -792,9 +798,6 @@ impl Root {
             .runs
             .harness()
             .ok_or("workflow.binding: an agent conversation is required")?;
-        if harness == guild_session::HarnessKind::Pi {
-            return Err("workflow.binding: Pi cannot participate in Guild workflows".into());
-        }
         Ok(OriginBinding {
             session: id,
             project: record.project,
@@ -1023,6 +1026,18 @@ impl Root {
             } else {
                 caller.map(|id| self.workflow_binding(id)).transpose()?
             };
+            if matches!(request, WorkflowCommand::Checkpoint { .. })
+                && let Some(binding) = origin.as_ref()
+                && binding.harness == guild_session::HarnessKind::Pi
+                && !binding.conversation.as_deref().is_some_and(|id| {
+                    self.pi_terminal(binding.session, cx)
+                        .is_some_and(|view| view.read(cx).pi_bound_to(id))
+                })
+            {
+                return Err(
+                    "workflow.report: the assigned Pi conversation is not live and bound".into(),
+                );
+            }
             let caller_pid = caller.and_then(|caller| {
                 self.tabs
                     .iter()
@@ -1038,6 +1053,14 @@ impl Root {
             });
             if matches!(request, WorkflowCommand::Recover { .. }) {
                 let session = caller.ok_or("workflow.recovery: actual caller required")?;
+                if origin
+                    .as_ref()
+                    .is_some_and(|binding| binding.harness == guild_session::HarnessKind::Pi)
+                {
+                    return Err(
+                        "workflow.recovery: Pi managed session recovery is unavailable".into(),
+                    );
+                }
                 if !self.tabs.iter().flat_map(crate::Tab::bodies).any(|b|matches!(b,crate::Body::Terminal {session:s,view,..} if *s==session && !view.read(cx).exited() && view.read(cx).process_id().is_some())) {return Err("workflow.recovery: caller has no live owned native runtime".into());}
             }
             let review_host = if matches!(request, WorkflowCommand::Review { .. }) {

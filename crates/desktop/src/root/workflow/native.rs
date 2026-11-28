@@ -79,6 +79,7 @@ impl Root {
             &effect.plan.origin,
             effect.plan.harness,
             &effect.plan.selection,
+            &effect.plan.prompt,
         )
     }
     pub(super) fn perform_workflow_assignment(

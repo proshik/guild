@@ -37,10 +37,7 @@ impl LaunchSelection {
     pub fn args(&self, harness: HarnessKind) -> Result<Vec<String>, String> {
         self.validate()?;
         let mut args = Vec::new();
-        if harness == HarnessKind::Pi && (self.model.is_some() || self.effort.is_some()) {
-            return Err("Configure Pi model and effort in Pi itself.".into());
-        }
-        if matches!(harness, HarnessKind::OpenCode | HarnessKind::Pi) {
+        if harness == HarnessKind::OpenCode {
             return Ok(args);
         }
         if let Some(model) = &self.model {
@@ -56,7 +53,16 @@ impl LaunchSelection {
                         serde_json::to_string(effort).map_err(|e| e.to_string())?
                     ),
                 ]),
-                HarnessKind::OpenCode | HarnessKind::Pi => unreachable!("OpenCode returned above"),
+                HarnessKind::Pi => {
+                    if !matches!(
+                        effort.as_str(),
+                        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    ) {
+                        return Err("harness.pi: unsupported thinking level".into());
+                    }
+                    args.extend(["--thinking".into(), effort.clone()]);
+                }
+                HarnessKind::OpenCode => unreachable!("OpenCode returned above"),
             }
         }
         Ok(args)

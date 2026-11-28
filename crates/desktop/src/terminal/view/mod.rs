@@ -547,6 +547,18 @@ impl TerminalTab {
         }
     }
 
+    pub(crate) fn pi_bound_to(&self, id: &str) -> bool {
+        !self.exited()
+            && self
+                .pi
+                .as_ref()
+                .is_some_and(|tracker| tracker.is_bound_to(id))
+    }
+
+    pub(crate) fn take_pi_startup_turn(&mut self) -> bool {
+        self.pi.as_mut().is_some_and(pi::Tracker::take_startup_turn)
+    }
+
     pub(crate) fn pi_status(&self) -> Option<&'static str> {
         self.pi.as_ref().map(pi::Tracker::status)
     }

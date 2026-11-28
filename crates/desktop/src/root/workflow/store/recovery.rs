@@ -90,6 +90,9 @@ impl Runs {
             .ok_or(
                 "workflow.recovery: saved origin record is unavailable; no new-session fallback",
             )?;
+        if record.runs.harness() == Some(HarnessKind::Pi) {
+            return Err("workflow.recovery: Pi managed session restore is unavailable".into());
+        }
         let binding = Binding::from_record(record, None)?;
         if binding.origin.harness != frozen.origin.harness
             || binding.origin.cwd != frozen.origin.cwd

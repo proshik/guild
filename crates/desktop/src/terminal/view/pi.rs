@@ -61,6 +61,8 @@ pub(crate) struct Event {
     cwd: PathBuf,
     turn: u64,
     aborted: Option<bool>,
+    #[serde(default)]
+    startup: bool,
     #[serde(flatten)]
     identity: Option<Identity>,
 }
@@ -82,6 +84,7 @@ pub(super) struct Tracker {
     turn: u64,
     trust_pending: bool,
     live_turn: bool,
+    startup_turn: bool,
     early_working: bool,
     native_working: bool,
     native_done: bool,
@@ -99,6 +102,7 @@ impl Tracker {
             cwd,
             turn,
             aborted,
+            startup,
             identity,
         } = event;
         if cwd != self.cwd
@@ -151,6 +155,7 @@ impl Tracker {
                 self.turn = turn;
                 let working = self.early_working;
                 self.discontinuity();
+                self.startup_turn = turn == 1 && startup;
                 self.live_turn = true;
                 if working {
                     Witness::Report(self.working())
@@ -185,6 +190,16 @@ impl Tracker {
         };
         self.sequence = sequence;
         effect
+    }
+
+    pub(super) fn is_bound_to(&self, id: &str) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|identity| identity.id == id)
+    }
+
+    pub(super) fn take_startup_turn(&mut self) -> bool {
+        self.identity.is_some() && std::mem::take(&mut self.startup_turn)
     }
 
     pub(super) fn report(&mut self, report: Option<&Report>) -> Option<Reported> {
@@ -265,6 +280,7 @@ impl Tracker {
     pub(super) fn discontinuity(&mut self) {
         self.trust_pending = false;
         self.live_turn = false;
+        self.startup_turn = false;
         self.early_working = false;
         self.native_working = false;
         self.native_done = false;
@@ -294,6 +310,7 @@ mod tests {
             cwd: CWD.into(),
             turn,
             aborted: None,
+            startup: false,
             identity: Some(Identity {
                 id: ID.into(),
                 file: FILE.into(),
@@ -323,6 +340,37 @@ mod tests {
             Witness::Bound(identity) if identity.id == ID && identity.file == Path::new(FILE)
         ));
         tracker
+    }
+
+    #[test]
+    fn only_the_bound_initial_turn_can_confirm_startup_once() {
+        let mut tracker = bound();
+        let mut begin = event("begin", 2, 1);
+        begin.startup = true;
+        tracker.witness(begin);
+        assert_eq!(
+            tracker.report(Some(&native(State::Working, "pi"))),
+            Some(Reported::Working)
+        );
+        assert!(tracker.take_startup_turn());
+        assert!(!tracker.take_startup_turn());
+
+        let mut later = event("begin", 3, 2);
+        later.startup = true;
+        tracker.witness(later);
+        assert_eq!(
+            tracker.report(Some(&native(State::Working, "pi"))),
+            Some(Reported::Working)
+        );
+        assert!(!tracker.take_startup_turn());
+
+        let mut tracker = bound();
+        let mut begin = event("begin", 2, 1);
+        begin.startup = true;
+        tracker.witness(begin);
+        tracker.witness(event("unbind", 3, 1));
+        assert!(!tracker.take_startup_turn());
+        assert!(!tracker.is_bound_to(ID));
     }
 
     #[test]

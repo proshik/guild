@@ -791,7 +791,7 @@ mod tests {
         );
         assert!(matches!(reply, WorkflowReply::Receipt { .. }), "{reply:?}");
         assert!(
-            store.reserve_assignment(run).unwrap().is_none(),
+            store.reserve_assignment(run, None).unwrap().is_none(),
             "resume must gate the next unfinished effect"
         );
         (store, origin, run, path)
@@ -907,7 +907,7 @@ mod tests {
                 .unwrap()
                 .insert(origin.session.to_string(), changed);
             assert!(
-                store.reserve_assignment(run).unwrap().is_none(),
+                store.reserve_assignment(run, None).unwrap().is_none(),
                 "changed native fact {change} must guard effect admission"
             );
             assert!(
@@ -922,7 +922,7 @@ mod tests {
             .insert(origin.session.to_string(), original.clone());
         std::fs::write(dir.path().join("after-ack.txt"), "changed source").unwrap();
         assert!(
-            store.reserve_assignment(run).unwrap().is_none(),
+            store.reserve_assignment(run, None).unwrap().is_none(),
             "source changes still invalidate the acknowledgement"
         );
         std::fs::remove_file(dir.path().join("after-ack.txt")).unwrap();
@@ -965,7 +965,7 @@ mod tests {
             .unwrap();
         j.resolve(r.attempt,r.revision,serde_json::json!({"operation":"recovery_observed","recovery":{"phase":"origin_live_reused","resume_attempted":false}})).unwrap();
         let next = store
-            .reserve_assignment(run)
+            .reserve_assignment(run, None)
             .unwrap()
             .expect("actual next effect must be admitted");
         assert_eq!(next.plan.step, "worker");
@@ -975,7 +975,7 @@ mod tests {
         ));
         assert_eq!(before_model.graph.nodes()[0].state, NodeState::Finished);
         assert!(
-            store.reserve_assignment(run).is_err(),
+            store.reserve_assignment(run, None).is_err(),
             "unresolved reservation cannot allocate another child"
         );
     }
@@ -1115,7 +1115,7 @@ mod tests {
             &[],
         );
         assert!(matches!(denied, WorkflowReply::Gap { .. }));
-        assert!(store.reserve_assignment(run).unwrap().is_none());
+        assert!(store.reserve_assignment(run, None).unwrap().is_none());
     }
     #[test]
     fn later_live_reveal_cannot_clear_an_older_unresolved_effect() {
@@ -1162,7 +1162,7 @@ mod tests {
         assert!(recovery::requires_reconciliation(
             &Journal::inspect(&path).unwrap()
         ));
-        assert!(store.reserve_assignment(run).is_err());
+        assert!(store.reserve_assignment(run, None).is_err());
     }
     #[test]
     fn orphan_private_owner_receipt_blocks_actual_parent_ack_before_any_review_launch() {
@@ -1192,7 +1192,7 @@ mod tests {
         );
         assert!(matches!(reply, WorkflowReply::Gap { .. }));
         assert_eq!(Journal::inspect(&path).unwrap().revision, revision);
-        assert!(store.reserve_assignment(run).unwrap().is_none());
+        assert!(store.reserve_assignment(run, None).unwrap().is_none());
     }
     #[test]
     fn native_change_after_ack_invalidates_admission_without_new_receipts_or_budget() {
@@ -1220,7 +1220,7 @@ mod tests {
             .get_mut(&origin.session.to_string())
             .unwrap()
             .holders = vec![101];
-        assert!(store.reserve_assignment(run).unwrap().is_none());
+        assert!(store.reserve_assignment(run, None).unwrap().is_none());
         assert_eq!(Journal::inspect(&path).unwrap().revision, revision);
     }
     #[test]

@@ -217,6 +217,9 @@ impl Runs {
             return Err("workflow.correction: target has no unique assigned session; parent-owned contract correction needs its own checked checkpoint".into());
         }
         let a = &assigned[0];
+        if a.plan.harness == guild_session::HarnessKind::Pi {
+            return Err("workflow.correction: Pi managed input is unavailable".into());
+        }
         let prompt = self
             .prompts
             .read()

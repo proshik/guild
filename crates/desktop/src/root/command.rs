@@ -370,15 +370,13 @@ impl Root {
         origin: &guild_session::workflow::OriginBinding,
         harness: guild_session::HarnessKind,
         selection: &guild_session::harness::LaunchSelection,
+        prompt: &str,
     ) -> Result<(), String> {
-        if harness == guild_session::HarnessKind::Pi {
-            return Err("Pi is unavailable for workflow assignments. Choose Claude Code, Codex or OpenCode.".into());
-        }
         validate_launch_selection(harness, Some(selection))?;
         self.refuses_task(
             origin.project,
             &Task {
-                prompt: String::new(),
+                prompt: prompt.to_owned(),
                 caller: Some(origin.session.to_string()),
                 front: false,
                 workspace: Some(origin.workspace.to_string()),
@@ -1574,6 +1572,9 @@ fn validate_launch_selection(
         return Ok(());
     };
     selection.validate()?;
+    if harness == guild_session::HarnessKind::Pi {
+        selection.args(harness)?;
+    }
     if harness == guild_session::HarnessKind::OpenCode
         && (selection.model.is_some() || selection.effort.is_some())
     {

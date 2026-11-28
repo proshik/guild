@@ -572,6 +572,9 @@ impl Runs {
         caller: Option<SessionId>,
         origin: OriginBinding,
     ) -> Result<WorkflowReply, String> {
+        if origin.harness == guild_session::HarnessKind::Pi {
+            return Err("workflow.origin: Pi is supported for managed child roles only".into());
+        }
         if caller.is_some_and(|id| id != origin.session) {
             return Err("workflow.authority: only the actual origin initiates".into());
         }
@@ -2457,6 +2460,15 @@ mod tests {
 
     #[test]
     fn actual_contract_checkpoint_advances_only_checked_outcome_and_refuses_stale_revision() {
+        checked_assignment(guild_session::HarnessKind::Codex);
+    }
+
+    #[test]
+    fn pi_assignment_requires_the_current_checkout_observation_and_refuses_restart() {
+        checked_assignment(guild_session::HarnessKind::Pi);
+    }
+
+    fn checked_assignment(harness: guild_session::HarnessKind) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("task.md"),
@@ -2468,7 +2480,7 @@ mod tests {
         spec.overrides = Some(serde_json::json!({"steps":[
             {"id":"contract","label":"Prepare","action":"contract.prepare","role":"coordinator","depends_on":[],"outcomes":["contract"]},
             {"id":"custom-builder","label":"Configured builder","action":"session.assign","role":"builder","depends_on":["contract"],"outcomes":["build"]}
-        ],"roles":{"builder":{"harness":"codex","model":"fixture-model","effort":"high"}},
+        ],"roles":{"builder":{"harness":harness,"model":"fixture-model","effort":"high"}},
         "corrections":[],"outcomes":{"plan-review":{"required":false},"code-review":{"required":false},"accept":{"required":false},"delivery":{"required":false}}}));
         for args in [
             vec!["init", "-q"],
@@ -2637,11 +2649,11 @@ mod tests {
         );
         assert!(matches!(stale,WorkflowReply::Gap {message,..} if message.contains("revision")));
         let effect = runs
-            .reserve_assignment(run)
+            .reserve_assignment(run, None)
             .unwrap()
             .expect("configured ready assignment");
         assert_eq!(effect.plan.step, "custom-builder");
-        assert_eq!(effect.plan.harness, guild_session::HarnessKind::Codex);
+        assert_eq!(effect.plan.harness, harness);
         assert_eq!(
             effect.plan.selection.model.as_deref(),
             Some("fixture-model")
@@ -2658,7 +2670,7 @@ mod tests {
             effect.plan.prompt
         );
         assert!(
-            runs.reserve_assignment(run).is_err(),
+            runs.reserve_assignment(run, None).is_err(),
             "uncertain checkout must never be replayed"
         );
         assert!(matches!(
@@ -2687,8 +2699,19 @@ mod tests {
             },
         )
         .unwrap();
+        let checkout_observed_now = if harness == guild_session::HarnessKind::Pi {
+            let revision = runs.journals[&run].revision();
+            let refusal = runs
+                .reserve_assignment(run, None)
+                .expect_err("retained checkout");
+            assert!(refusal.contains("Pi assignment restart is unavailable"));
+            assert_eq!(runs.journals[&run].revision(), revision);
+            Some(effect.attempt)
+        } else {
+            None
+        };
         let launch = runs
-            .reserve_assignment(run)
+            .reserve_assignment(run, checkout_observed_now)
             .unwrap()
             .expect("launch after created checkout");
         assert!(
@@ -2703,7 +2726,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            runs.reserve_assignment(run).unwrap().is_none(),
+            runs.reserve_assignment(run, None).unwrap().is_none(),
             "partial effect must not repeat the checkout or launch"
         );
         let status = runs.execute(
@@ -2727,6 +2750,15 @@ mod tests {
                 attempt: launch.attempt,
             },
         };
+        if harness == guild_session::HarnessKind::Pi {
+            let refused = runs.execute(&retry, Some(binding.session), Some(binding), &[]);
+            assert!(
+                matches!(refused, WorkflowReply::Gap {message,..} if message.contains("Pi assignment restart is unavailable"))
+            );
+            assert_eq!(runs.journals[&run].revision(), revision);
+            assert!(runs.retry_effect.is_none());
+            return;
+        }
         std::fs::write(checkout.join("changed.txt"), "preserve source").unwrap();
         let refused = runs.execute(&retry, Some(binding.session), Some(binding.clone()), &[]);
         assert!(
@@ -2744,7 +2776,7 @@ mod tests {
             matches!(effect.operation,super::assignment::Operation::Launch {checkout:ref path} if path==&checkout)
         );
         assert!(
-            runs.reserve_assignment(run).is_err(),
+            runs.reserve_assignment(run, None).is_err(),
             "unacknowledged retry never replays"
         );
         let duplicate = runs.execute(&retry, Some(binding.session), Some(binding), &[]);

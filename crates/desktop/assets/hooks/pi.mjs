@@ -10,6 +10,9 @@ export default function (pi) {
   let sequence = 0;
   let turn = 0;
   let active = false;
+  let startupText;
+  let startupTurn = false;
+  let startupInput = false;
 
   async function post(event, cwd, extra = {}) {
     if (process[counter] !== generation || realpathSync(cwd) !== launch.cwd) return false;
@@ -62,15 +65,27 @@ export default function (pi) {
     setTimeout(async () => {
       if (!active || process[counter] !== generation) return;
       try {
+        startupText = text;
         await pi.sendUserMessage(text, { expandPromptTemplates: false });
       } catch {
+        startupText = undefined;
         await report("input_failed", ctx);
         ctx.ui.notify("Guild could not submit the initial Pi prompt.", "error");
       }
     }, 150);
   });
 
+  pi.on("input", (event) => {
+    startupInput = startupText !== undefined && event.source === "extension" &&
+      event.text === startupText;
+    if (!startupInput) startupText = undefined;
+  });
+
   pi.on("before_agent_start", (event) => {
+    startupTurn = turn === 0 && startupInput && startupText !== undefined &&
+      event.messageType === "user" && event.prompt === startupText;
+    startupText = undefined;
+    startupInput = false;
     if (active) return { systemPrompt: event.systemPrompt + "\n" + launch.instructions };
   });
 
@@ -79,7 +94,9 @@ export default function (pi) {
     if (!active || running) return;
     running = true;
     turn += 1;
-    await report("begin", ctx);
+    const startup = startupTurn;
+    startupTurn = false;
+    await report("begin", ctx, { startup });
   });
   pi.on("agent_settled", async (event, ctx) => {
     if (!active || !running) return;

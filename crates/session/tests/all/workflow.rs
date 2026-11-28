@@ -2289,3 +2289,22 @@ fn omitted_checkpoint_checks_preserves_legacy_serialized_request_identity() {
     assert!(request.checks.is_none());
     assert_eq!(serde_json::to_value(request).unwrap(), original);
 }
+
+#[test]
+fn workflow_accepts_a_pi_child_role_with_a_launch_selection() {
+    let mut input = definition();
+    input["roles"]["worker"] = json!({
+        "label": "Pi worker", "owner": "managed", "harness": "pi",
+        "model": "fixture/guild-fixture", "effort": "low"
+    });
+    input["steps"].as_array_mut().unwrap().push(json!({
+        "id": "implement", "label": "Implement", "action": "session.assign",
+        "role": "worker", "depends_on": ["prepare"], "outcomes": []
+    }));
+    let accepted = validate_definition(&serde_json::to_vec(&input).unwrap()).unwrap();
+    assert_eq!(accepted["roles"]["worker"], input["roles"]["worker"]);
+
+    input["roles"]["worker"]["effort"] = json!("unsupported");
+    let reason = validate_definition(&serde_json::to_vec(&input).unwrap()).unwrap_err();
+    assert!(reason.contains("unsupported thinking level"), "{reason}");
+}

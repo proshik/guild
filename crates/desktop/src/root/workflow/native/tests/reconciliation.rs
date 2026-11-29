@@ -18,18 +18,7 @@ pub(super) fn ask(
     entity.update(cx, |r, cx| {
         r.command_workflow(&request, Some(&caller.to_string()), send, cx)
     });
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        tick(entity, cx);
-        if let Ok(answer) = receive.try_recv() {
-            return answer;
-        }
-        assert!(
-            std::time::Instant::now() < until,
-            "public reconciliation command did not settle"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_for_reply(entity, cx, &request, receive)
 }
 fn navigate(
     entity: &gpui::Entity<Root>,
@@ -41,17 +30,31 @@ fn navigate(
     entity.update(cx, |r, cx| {
         r.navigate_workflow_recovery(&request, caller, send, cx)
     });
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    wait_for_reply(entity, cx, &request, receive)
+}
+fn wait_for_reply(
+    entity: &gpui::Entity<Root>,
+    cx: &mut gpui::TestAppContext,
+    request: &WorkflowCommand,
+    receive: mpsc::Receiver<Answer>,
+) -> Answer {
+    // Root must keep draining native completions while the writer works.
+    // The channel delivers the answer as soon as it exists. The outer limit
+    // only guards against a command that never answers.
+    let hang_guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         tick(entity, cx);
-        if let Ok(answer) = receive.try_recv() {
-            return answer;
+        let remaining = hang_guard.saturating_duration_since(std::time::Instant::now());
+        match receive.recv_timeout(remaining.min(std::time::Duration::from_millis(10))) {
+            Ok(answer) => return answer,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("fixture workflow command dropped its reply: {request:?}")
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => assert!(
+                std::time::Instant::now() < hang_guard,
+                "fixture workflow command did not settle: {request:?}"
+            ),
         }
-        assert!(
-            std::time::Instant::now() < until,
-            "native navigation did not settle"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 pub(super) fn after_actual_resume(
@@ -73,7 +76,13 @@ pub(super) fn after_actual_resume(
 }
 pub(super) fn startup_cases(cx: &mut gpui::TestAppContext) {
     let witness = PathBuf::from(std::env::var_os("WORKFLOW_WITNESS").unwrap());
-    for harness in guild_session::HarnessKind::ALL {
+    // These cases use the fake terminal executables written by the parent.
+    // Managed Pi recovery is exercised by scripts/test-pi-workflow-native.py.
+    for harness in [
+        guild_session::HarnessKind::Claude,
+        guild_session::HarnessKind::OpenCode,
+        guild_session::HarnessKind::Codex,
+    ] {
         let owned = witness.join(format!("startup-{harness:?}"));
         std::fs::create_dir(&owned).unwrap();
         let repo = owned.join("repository");
@@ -197,6 +206,28 @@ fn run_after_resume(
         );
         session
     });
+    // The fixture parent emits OSC 7501 after its prompt hook is acknowledged.
+    // Observe that event before starting workflow work on the writer.
+    let startup_guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        tick(entity, cx);
+        let (status, exited) = entity.update(cx, |root, cx| {
+            let exited = root.tabs.iter().flat_map(crate::Tab::bodies).any(|body| {
+                matches!(body, crate::Body::Terminal { session, view, .. }
+                    if *session == origin && view.read(cx).exited())
+            });
+            (root.status_of(origin), exited)
+        });
+        assert!(!exited, "{harness:?} fixture parent exited during startup");
+        if status == guild_session::status::Status::Working {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < startup_guard,
+            "{harness:?} fixture parent did not report OSC 7501 working: {status:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let conversation = entity.update(cx, |r, _| {
         r.desk
             .session(origin)
@@ -271,17 +302,15 @@ fn run_after_resume(
         });
         if let Some(child) = child
             && entity.update(cx, |r, _| {
-                r.status_of(origin) == guild_session::status::Status::Working
-                    && r.workflows.as_ref().is_some_and(|q| !q.in_flight)
+                r.workflows.as_ref().is_some_and(|q| !q.in_flight)
             })
         {
             break child;
         }
         assert!(
             std::time::Instant::now() < until,
-            "separate free fixture not delivered: harness={harness:?}, startup={startup}, history={:?}, parent={:?}",
-            Journal::inspect(&path).unwrap().receipts.last(),
-            entity.update(cx, |r, _| r.status_of(origin))
+            "separate free fixture not delivered: harness={harness:?}, startup={startup}, history={:?}",
+            h.receipts.last()
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -837,35 +866,52 @@ fn run_after_resume(
         ),
         "{accepted:?}"
     );
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
+    // Only inspect the durable receipts after Root observes a new revision.
+    // Unrelated work on the queue can continue after this run has delivered.
+    let hang_guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut inspected_revision = None;
+    let before = loop {
         tick(entity, cx);
-        let h = Journal::inspect(&path).unwrap();
-        if h.receipts
-            .iter()
-            .filter(|r| {
-                r.observation
-                    .as_ref()
-                    .is_some_and(|o| o["operation"] == "assignment_delivered")
-            })
-            .count()
-            == 2
-            && h.receipts.iter().filter(|r| r.request.is_some()).all(|r| {
-                h.receipts
+        let revision = entity.update(cx, |r, _| {
+            r.processes
+                .runs
+                .get(&run)
+                .and_then(|snapshot| snapshot.revision)
+        });
+        if revision.is_some() && revision != inspected_revision {
+            inspected_revision = revision;
+            let history = Journal::inspect(&path).unwrap();
+            let delivered = history
+                .receipts
+                .iter()
+                .filter(|r| {
+                    r.observation
+                        .as_ref()
+                        .is_some_and(|o| o["operation"] == "assignment_delivered")
+                })
+                .count();
+            let attempts_observed =
+                history
+                    .receipts
                     .iter()
-                    .any(|o| o.attempt == r.attempt && o.observation.is_some())
-            })
-        {
-            break;
+                    .filter(|r| r.request.is_some())
+                    .all(|r| {
+                        history
+                            .receipts
+                            .iter()
+                            .any(|o| o.attempt == r.attempt && o.observation.is_some())
+                    });
+            if delivered == 2 && attempts_observed {
+                break history;
+            }
         }
         assert!(
-            std::time::Instant::now() < until,
+            std::time::Instant::now() < hang_guard,
             "qualified reconciliation did not finish checkout+launch+delivery: {:?}",
-            h.receipts.last()
+            Journal::inspect(&path).unwrap().receipts.last()
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let before = Journal::inspect(&path).unwrap();
+    };
     let repeated = ask(entity, cx, ack, spec.origin);
     assert!(
         matches!(

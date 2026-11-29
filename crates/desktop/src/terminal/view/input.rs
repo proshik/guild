@@ -210,10 +210,7 @@ impl TerminalTab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::{
-        emulator::{Emulator, GridSize},
-        view::Look,
-    };
+    use crate::terminal::{emulator::GridSize, view::Look};
     use gpui::AppContext as _;
     fn refusal_fixture(
         cx: &mut gpui::TestAppContext,
@@ -503,14 +500,17 @@ mod tests {
         let mut command = portable_pty::CommandBuilder::new("/usr/bin/python3");
         command.args(["-I", "-u", "-c", "import os,tty,time,signal,pathlib,sys;signal.alarm(15);tty.setraw(0);os.write(1,b'\\x1b[?2004h\\x1b[?1000h')\nwhile not pathlib.Path(sys.argv[1]).exists():time.sleep(.003)"]);
         command.arg(&exit);
-        let emulator =
-            Emulator::spawn_job(command, std::path::Path::new("/"), GridSize::new(80, 24)).unwrap();
+        let launch = crate::terminal::launch::DesktopLaunch::new();
+        let emulator = launch
+            .job(command, std::path::Path::new("/"), GridSize::new(80, 24))
+            .unwrap();
         let tab = cx.new(|cx| {
             TerminalTab::new(
                 emulator,
                 Look::of(&Default::default(), Default::default()),
                 "/".into(),
                 None,
+                launch,
                 cx,
             )
         });
@@ -649,18 +649,21 @@ mod tests {
             "backspace",
             "alt-b",
         ] {
-            let emulator = Emulator::spawn_job(
-                portable_pty::CommandBuilder::new("/bin/cat"),
-                std::path::Path::new("/"),
-                GridSize::new(80, 24),
-            )
-            .unwrap();
+            let launch = crate::terminal::launch::DesktopLaunch::new();
+            let emulator = launch
+                .job(
+                    portable_pty::CommandBuilder::new("/bin/cat"),
+                    std::path::Path::new("/"),
+                    GridSize::new(80, 24),
+                )
+                .unwrap();
             let tab = cx.new(|cx| {
                 TerminalTab::new(
                     emulator,
                     Look::of(&Default::default(), Default::default()),
                     std::path::PathBuf::from("/"),
                     None,
+                    launch,
                     cx,
                 )
             });
@@ -701,18 +704,21 @@ mod tests {
     }
     #[gpui::test]
     fn modified_enter_inserts_newline_without_submitting(cx: &mut gpui::TestAppContext) {
-        let emulator = Emulator::spawn_job(
-            portable_pty::CommandBuilder::new("/bin/cat"),
-            std::path::Path::new("/"),
-            GridSize::new(80, 24),
-        )
-        .unwrap();
+        let launch = crate::terminal::launch::DesktopLaunch::new();
+        let emulator = launch
+            .job(
+                portable_pty::CommandBuilder::new("/bin/cat"),
+                std::path::Path::new("/"),
+                GridSize::new(80, 24),
+            )
+            .unwrap();
         let tab = cx.new(|cx| {
             TerminalTab::new(
                 emulator,
                 Look::of(&Default::default(), Default::default()),
                 std::path::PathBuf::from("/"),
                 None,
+                launch,
                 cx,
             )
         });
@@ -739,18 +745,21 @@ mod tests {
     }
     #[gpui::test]
     fn cr_enter_tracks_submission_by_transmitted_bytes(cx: &mut gpui::TestAppContext) {
-        let emulator = Emulator::spawn_job(
-            portable_pty::CommandBuilder::new("/bin/cat"),
-            std::path::Path::new("/"),
-            GridSize::new(80, 24),
-        )
-        .unwrap();
+        let launch = crate::terminal::launch::DesktopLaunch::new();
+        let emulator = launch
+            .job(
+                portable_pty::CommandBuilder::new("/bin/cat"),
+                std::path::Path::new("/"),
+                GridSize::new(80, 24),
+            )
+            .unwrap();
         let tab = cx.new(|cx| {
             TerminalTab::new(
                 emulator,
                 Look::of(&Default::default(), Default::default()),
                 std::path::PathBuf::from("/"),
                 None,
+                launch,
                 cx,
             )
         });
@@ -815,14 +824,17 @@ os.replace(pending,capture)
 "#,
         ]);
         command.arg(&capture);
-        let emulator =
-            Emulator::spawn_job(command, std::path::Path::new("/"), GridSize::new(80, 24)).unwrap();
+        let launch = crate::terminal::launch::DesktopLaunch::new();
+        let emulator = launch
+            .job(command, std::path::Path::new("/"), GridSize::new(80, 24))
+            .unwrap();
         let tab = cx.new(|cx| {
             TerminalTab::new(
                 emulator,
                 Look::of(&Default::default(), Default::default()),
                 std::path::PathBuf::from("/"),
                 None,
+                launch,
                 cx,
             )
         });
@@ -865,10 +877,7 @@ os.replace(pending,capture)
 #[cfg(test)]
 mod admission_tests {
     use super::*;
-    use crate::terminal::{
-        emulator::{Emulator, GridSize},
-        view::Look,
-    };
+    use crate::terminal::{emulator::GridSize, view::Look};
     use gpui::AppContext as _;
     #[gpui::test]
     fn full_real_writer_refuses_managed_and_key_input_without_claiming_submission(
@@ -877,13 +886,15 @@ mod admission_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = portable_pty::CommandBuilder::new("/usr/bin/python3");
         cmd.args(["-I","-u","-c","import os,tty,time,signal;signal.alarm(15);tty.setraw(0);os.write(1,b'\\x1b[?2004h');time.sleep(12)"]);
-        let emulator = Emulator::spawn_job(cmd, dir.path(), GridSize::new(80, 24)).unwrap();
+        let launch = crate::terminal::launch::DesktopLaunch::new();
+        let emulator = launch.job(cmd, dir.path(), GridSize::new(80, 24)).unwrap();
         let tab = cx.new(|cx| {
             TerminalTab::new(
                 emulator,
                 Look::of(&Default::default(), Default::default()),
                 dir.path().into(),
                 None,
+                launch,
                 cx,
             )
         });

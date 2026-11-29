@@ -33,6 +33,7 @@ use portable_pty::CommandBuilder;
 use alacritty_terminal::event::WindowSize;
 
 use super::emulator::{Emulator, GridSize, TerminalError, TerminalEvent};
+use super::launch::DesktopLaunch;
 use super::palette::Palette;
 use super::reply::{Formatter, Reply};
 use super::scroll::Scroll;
@@ -63,6 +64,8 @@ impl gpui::EventEmitter<InputRefused> for TerminalTab {}
 
 /// A terminal tab.
 pub struct TerminalTab {
+    #[cfg(feature = "native-preview")]
+    frame_generation: std::sync::Arc<crate::native_preview::frame_meter::Generation>,
     composition: platform_input::Composition,
     command_point: Option<Point>,
     pending_meta: Option<gpui::Keystroke>,
@@ -224,11 +227,16 @@ impl TerminalTab {
         look: Look,
         cwd: PathBuf,
         start: Option<StartSize>,
+        launch: DesktopLaunch,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(not(feature = "native-preview"))]
+        let _ = launch;
         #[cfg(feature = "adaptive-terminal-refresh")]
         emulator.set_adaptive_enabled(look.adaptive_terminal_refresh && cfg!(target_os = "macos"));
         let mut tab = Self {
+            #[cfg(feature = "native-preview")]
+            frame_generation: launch.frame_generation,
             #[cfg(feature = "adaptive-terminal-refresh")]
             adaptive: adaptive::Adaptive::default(),
             watch_task: None,
@@ -1874,7 +1882,8 @@ pub(crate) fn open_prepared(
         );
         command.get_argv_mut().splice(..0, wrapper);
     }
-    let emulator = Emulator::spawn_harness(command, cwd, start.get(), prefix, &network)?;
+    let launch = DesktopLaunch::new();
+    let emulator = launch.harness(command, cwd, start.get(), prefix, &network)?;
     let pi_owner = if let Some(prepared) = managed_pi {
         let pid = emulator
             .process_id()
@@ -1895,11 +1904,12 @@ pub(crate) fn open_prepared(
         None
     };
     let start = Some(start.clone());
-    let view = cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, cx));
+    let view = cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, launch, cx));
     view.update(cx, |view, _| {
         // An argv task is already input to this process, before its first hook.
         if let Some(material) = material {
-            view.emulator.hold_launch_material(material);
+            view.emulator
+                .hold_launch_material(material.into_directory());
         }
         view.emulator.hold_shell_material(pi_material);
         view.pi = pi_tracker;
@@ -2251,10 +2261,11 @@ pub fn open_command(
     cx: &mut gpui::App,
 ) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
     let size = start.map_or(GridSize::new(80, 24), StartSize::get);
-    let emulator = Emulator::spawn(command, cwd, size)?;
+    let launch = DesktopLaunch::new();
+    let emulator = Emulator::spawn_with(command, cwd, size, launch.options(), false)?;
     let start = start.cloned();
 
-    Ok(cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, cx)))
+    Ok(cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, launch, cx)))
 }
 
 /// Open a supervised job using the same emulator, grid and renderer as a tab.
@@ -2264,8 +2275,9 @@ pub fn open_job(
     look: Look,
     cx: &mut gpui::App,
 ) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
-    let emulator = Emulator::spawn_job(command, cwd, GridSize::new(80, 24))?;
-    Ok(cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), None, cx)))
+    let launch = DesktopLaunch::new();
+    let emulator = launch.job(command, cwd, GridSize::new(80, 24))?;
+    Ok(cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), None, launch, cx)))
 }
 
 /// The size of one cell.
@@ -2319,8 +2331,10 @@ mod tests {
     ) {
         let mut command = portable_pty::CommandBuilder::new("/bin/sh");
         command.args(["-c", "i=0; while [ $i -lt 200 ]; do printf 'synthetic row %s\\r\\n' $i; i=$((i+1)); done; printf READY; sleep 2"]);
-        let emulator =
-            Emulator::spawn_job(command, std::path::Path::new("/"), GridSize::new(80, 24)).unwrap();
+        let launch = DesktopLaunch::new();
+        let emulator = launch
+            .job(command, Path::new("/"), GridSize::new(80, 24))
+            .unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             let text: String = emulator
@@ -2340,7 +2354,8 @@ mod tests {
         cx.update(|cx| {
             let mut look = Look::of(&Default::default(), Default::default());
             look.copy_on_select = false;
-            let tab = cx.new(|cx| TerminalTab::new(emulator, look, PathBuf::from("/"), None, cx));
+            let tab =
+                cx.new(|cx| TerminalTab::new(emulator, look, PathBuf::from("/"), None, launch, cx));
             tab.update(cx, |tab, cx| {
                 let key = |key| gpui::KeyDownEvent {
                     keystroke: gpui::Keystroke::parse(key).unwrap(),
@@ -3140,5 +3155,52 @@ mod tests {
             ));
             assert_eq!(fresh, ["codex", "--no-daemon"], "{permission:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod foreground_process_tests {
+    use super::*;
+    use crate::terminal::emulator::{command_line, wait_for};
+
+    /// **What a terminal runs in front is Claude Code when it is** — M12.3.
+    /// A program called `claude` started from the shell in a pty becomes
+    /// the pty's foreground process group, and its command line says what
+    /// it is; before it starts, the shell in front is not Claude Code.
+    #[test]
+    fn a_program_called_claude_in_front_is_recognised() {
+        let folder = tempfile::Builder::new()
+            .prefix("gfg-")
+            .tempdir()
+            .expect("a scratch folder");
+        let dir = folder.path();
+        let claude = dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.arg("-c");
+        // A shell that waits, then runs the program in the foreground the
+        // way a person's shell does when `claude` is typed.
+        command.arg(format!("sleep 1; exec {}", claude.display()));
+        let emulator =
+            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 5)).expect("sh starts");
+
+        let early = emulator.foreground_process().and_then(command_line);
+        assert!(
+            !early
+                .as_deref()
+                .is_some_and(crate::agents::is_claude_command),
+            "the shell is not Claude Code: {early:?}"
+        );
+        assert!(
+            wait_for(|| emulator
+                .foreground_process()
+                .and_then(command_line)
+                .is_some_and(|args| crate::agents::is_claude_command(&args))),
+            "what runs in front: {:?}",
+            emulator.foreground_process().and_then(command_line)
+        );
     }
 }

@@ -208,7 +208,7 @@ mod tests {
              printf '\\033[c'; dd bs=1 count=5 2>/dev/null | od -An -c; sleep 5",
         );
         let mut emulator =
-            Emulator::spawn(command, std::path::Path::new("/"), GridSize::new(120, 8))
+            Emulator::spawn_fixture(command, std::path::Path::new("/"), GridSize::new(120, 8))
                 .expect("sh starts");
 
         let cursor = "033   [   1   ;   1   R";

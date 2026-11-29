@@ -103,7 +103,8 @@ user_precmd() { print -r -- $? >> "$HOME/statuses"; print -r -- USER-PROMPT; }
         command.env("HOME", home.path());
         command.env_remove("ZDOTDIR");
         let material = prepare(&mut command).unwrap();
-        let mut emulator = Emulator::spawn(command, &first, GridSize::new(100, 24)).unwrap();
+        let mut emulator =
+            Emulator::spawn_fixture(command, &first, GridSize::new(100, 24)).unwrap();
         emulator.hold_shell_material(material);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while emulator.commands().is_empty() {
@@ -177,7 +178,8 @@ PROMPT_COMMAND="${PROMPT_COMMAND}; user_prompt"
         command.args(["-l", "-i"]);
         command.env("HOME", home.path());
         let material = prepare(&mut command).unwrap();
-        let mut emulator = Emulator::spawn(command, home.path(), GridSize::new(100, 24)).unwrap();
+        let mut emulator =
+            Emulator::spawn_fixture(command, home.path(), GridSize::new(100, 24)).unwrap();
         emulator.hold_shell_material(material);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while emulator.commands().is_empty() {

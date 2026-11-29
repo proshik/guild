@@ -1,8 +1,8 @@
 //! The pseudo-terminal and the grid state.
 //!
 //! Everything that is not about drawing lives here: the process in a pty,
-//! ANSI parsing through `alacritty_terminal` and the grid size. Painting
-//! is in [`super::paint`], input in [`super::keys`].
+//! ANSI parsing through `alacritty_terminal` and the grid size. The desktop
+//! interprets the resulting cells and encodes keyboard input separately.
 //!
 //! The split is not cosmetic: the state is covered by tests without a
 //! window — you can feed the emulator bytes and look at what ended up in
@@ -11,8 +11,12 @@
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
+#[cfg(feature = "adaptive-terminal-refresh")]
+pub(super) mod demand;
 mod events;
 mod job;
+#[cfg(all(test, feature = "adaptive-terminal-refresh"))]
+pub(super) use events::test_batched_output;
 use events::{Receiver, Sender, channel};
 use std::io::Write as _;
 use std::path::Path;
@@ -335,8 +339,6 @@ pub struct Emulator {
     term: SharedTerm,
     shell_state: Arc<Mutex<super::shell_state::ShellState>>,
     search_revision: Arc<std::sync::atomic::AtomicU64>,
-    #[cfg(feature = "native-preview")]
-    pub(crate) frame_generation: Arc<crate::native_preview::frame_meter::Generation>,
     /// The parser, shared with the reader so the tab's tick can end a
     /// synchronized frame that never ended — M5.14. **Locked before the
     /// term, everywhere**: the reader holds both while it parses.
@@ -358,7 +360,7 @@ pub struct Emulator {
     // Harness leaders stay unreaped until read-only quiescence or explicit cleanup.
     retain_exit: bool,
     observed_exit: Option<ExitStatus>,
-    launch_material: Option<crate::discovery::Material>,
+    launch_material: Option<tempfile::TempDir>,
     shell_material: Option<tempfile::TempDir>,
     /// The pty's device, which the processes on it name as their
     /// terminal — what a hangup finds a shell's jobs by.
@@ -375,52 +377,63 @@ const IDENTITY: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "
 /// program keyed on a terminal's name treats it as a plain one.
 const NOT_OURS: [&str; 2] = ["TERM_PROGRAM", "TERM_PROGRAM_VERSION"];
 
+/// Values the embedding application knows before starting a terminal.
+#[cfg_attr(test, derive(Default))]
+pub(super) struct Launch {
+    pub(super) hostname: String,
+    #[cfg(feature = "native-preview")]
+    pub(super) probe: Option<ReaderProbe>,
+}
+
+/// Native measurements run on the reader, at the existing lock/publication points.
+#[cfg(feature = "native-preview")]
+pub(super) struct ReaderProbe {
+    pub(super) grid_waited: fn(std::time::Duration),
+    pub(super) advanced: Box<dyn Fn() + Send>,
+    pub(super) parsed_bytes: fn(usize),
+}
+
 impl Emulator {
-    /// Run a retained terminal job with independently supervised completion.
-    pub fn spawn_job(
+    pub(super) fn spawn_with(
         command: CommandBuilder,
         cwd: &Path,
         size: GridSize,
+        launch: Launch,
+        supervised: bool,
     ) -> Result<Self, TerminalError> {
-        Self::spawn_inner(command, cwd, size, true)
-    }
-
-    /// Run a command in a pseudo-terminal.
-    pub fn spawn(
-        command: CommandBuilder,
-        cwd: &Path,
-        size: GridSize,
-    ) -> Result<Self, TerminalError> {
-        Self::spawn_inner(command, cwd, size, false)
-    }
-
-    /// Apply a terminal harness preference after all PTY context is prepared.
-    pub(super) fn spawn_harness(
-        command: CommandBuilder,
-        cwd: &Path,
-        size: GridSize,
-        prefix: &str,
-        network: &guild_session::network::Environment,
-    ) -> Result<Self, TerminalError> {
-        let mut terminal = Self::spawn_prepared(
+        Self::spawn_prepared(
             command,
             cwd,
             size,
-            false,
-            Some((prefix, network)),
+            supervised,
+            launch,
+            Ok,
             prepare_descriptors,
-        )?;
+        )
+    }
+
+    /// The caller may wrap an already prepared command. Retain a harness's
+    /// leader until its ownership can be inspected or explicitly cleaned up.
+    pub(super) fn spawn_harness_with(
+        command: CommandBuilder,
+        cwd: &Path,
+        size: GridSize,
+        launch: Launch,
+        wrap: impl FnOnce(CommandBuilder) -> Result<CommandBuilder, TerminalError>,
+    ) -> Result<Self, TerminalError> {
+        let mut terminal =
+            Self::spawn_prepared(command, cwd, size, false, launch, wrap, prepare_descriptors)?;
         terminal.retain_exit = true;
         Ok(terminal)
     }
 
-    fn spawn_inner(
+    #[cfg(test)]
+    pub(super) fn spawn_fixture(
         command: CommandBuilder,
         cwd: &Path,
         size: GridSize,
-        supervised: bool,
     ) -> Result<Self, TerminalError> {
-        Self::spawn_prepared(command, cwd, size, supervised, None, prepare_descriptors)
+        Self::spawn_with(command, cwd, size, Launch::default(), false)
     }
 
     fn spawn_prepared(
@@ -428,7 +441,8 @@ impl Emulator {
         cwd: &Path,
         size: GridSize,
         supervised: bool,
-        prefix: Option<(&str, &guild_session::network::Environment)>,
+        launch: Launch,
+        wrap: impl FnOnce(CommandBuilder) -> Result<CommandBuilder, TerminalError>,
         prepare: impl FnOnce(&dyn MasterPty) -> Result<PreparedPty, TerminalError>,
     ) -> Result<Self, TerminalError> {
         let program = command.get_argv().first().map_or_else(
@@ -484,12 +498,7 @@ impl Emulator {
             command.env("PATH", path);
         }
 
-        if let Some((prefix, network)) = prefix {
-            let shell =
-                super::shell::program(command.get_env("SHELL").and_then(OsStr::to_str)).to_owned();
-            command = super::launch_prefix::wrap_policy(command, prefix, cwd, &shell, network)
-                .map_err(TerminalError::Pty)?;
-        }
+        let command = wrap(command)?;
 
         // Fallible descriptor preparation must not leave an ordinary child
         // alive when construction returns an error. Local PTY owners drop here.
@@ -634,15 +643,13 @@ impl Emulator {
         // executor is single-threaded. Parsing happens there too, so the
         // window receives a ready grid rather than raw bytes.
         #[cfg(feature = "native-preview")]
-        let frame_generation = Arc::new(crate::native_preview::frame_meter::Generation::default());
-        #[cfg(feature = "native-preview")]
-        let reader_generation = frame_generation.clone();
+        let probe = launch.probe;
         let search_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let reader_revision = search_revision.clone();
         let reader_term = Arc::clone(&term);
         let shell_state = Arc::new(Mutex::new(super::shell_state::ShellState::new(
             cwd,
-            crate::system::local_hostname().unwrap_or_default(),
+            launch.hostname,
         )));
         let reader_shell = shell_state.clone();
         let parser: Arc<Mutex<super::semantic::ShellProcessor>> = Arc::new(Mutex::new(
@@ -719,12 +726,13 @@ impl Emulator {
                                 let buffering = match reader_parser.lock() {
                                     Ok(mut parser) => {
                                         #[cfg(feature = "native-preview")]
-                                        let waited = std::time::Instant::now();
+                                        let waited =
+                                            probe.as_ref().map(|_| std::time::Instant::now());
                                         if let Ok(mut term) = reader_term.lock() {
                                             #[cfg(feature = "native-preview")]
-                                            crate::native_preview::resource_probe::grid_waited(
-                                                waited.elapsed(),
-                                            );
+                                            if let (Some(probe), Some(waited)) = (&probe, waited) {
+                                                (probe.grid_waited)(waited.elapsed());
+                                            }
                                             let mut state = reader_shell.lock().unwrap();
                                             parser.advance(
                                                 &mut *term,
@@ -734,7 +742,9 @@ impl Emulator {
                                             reader_revision
                                                 .fetch_add(1, std::sync::atomic::Ordering::Release);
                                             #[cfg(feature = "native-preview")]
-                                            reader_generation.advance();
+                                            if let Some(probe) = &probe {
+                                                (probe.advanced)();
+                                            }
                                             // If every byte is still buffered, the visible grid did not advance.
                                             #[cfg(feature = "adaptive-terminal-refresh")]
                                             if parser.visible_advanced()
@@ -767,7 +777,9 @@ impl Emulator {
                                     }
                                 }
                                 #[cfg(feature = "native-preview")]
-                                crate::native_preview::resource_probe::parsed_bytes(count);
+                                if let Some(probe) = &probe {
+                                    (probe.parsed_bytes)(count);
+                                }
                             }
                         }
                     }
@@ -807,8 +819,6 @@ impl Emulator {
         );
 
         Ok(Self {
-            #[cfg(feature = "native-preview")]
-            frame_generation,
             term,
             shell_state,
             search_revision,
@@ -837,7 +847,7 @@ impl Emulator {
         self.shell_material = material;
     }
 
-    pub(crate) fn hold_launch_material(&mut self, material: crate::discovery::Material) {
+    pub(super) fn hold_launch_material(&mut self, material: tempfile::TempDir) {
         self.launch_material = Some(material);
     }
 
@@ -1503,7 +1513,7 @@ impl Emulator {
         self.events.set_demand_enabled(enabled);
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
-    pub(crate) fn visual_demand(&self) -> Option<Arc<super::refresh::Demand>> {
+    pub(crate) fn visual_demand(&self) -> Option<Arc<demand::Demand>> {
         self.events.demand()
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
@@ -1789,6 +1799,9 @@ pub fn command_line(pid: i32) -> Option<String> {
 }
 
 #[cfg(test)]
+pub(super) use tests::{text_of, wait_for};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1814,9 +1827,14 @@ os._exit(0)
         let mut command = CommandBuilder::new("/usr/bin/python3");
         command.args(["-c", script]);
         command.arg(dir.path());
-        let mut terminal =
-            Emulator::spawn_harness(command, dir.path(), GridSize::new(80, 24), "", &vec![])
-                .unwrap();
+        let mut terminal = Emulator::spawn_harness_with(
+            command,
+            dir.path(),
+            GridSize::new(80, 24),
+            Launch::default(),
+            Ok,
+        )
+        .unwrap();
         let leader = terminal.process_id().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while terminal.exit_status().is_none() {
@@ -1874,9 +1892,14 @@ os._exit(0)
         let mut command = CommandBuilder::new("/usr/bin/python3");
         command.args(["-c", script]);
         command.arg(dir.path());
-        let mut terminal =
-            Emulator::spawn_harness(command, dir.path(), GridSize::new(80, 24), "", &vec![])
-                .unwrap();
+        let mut terminal = Emulator::spawn_harness_with(
+            command,
+            dir.path(),
+            GridSize::new(80, 24),
+            Launch::default(),
+            Ok,
+        )
+        .unwrap();
         let leader = terminal.process_id().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while terminal.exit_status().is_none() {
@@ -1902,9 +1925,14 @@ os._exit(0)
         let dir = tempfile::tempdir().unwrap();
         let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", "exit 7"]);
-        let mut terminal =
-            Emulator::spawn_harness(command, dir.path(), GridSize::new(80, 24), "", &vec![])
-                .unwrap();
+        let mut terminal = Emulator::spawn_harness_with(
+            command,
+            dir.path(),
+            GridSize::new(80, 24),
+            Launch::default(),
+            Ok,
+        )
+        .unwrap();
         let pid = terminal.process_id().unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let status = loop {
@@ -1921,44 +1949,19 @@ os._exit(0)
         );
     }
 
-    #[test]
-    fn launch_material_survives_until_the_closing_reaper_finishes() {
-        let root = tempfile::tempdir().unwrap();
-        let material = crate::discovery::Material::prepare(root.path()).unwrap();
-        let path = material.path().to_owned();
-        let ready = root.path().join("ready");
-        let mut command = CommandBuilder::new("/bin/sh");
-        command.args([
-            "-c",
-            &format!("trap '' HUP; touch '{}'; sleep 30", ready.display()),
-        ]);
-        let mut emulator = Emulator::spawn(command, root.path(), GridSize::new(80, 24)).unwrap();
-        emulator.hold_launch_material(material);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !ready.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(ready.exists());
-        let over = emulator.let_go().unwrap();
-        drop(emulator);
-        assert!(
-            path.exists(),
-            "the closing child still owns its instruction files"
-        );
-        over.recv_timeout(std::time::Duration::from_secs(3))
-            .unwrap();
-        assert!(
-            !path.exists(),
-            "only the finished reaper releases launch files"
-        );
-    }
-
     #[cfg(feature = "adaptive-terminal-refresh")]
     #[test]
     fn runtime_preference_changes_during_output_preserve_protocol_eof_and_final_grid() {
         let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", r#"sleep .05; i=0; while [ $i -lt 300 ]; do printf '\033]2;toggle-%s\007' "$i"; printf x; i=$((i+1)); if [ $((i % 10)) -eq 0 ]; then sleep .003; fi; done; printf '\r\nFINAL-TOGGLE'; sleep .05"#]);
-        let emulator = Emulator::spawn_job(command, Path::new("/"), GridSize::new(80, 24)).unwrap();
+        let emulator = Emulator::spawn_with(
+            command,
+            Path::new("/"),
+            GridSize::new(80, 24),
+            Launch::default(),
+            true,
+        )
+        .unwrap();
         assert!(emulator.visual_demand().is_none());
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut titles = Vec::new();
@@ -2004,7 +2007,7 @@ os._exit(0)
         let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", "sleep .1; i=0; while [ $i -lt 300 ]; do printf '\\033]2;title-%s\\007' \"$i\"; i=$((i+1)); done; printf '\\033[?2026hFINAL'; sleep .1"]);
         let emulator = events::with_adaptive(|| {
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).unwrap()
+            Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24)).unwrap()
         });
         let demand = emulator.visual_demand().unwrap();
         demand.policy(true, true);
@@ -2038,7 +2041,7 @@ os._exit(0)
         assert!(demand.capture().generation > 0);
         assert_eq!(
             demand.action(std::time::Instant::now()),
-            crate::terminal::refresh::Action::Notify
+            demand::Action::Notify
         );
         // Current takes over pending dirt exactly once, even after EOF.
         assert!(demand.policy(true, false));
@@ -2050,7 +2053,8 @@ os._exit(0)
     fn semantic_flood_is_delivered_in_bounded_ordered_batches() {
         let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", "i=0; while [ $i -lt 250 ]; do printf '\\033]2;title-%s\\007' \"$i\"; i=$((i+1)); done; printf DONE"]);
-        let emulator = Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).unwrap();
+        let emulator =
+            Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24)).unwrap();
         assert!(wait_for(|| emulator.has_text()));
         let titles = RefCell::new(Vec::new());
         assert!(wait_for(|| {
@@ -2263,8 +2267,8 @@ os._exit(0)
             ]);
             command
         };
-        let mut emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("sh starts");
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("sh starts");
         let mut replies: Vec<String> = Vec::new();
         let mut answered = |prefix: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2285,8 +2289,8 @@ os._exit(0)
     fn replies_of(script: &str, count: usize) -> Vec<String> {
         let mut command = CommandBuilder::new("sh");
         command.args(["-c", script]);
-        let mut emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("sh starts");
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("sh starts");
         let mut replies: Vec<String> = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while replies.len() < count && std::time::Instant::now() < deadline {
@@ -2331,7 +2335,8 @@ os._exit(0)
         let spawn = |script: &str| {
             let mut command = CommandBuilder::new("sh");
             command.args(["-c", script]);
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("sh starts")
+            Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+                .expect("sh starts")
         };
         let exited = |emulator: &mut Emulator| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2365,8 +2370,8 @@ os._exit(0)
                 "-c",
                 &format!(r"printf '\033[?2026h\033]7501;state={state}\007frame'"),
             ]);
-            let emulator =
-                Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("sh starts");
+            let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+                .expect("sh starts");
             // The view publishes the last frame on the reader's `Exited` — not
             // when `exit_status` first answers, which can be before the reader
             // has read to the end.
@@ -2402,8 +2407,8 @@ os._exit(0)
             "-c",
             r"printf ready; printf '\033[?2026h'; printf hi; sleep 3",
         ]);
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("sh starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("sh starts");
         assert!(wait_for(|| text_of(&emulator).contains("ready")));
         assert!(
             !text_of(&emulator).contains("hi"),
@@ -2433,8 +2438,8 @@ os._exit(0)
         // made while it is still cooked — which would pass without proving
         // anything. M5.14 review.
         command.args(["-c", "stty raw -echo; printf raw; sleep 5"]);
-        let mut emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("sh starts");
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("sh starts");
         assert!(wait_for(|| text_of(&emulator).contains("raw")));
         let started = std::time::Instant::now();
         emulator.send(&vec![b'x'; 64 * 1024]);
@@ -2462,8 +2467,8 @@ os._exit(0)
             "-fic",
             &format!("sleep 300 & echo $! > {}; wait", pid_file.display()),
         ]);
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("zsh starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("zsh starts");
         assert!(wait_for(|| std::fs::read_to_string(&pid_file)
             .is_ok_and(|text| text.trim().parse::<i32>().is_ok())));
         let job: i32 = std::fs::read_to_string(&pid_file)
@@ -2510,8 +2515,8 @@ os._exit(0)
                 got = got.display()
             ),
         ]);
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("sh starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("sh starts");
         assert!(wait_for(|| ready.exists()), "the program is reading");
         drop(emulator);
         std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -2544,8 +2549,8 @@ os._exit(0)
                 pid_file.display()
             ),
         ]);
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("zsh starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("zsh starts");
         assert!(wait_for(|| std::fs::read_to_string(&pid_file)
             .is_ok_and(|text| text.trim().parse::<i32>().is_ok())));
         let front: i32 = std::fs::read_to_string(&pid_file)
@@ -2582,8 +2587,8 @@ os._exit(0)
                 pid_file.display()
             ),
         ]);
-        let mut emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("zsh starts");
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("zsh starts");
         assert!(wait_for(|| std::fs::read_to_string(&pid_file)
             .is_ok_and(|text| text.trim().parse::<i32>().is_ok())));
         let front: i32 = std::fs::read_to_string(&pid_file)
@@ -2617,8 +2622,8 @@ os._exit(0)
             "-fic",
             &format!("sleep 300 & echo $! > {}; wait", pid_file.display()),
         ]);
-        let mut emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 24)).expect("zsh starts");
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
+            .expect("zsh starts");
         assert!(wait_for(|| std::fs::read_to_string(&pid_file)
             .is_ok_and(|text| text.trim().parse::<i32>().is_ok())));
         let job: i32 = std::fs::read_to_string(&pid_file)
@@ -2652,7 +2657,7 @@ os._exit(0)
             .collect()
     }
 
-    fn wait_for<F: Fn() -> bool>(condition: F) -> bool {
+    pub(in crate::terminal) fn wait_for<F: Fn() -> bool>(condition: F) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
 
         while std::time::Instant::now() < deadline {
@@ -2685,7 +2690,7 @@ os._exit(0)
             .unwrap_or(true)
     }
 
-    fn text_of(emulator: &Emulator) -> String {
+    pub(in crate::terminal) fn text_of(emulator: &Emulator) -> String {
         let term = emulator.term().lock().unwrap();
         term.grid()
             .display_iter()
@@ -2700,8 +2705,8 @@ os._exit(0)
         let mut command = CommandBuilder::new("printf");
         command.arg("guild-check");
 
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(40, 5)).expect("printf starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 5))
+            .expect("printf starts");
 
         assert!(
             wait_for(|| text_of(&emulator).contains("guild-check")),
@@ -2727,54 +2732,13 @@ os._exit(0)
         command.env("TERM_PROGRAM_VERSION", "0.1.0");
         command.env_remove("COLORTERM");
 
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 5)).expect("sh starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 5))
+            .expect("sh starts");
 
         assert!(
             wait_for(|| text_of(&emulator).contains("xterm-256color|truecolor|none|none")),
             "the program was told: {:?}",
             text_of(&emulator).trim()
-        );
-    }
-
-    /// **What a terminal runs in front is Claude Code when it is** — M12.3.
-    /// A program called `claude` started from the shell in a pty becomes
-    /// the pty's foreground process group, and its command line says what
-    /// it is; before it starts, the shell in front is not Claude Code.
-    #[test]
-    fn a_program_called_claude_in_front_is_recognised() {
-        let folder = tempfile::Builder::new()
-            .prefix("gfg-")
-            .tempdir()
-            .expect("a scratch folder");
-        let dir = folder.path();
-        let claude = dir.join("claude");
-        std::fs::write(&claude, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
-
-        let mut command = CommandBuilder::new("/bin/sh");
-        command.arg("-c");
-        // A shell that waits, then runs the program in the foreground the
-        // way a person's shell does when `claude` is typed.
-        command.arg(format!("sleep 1; exec {}", claude.display()));
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 5)).expect("sh starts");
-
-        let early = emulator.foreground_process().and_then(command_line);
-        assert!(
-            !early
-                .as_deref()
-                .is_some_and(crate::agents::is_claude_command),
-            "the shell is not Claude Code: {early:?}"
-        );
-        assert!(
-            wait_for(|| emulator
-                .foreground_process()
-                .and_then(command_line)
-                .is_some_and(|args| crate::agents::is_claude_command(&args))),
-            "what runs in front: {:?}",
-            emulator.foreground_process().and_then(command_line)
         );
     }
 
@@ -2787,8 +2751,8 @@ os._exit(0)
         let mut command = CommandBuilder::new("sleep");
         command.arg("30");
 
-        let mut emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(40, 5)).expect("sleep starts");
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 5))
+            .expect("sleep starts");
 
         emulator.resize(GridSize::new(100, 30));
 
@@ -2814,7 +2778,7 @@ os._exit(0)
     fn a_missing_command_is_an_error_naming_it() {
         let command = CommandBuilder::new("no-such-command-on-the-path");
 
-        let err = match Emulator::spawn(command, Path::new("/"), GridSize::new(40, 5)) {
+        let err = match Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 5)) {
             Err(err) => err.to_string(),
             Ok(_) => panic!("a non-existent command must not start"),
         };
@@ -2833,7 +2797,8 @@ os._exit(0)
         let mut command = CommandBuilder::new("sleep");
         command.arg("300");
 
-        let mut emulator = Emulator::spawn(command, Path::new("/"), GridSize::new(40, 5)).unwrap();
+        let mut emulator =
+            Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 5)).unwrap();
         let pid = emulator.process_id().expect("there is a pid");
 
         // Polled on the window's clock, so it must answer at once rather
@@ -2876,7 +2841,7 @@ os._exit(0)
         command.arg("-c");
         command.arg("while true; do stty size; sleep 0.2; done");
 
-        let mut emulator = Emulator::spawn(command, Path::new("/"), GridSize::new(40, 10))
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 10))
             .expect("the shell starts");
 
         assert!(
@@ -2891,66 +2856,6 @@ os._exit(0)
             wait_for(|| text_of(&emulator).contains("43 132")),
             "the process did not learn the new size — the pty got no PtySize. Seen: {:?}",
             text_of(&emulator).trim()
-        );
-    }
-
-    /// An end-to-end check of what the milestone started from: dim on the
-    /// way in means dim on the way out.
-    ///
-    /// The bytes take the real path: command → pty → ANSI parsing → grid →
-    /// paint runs. The unit tests in `paint` check that the flag is
-    /// interpreted, but not that it arrives at all; arriving is exactly
-    /// what the previous component lost.
-    #[test]
-    fn a_dim_escape_sequence_ends_up_dimmer_on_screen() {
-        use crate::terminal::paint::{Mark, runs_of_row};
-        use crate::terminal::palette::Palette;
-
-        let mut command = CommandBuilder::new("printf");
-        // \e[2m turns dim on, \e[22m turns it off. Exactly what `claude`
-        // draws hints with.
-        command.arg("\\033[2mdim\\033[22mbright");
-
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(40, 4)).expect("printf starts");
-
-        assert!(
-            wait_for(|| text_of(&emulator).contains("dimbright")),
-            "the output did not arrive: {:?}",
-            text_of(&emulator).trim()
-        );
-
-        let term = emulator.term().lock().unwrap();
-        let palette = Palette::default();
-        let columns = term.grid().columns();
-        let cells: Vec<_> = term.grid().display_iter().collect();
-        let first_row: Vec<&alacritty_terminal::term::cell::Cell> = cells
-            .iter()
-            .take(columns)
-            .map(|indexed| indexed.cell)
-            .collect();
-
-        let runs = runs_of_row(
-            first_row.into_iter().map(|cell| (cell, Mark::default())),
-            &palette,
-            term.colors(),
-        );
-        let dim = runs
-            .iter()
-            .find(|run| run.text.starts_with("dim"))
-            .expect("there is a run of dim text");
-        let bright = runs
-            .iter()
-            .find(|run| run.text.starts_with("bright"))
-            .expect("there is a run of bright text");
-
-        let dim_r = gpui::Rgba::from(dim.foreground).r;
-        let bright_r = gpui::Rgba::from(bright.foreground).r;
-
-        assert!(
-            dim_r < bright_r - 0.1,
-            "the dim text does not differ from the bright one: {dim_r} against {bright_r}. \
-             That is exactly what was visible in the window: claude's hints at full brightness"
         );
     }
 
@@ -2978,7 +2883,7 @@ os._exit(0)
         // markers, not the whole environment.
         command.env("GUILD_PROBE", "arrived");
 
-        let emulator = Emulator::spawn(command, Path::new("/"), GridSize::new(60, 6))
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(60, 6))
             .expect("the shell starts");
 
         assert!(
@@ -3025,8 +2930,8 @@ os._exit(0)
         command.arg(file.to_string_lossy().as_ref());
 
         let started = std::time::Instant::now();
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(120, 34)).expect("cat starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(120, 34))
+            .expect("cat starts");
 
         // Wait for the end of the output: the process exits and the reader
         // thread sends
@@ -3060,7 +2965,7 @@ os._exit(0)
         command.arg("-c");
         command.arg("for i in $(seq 1 60); do echo line-$i; done; sleep 30");
 
-        let mut emulator = Emulator::spawn(command, Path::new("/"), GridSize::new(40, 10))
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 10))
             .expect("the shell starts");
 
         // Wait until the first lines scroll past the top edge.
@@ -3094,8 +2999,8 @@ os._exit(0)
         let mut command = CommandBuilder::new("printf");
         command.arg("abcdef");
 
-        let mut emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(40, 5)).expect("printf starts");
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 5))
+            .expect("printf starts");
         assert!(wait_for(|| text_of(&emulator).contains("abcdef")));
 
         // The first three cells of the first row.
@@ -3141,8 +3046,8 @@ os._exit(0)
         let mut command = CommandBuilder::new("sleep");
         command.arg("5");
 
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(40, 5)).expect("sleep starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 5))
+            .expect("sleep starts");
 
         let style = cursor_style(&emulator);
         assert!(style.blinking, "the default cursor must blink");
@@ -3181,8 +3086,8 @@ os._exit(0)
         // and the sequence never arrives.
         command.arg("printf '\x1b[6 q'; printf '\x1b[?25l'; sleep 5");
 
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(40, 5)).expect("sh starts");
+        let emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 5))
+            .expect("sh starts");
 
         assert!(
             wait_for(|| cursor_style(&emulator).shape == CursorShape::Beam),
@@ -3205,7 +3110,7 @@ os._exit(0)
         command.arg("-c");
         command.arg("for i in $(seq 1 60); do echo line-$i; done; sleep 30");
 
-        let mut emulator = Emulator::spawn(command, Path::new("/"), GridSize::new(40, 10))
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 10))
             .expect("the shell starts");
         assert!(wait_for(|| text_of(&emulator).contains("line-60")));
 
@@ -3233,7 +3138,7 @@ os._exit(0)
         command.arg("-c");
         command.arg("test -t 1 && printf TTY-YES; exit 7");
 
-        let mut emulator = Emulator::spawn(command, Path::new("/"), GridSize::new(40, 10))
+        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(40, 10))
             .expect("the shell starts");
 
         assert!(
@@ -3294,7 +3199,8 @@ mod descriptor_failure_tests {
                 dir.path(),
                 GridSize::new(80, 24),
                 supervised,
-                None,
+                Launch::default(),
+                Ok,
                 |master| {
                     use std::os::fd::AsRawFd as _;
                     let (writer, reader) = prepare_descriptors(master)?;
@@ -3357,7 +3263,8 @@ mod failure_lifecycle_tests {
             Path::new("/"),
             GridSize::new(columns, rows),
             false,
-            None,
+            Launch::default(),
+            Ok,
             |master| {
                 let (writer, reader) = prepare_descriptors(master)?;
                 drop(reader);
@@ -3436,7 +3343,7 @@ mod failure_lifecycle_tests {
         let missing = dir.path().join("removed");
         let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", "exit 0"]);
-        assert!(Emulator::spawn(command, &missing, GridSize::new(80, 24)).is_err());
+        assert!(Emulator::spawn_fixture(command, &missing, GridSize::new(80, 24)).is_err());
     }
     #[test]
     fn cwd_removed_during_launch_preparation_never_falls_back_home() {
@@ -3450,7 +3357,8 @@ mod failure_lifecycle_tests {
             &cwd,
             GridSize::new(80, 24),
             false,
-            None,
+            Launch::default(),
+            Ok,
             |master| {
                 let descriptors = prepare_descriptors(master)?;
                 std::fs::remove_dir(&cwd).unwrap();
@@ -3475,7 +3383,8 @@ mod failure_lifecycle_tests {
             Path::new("/"),
             GridSize::new(80, 24),
             false,
-            None,
+            Launch::default(),
+            Ok,
             |master| {
                 let (writer, reader) = prepare_descriptors(master)?;
                 drop(reader);
@@ -3537,7 +3446,7 @@ data=os.read(0,1) if select.select([0],[],[],.3)[0] else b''
 "#,
         ]);
         cmd.arg(dir.path());
-        let mut e = Emulator::spawn(cmd, dir.path(), GridSize::new(80, 24)).unwrap();
+        let mut e = Emulator::spawn_fixture(cmd, dir.path(), GridSize::new(80, 24)).unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !ready.exists() {
             assert!(std::time::Instant::now() < until);
@@ -3602,7 +3511,8 @@ mod input_pressure_tests {
                 Path::new("/"),
                 GridSize::new(80, 24),
                 true,
-                None,
+                Launch::default(),
+                Ok,
                 |master| {
                     let (writer, reader) = prepare_descriptors(master)?;
                     Ok((
@@ -3661,11 +3571,12 @@ while len(data)<8*1024*1024+4:data.extend(os.read(0,65536))
 "#,
         ]);
         cmd.arg(dir.path());
-        let mut e = Emulator::spawn(cmd, dir.path(), GridSize::new(80, 24)).unwrap();
+        let mut e = Emulator::spawn_fixture(cmd, dir.path(), GridSize::new(80, 24)).unwrap();
         until(|| dir.path().join("ready").exists());
         let text = "🦀".repeat((8 * 1024 * 1024 - 16) / 4);
-        let mut bytes = super::super::keys::submitted(&text);
-        bytes.extend_from_slice(b"xyz");
+        // Use the literal bracketed paste on the wire; key encoding is
+        // covered separately by the desktop.
+        let mut bytes = [&b"\x1b[200~"[..], text.as_bytes(), b"\x1b[201~\rxyz"].concat();
         assert_eq!(bytes.len(), 8 * 1024 * 1024);
         assert!(e.send(&bytes));
         let q = e.writer.borrow().as_ref().unwrap().clone();
@@ -3708,7 +3619,7 @@ while not (r/'exit').exists():time.sleep(.003)
 "#,
         ]);
         cmd.arg(dir.path());
-        let mut e = Emulator::spawn(cmd, dir.path(), GridSize::new(80, 24)).unwrap();
+        let mut e = Emulator::spawn_fixture(cmd, dir.path(), GridSize::new(80, 24)).unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !dir.path().join("ready").exists() {
             assert!(std::time::Instant::now() < until);
@@ -3755,7 +3666,8 @@ mod partial_input_tests {
                 Path::new("/"),
                 GridSize::new(80, 24),
                 supervised,
-                None,
+                Launch::default(),
+                Ok,
                 prepare_descriptors,
             );
             assert!(matches!(result, Err(TerminalError::Supervise(_))));
@@ -3785,7 +3697,7 @@ mod idle_wait_tests {
     fn silent_emulator_has_no_periodic_transport_timeouts() {
         let mut cmd = CommandBuilder::new("/bin/sleep");
         cmd.arg("10");
-        let e = Emulator::spawn(cmd, Path::new("/"), GridSize::new(80, 24)).unwrap();
+        let e = Emulator::spawn_fixture(cmd, Path::new("/"), GridSize::new(80, 24)).unwrap();
         let (stop, done) = {
             let w = e.io_workers.borrow();
             let w = w.as_ref().unwrap();

@@ -171,7 +171,8 @@ mod cleanup_tests {
                 fake.display()
             ),
         ]);
-        let mut terminal = Emulator::spawn(command, fixture.path(), GridSize::new(80, 24)).unwrap();
+        let mut terminal =
+            Emulator::spawn_fixture(command, fixture.path(), GridSize::new(80, 24)).unwrap();
         let pid = ready_pid(&pidfile);
         let owned = closing_owns(pid);
         let start = Instant::now();
@@ -211,7 +212,8 @@ mod cleanup_tests {
             "-fic",
             &format!("{} resume orphaned-owned-fixture; true", fake.display()),
         ]);
-        let mut terminal = Emulator::spawn(command, fixture.path(), GridSize::new(80, 24)).unwrap();
+        let mut terminal =
+            Emulator::spawn_fixture(command, fixture.path(), GridSize::new(80, 24)).unwrap();
         let pid = ready_pid(&pidfile);
         let over = terminal.let_go().unwrap();
         // The shell has already received HUP; wait for its nested child to be reparented.

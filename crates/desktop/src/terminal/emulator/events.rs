@@ -1,6 +1,8 @@
 //! Coalesced wakeups and ordered terminal events. Only the PTY producer waits
 //! for capacity, between parser chunks and outside the parser/grid locks.
 use super::TerminalEvent;
+#[cfg(feature = "adaptive-terminal-refresh")]
+use super::demand::Demand;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(feature = "adaptive-terminal-refresh")]
@@ -29,7 +31,7 @@ struct State {
 #[derive(Default)]
 struct Shared {
     #[cfg(feature = "adaptive-terminal-refresh")]
-    demand: OnceLock<Arc<crate::terminal::refresh::Demand>>,
+    demand: OnceLock<Arc<Demand>>,
     #[cfg(feature = "adaptive-terminal-refresh")]
     demand_enabled: AtomicBool,
     state: Mutex<State>,
@@ -51,7 +53,7 @@ pub(super) fn channel() -> (Sender, Receiver) {
 }
 #[cfg(feature = "adaptive-terminal-refresh")]
 impl Shared {
-    fn demand(&self) -> Option<Arc<crate::terminal::refresh::Demand>> {
+    fn demand(&self) -> Option<Arc<Demand>> {
         if !self.demand_enabled.load(Ordering::Acquire) {
             return None;
         }
@@ -97,7 +99,7 @@ impl Sender {
         self.0.demand().is_some_and(|d| d.active())
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
-    pub(super) fn demand(&self) -> Option<Arc<crate::terminal::refresh::Demand>> {
+    pub(super) fn demand(&self) -> Option<Arc<Demand>> {
         self.0.demand()
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
@@ -196,7 +198,7 @@ impl Receiver {
     }
 
     #[cfg(feature = "adaptive-terminal-refresh")]
-    pub(super) fn demand(&self) -> Option<Arc<crate::terminal::refresh::Demand>> {
+    pub(super) fn demand(&self) -> Option<Arc<Demand>> {
         self.0.demand()
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
@@ -382,10 +384,10 @@ mod tests {
 
 #[cfg(all(test, feature = "adaptive-terminal-refresh"))]
 mod adaptive_tests {
+    use super::super::demand::{Action, INTERVAL};
     use super::*;
     #[test]
     fn runtime_setting_is_lazy_and_fences_existing_pending_work_without_losing_events() {
-        use crate::terminal::refresh::Action;
         let (sender, receiver) = channel();
         assert!(
             receiver.0.demand.get().is_none(),
@@ -416,10 +418,7 @@ mod adaptive_tests {
         receiver.set_demand_enabled(true);
         demand.policy(true, true);
         assert!(demand.capture().generation > old.generation);
-        assert_eq!(
-            demand.action(now + crate::terminal::refresh::INTERVAL),
-            Action::Notify
-        );
+        assert_eq!(demand.action(now + INTERVAL), Action::Notify);
         // Disable while waiting for paint as well as while waiting for the cap.
         receiver.set_demand_enabled(false);
         assert_eq!(
@@ -427,57 +426,9 @@ mod adaptive_tests {
             Action::Idle
         );
     }
-    #[test]
-    fn sixty_hz_fallback_delivers_the_same_batched_events_as_current() {
-        use crate::terminal::refresh::{Demand, eligible};
-        let drain = |fps, experimental: bool| {
-            let demand = Arc::new(Demand::default());
-            let adaptive = eligible(
-                true,
-                Some(true),
-                true,
-                fps,
-                Some(true),
-                gpui::ThermalState::Nominal,
-            );
-            demand.policy(true, adaptive);
-            let shared = Arc::new(Shared {
-                demand: if experimental {
-                    OnceLock::from(demand)
-                } else {
-                    OnceLock::new()
-                },
-                demand_enabled: AtomicBool::new(experimental),
-                ..Default::default()
-            });
-            let sender = Sender(shared.clone());
-            let receiver = Receiver(shared);
-            sender.begin_batch();
-            for _ in 0..10000 {
-                sender.send(TerminalEvent::Wakeup).unwrap();
-            }
-            sender.send(TerminalEvent::Title("ordered".into())).unwrap();
-            sender.send(TerminalEvent::Exited).unwrap();
-            assert_eq!(receiver.next(), None, "batch not published yet");
-            sender.publish_batch();
-            receiver.try_iter().collect::<Vec<_>>()
-        };
-        let current = drain(None, false);
-        assert!(current.contains(&TerminalEvent::Wakeup));
-        assert_eq!(
-            current
-                .iter()
-                .filter(|e| matches!(e, TerminalEvent::Wakeup))
-                .count(),
-            1
-        );
-        assert_eq!(drain(None, true), current);
-        assert_eq!(drain(Some(60), true), current);
-        assert!(!drain(Some(120), true).contains(&TerminalEvent::Wakeup));
-    }
     #[tokio::test]
     async fn batching_race_releases_service_claim_for_publication() {
-        let demand = Arc::new(crate::terminal::refresh::Demand::default());
+        let demand = Arc::new(Demand::default());
         demand.policy(true, true);
         let shared = Arc::new(Shared {
             demand: OnceLock::from(demand),
@@ -502,7 +453,7 @@ mod adaptive_tests {
     }
     #[tokio::test]
     async fn semantic_claim_stays_owned_until_queue_is_drained() {
-        let demand = Arc::new(crate::terminal::refresh::Demand::default());
+        let demand = Arc::new(Demand::default());
         demand.policy(true, true);
         let shared = Arc::new(Shared {
             demand: OnceLock::from(demand),
@@ -540,7 +491,7 @@ mod adaptive_tests {
     }
     #[tokio::test]
     async fn output_flood_does_not_schedule_semantic_updates_but_protocol_does() {
-        let demand = Arc::new(crate::terminal::refresh::Demand::default());
+        let demand = Arc::new(Demand::default());
         demand.policy(true, true);
         let shared = Arc::new(Shared {
             demand: OnceLock::from(demand),
@@ -578,4 +529,34 @@ mod adaptive_tests {
             ]
         );
     }
+}
+
+// The desktop eligibility test drives the same event batching as a PTY reader.
+#[cfg(all(test, feature = "adaptive-terminal-refresh"))]
+pub(in crate::terminal) fn test_batched_output(
+    experimental: bool,
+    adaptive: bool,
+) -> Vec<TerminalEvent> {
+    let demand = Arc::new(Demand::default());
+    demand.policy(true, adaptive);
+    let shared = Arc::new(Shared {
+        demand: if experimental {
+            OnceLock::from(demand)
+        } else {
+            OnceLock::new()
+        },
+        demand_enabled: AtomicBool::new(experimental),
+        ..Default::default()
+    });
+    let sender = Sender(shared.clone());
+    let receiver = Receiver(shared);
+    sender.begin_batch();
+    for _ in 0..10000 {
+        sender.send(TerminalEvent::Wakeup).unwrap();
+    }
+    sender.send(TerminalEvent::Title("ordered".into())).unwrap();
+    sender.send(TerminalEvent::Exited).unwrap();
+    assert_eq!(receiver.next(), None, "batch not published yet");
+    sender.publish_batch();
+    receiver.try_iter().collect::<Vec<_>>()
 }

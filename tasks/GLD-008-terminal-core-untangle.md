@@ -48,6 +48,43 @@ starting): `emulator.rs` and `emulator/events.rs` use GPUI only in tests;
 - [ ] Behaviour is unchanged: every terminal test passes unmodified except
       for constructor arguments.
 
+## Design
+
+The desktop resolves the local hostname, applies discovery and proxy settings
+and prepares the harness wrapper. The runtime takes a hostname, ownership of
+any prepared temporary directories, and a one-shot command transformation at
+its existing wrapper point (after PTY environment defaults and before
+starting the child). That keeps the original command name for spawn errors.
+Pi's launch arguments, hook setup and binding authority remain desktop-owned,
+as do Run, Terminal Jobs and workflows' calls into the existing launch paths.
+
+The demand state machine belongs with the emulator's event delivery; display
+eligibility and deferring the paint acknowledgement's wake stay in the desktop.
+Native preview supplies reader callbacks only under its existing feature.
+Desktop-specific paint and agent checks stay on the desktop side of the seam.
+
+`transport.rs` is portable shared support, not terminal-private: PTY and LSP
+both own workers through it, while Terminal Jobs and diagnostics await the same
+closing registry. Include it in the portable dependency set but do not move or
+copy it in this task. The later extraction must provide one shared module and
+one closing registry, not a private terminal copy. Keep one `retiring`
+registry for desktop conversation queries as well. Shell integration's three
+scripts and ownership's `process_generation.c` are extraction inputs;
+GLD-009 must preserve the version presented by XTVERSION.
+
+## Plan
+
+1. Inventory production and test dependencies and all launch and transport
+   callers. Run the boundary check before changing the code and confirm it
+   catches the desktop references.
+2. Split demand and desktop refresh policy without changing wake or paint
+   order. Pass prepared launch values and diagnostic callbacks across the seam;
+   keep the existing process and resource lifetimes and desktop constructors.
+3. Re-run the dependency inventory and existing local PTY, OSC, launch and
+   ownership tests. Run `just check` with isolated state; also check the
+   feature-gated native preview build. Record the portable set and grep in the
+   commit. No new lasting project rule is needed.
+
 ## Checks
 
 - `grep -n "crate::"` over the listed modules, its output in the commit

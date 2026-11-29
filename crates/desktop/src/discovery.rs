@@ -72,6 +72,10 @@ impl Material {
     pub fn path(&self) -> &Path {
         self.directory.path()
     }
+    /// Transfer only the directory's lifetime after the launch command is prepared.
+    pub(crate) fn into_directory(self) -> tempfile::TempDir {
+        self.directory
+    }
     #[cfg(test)]
     pub(crate) fn keep_fixture(self) {
         let Self { directory, .. } = self;

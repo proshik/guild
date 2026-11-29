@@ -198,7 +198,10 @@ fn late_supervised_completion(cx: &mut TestAppContext, failed: bool) {
     cx.executor().allow_parking();
     let mut command = CommandBuilder::new("/bin/sh");
     command.args(["-c", "exit 0"]);
-    let mut emulator = Emulator::spawn_job(command, Path::new("/"), GridSize::new(80, 24)).unwrap();
+    let launch = super::DesktopLaunch::new();
+    let mut emulator = launch
+        .job(command, Path::new("/"), GridSize::new(80, 24))
+        .unwrap();
     let publication = emulator.hold_supervised_publication();
     let signal = emulator.event_signal();
     let tab = cx.update(|cx| {
@@ -208,6 +211,7 @@ fn late_supervised_completion(cx: &mut TestAppContext, failed: bool) {
                 Look::of(&Default::default(), Default::default()),
                 PathBuf::from("/"),
                 None,
+                launch,
                 cx,
             )
         })

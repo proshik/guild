@@ -858,3 +858,71 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pty_paint_tests {
+    use super::super::emulator::{Emulator, GridSize, text_of, wait_for};
+    use alacritty_terminal::grid::Dimensions as _;
+    use portable_pty::CommandBuilder;
+    use std::path::Path;
+
+    /// An end-to-end check of what the milestone started from: dim on the
+    /// way in means dim on the way out.
+    ///
+    /// The bytes take the real path: command → pty → ANSI parsing → grid →
+    /// paint runs. The unit tests in `paint` check that the flag is
+    /// interpreted, but not that it arrives at all; arriving is exactly
+    /// what the previous component lost.
+    #[test]
+    fn a_dim_escape_sequence_ends_up_dimmer_on_screen() {
+        use crate::terminal::paint::{Mark, runs_of_row};
+        use crate::terminal::palette::Palette;
+
+        let mut command = CommandBuilder::new("printf");
+        // \e[2m turns dim on, \e[22m turns it off. Exactly what `claude`
+        // draws hints with.
+        command.arg("\\033[2mdim\\033[22mbright");
+
+        let emulator =
+            Emulator::spawn(command, Path::new("/"), GridSize::new(40, 4)).expect("printf starts");
+
+        assert!(
+            wait_for(|| text_of(&emulator).contains("dimbright")),
+            "the output did not arrive: {:?}",
+            text_of(&emulator).trim()
+        );
+
+        let term = emulator.term().lock().unwrap();
+        let palette = Palette::default();
+        let columns = term.grid().columns();
+        let cells: Vec<_> = term.grid().display_iter().collect();
+        let first_row: Vec<&alacritty_terminal::term::cell::Cell> = cells
+            .iter()
+            .take(columns)
+            .map(|indexed| indexed.cell)
+            .collect();
+
+        let runs = runs_of_row(
+            first_row.into_iter().map(|cell| (cell, Mark::default())),
+            &palette,
+            term.colors(),
+        );
+        let dim = runs
+            .iter()
+            .find(|run| run.text.starts_with("dim"))
+            .expect("there is a run of dim text");
+        let bright = runs
+            .iter()
+            .find(|run| run.text.starts_with("bright"))
+            .expect("there is a run of bright text");
+
+        let dim_r = gpui::Rgba::from(dim.foreground).r;
+        let bright_r = gpui::Rgba::from(bright.foreground).r;
+
+        assert!(
+            dim_r < bright_r - 0.1,
+            "the dim text does not differ from the bright one: {dim_r} against {bright_r}. \
+             That is exactly what was visible in the window: claude's hints at full brightness"
+        );
+    }
+}

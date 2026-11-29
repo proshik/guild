@@ -61,7 +61,7 @@ impl TerminalTab {
             });
 
         #[cfg(feature = "native-preview")]
-        crate::native_preview::frame_meter::capture(&term, &self.emulator.frame_generation);
+        crate::native_preview::frame_meter::capture(&term, &self.frame_generation);
 
         #[cfg(feature = "native-preview")]
         let held = std::time::Instant::now();
@@ -350,7 +350,7 @@ impl TerminalTab {
         #[cfg(feature = "adaptive-terminal-refresh")]
         if let Some((demand, capture)) = captured {
             // App effects run after this draw, not as a pending frame ticket.
-            demand.painted(capture, cx);
+            super::super::refresh::painted(demand, capture, cx);
         }
     }
 

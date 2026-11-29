@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn wrapped_child_is_owned_and_close_stops_it_without_touching_foreign_process() {
-        use crate::terminal::emulator::{Emulator, GridSize};
+        use crate::terminal::{emulator::GridSize, launch::DesktopLaunch};
         let fixture = tempfile::tempdir().unwrap();
         let dir = fixture.path();
         let pid_file = dir.join("pid");
@@ -532,9 +532,9 @@ mod tests {
         command.env("ZDOTDIR", dir);
         command.env("SHELL", "/bin/zsh");
         command.env("PID_FILE", &pid_file);
-        let mut emulator =
-            Emulator::spawn_harness(command, dir, GridSize::new(80, 24), "dp", &Vec::new())
-                .unwrap();
+        let mut emulator = DesktopLaunch::new()
+            .harness(command, dir, GridSize::new(80, 24), "dp", &Vec::new())
+            .unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !pid_file.exists() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));

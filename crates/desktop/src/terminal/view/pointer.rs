@@ -460,7 +460,7 @@ fn mods_of(modifiers: gpui::Modifiers) -> mouse::Mods {
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
-    use crate::terminal::emulator::{Emulator, GridSize};
+    use crate::terminal::emulator::GridSize;
     use crate::terminal::view::Look;
     use gpui::{AppContext, Bounds, point, size};
 
@@ -468,8 +468,10 @@ mod geometry_tests {
     fn compact_fit_and_pointer_coordinates_agree_through_resize(cx: &mut gpui::TestAppContext) {
         let mut command = portable_pty::CommandBuilder::new("/bin/sh");
         command.args(["-c", "sleep 2"]);
-        let emulator =
-            Emulator::spawn_job(command, std::path::Path::new("/"), GridSize::new(80, 24)).unwrap();
+        let launch = crate::terminal::launch::DesktopLaunch::new();
+        let emulator = launch
+            .job(command, std::path::Path::new("/"), GridSize::new(80, 24))
+            .unwrap();
         cx.update(|cx| {
             let tab = cx.new(|cx| {
                 TerminalTab::new(
@@ -477,6 +479,7 @@ mod geometry_tests {
                     Look::of(&Default::default(), Default::default()),
                     "/".into(),
                     None,
+                    launch,
                     cx,
                 )
             });

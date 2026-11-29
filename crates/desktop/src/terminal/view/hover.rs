@@ -288,10 +288,7 @@ pub(super) fn underlined(hover: &Hover, point: Point) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::{
-        emulator::{Emulator, GridSize},
-        view::Look,
-    };
+    use crate::terminal::{emulator::GridSize, view::Look};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use gpui::{AppContext as _, Bounds, point, px, size};
 
@@ -321,13 +318,15 @@ mod tests {
         std::fs::create_dir(root.join("folder.html")).unwrap();
         let mut command = portable_pty::CommandBuilder::new("/bin/sleep");
         command.arg("30");
-        let emulator = Emulator::spawn_job(command, &cwd, GridSize::new(250, 24)).unwrap();
+        let launch = crate::terminal::launch::DesktopLaunch::new();
+        let emulator = launch.job(command, &cwd, GridSize::new(250, 24)).unwrap();
         let tab = cx.new(|cx| {
             TerminalTab::new(
                 emulator,
                 Look::of(&Default::default(), Default::default()),
                 cwd.clone(),
                 None,
+                launch,
                 cx,
             )
         });

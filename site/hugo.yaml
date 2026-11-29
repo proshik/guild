@@ -95,7 +95,7 @@ languages:
       tagline: The window where AI agents do the work.
       description: >-
         Guild is a native macOS window for running many AI agents: it makes worktrees, starts
-        Claude Code, Codex and OpenCode in them, shows who needs you first, and answers a command
+        Claude Code, Codex, OpenCode and Pi in them, shows who needs you first, and answers a command
         line your agents can use too.
   ru:
     label: Русский
@@ -128,7 +128,7 @@ languages:
       tagline: Окно, в котором работу делают ИИ-агенты.
       description: >-
         Guild — нативное окно для macOS, чтобы вести много ИИ-агентов сразу: оно создаёт worktree,
-        запускает в них Claude Code, Codex и OpenCode, показывает, кто ждёт вас первым, и
+        запускает в них Claude Code, Codex, OpenCode и Pi, показывает, кто ждёт вас первым, и
         отвечает на командную строку, которой пользуются и ваши агенты.
 
 params:

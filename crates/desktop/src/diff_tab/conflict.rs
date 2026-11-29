@@ -15,7 +15,7 @@ enum Marker {
     End,
 }
 
-fn marker(line: &str, width: usize) -> Option<Marker> {
+fn marker(line: &str) -> Option<(Marker, usize, bool)> {
     let byte = *line.as_bytes().first()?;
     let kind = match byte {
         b'<' => Marker::Start,
@@ -25,25 +25,27 @@ fn marker(line: &str, width: usize) -> Option<Marker> {
         _ => return None,
     };
     let run = line.bytes().take_while(|&b| b == byte).count();
-    if width == 0 || run != width {
-        return None;
-    }
     let tail = line[run..].trim_end_matches(['\r', '\n']);
-    (tail.is_empty() || (kind != Marker::Separator && tail.starts_with(' '))).then_some(kind)
+    let labelled = kind != Marker::Separator && tail.starts_with(' ');
+    (tail.is_empty() || labelled).then_some((kind, run, labelled))
 }
 
-fn markers(text: &str, width: usize) -> impl Iterator<Item = (Marker, Range<usize>)> {
+fn markers(text: &str) -> impl Iterator<Item = (Marker, usize, bool, Range<usize>)> {
     text.split_inclusive('\n')
         .scan(0, move |offset, line| {
             let start = *offset;
             *offset += line.len();
-            Some(marker(line, width).map(|kind| (kind, start..*offset)))
+            Some(
+                marker(line).map(|(kind, width, labelled)| (kind, width, labelled, start..*offset)),
+            )
         })
         .flatten()
 }
 
 pub(crate) fn has_markers(text: &str, width: usize) -> bool {
-    markers(text, width).next().is_some()
+    markers(text).any(|(kind, run, labelled, _)| {
+        run == width || run >= 7 || (labelled && matches!(kind, Marker::Start | Marker::End))
+    })
 }
 
 pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
@@ -52,39 +54,54 @@ pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
         Current {
             start: Range<usize>,
             base: Option<usize>,
+            width: usize,
         },
         Incoming {
             start: usize,
             current: Range<usize>,
             incoming: usize,
+            width: usize,
         },
     }
 
     let mut state = State::Outside;
     let mut blocks = Vec::new();
-    for (kind, line) in markers(text, width) {
+    for (kind, run, labelled, line) in markers(text) {
         state = match (kind, state) {
-            (Marker::Start, _) => State::Current {
+            (Marker::Start, _) if run == width || labelled => State::Current {
                 start: line,
                 base: None,
+                width: run,
             },
-            (Marker::Base, State::Current { start, base: None }) => State::Current {
+            (
+                Marker::Base,
+                State::Current {
+                    start,
+                    base: None,
+                    width,
+                },
+            ) if run == width => State::Current {
                 start,
                 base: Some(line.start),
+                width,
             },
-            (Marker::Separator, State::Current { start, base }) => State::Incoming {
-                start: start.start,
-                current: start.end..base.unwrap_or(line.start),
-                incoming: line.end,
-            },
+            (Marker::Separator, State::Current { start, base, width }) if run == width => {
+                State::Incoming {
+                    start: start.start,
+                    current: start.end..base.unwrap_or(line.start),
+                    incoming: line.end,
+                    width,
+                }
+            }
             (
                 Marker::End,
                 State::Incoming {
                     start,
                     current,
                     incoming,
+                    width,
                 },
-            ) => {
+            ) if run == width => {
                 blocks.push(Block {
                     whole: start..line.end,
                     current,
@@ -92,7 +109,7 @@ pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
                 });
                 State::Outside
             }
-            _ => State::Outside,
+            (_, state) => state,
         };
     }
     blocks
@@ -101,6 +118,17 @@ pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_attribute_does_not_hide_real_git_markers() {
+        let text = "<<<<<<<<<<<< HEAD\nours\n============\ntheirs\n>>>>>>>>>>>> topic\n";
+        let blocks = conflicts(text, 7);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(&text[blocks[0].incoming.clone()], "theirs\n");
+        assert!(has_markers(text, 7));
+        assert!(has_markers(">>>>>>>>>>>> topic\n", 7));
+        assert!(!has_markers("value = \"============\";\n", 7));
+    }
 
     #[test]
     fn taking_a_side_replaces_only_the_selected_block() {

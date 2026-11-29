@@ -24,6 +24,12 @@ pub mod blame;
 pub mod branch_update;
 pub mod branches;
 pub mod clone;
+mod conflict;
+pub use conflict::{ConflictIdentity, ResolutionBytes};
+pub(crate) use conflict::{
+    conflict_identity, finish_resolution_shutdown, stop_resolution_publication,
+};
+use conflict::{refuse_unmerged_stage, resolution_stopping, write_resolution};
 pub mod hunk;
 pub mod inspection;
 pub mod log;
@@ -76,6 +82,15 @@ pub(crate) fn run_with_env(
     args: &[&str],
     invocation: Option<&std::process::Command>,
 ) -> Result<Vec<u8>, GitError> {
+    run_before(root, args, invocation, None)
+}
+
+fn run_before(
+    root: &Path,
+    args: &[&str],
+    invocation: Option<&std::process::Command>,
+    until: Option<std::time::Instant>,
+) -> Result<Vec<u8>, GitError> {
     #[cfg(test)]
     ran::record(root, args);
     let _permit = read_budget::Permit::acquire();
@@ -89,18 +104,15 @@ pub(crate) fn run_with_env(
             }
         }
     }
-    let output = command
+    command
         .args(["-c", "core.quotePath=false"])
         .args(args)
         .current_dir(invocation.and_then(|c| c.get_current_dir()).unwrap_or(root))
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                GitError::NoGit
-            } else {
-                GitError::Failed(err.to_string())
-            }
-        })?;
+        .stdin(std::process::Stdio::null());
+    if until.is_some() {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    let output = git_output(&mut command, until)?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -110,6 +122,65 @@ pub(crate) fn run_with_env(
     } else {
         Err(GitError::Failed(stderr))
     }
+}
+
+fn git_output(
+    command: &mut std::process::Command,
+    until: Option<std::time::Instant>,
+) -> Result<std::process::Output, GitError> {
+    use std::io::{Read as _, Seek as _};
+    let file_error = |error: std::io::Error| GitError::Failed(error.to_string());
+    let start_error = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            GitError::NoGit
+        } else {
+            GitError::Failed(err.to_string())
+        }
+    };
+    let Some(until) = until else {
+        return command.output().map_err(start_error);
+    };
+    let timed_out =
+        || GitError::Failed("Git timed out while preparing the conflict resolution.".into());
+    if resolution_stopping() {
+        return Err(GitError::Failed("Guild is quitting.".into()));
+    }
+    if std::time::Instant::now() >= until {
+        return Err(timed_out());
+    }
+    let mut out = tempfile::tempfile().map_err(file_error)?;
+    let mut err = tempfile::tempfile().map_err(file_error)?;
+    command
+        .stdout(out.try_clone().map_err(file_error)?)
+        .stderr(err.try_clone().map_err(file_error)?);
+    let mut process = guild_session::process::ProcessGroup::spawn(command).map_err(start_error)?;
+    let status = loop {
+        if let Some(status) = process.try_wait().map_err(file_error)? {
+            break status;
+        }
+        if resolution_stopping() || std::time::Instant::now() >= until {
+            if let Err(error) = process.terminate(std::time::Duration::from_millis(75)) {
+                tracing::warn!(%error, "a conflict resolution Git process could not be ended");
+            }
+            return Err(if resolution_stopping() {
+                GitError::Failed("Guild is quitting.".into())
+            } else {
+                timed_out()
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    out.rewind().map_err(file_error)?;
+    err.rewind().map_err(file_error)?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    out.read_to_end(&mut stdout).map_err(file_error)?;
+    err.read_to_end(&mut stderr).map_err(file_error)?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Every command `run` was handed, and where — in a test build only.
@@ -844,277 +915,6 @@ impl Drop for Turn {
 }
 
 /// One named command; the composite gateway calls this for its removal step.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ResolutionBytes(std::sync::Arc<[u8]>);
-
-impl From<Vec<u8>> for ResolutionBytes {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes.into())
-    }
-}
-
-impl std::fmt::Debug for ResolutionBytes {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ResolutionBytes")
-            .field("len", &self.0.len())
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConflictIdentity {
-    pub(crate) branch: String,
-    head: Vec<u8>,
-    merge_head: Vec<u8>,
-    entries: Vec<u8>,
-    pub(crate) marker_width: usize,
-}
-
-pub(crate) fn conflict_identity(root: &Path, path: &Path) -> Result<ConflictIdentity, GitError> {
-    let refuse = || GitError::Failed("This path is not an unmerged text file in a merge.".into());
-    let path_str = path.to_str().ok_or_else(refuse)?;
-    if path.as_os_str().is_empty()
-        || !path
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-    {
-        return Err(refuse());
-    }
-    let branch = run(root, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
-    let branch = String::from_utf8_lossy(&branch)
-        .trim()
-        .trim_start_matches("refs/heads/")
-        .to_owned();
-    let head = run(root, &["rev-parse", "--verify", "HEAD"])?;
-    let merge_head = run(root, &["rev-parse", "--verify", "MERGE_HEAD"])?;
-    let entries = run(
-        root,
-        &[
-            "--literal-pathspecs",
-            "ls-files",
-            "-u",
-            "-z",
-            "--",
-            path_str,
-        ],
-    )?;
-    let mut stages = Vec::new();
-    for entry in entries
-        .split(|&byte| byte == 0)
-        .filter(|entry| !entry.is_empty())
-    {
-        let meta = entry
-            .split(|&byte| byte == b'\t')
-            .next()
-            .ok_or_else(refuse)?;
-        let meta = std::str::from_utf8(meta).map_err(|_| refuse())?;
-        let mut fields = meta.split_ascii_whitespace();
-        if !matches!(fields.next(), Some("100644" | "100755")) {
-            return Err(refuse());
-        }
-        let oid = fields.next().ok_or_else(refuse)?;
-        stages.push(fields.next().ok_or_else(refuse)?);
-        let size = run(root, &["cat-file", "-s", oid])?;
-        let size = String::from_utf8_lossy(&size)
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| refuse())?;
-        if size > crate::file_tab::OPEN_LIMIT {
-            return Err(refuse());
-        }
-        let bytes = run(root, &["cat-file", "blob", oid])?;
-        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-            return Err(refuse());
-        }
-    }
-    if stages != ["1", "2", "3"] && stages != ["2", "3"] {
-        return Err(refuse());
-    }
-    let attributes = run(
-        root,
-        &[
-            "check-attr",
-            "-z",
-            "merge",
-            "conflict-marker-size",
-            "--",
-            path_str,
-        ],
-    )?;
-    let attributes = attributes.split(|&byte| byte == 0).collect::<Vec<_>>();
-    if attributes.get(2).copied() == Some(b"unset") {
-        return Err(refuse());
-    }
-    let marker_width = attributes
-        .get(5)
-        .and_then(|raw| std::str::from_utf8(raw).ok())
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|&size| size > 0)
-        .unwrap_or(7);
-    Ok(ConflictIdentity {
-        branch,
-        head,
-        merge_head,
-        entries,
-        marker_width,
-    })
-}
-
-fn verify_resolution(
-    root: &Path,
-    path: &Path,
-    identity: &ConflictIdentity,
-    saved: &[u8],
-    allow_markers: bool,
-) -> Result<(), GitError> {
-    use std::io::Read as _;
-    let stale = || {
-        GitError::Failed(
-            "The merge or saved file changed. Reopen the conflict and review the result.".into(),
-        )
-    };
-    if conflict_identity(root, path)? != *identity
-        || saved.len() as u64 > crate::file_tab::OPEN_LIMIT
-    {
-        return Err(stale());
-    }
-    let file = root.join(path);
-    if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
-        return Err(stale());
-    }
-    let (reader, _) = crate::file_tab::open_regular(&file).map_err(|_| stale())?;
-    let mut actual = Vec::new();
-    reader
-        .take(saved.len() as u64 + 1)
-        .read_to_end(&mut actual)
-        .map_err(|_| stale())?;
-    if actual != saved {
-        return Err(stale());
-    }
-    let text = std::str::from_utf8(saved).map_err(|_| stale())?;
-    if text.contains('\0') {
-        return Err(stale());
-    }
-    if !allow_markers && crate::diff_tab::conflict::has_markers(text, identity.marker_width) {
-        return Err(GitError::Failed(
-            "Conflict markers remain in the saved file.".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Stage into a private index while holding Git's real index lock. A
-/// file rewritten during filters or Git reads cannot clear the conflict.
-fn write_resolution(
-    root: &Path,
-    write: &Write,
-    path: &Path,
-    identity: &ConflictIdentity,
-    saved: &[u8],
-    allow_markers: bool,
-) -> Result<Said, GitError> {
-    use std::io::Write as _;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let io = |error: std::io::Error| GitError::Failed(error.to_string());
-    let git_path = run(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    )?;
-    let index = Path::new(std::ffi::OsStr::from_bytes(
-        git_path.strip_suffix(b"\n").unwrap_or(&git_path),
-    ));
-    let parent = index
-        .parent()
-        .filter(|_| index.is_absolute())
-        .ok_or_else(|| GitError::Failed("Git did not return an absolute index path.".into()))?;
-    let mut lock_path = index.as_os_str().to_owned();
-    lock_path.push(".lock");
-    let lock_path = PathBuf::from(lock_path);
-    let mut lock = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(io)?;
-    struct IndexLock(Option<PathBuf>);
-    impl Drop for IndexLock {
-        fn drop(&mut self) {
-            if let Some(path) = &self.0 {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-    let mut unlock = IndexLock(Some(lock_path.clone()));
-    verify_resolution(root, path, identity, saved, allow_markers)?;
-
-    let draft = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
-    std::fs::copy(index, draft.path()).map_err(io)?;
-    let mut snapshot = tempfile::NamedTempFile::new().map_err(io)?;
-    snapshot.write_all(saved).map_err(io)?;
-    let path_arg = path
-        .to_str()
-        .ok_or_else(|| GitError::Failed("Unsupported non-UTF-8 path.".into()))?;
-    let snapshot_name = snapshot
-        .path()
-        .to_str()
-        .ok_or_else(|| GitError::Failed("Unsupported temporary path.".into()))?;
-    let object = run(
-        root,
-        &[
-            "hash-object",
-            &format!("--path={path_arg}"),
-            "--",
-            snapshot_name,
-        ],
-    )?;
-
-    let said = write_command(root, write, Some(draft.path()))?;
-    let mut alternate = git_command();
-    alternate.env("GIT_INDEX_FILE", draft.path());
-    let entry = run_with_env(
-        root,
-        &[
-            "--literal-pathspecs",
-            "ls-files",
-            "--stage",
-            "-z",
-            "--",
-            path_arg,
-        ],
-        Some(&alternate),
-    )?;
-    let record = entry.strip_suffix(b"\0").unwrap_or_default();
-    let header = record
-        .split(|&byte| byte == b'\t')
-        .next()
-        .unwrap_or_default();
-    let expected = object.strip_suffix(b"\n").unwrap_or(&object);
-    let mut fields = header.split(|&byte| byte == b' ');
-    if record.contains(&0)
-        || !matches!(fields.next(), Some(b"100644" | b"100755"))
-        || fields.next() != Some(expected)
-        || fields.next() != Some(b"0")
-    {
-        return Err(GitError::Failed(
-            "Git did not stage the reviewed file contents.".into(),
-        ));
-    }
-    lock.set_permissions(std::fs::metadata(index).map_err(io)?.permissions())
-        .map_err(io)?;
-    std::io::copy(
-        &mut std::fs::File::open(draft.path()).map_err(io)?,
-        &mut lock,
-    )
-    .map_err(io)?;
-    lock.sync_all().map_err(io)?;
-    verify_resolution(root, path, identity, saved, allow_markers)?;
-    std::fs::rename(&lock_path, index).map_err(io)?;
-    // Disarm before another Git process can create its own lock at that name.
-    unlock.0 = None;
-    Ok(said)
-}
-
 fn write_one(root: &Path, write: &Write) -> Result<Said, GitError> {
     if matches!(write, Write::FetchSource { .. }) {
         return branch_update::write_fetch(root, write, std::time::Duration::from_secs(120));
@@ -1149,10 +949,17 @@ fn write_one(root: &Path, write: &Write) -> Result<Said, GitError> {
         ),
         _ => None,
     };
+    if let Write::Stage(paths) = write {
+        refuse_unmerged_stage(root, paths)?;
+    }
     write_command(root, write, None)
 }
 
-fn write_command(root: &Path, write: &Write, index: Option<&Path>) -> Result<Said, GitError> {
+fn write_command(
+    root: &Path,
+    write: &Write,
+    draft: Option<(&Path, std::time::Instant)>,
+) -> Result<Said, GitError> {
     // Reject unsupported identities before constructing or executing any command.
     // Status parsing promises UTF-8; a replacement-character sibling is never a substitute.
     let input = if let Some(paths) = write.pathspecs() {
@@ -1183,8 +990,20 @@ fn write_command(root: &Path, write: &Write, index: Option<&Path>) -> Result<Sai
     let args = write.args();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut command = git_command();
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
+    if let Some((index, _)) = draft {
+        command
+            .env("GIT_INDEX_FILE", index)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args([
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "splitIndex.sharedIndexExpire=never",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=",
+            ]);
     }
     let proxy = if let Write::Push { remote, .. } = write {
         crate::network::git(&mut command, root, remote, true, true)?
@@ -1194,18 +1013,11 @@ fn write_command(root: &Path, write: &Write, index: Option<&Path>) -> Result<Sai
     if let Some(input) = input {
         command.stdin(input);
     }
-    let output = command
+    command
         .args(["-c", "core.quotePath=false"])
         .args(&args)
-        .current_dir(root)
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                GitError::NoGit
-            } else {
-                GitError::Failed(err.to_string())
-            }
-        })?;
+        .current_dir(root);
+    let output = git_output(&mut command, draft.map(|(_, until)| until))?;
 
     let said = Said {
         out: proxy.redact(&String::from_utf8_lossy(&output.stdout)),
@@ -1930,88 +1742,6 @@ fn describe(head: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolving_a_merge_stages_only_the_reviewed_saved_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .current_dir(root)
-                .args([
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                ])
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        let ok = |args: &[&str]| {
-            let out = git(args);
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        let path = Path::new("config [1].txt");
-        let file = root.join(path);
-        ok(&["init", "-q", "-b", "main"]);
-        std::fs::write(&file, "base\n").unwrap();
-        std::fs::write(root.join("other.txt"), "base\n").unwrap();
-        ok(&["add", "."]);
-        ok(&["commit", "-qm", "base"]);
-        ok(&["switch", "-qc", "topic"]);
-        std::fs::write(&file, "incoming\n").unwrap();
-        ok(&["commit", "-qam", "incoming"]);
-        ok(&["switch", "-q", "main"]);
-        std::fs::write(&file, "current\n").unwrap();
-        ok(&["commit", "-qam", "current"]);
-        assert_eq!(git(&["merge", "--no-edit", "topic"]).status.code(), Some(1));
-        let identity = conflict_identity(root, path).unwrap();
-        std::fs::write(root.join("other.txt"), "unstaged\n").unwrap();
-        std::fs::write(&file, "reviewed\n").unwrap();
-        let action = Write::ResolveConflict {
-            path: path.to_owned(),
-            identity,
-            saved: b"reviewed\n".to_vec().into(),
-            allow_markers: false,
-        };
-        let merge_head = root.join(".git/MERGE_HEAD");
-        let merging = std::fs::read(&merge_head).unwrap();
-        std::fs::write(&merge_head, git(&["rev-parse", "HEAD"]).stdout).unwrap();
-        assert!(write(root, &action).is_err());
-        assert!(!git(&["ls-files", "-u"]).stdout.is_empty());
-        std::fs::write(&merge_head, merging).unwrap();
-        std::fs::write(&file, "changed elsewhere\n").unwrap();
-        assert!(write(root, &action).is_err());
-        assert!(!git(&["ls-files", "-u"]).stdout.is_empty());
-
-        // A clean filter can write the worktree while Git is reading it.
-        // The real index must retain the unmerged entries on refusal.
-        std::fs::write(root.join(".git/info/attributes"), "*.txt filter=witness\n").unwrap();
-        ok(&[
-            "config",
-            "filter.witness.clean",
-            "cat; echo changed > 'config [1].txt'",
-        ]);
-        std::fs::write(&file, "reviewed\n").unwrap();
-        assert!(write(root, &action).is_err());
-        assert!(!git(&["ls-files", "-u"]).stdout.is_empty());
-        std::fs::remove_file(root.join(".git/info/attributes")).unwrap();
-        std::fs::write(&file, "reviewed\n").unwrap();
-        write(root, &action).unwrap();
-        assert!(git(&["ls-files", "-u"]).stdout.is_empty());
-        assert_eq!(git(&["show", ":config [1].txt"]).stdout, b"reviewed\n");
-        assert_eq!(git(&["show", ":other.txt"]).stdout, b"base\n");
-        assert!(write(root, &action).is_err());
-    }
 
     #[test]
     fn bounded_editor_baseline_resolves_project_prefix_and_checks_blob_size_before_reading() {

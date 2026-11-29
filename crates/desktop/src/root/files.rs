@@ -753,7 +753,10 @@ impl Root {
                             }
                         }
                     }
-                    Err(err) => root.fail(err.to_string()),
+                    Err(err) => {
+                        root.open_diff(Some(path), guild_session::Base::Head, window, cx);
+                        root.fail(err.to_string());
+                    }
                 }
                 cx.notify();
             });

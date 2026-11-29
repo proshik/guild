@@ -706,6 +706,23 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::AutosaveHint => {
             "Запись через 300 мс после последней клавиши, при потере фокуса и перед коммитом; никогда поверх файла, изменённого на диске"
         }
+        Text::ConflictRow => "Конфликт",
+        Text::ConflictCompare => "Сравнить версии",
+        Text::ConflictHide => "Скрыть версии",
+        Text::ConflictCurrent => "Текущая версия",
+        Text::ConflictIncoming => "Входящая версия",
+        Text::ConflictTakeCurrent => "Взять текущую",
+        Text::ConflictTakeIncoming => "Взять входящую",
+        Text::ConflictResolve => "Отметить решённым",
+        Text::ConflictPrevious => "Предыдущий конфликт",
+        Text::ConflictNext => "Следующий конфликт",
+        Text::ConflictNoMarkers => "Маркеров конфликта нет",
+        Text::ConflictNone => "Нет полных блоков конфликта",
+        Text::ConflictMarkers => "В сохранённом файле остались маркеры конфликта",
+        Text::ConflictReturn => "Вернуться к редактору",
+        Text::ConflictAnyway => "Всё равно отметить решённым",
+        Text::ConflictSave => "Не сохранён · ⌘S",
+        Text::ConflictSaved => "Сохранён",
         Text::FileNotSaved => "Не сохранён",
         Text::SectionExperimental => "Эксперименты",
         Text::SettingsExperimentalIntro => "Пробуйте новые возможности, когда будете готовы.",

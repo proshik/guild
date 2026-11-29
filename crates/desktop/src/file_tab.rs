@@ -199,8 +199,111 @@ fn save_atomically_with_directory(
     written
 }
 
+/// Save through handles to the reviewed worktree, so a concurrently
+/// introduced symlink cannot redirect the write to its target.
+fn save_conflict_file(
+    root: &Path,
+    path: &Path,
+    text: &str,
+    ending: LineEnding,
+) -> std::io::Result<SaveRecord> {
+    use std::ffi::CString;
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+
+    let name =
+        |part: &std::ffi::OsStr| CString::new(part.as_bytes()).map_err(std::io::Error::other);
+    let open = |directory: &std::fs::File, part: &CString, flags| {
+        // The descriptor pins the parent and the C string owns its bytes.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                part.as_ptr(),
+                flags | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        }
+    };
+    let bad_path =
+        || std::io::Error::other("The conflict path is no longer a regular worktree file.");
+    let mut components = path.components().peekable();
+    let mut directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)?;
+    let target = loop {
+        let Some(std::path::Component::Normal(part)) = components.next() else {
+            return Err(bad_path());
+        };
+        let part = name(part)?;
+        if components.peek().is_none() {
+            break part;
+        }
+        directory = open(
+            &directory,
+            &part,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?;
+    };
+    let old = open(
+        &directory,
+        &target,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )?
+    .metadata()?;
+    if !old.is_file() {
+        return Err(bad_path());
+    }
+    crate::git::check_conflict_path(root, path).map_err(std::io::Error::other)?;
+    let draft = CString::new(format!(".guild-conflict-{}", uuid::Uuid::new_v4())).unwrap();
+    let mut file = open(
+        &directory,
+        &draft,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )?;
+    let result = (|| {
+        file.write_all(ending.apply(text).as_bytes())?;
+        file.set_permissions(old.permissions())?;
+        file.sync_all()?;
+        let metadata = file.metadata()?;
+        // Both names are relative to the same pinned directory; an
+        // existing symlink would be replaced, never followed.
+        let fd = directory.as_raw_fd();
+        if unsafe { libc::renameat(fd, draft.as_ptr(), fd, target.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        directory.sync_all()?;
+        Ok(SaveRecord {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    })();
+    if result.is_err() {
+        unsafe { libc::unlinkat(directory.as_raw_fd(), draft.as_ptr(), 0) };
+    }
+    result
+}
+
+struct Conflict {
+    identity: crate::git::ConflictIdentity,
+    opened: Option<crate::git::ResolutionBytes>,
+    marker_widths: Vec<usize>,
+    index: usize,
+    compare: bool,
+}
+
+pub(crate) struct ResolveConflict(pub crate::git::Write);
+impl gpui::EventEmitter<ResolveConflict> for FileTab {}
+
 /// A file in a tab.
 pub struct FileTab {
+    conflict: Option<Conflict>,
     git_markers: git_markers::Tracking,
     image: Option<image::Preview>,
     loading: read::Loading,
@@ -279,7 +382,7 @@ pub fn read(path: &Path) -> (FileState, Option<(String, LineEnding)>) {
 /// Validate both the path and the opened object: a FIFO can replace a file
 /// between stat and open. NONBLOCK prevents that race waiting for a writer;
 /// fstat then refuses it without reading. Symlinks to regular files still work.
-fn read_bytes(path: &Path) -> Result<Vec<u8>, FileState> {
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, FileState> {
     let (file, meta) = open_regular(path)?;
     if meta.len() > OPEN_LIMIT {
         return Err(FileState::TooLarge);
@@ -373,6 +476,7 @@ impl FileTab {
             changed_on_disk: false,
             saved: None,
             local_search: None,
+            conflict: None,
             write_failed: None,
             pending_write: None,
             relocating: false,
@@ -577,7 +681,7 @@ impl FileTab {
     /// The facts the autosave table decides on, at this moment.
     fn facts(&self, trigger: Trigger) -> Facts {
         Facts {
-            enabled: self.look.autosave,
+            enabled: self.look.autosave && self.conflict.is_none(),
             dirty: self.dirty,
             is_text: self.editor.is_some(),
             changed_on_disk: self.changed_on_disk,
@@ -607,7 +711,7 @@ impl FileTab {
     /// Arm the write for [`autosave::PAUSE`] after this change; the next
     /// change disarms it and arms its own.
     fn arm_autosave(&mut self, cx: &mut Context<Self>) {
-        if !self.look.autosave {
+        if !self.look.autosave || self.conflict.is_some() {
             return;
         }
         self.pending_write = Some(cx.spawn(async move |this, cx| {
@@ -650,6 +754,9 @@ impl FileTab {
             self.dirty = dirty;
             cx.notify();
         }
+        if self.conflict.is_some() {
+            cx.notify();
+        }
         if dirty {
             self.arm_autosave(cx);
         }
@@ -689,10 +796,17 @@ impl FileTab {
         };
         let snapshot = editor.read(cx).text().clone();
         let text = snapshot.to_string();
-        let record = save_atomically(&self.path(), &text, self.line_ending)
-            .map_err(|err| err.to_string())?;
+        let record = if self.conflict.is_some() {
+            save_conflict_file(&self.root, &self.relative, &text, self.line_ending)
+        } else {
+            save_atomically(&self.path(), &text, self.line_ending)
+        }
+        .map_err(|err| err.to_string())?;
         self.loading.cancel();
         self.saved = Some(record);
+        if let Some(conflict) = &mut self.conflict {
+            conflict.opened = None;
+        }
         self.clean = text;
         let proof = Saved {
             path: self.path(),
@@ -1068,6 +1182,346 @@ impl FileTab {
     }
 }
 
+impl FileTab {
+    pub(crate) fn begin_conflict(
+        &mut self,
+        identity: crate::git::ConflictIdentity,
+        saved: crate::git::ResolutionBytes,
+        cx: &mut Context<Self>,
+    ) {
+        let mut widths = saved.block_widths(identity.marker_width);
+        if let Some(conflict) = &mut self.conflict
+            && conflict.identity == identity
+        {
+            widths.extend(conflict.marker_widths.iter().copied());
+            widths.sort_unstable();
+            widths.dedup();
+            conflict.marker_widths = widths;
+            conflict.opened = Some(saved);
+        } else {
+            self.pending_write = None;
+            self.conflict = Some(Conflict {
+                identity,
+                opened: Some(saved),
+                marker_widths: widths,
+                index: 0,
+                compare: false,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn resolving_conflict(&self) -> bool {
+        self.conflict.is_some()
+    }
+
+    pub(crate) fn end_conflict(&mut self, cx: &mut Context<Self>) {
+        self.conflict = None;
+        cx.notify();
+    }
+
+    fn conflict_blocks(&self, cx: &App) -> Option<(String, Vec<crate::diff_tab::conflict::Block>)> {
+        let conflict = self.conflict.as_ref()?;
+        let text = self.editor.as_ref()?.read(cx).value().to_string();
+        let blocks = crate::diff_tab::conflict::conflicts(&text, conflict.identity.marker_width);
+        Some((text, blocks))
+    }
+
+    fn step_conflict(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, blocks)) = self.conflict_blocks(cx) else {
+            return;
+        };
+        if blocks.is_empty() {
+            return;
+        }
+        let conflict = self.conflict.as_mut().unwrap();
+        let index = conflict.index.min(blocks.len() - 1);
+        conflict.index = if next {
+            (index + 1).min(blocks.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        let start = blocks[conflict.index].whole.start;
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |state, cx| {
+                use gpui_component::RopeExt as _;
+                let position = state.text().offset_to_position(start);
+                state.set_cursor_position(position, window, cx);
+                window.focus(&state.focus_handle(cx), cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn take_conflict_side(&mut self, incoming: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((text, blocks)) = self.conflict_blocks(cx) else {
+            return;
+        };
+        let Some(last) = blocks.len().checked_sub(1) else {
+            return;
+        };
+        let block = &blocks[self.conflict.as_ref().unwrap().index.min(last)];
+        let source = if incoming {
+            &block.incoming
+        } else {
+            &block.current
+        };
+        let replacement = text[source.clone()].to_owned();
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(block.whole.clone(), cx);
+                state.replace(replacement, window, cx);
+                window.focus(&state.focus_handle(cx), cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn resolve_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conflict) = &self.conflict else {
+            return;
+        };
+        if self.dirty
+            || self.changed_on_disk
+            || self.editor.is_none()
+            || self.read_only
+            || self.relocating
+        {
+            return;
+        }
+        let markers = crate::diff_tab::conflict::has_markers_at(
+            &self.clean,
+            conflict.identity.marker_width,
+            &conflict.marker_widths,
+        );
+        let saved: crate::git::ResolutionBytes = conflict
+            .opened
+            .as_ref()
+            .filter(|opened| opened.matches_editor(&self.clean))
+            .cloned()
+            .unwrap_or_else(|| self.line_ending.apply(&self.clean).into_bytes().into());
+        let write = crate::git::Write::ResolveConflict {
+            path: self.relative.clone(),
+            identity: conflict.identity.clone(),
+            saved: saved.with_marker_widths(conflict.marker_widths.clone()),
+            allow_markers: markers,
+        };
+        if !markers {
+            cx.emit(ResolveConflict(write));
+            return;
+        }
+        let answers = [
+            gpui::PromptButton::cancel(self.ui.text(Label::ConflictReturn)),
+            gpui::PromptButton::new(self.ui.text(Label::ConflictAnyway)),
+        ];
+        let prompt = crate::system::close_prompt::prompt(
+            window,
+            self.ui.text(Label::ConflictMarkers),
+            None,
+            &answers,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if prompt.await == Ok(1) {
+                let _ = this.update(cx, |tab, cx| {
+                    if !tab.dirty && !tab.changed_on_disk {
+                        cx.emit(ResolveConflict(write));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn conflict_controls(
+        &self,
+        text: &str,
+        blocks: &[crate::diff_tab::conflict::Block],
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+        use gpui_component::{Disableable as _, Sizable as _};
+        let conflict = self.conflict.as_ref()?;
+        let index = conflict.index.min(blocks.len().saturating_sub(1));
+        let theme = self.look.theme;
+        let secondary = ButtonCustomVariant::new(cx)
+            .color(rgb(theme.surface.raised).into())
+            .hover(rgb(theme.surface.card).into())
+            .foreground(rgb(theme.text.primary).into());
+        let (ground, ink) = crate::view::changes::commit_action_colors(theme);
+        let primary = ButtonCustomVariant::new(cx)
+            .color(ground.into())
+            .hover(rgb(theme.surface.raised).into())
+            .foreground(ink.into());
+        let button = |id, label| {
+            Button::new(id)
+                .small()
+                .custom(secondary)
+                .label(self.ui.text(label))
+        };
+        let arrow = |id, label, path| {
+            let label = self.ui.text(label);
+            Button::new(id)
+                .small()
+                .w(theme::space::HEAD_BUTTON)
+                .custom(secondary)
+                .icon(gpui_component::Icon::default().path(path))
+                .tooltip(label)
+                .accessibility_label(label)
+        };
+        let markers = crate::diff_tab::conflict::has_markers_at(
+            text,
+            conflict.identity.marker_width,
+            &conflict.marker_widths,
+        );
+
+        let toolbar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme::space::CARD_GAP)
+            .px(theme::space::PANEL_PADDING)
+            .min_h(theme::space::DIFF_TOOLBAR)
+            .bg(rgb(theme.surface.panel))
+            .child(if blocks.is_empty() {
+                self.ui
+                    .text(if markers {
+                        Label::ConflictNone
+                    } else {
+                        Label::ConflictNoMarkers
+                    })
+                    .to_owned()
+            } else {
+                match self.ui.0 {
+                    guild_session::Language::English => {
+                        format!("Conflict {} of {}", index + 1, blocks.len())
+                    }
+                    _ => format!("Конфликт {} из {}", index + 1, blocks.len()),
+                }
+            })
+            .when(!blocks.is_empty(), |bar| {
+                bar.child(
+                    arrow("conflict-prev", Label::ConflictPrevious, "ui/arrow-up.svg")
+                        .disabled(index == 0)
+                        .on_click(
+                            cx.listener(|tab, _, window, cx| tab.step_conflict(false, window, cx)),
+                        ),
+                )
+                .child(
+                    arrow("conflict-next", Label::ConflictNext, "ui/arrow-down.svg")
+                        .disabled(index + 1 >= blocks.len())
+                        .on_click(
+                            cx.listener(|tab, _, window, cx| tab.step_conflict(true, window, cx)),
+                        ),
+                )
+                .child(
+                    button(
+                        "conflict-compare",
+                        if conflict.compare {
+                            Label::ConflictHide
+                        } else {
+                            Label::ConflictCompare
+                        },
+                    )
+                    .on_click(cx.listener(|tab, _, _, cx| {
+                        if let Some(conflict) = &mut tab.conflict {
+                            conflict.compare = !conflict.compare;
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                button("conflict-resolve", Label::ConflictResolve)
+                    .custom(primary)
+                    .disabled(
+                        self.dirty || self.changed_on_disk || self.read_only || self.relocating,
+                    )
+                    .on_click(cx.listener(|tab, _, window, cx| tab.resolve_conflict(window, cx))),
+            );
+        let comparison = blocks.get(index).filter(|_| conflict.compare).map(|block| {
+            let incoming = text[block.whole.clone()]
+                .trim_end_matches(['\r', '\n'])
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches('>')
+                .trim();
+            let version = |heading, branch: &str, source: &str, take| {
+                let title = self.ui.text(heading);
+                let title = if branch.is_empty() {
+                    title.to_owned()
+                } else {
+                    format!("{title} · {branch}")
+                };
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .bg(rgb(theme.surface.panel))
+                    .rounded(theme::radius::CARD)
+                    .p(theme::space::CARD_GAP)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .child(div().min_w_0().truncate().child(title))
+                            .child(div().flex_1())
+                            .child(take),
+                    )
+                    .child(
+                        div()
+                            .id(self.ui.text(heading))
+                            .overflow_scroll()
+                            .max_h(px(130.0))
+                            .bg(rgb(theme.surface.app))
+                            .font_family(self.look.family.clone())
+                            .text_size(self.look.text_size())
+                            .p(theme::space::CARD_GAP)
+                            .child(source.to_owned()),
+                    )
+            };
+            div()
+                .flex()
+                .gap(theme::space::CARD_GAP)
+                .p(theme::space::CARD_GAP)
+                .child(version(
+                    Label::ConflictCurrent,
+                    &conflict.identity.branch,
+                    &text[block.current.clone()],
+                    button("take-current", Label::ConflictTakeCurrent).on_click(
+                        cx.listener(|tab, _, window, cx| tab.take_conflict_side(false, window, cx)),
+                    ),
+                ))
+                .child(version(
+                    Label::ConflictIncoming,
+                    incoming,
+                    &text[block.incoming.clone()],
+                    button("take-incoming", Label::ConflictTakeIncoming).on_click(
+                        cx.listener(|tab, _, window, cx| tab.take_conflict_side(true, window, cx)),
+                    ),
+                ))
+        });
+        Some(
+            div().flex_none().child(toolbar).children(comparison).child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .px(theme::space::PANEL_PADDING)
+                    .bg(rgb(theme.surface.panel))
+                    .text_size(theme::size::META)
+                    .child(self.name())
+                    .child(self.ui.text(if self.dirty {
+                        Label::ConflictSave
+                    } else {
+                        Label::ConflictSaved
+                    })),
+            ),
+        )
+    }
+}
+
 impl Focusable for FileTab {
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         if self.image.as_ref().is_some_and(|p| !p.source) {
@@ -1113,6 +1567,16 @@ impl Render for FileTab {
                     .child(text)
             });
 
+        let snapshot = self.conflict_blocks(cx);
+        let active_conflict = snapshot.as_ref().and_then(|(text, blocks)| {
+            let index = self.conflict.as_ref()?.index;
+            let block = blocks.get(index.min(blocks.len().saturating_sub(1)))?;
+            let last = text[block.whole.clone()].trim_end_matches(['\r', '\n']);
+            Some(block.whole.start..block.whole.start + last.len())
+        });
+        let conflict = snapshot
+            .as_ref()
+            .and_then(|(text, blocks)| self.conflict_controls(text, blocks, cx));
         let body: gpui::AnyElement = match (&self.editor, &self.state) {
             (Some(editor), _) => {
                 let family = self.look.family.clone();
@@ -1403,13 +1867,14 @@ impl Render for FileTab {
                     .then(|| self.local_search.clone())
                     .flatten(),
             )
+            .children(conflict)
             .children(warning)
             .children(image_controls)
             .child(
                 div().relative().flex_1().min_h_0().child(body).child(
                     gpui::canvas(
                         |_, _, _| {},
-                        move |bounds, _, _, cx| {
+                        move |bounds, _, window, cx| {
                             use gpui_component::RopeExt as _;
                             drawn_at.set((!image_preview).then_some(bounds));
                             let width = editor.as_ref().and_then(|editor| {
@@ -1421,6 +1886,47 @@ impl Render for FileTab {
                                 Some(text.left() - state.scroll_offset().x - bounds.left())
                             });
                             gutter_width.set(width);
+                            if let Some((editor, active)) =
+                                editor.as_ref().zip(active_conflict.as_ref())
+                            {
+                                let state = editor.read(cx);
+                                let rope = state.text();
+                                if active.end <= rope.len()
+                                    && let Some(visible) = state.visible_row_range()
+                                {
+                                    let first = (rope.offset_to_position(active.start).line
+                                        as usize)
+                                        .max(visible.start);
+                                    let last = (rope.offset_to_position(active.end).line as usize)
+                                        .min(visible.end.saturating_sub(1));
+                                    if first <= last {
+                                        let start = rope.line_start_offset(first);
+                                        let end = rope.line_start_offset(last);
+                                        if let (Some(top), Some(bottom)) = (
+                                            state.range_to_bounds(&(start..start)),
+                                            state.range_to_bounds(&(end..end)),
+                                        ) {
+                                            let tint = gpui::Hsla::from(rgb(theme.accent.brass))
+                                                .opacity(0.14);
+                                            window.with_content_mask(
+                                                Some(gpui::ContentMask { bounds }),
+                                                |window| {
+                                                    window.paint_quad(gpui::fill(
+                                                        gpui::Bounds::from_corners(
+                                                            gpui::point(bounds.left(), top.top()),
+                                                            gpui::point(
+                                                                bounds.right(),
+                                                                bottom.bottom(),
+                                                            ),
+                                                        ),
+                                                        tint,
+                                                    ));
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         },
                     )
                     // Pinned to the corner: an absolute box with no inset sits
@@ -1578,6 +2084,27 @@ mod tests {
             assert_eq!(file.read(cx).pending.as_deref(), Some("hello\n"));
             assert_eq!(file.read(cx).line_ending, LineEnding::Crlf);
         });
+    }
+
+    #[test]
+    fn saving_a_conflict_refuses_a_symlinked_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        std::fs::write(external.path().join("file.txt"), "external\n").unwrap();
+        std::os::unix::fs::symlink(external.path(), root.path().join("src")).unwrap();
+        assert!(
+            save_conflict_file(
+                root.path(),
+                Path::new("src/file.txt"),
+                "draft\n",
+                LineEnding::Lf
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(external.path().join("file.txt")).unwrap(),
+            b"external\n"
+        );
     }
 
     #[test]

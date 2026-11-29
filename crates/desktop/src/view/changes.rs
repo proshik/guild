@@ -393,6 +393,15 @@ impl Root {
                                         .text_color(rgb(theme.text.faint))
                                         .child(beside.clone()),
                                 )
+                                .when(unmerged, |this| {
+                                    this.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(theme::size::META)
+                                            .text_color(rgb(theme.accent.brass))
+                                            .child(ui.text(Text::ConflictRow)),
+                                    )
+                                })
                                 .when(is_dir, |this| {
                                     this.hint_delay().tooltip(move |_, app| {
                                         app.new(|_| {
@@ -651,8 +660,9 @@ impl Root {
             .rounded(theme::radius::CARD)
             .text_size(theme::size::UI)
             .when(lit, |this| {
-                this.bg(rgb(theme.accent.brass_bg))
-                    .text_color(rgb(theme.accent.brass))
+                let (ground, ink) = commit_action_colors(theme);
+                this.bg(ground)
+                    .text_color(ink)
                     .cursor_pointer()
                     .on_click(cx.listener(|root, _event, _window, cx| {
                         cx.stop_propagation();
@@ -735,3 +745,8 @@ pub(crate) const COMMIT_TOOLS: [(&str, Text, Named); 6] = [
     ),
     ("ui/tool-expand.svg", Text::ExpandAll, Named::ExpandChanges),
 ];
+
+/// The quiet primary action shared by Commit and the conflict editor.
+pub(crate) fn commit_action_colors(theme: theme::Theme) -> (gpui::Rgba, gpui::Rgba) {
+    (rgb(theme.accent.brass_bg), rgb(theme.accent.brass))
+}

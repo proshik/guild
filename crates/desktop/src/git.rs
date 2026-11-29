@@ -24,6 +24,12 @@ pub mod blame;
 pub mod branch_update;
 pub mod branches;
 pub mod clone;
+mod conflict;
+pub use conflict::{ConflictIdentity, ResolutionBytes};
+pub(crate) use conflict::{
+    check_conflict_path, finish_resolution_shutdown, open_conflict, stop_resolution_publication,
+};
+use conflict::{resolution_stopping, write_resolution, write_stage};
 pub mod hunk;
 pub mod inspection;
 pub mod log;
@@ -76,9 +82,24 @@ pub(crate) fn run_with_env(
     args: &[&str],
     invocation: Option<&std::process::Command>,
 ) -> Result<Vec<u8>, GitError> {
+    run_before(root, args, invocation, None)
+}
+
+fn run_before(
+    root: &Path,
+    args: &[&str],
+    invocation: Option<&std::process::Command>,
+    until: Option<std::time::Instant>,
+) -> Result<Vec<u8>, GitError> {
     #[cfg(test)]
     ran::record(root, args);
-    let _permit = read_budget::Permit::acquire();
+    let _permit = if let Some(until) = until {
+        read_budget::Permit::acquire_before(until).ok_or_else(|| {
+            GitError::Failed("Git timed out waiting for a repository reader.".into())
+        })?
+    } else {
+        read_budget::Permit::acquire()
+    };
     let mut command = git_command();
     if let Some(invocation) = invocation {
         for (key, value) in invocation.get_envs() {
@@ -89,18 +110,15 @@ pub(crate) fn run_with_env(
             }
         }
     }
-    let output = command
+    command
         .args(["-c", "core.quotePath=false"])
         .args(args)
         .current_dir(invocation.and_then(|c| c.get_current_dir()).unwrap_or(root))
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                GitError::NoGit
-            } else {
-                GitError::Failed(err.to_string())
-            }
-        })?;
+        .stdin(std::process::Stdio::null());
+    if until.is_some() {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    let output = git_output(&mut command, until)?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -109,6 +127,89 @@ pub(crate) fn run_with_env(
         Err(GitError::NoRepository)
     } else {
         Err(GitError::Failed(stderr))
+    }
+}
+
+fn git_output(
+    command: &mut std::process::Command,
+    until: Option<std::time::Instant>,
+) -> Result<std::process::Output, GitError> {
+    let file_error = |error: std::io::Error| GitError::Failed(error.to_string());
+    let start_error = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            GitError::NoGit
+        } else {
+            GitError::Failed(err.to_string())
+        }
+    };
+    let Some(until) = until else {
+        return command.output().map_err(start_error);
+    };
+    let timed_out =
+        || GitError::Failed("Git timed out while preparing the conflict resolution.".into());
+    if resolution_stopping() {
+        return Err(GitError::Failed("Guild is quitting.".into()));
+    }
+    if std::time::Instant::now() >= until {
+        return Err(timed_out());
+    }
+    use std::os::fd::AsRawFd as _;
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut process = guild_session::process::ProcessGroup::spawn(command).map_err(start_error)?;
+    let mut out = process.take_stdout().expect("configured stdout pipe");
+    let mut err = process.take_stderr().expect("configured stderr pipe");
+    crate::transport::nonblocking(out.as_raw_fd()).map_err(file_error)?;
+    crate::transport::nonblocking(err.as_raw_fd()).map_err(file_error)?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let status = loop {
+        drain_git_output(&mut out, &mut stdout, 64 * 1024 * 1024)?;
+        drain_git_output(&mut err, &mut stderr, 256 * 1024)?;
+        if let Some(status) = process.try_wait().map_err(file_error)? {
+            drain_git_output(&mut out, &mut stdout, 64 * 1024 * 1024)?;
+            drain_git_output(&mut err, &mut stderr, 256 * 1024)?;
+            break status;
+        }
+        if resolution_stopping() || std::time::Instant::now() >= until {
+            if let Err(error) = process.terminate(std::time::Duration::from_millis(75)) {
+                tracing::warn!(%error, "a conflict resolution Git process could not be ended");
+            }
+            return Err(if resolution_stopping() {
+                GitError::Failed("Guild is quitting.".into())
+            } else {
+                timed_out()
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn drain_git_output(
+    pipe: &mut impl std::io::Read,
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), GitError> {
+    let mut chunk = [0; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(count) if output.len() + count <= limit => output.extend_from_slice(&chunk[..count]),
+            Ok(_) => {
+                return Err(GitError::Failed(
+                    "Git output exceeded the conflict resolution limit.".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(GitError::Failed(error.to_string())),
+        }
     }
 }
 
@@ -210,6 +311,12 @@ pub enum Write {
     /// `git add`: the paths into the index — a change, a deletion or an
     /// untracked file, which is what `add` means for each of them.
     Stage(Vec<PathBuf>),
+    ResolveConflict {
+        path: PathBuf,
+        identity: ConflictIdentity,
+        saved: ResolutionBytes,
+        allow_markers: bool,
+    },
     /// `git restore --staged`: the paths' index entries back to what
     /// `HEAD` has, the working tree untouched.
     Unstage(Vec<PathBuf>),
@@ -437,6 +544,7 @@ impl Write {
     /// Explicit project-relative identities carried separately from argv.
     pub fn pathspecs(&self) -> Option<&[PathBuf]> {
         match self {
+            Self::ResolveConflict { path, .. } => Some(std::slice::from_ref(path)),
             Self::Stage(paths) | Self::Unstage(paths) | Self::Rollback(paths) => Some(paths),
             _ => None,
         }
@@ -507,7 +615,7 @@ impl Write {
                     destination.to_string_lossy().into_owned(),
                 ];
             }
-            Write::Stage(_) => &[
+            Write::Stage(_) | Write::ResolveConflict { .. } => &[
                 "--literal-pathspecs",
                 "add",
                 "--pathspec-from-file=-",
@@ -849,6 +957,15 @@ fn write_one(root: &Path, write: &Write) -> Result<Said, GitError> {
     if let Some(hunk) = write.hunk() {
         return hunk::write(root, hunk);
     }
+    if let Write::ResolveConflict {
+        path,
+        identity,
+        saved,
+        allow_markers,
+    } = write
+    {
+        return write_resolution(root, write, path, identity, saved, *allow_markers);
+    }
     // Closing tabs queues their final state. Drain it before git starts,
     // and exclude late saves (including .gitignore) until git has finished.
     let _removal = match write {
@@ -862,6 +979,22 @@ fn write_one(root: &Path, write: &Write) -> Result<Said, GitError> {
         ),
         _ => None,
     };
+    if let Write::Stage(paths) = write {
+        return write_stage(root, write, paths);
+    }
+    write_command(root, write, None)
+}
+
+struct DraftWrite<'a> {
+    index: &'a Path,
+    resolution_deadline: Option<std::time::Instant>,
+}
+
+fn write_command(
+    root: &Path,
+    write: &Write,
+    draft: Option<DraftWrite<'_>>,
+) -> Result<Said, GitError> {
     // Reject unsupported identities before constructing or executing any command.
     // Status parsing promises UTF-8; a replacement-character sibling is never a substitute.
     let input = if let Some(paths) = write.pathspecs() {
@@ -892,6 +1025,19 @@ fn write_one(root: &Path, write: &Write) -> Result<Said, GitError> {
     let args = write.args();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut command = git_command();
+    if let Some(draft) = &draft {
+        command
+            .env("GIT_INDEX_FILE", draft.index)
+            .args(["-c", "splitIndex.sharedIndexExpire=never"]);
+        if draft.resolution_deadline.is_some() {
+            command.env("GIT_NO_LAZY_FETCH", "1").args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=",
+            ]);
+        }
+    }
     let proxy = if let Write::Push { remote, .. } = write {
         crate::network::git(&mut command, root, remote, true, true)?
     } else {
@@ -900,18 +1046,14 @@ fn write_one(root: &Path, write: &Write) -> Result<Said, GitError> {
     if let Some(input) = input {
         command.stdin(input);
     }
-    let output = command
+    command
         .args(["-c", "core.quotePath=false"])
         .args(&args)
-        .current_dir(root)
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                GitError::NoGit
-            } else {
-                GitError::Failed(err.to_string())
-            }
-        })?;
+        .current_dir(root);
+    let output = git_output(
+        &mut command,
+        draft.and_then(|draft| draft.resolution_deadline),
+    )?;
 
     let said = Said {
         out: proxy.redact(&String::from_utf8_lossy(&output.stdout)),

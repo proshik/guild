@@ -1553,6 +1553,12 @@ impl Root {
 
         // Quit must own cleanup even before a Root has been rendered.
         root.quitting = Some(cx.on_app_quit(|root, cx| {
+            if root.integrations.external() {
+                crate::git::stop_resolution_publication();
+            }
+            let conflict_resolution = cx.background_executor().spawn(async {
+                crate::git::finish_resolution_shutdown();
+            });
             root.stop_every_process(cx);
             // The merge requests' refreshes are aborted — their glab
             // children asked to end with SIGTERM — and their threads waited
@@ -1583,6 +1589,7 @@ impl Root {
                     Box::pin(async {})
                 };
             Box::pin(async move {
+                conflict_resolution.await;
                 forge.await;
                 diagram_worker.await;
                 transports.await;

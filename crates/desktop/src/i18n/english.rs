@@ -701,6 +701,23 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::AutosaveHint => {
             "Written 300 ms after the last key, on losing focus, and before a commit; never over a file that changed on disk"
         }
+        Text::ConflictRow => "Conflict",
+        Text::ConflictCompare => "Compare versions",
+        Text::ConflictHide => "Hide versions",
+        Text::ConflictCurrent => "Current",
+        Text::ConflictIncoming => "Incoming",
+        Text::ConflictTakeCurrent => "Take current",
+        Text::ConflictTakeIncoming => "Take incoming",
+        Text::ConflictResolve => "Mark resolved",
+        Text::ConflictPrevious => "Previous conflict",
+        Text::ConflictNext => "Next conflict",
+        Text::ConflictNoMarkers => "No conflict markers",
+        Text::ConflictNone => "No complete conflict blocks",
+        Text::ConflictMarkers => "Conflict markers remain in the saved file",
+        Text::ConflictReturn => "Return to editor",
+        Text::ConflictAnyway => "Mark resolved anyway",
+        Text::ConflictSave => "Unsaved · ⌘S",
+        Text::ConflictSaved => "Saved",
         Text::FileNotSaved => "Not saved",
         Text::SectionExperimental => "Experimental",
         Text::SettingsExperimentalIntro => "Try new features at your own pace.",

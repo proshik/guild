@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 mod authors;
 mod compute;
+pub(crate) mod conflict;
 mod hunks;
 pub(crate) use hunks::{
     converted as hunk_converted, hint as hunk_hint, present as hunk_present,

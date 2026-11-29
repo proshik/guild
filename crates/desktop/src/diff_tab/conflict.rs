@@ -5,6 +5,7 @@ pub(crate) struct Block {
     pub whole: Range<usize>,
     pub current: Range<usize>,
     pub incoming: Range<usize>,
+    pub width: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,10 +43,14 @@ fn markers(text: &str) -> impl Iterator<Item = (Marker, usize, bool, Range<usize
         .flatten()
 }
 
+#[cfg(test)]
 pub(crate) fn has_markers(text: &str, width: usize) -> bool {
-    markers(text).any(|(kind, run, labelled, _)| {
-        run == width || run >= 7 || (labelled && matches!(kind, Marker::Start | Marker::End))
-    })
+    has_markers_at(text, width, &[])
+}
+
+pub(crate) fn has_markers_at(text: &str, width: usize, remembered: &[usize]) -> bool {
+    markers(text).any(|(_, run, _, _)| run >= 7 || run == width || remembered.contains(&run))
+        || !conflicts(text, width).is_empty()
 }
 
 pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
@@ -61,6 +66,7 @@ pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
             current: Range<usize>,
             incoming: usize,
             width: usize,
+            ambiguous: bool,
         },
     }
 
@@ -68,11 +74,20 @@ pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
     let mut blocks = Vec::new();
     for (kind, run, labelled, line) in markers(text) {
         state = match (kind, state) {
-            (Marker::Start, _) if run == width || labelled => State::Current {
+            (Marker::Start, State::Outside) if run == width || labelled => State::Current {
                 start: line,
                 base: None,
                 width: run,
             },
+            (Marker::Start, State::Current { width: active, .. })
+                if run == width && active != width =>
+            {
+                State::Current {
+                    start: line,
+                    base: None,
+                    width: run,
+                }
+            }
             (
                 Marker::Base,
                 State::Current {
@@ -91,8 +106,25 @@ pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
                     current: start.end..base.unwrap_or(line.start),
                     incoming: line.end,
                     width,
+                    ambiguous: false,
                 }
             }
+            (
+                Marker::Separator,
+                State::Incoming {
+                    start,
+                    current,
+                    incoming,
+                    width,
+                    ..
+                },
+            ) if run == width => State::Incoming {
+                start,
+                current,
+                incoming,
+                width,
+                ambiguous: true,
+            },
             (
                 Marker::End,
                 State::Incoming {
@@ -100,13 +132,17 @@ pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
                     current,
                     incoming,
                     width,
+                    ambiguous,
                 },
             ) if run == width => {
-                blocks.push(Block {
-                    whole: start..line.end,
-                    current,
-                    incoming: incoming..line.start,
-                });
+                if !ambiguous {
+                    blocks.push(Block {
+                        whole: start..line.end,
+                        current,
+                        incoming: incoming..line.start,
+                        width,
+                    });
+                }
                 State::Outside
             }
             (_, state) => state,
@@ -118,6 +154,30 @@ pub(crate) fn conflicts(text: &str, width: usize) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_and_comparator_lines_are_text_inside_or_outside_a_block() {
+        assert!(!has_markers("> quoted text\n", 7));
+        let text =
+            "< before the conflict\n<<<<<<< HEAD\n< limit\n=======\n> quote\n>>>>>>> topic\n";
+        let blocks = conflicts(text, 7);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(&text[blocks[0].current.clone()], "< limit\n");
+        assert_eq!(&text[blocks[0].incoming.clone()], "> quote\n");
+    }
+
+    #[test]
+    fn ambiguous_separator_lines_need_manual_resolution() {
+        let text = "<<<<<<< HEAD\nHeading\n=======\nbody\n=======\nother\n>>>>>>> topic\n";
+        assert!(has_markers(text, 7));
+        assert!(conflicts(text, 7).is_empty());
+    }
+
+    #[test]
+    fn a_short_separator_is_recognized_after_its_block_was_seen() {
+        assert!(has_markers_at("===\n", 7, &[3]));
+        assert!(has_markers("<<< HEAD\nleft\n===\nright\n>>> topic\n", 7));
+    }
 
     #[test]
     fn a_stale_attribute_does_not_hide_real_git_markers() {

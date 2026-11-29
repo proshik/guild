@@ -88,13 +88,17 @@ here; the comment beside the citation carries the rule it names.
       merge. The worker runs Git's normal check-in conversion with a
       private copy of the index, including attributes from that index. It
       disables hooks and split-index expiration in the draft and checks
-      that every other path retains its entries. Git and its filters
-      have a deadline before the live index lock is taken. The worker
-      publishes only its own draft while it still owns the lock and the
-      merge, index and saved file match. Quit cancels preparation and
-      closes the publication gate. Remaining conflict markers require
-      separate confirmation. Ordinary staging refuses unmerged paths,
-      including descendants of a selected directory.
+      that every other path retains its entries. Git readers, filters and
+      their output are bounded. Before taking the live index lock, the
+      worker prepares and syncs the draft and the original index. It
+      checks HEAD, the merge state and the worktree path across
+      publication, and can restore the original while it owns the lock.
+      Quit cancels resolution and closes the publication gate. Remaining
+      markers require separate confirmation. Directory staging checks for
+      unmerged paths in the same private index that Git consumes and
+      publishes only while the live index still matches that snapshot.
+      Coordination assumes other Git writers respect an active index
+      lock.
     - **Branch update** is `FetchSource` then `MergeSource`. A source choice is
       a per-worktree preference and never a checkout. The update is bound to its
       worktree, symbolic `HEAD`, commit and source; it refuses a dirty index,

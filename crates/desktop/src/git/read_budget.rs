@@ -20,6 +20,19 @@ impl Permit {
         *active += 1;
         Self
     }
+
+    pub(super) fn acquire_before(until: std::time::Instant) -> Option<Self> {
+        let active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        let available = until.checked_duration_since(std::time::Instant::now())?;
+        let (mut active, _) = AVAILABLE
+            .wait_timeout_while(active, available, |active| *active >= LIMIT)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *active >= LIMIT {
+            return None;
+        }
+        *active += 1;
+        Some(Self)
+    }
 }
 
 impl Drop for Permit {

@@ -16,6 +16,7 @@ touches:
   - crates/desktop/src/diff_tab/**
   - crates/desktop/src/git.rs
   - crates/desktop/src/git/conflict.rs
+  - crates/desktop/src/git/read_budget.rs
   - crates/desktop/src/lib.rs
   - crates/desktop/src/i18n/**
   - crates/desktop/tests/all/git_writes.rs
@@ -56,7 +57,8 @@ and Git worker ownership. The resolve action needs a named, guarded Git write
 under decisions 21 and 30. Prepare the draft with Git's check-in conversion
 and index-backed attributes before taking the live index lock. Publish only
 the selected path's resolution, after fresh worktree, merge and index checks.
-An ineligible conflict retains the existing HEAD comparison.
+Ambiguous delimiter lines require manual editing. An ineligible conflict
+retains the existing HEAD comparison.
 
 ## Plan
 

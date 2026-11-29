@@ -460,18 +460,24 @@ impl Root {
             .cloned()
             .collect();
         for path in paths {
-            self.open_change_path(&path, window, cx);
+            self.open_change_path(&path, None, window, cx);
         }
     }
 
-    fn open_change_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_change_path(
+        &mut self,
+        path: &Path,
+        panel: Option<gpui::FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.changes().is_some_and(|state| {
             state
                 .list
                 .iter()
                 .any(|row| row.row.path == path && row.row.unmerged)
         }) {
-            self.open_conflict(path, window, cx);
+            self.open_conflict(path, panel, window, cx);
         } else {
             self.open_diff(Some(path.to_owned()), Base::Head, window, cx);
         }
@@ -568,7 +574,7 @@ impl Root {
             state.expanded.insert(path.to_path_buf());
         }
         if !is_dir && !modifiers.platform && !modifiers.shift {
-            self.open_change_path(path, window, cx);
+            self.open_change_path(path, Some(focus.clone()), window, cx);
         }
         // After the diff, not before: opening a tab focuses it, and a
         // click in the panel is a look, not a move — the space bar and

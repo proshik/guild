@@ -704,6 +704,7 @@ impl Root {
     pub(crate) fn open_conflict(
         &mut self,
         path: &Path,
+        panel: Option<gpui::FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -717,15 +718,17 @@ impl Root {
         let lookup_path = path.clone();
         let lookup = cx
             .background_executor()
-            .spawn(async move { crate::git::conflict_identity(&root, &lookup_path) });
+            .spawn(async move { crate::git::open_conflict(&root, &lookup_path) });
         cx.spawn_in(window, async move |this, cx| {
             let result = lookup.await;
             let _ = this.update_in(cx, |root, window, cx| {
                 if root.active_project != Some(project) {
                     return;
                 }
+                let panel_still_focused =
+                    panel.as_ref().is_some_and(|panel| panel.is_focused(window));
                 match result {
-                    Ok(identity) => {
+                    Ok((identity, saved)) => {
                         root.open_file(&path, window, cx);
                         if root.active_project == Some(project)
                             && let Some(Body::File {
@@ -739,7 +742,7 @@ impl Root {
                         {
                             let presentation = presentation.as_ref().map(|pane| pane.view.clone());
                             tab.update(cx, |tab, cx| {
-                                tab.begin_conflict(identity, cx);
+                                tab.begin_conflict(identity, saved, cx);
                                 tab.reveal_image_source(window, cx);
                             });
                             if let Some(pane) = presentation {
@@ -757,6 +760,9 @@ impl Root {
                         root.open_diff(Some(path), guild_session::Base::Head, window, cx);
                         root.fail(err.to_string());
                     }
+                }
+                if panel_still_focused && let Some(panel) = &panel {
+                    window.focus(panel, cx);
                 }
                 cx.notify();
             });

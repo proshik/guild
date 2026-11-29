@@ -38,7 +38,7 @@ the polling loops with a fixed `Duration::from_secs(5)` in
       and keeps a generous outer limit only as a hang guard.
 - [ ] WHEN the cause is a real ordering bug in `native.rs` THEN it is fixed
       with a test that fails for that reason first.
-- [ ] WHEN the identified tests run 20 times in a row under the same load
+- [x] WHEN the identified tests run 20 times in a row under the same load
       THEN they pass every time.
 - [ ] If the failure cannot be reproduced, the task ends with what was tried
       recorded and no blind deadline increase.
@@ -129,7 +129,7 @@ recorded `recovery_gap`, with `Process inspection timed out` and
 `resume_attempted: false`. This is the production two-second `/bin/ps`
 owner inspection in `root/workflow/recovery.rs::process_snapshot`, outside
 this task's paths. An additional fixture wait cannot turn this terminal
-recovery result into a delivery. The 20-run acceptance remains open.
+recovery result into a delivery. That series stopped after two runs.
 All load-worker batches were terminated and reaped.
 
 The one code-review round on the preceding queue-idle revision was partial.
@@ -140,3 +140,9 @@ delivery receipt. The final diff was inspected locally.
 `just check` passed on the final revision outside the synthetic load.
 The default suite still ignores the explicit native fixture, so this
 workspace check is separate from the load results above.
+
+The repeat series on code commit `6dbd73b` passed all 20 consecutive
+runs with the same 30 CPU workers and no code changes. One-minute load
+averages at run completion ranged from 42.71 to 117.92. Every fixture
+confirmed its child processes had stopped, and the driver reaped all
+30 load workers. The earlier production inspection timeout did not recur.

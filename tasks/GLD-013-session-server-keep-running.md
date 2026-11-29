@@ -22,11 +22,11 @@ created: "2026-11-07"
 
 ## Goal
 
-The server always owns sessions; a setting decides whether it outlives the
-last window. With the setting on, closing or
-quitting the window leaves agents and terminals running, a menu bar item
-shows that the server is alive, opens the window, and stops the server with
-an explicit confirmation that lists the work it would end. Off by default.
+The server always owns sessions. An off-by-default setting decides whether
+it outlives the last window, leaving agents and terminals running. A macOS
+menu bar item shows that the local `guild-server` is running, with or without
+an open window. From it, the person can open Guild on that same server or
+stop the server after confirming which work would end.
 
 For remote access (GLD-065, GLD-066) this is what lets another machine reach
 this Mac's sessions with no window open here: without it the Mac needs Guild's
@@ -39,9 +39,18 @@ working, the server also keeps the Mac from idle sleep.
       the server ends as in GLD-011, after the same questions `cmd-q` asks
       today about interrupted work.
 - [ ] WHEN the setting is on and the window quits THEN the server and its
-      sessions keep running, and a menu bar item is shown.
-- [ ] WHEN the person opens Guild again THEN it attaches to the running
-      server and every tab comes back with its exact screen and status.
+      sessions keep running.
+- [ ] WHEN the local `guild-server` is running THEN the macOS menu bar item
+      shows that it is running, whether or not a desktop window is open and
+      regardless of the keep-running setting. WHEN the server stops THEN
+      the item disappears. The setting controls the server's lifetime, not
+      whether a desktop window opens or whether a running server is shown.
+- [ ] WHEN the person chooses **Open Guild** in the menu bar item THEN Guild
+      brings the window already connected to that server to the front, or,
+      if no such window exists, launches `guild-desktop` and connects it to
+      the same server instance. Neither path starts a second server or
+      restarts live sessions. When Guild is reopened, every tab comes back
+      with its exact screen and status.
 - [ ] WHEN the person chooses Stop in the menu bar item THEN a confirmation
       lists the sessions and jobs that would end (working agents first), and
       only a confirmed stop ends them.
@@ -61,8 +70,16 @@ working, the server also keeps the Mac from idle sleep.
   and when the power assertion is held and released; `just check`.
 - The assertion seen held by the server's PID (`pmset -g assertions`) while
   a stand-in agent works, and gone once it rests.
-- A dev-window check: quit with the setting on, a stand-in agent still
-  reporting, reopen, stop from the menu bar.
+- A dev-window check: with the setting off and the server running, verify
+  the macOS menu bar item is visible. Choose **Open Guild** while the
+  connected window exists and verify it comes to the front. Turn the
+  setting on, quit the desktop with a stand-in agent still reporting, and
+  verify the item remains visible with no desktop window. Choose **Open
+  Guild** again and verify that the desktop reconnects and every tab's exact
+  screen and status are restored. For both opens, compare the server and
+  live session identities before and after: no second server starts and no
+  live session restarts. Choose Stop from the menu, confirm it, and verify
+  that the server stops and the item disappears.
 
 ## Limits / non-goals
 

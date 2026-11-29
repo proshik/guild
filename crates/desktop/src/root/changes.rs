@@ -71,6 +71,25 @@ impl Root {
             Some(Ok(map)) => list(map),
             _ => Vec::new(),
         };
+        if matches!(self.git_status.get(&project), Some(Ok(_))) {
+            for tab in self.tabs.iter().filter(|tab| tab.project == project) {
+                for body in tab.bodies() {
+                    if let Body::File {
+                        path,
+                        tab,
+                        origin: crate::Origin::Project,
+                        ..
+                    } = body
+                        && tab.read(cx).resolving_conflict()
+                        && !listed
+                            .iter()
+                            .any(|row| &row.row.path == path && row.row.unmerged)
+                    {
+                        tab.update(cx, |tab, cx| tab.end_conflict(cx));
+                    }
+                }
+            }
+        }
         let state = self.changes.entry(project).or_insert_with(|| ChangesState {
             list: Vec::new(),
             ticked: HashSet::new(),
@@ -441,7 +460,20 @@ impl Root {
             .cloned()
             .collect();
         for path in paths {
-            self.open_diff(Some(path), Base::Head, window, cx);
+            self.open_change_path(&path, window, cx);
+        }
+    }
+
+    fn open_change_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changes().is_some_and(|state| {
+            state
+                .list
+                .iter()
+                .any(|row| row.row.path == path && row.row.unmerged)
+        }) {
+            self.open_conflict(path, window, cx);
+        } else {
+            self.open_diff(Some(path.to_owned()), Base::Head, window, cx);
         }
     }
 
@@ -536,7 +568,7 @@ impl Root {
             state.expanded.insert(path.to_path_buf());
         }
         if !is_dir && !modifiers.platform && !modifiers.shift {
-            self.open_diff(Some(path.to_path_buf()), Base::Head, window, cx);
+            self.open_change_path(path, window, cx);
         }
         // After the diff, not before: opening a tab focuses it, and a
         // click in the panel is a look, not a move — the space bar and

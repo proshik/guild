@@ -84,6 +84,15 @@ here; the comment beside the citation carries the rule it names.
       gateway: its own process group, a private mode-0700 staging directory, an
       atomic no-replace rename to publish, and a 120-second silence deadline.
       An existing destination is never a cleanup target.
+    - **Resolve conflict** stages one saved text file during a merge. The
+      action carries the merge commits, unmerged index entries and the saved
+      bytes the editor showed. The Git worker rechecks those facts under the
+      checkout turn. A literal single-path add runs against a private copy
+      of the index under Git's index lock. The worker checks the staged blob
+      against Git's filtered form of the saved bytes and rechecks the merge,
+      index entries and file before replacing the real index. Remaining
+      conflict markers require a separate confirmation. Clearing the unmerged stages
+      is explicit, and saving or staging other changes cannot do it.
     - **Branch update** is `FetchSource` then `MergeSource`. A source choice is
       a per-worktree preference and never a checkout. The update is bound to its
       worktree, symbolic `HEAD`, commit and source; it refuses a dirty index,

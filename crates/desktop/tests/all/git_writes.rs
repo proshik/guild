@@ -61,6 +61,7 @@ fn one_of_each() -> Vec<Write> {
     let sample = Write::Stage(paths(&["a"]));
     match &sample {
         Write::Stage(_)
+        | Write::ResolveConflict { .. }
         | Write::Clone { .. }
         | Write::Unstage(_)
         | Write::Rollback(_)

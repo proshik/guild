@@ -701,6 +701,66 @@ impl Root {
         self.open_file_from(crate::Origin::Project, relative, window, cx);
     }
 
+    pub(crate) fn open_conflict(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.active_project else {
+            return;
+        };
+        let Some(root) = self.root_of(project, crate::Origin::Project) else {
+            return;
+        };
+        let path = path.to_owned();
+        let lookup_path = path.clone();
+        let lookup = cx
+            .background_executor()
+            .spawn(async move { crate::git::conflict_identity(&root, &lookup_path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                if root.active_project != Some(project) {
+                    return;
+                }
+                match result {
+                    Ok(identity) => {
+                        root.open_file(&path, window, cx);
+                        if root.active_project == Some(project)
+                            && let Some(Body::File {
+                                tab,
+                                path: opened,
+                                origin: crate::Origin::Project,
+                                presentation,
+                                ..
+                            }) = root.active_body()
+                            && opened == &path
+                        {
+                            let presentation = presentation.as_ref().map(|pane| pane.view.clone());
+                            tab.update(cx, |tab, cx| {
+                                tab.begin_conflict(identity, cx);
+                                tab.reveal_image_source(window, cx);
+                            });
+                            if let Some(pane) = presentation {
+                                pane.update(cx, |pane, cx| {
+                                    pane.set_mode(
+                                        guild_session::markdown::Mode::Editor,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => root.fail(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The same, for a file under one of the project's external roots —
     /// where `f12` lands when a definition is in a dependency. M8.8.3.
     ///
@@ -1249,6 +1309,13 @@ impl Root {
                 if root.file_landing_pending() {
                     cx.notify();
                 }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            view,
+            move |root, _, event: &crate::file_tab::ResolveConflict, _| {
+                root.run_git_write(project, event.0.clone());
             },
         )
         .detach();

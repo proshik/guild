@@ -1755,6 +1755,7 @@ fn terminal_wait_timeout_does_not_cancel() {
         let mut operations = Vec::new();
         while !flag.load(std::sync::atomic::Ordering::SeqCst) {
             if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
                 operations.push(request(&mut stream));
                 // The window's next reply crosses the wait deadline. The last
                 // pending receipt must survive this ordinary timeout boundary.
@@ -2071,6 +2072,7 @@ fn workflow_start_forwards_project_dependent_overrides_to_the_owning_window() {
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     let got = request(&mut stream);
                     let body = serde_json::to_vec(&Answer::Done).unwrap();
                     write!(
@@ -2152,6 +2154,7 @@ fn workflow_review_forwards_the_explicit_parent_request_without_local_launch() {
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let got = request(&mut stream);
                         let body = serde_json::to_vec(&Answer::Done).unwrap();
                         write!(

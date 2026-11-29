@@ -1,7 +1,7 @@
 ---
 title: Guild
 layout: hextra-home
-description: "Guild is a native macOS window for running many AI agents: it makes worktrees, starts Claude Code, Codex and OpenCode in them, shows who needs you first, and answers a command line your agents can use too."
+description: "Guild is a native macOS window for running many AI agents: it makes worktrees, starts Claude Code, Codex, OpenCode and Pi in them, shows who needs you first, and answers a command line your agents can use too."
 ---
 
 {{< landing/hero
@@ -12,29 +12,20 @@ description: "Guild is a native macOS window for running many AI agents: it make
 >}}
 
 {{< landing/cli id="cli" title="Drive it from the command line"
-  lead="Projects, workspaces, worktrees and sessions come from `guild` as well as from the window, typed by you or by an agent in one of its tabs."
-  note="Every session Guild starts has `guild` on its PATH. An agent that was itself given a task cannot start another one."
+  lead="Give an agent a task in a separate worktree, wait for its turn to end, and read what it reported."
+  note="Every session Guild starts has `guild` on its PATH. An agent working on an assigned task cannot delegate another one."
   link="https://github.com/proshik/guild/blob/main/docs/guide.md#the-window"
   video="orchestrate"
-  alt="Claude Code runs guild worktree create and guild agent wait; a readme worktree appears in the column and Codex works in it"
+  caption="Claude Code starts Codex in a worktree named readme and waits for its turn to end."
 >}}
-{{< landing/cmd run="guild workspace create NAME" >}}
-A named set of projects; `guild workspace select` switches to it.
+{{< landing/cmd title="Start the agent" run=`guild worktree create readme --harness codex --prompt "Summarize this repo in README.md"` >}}
+Run this in an open project. Guild prints the new agent’s session ID.
 {{< /landing/cmd >}}
-{{< landing/cmd run="guild worktree open PATH" >}}
-A repository joins the column, with every worktree git lists for it.
+{{< landing/cmd title="Wait for its turn" run="guild agent wait SESSION" >}}
+Replace `SESSION` with that ID. If the agent asks a question, answer it in its tab.
 {{< /landing/cmd >}}
-{{< landing/cmd run="guild worktree create NAME --prompt TEXT" >}}
-A new worktree, and an agent started in it with the task.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild session new --group NAME" >}}
-A session over a group’s folder, where its projects sit side by side.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild agent list" >}}
-Every session, and what its agent is doing.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild agent wait SESSION" >}}
-Waits for the agent’s turn to end; `guild agent read` returns what it said.
+{{< landing/cmd title="Read its answer" run="guild agent read SESSION" >}}
+Use the same ID to read the saved conversation.
 {{< /landing/cmd >}}
 {{< /landing/cli >}}
 
@@ -59,12 +50,12 @@ Before a worktree goes, a sheet names what git would delete without a word.
 {{< /landing/phase >}}
 {{< landing/phase id="start" label="Start" icon="terminal" video="delegate"
   title="An agent per worktree, in a tab"
-  lead="Start Claude Code, Codex or OpenCode in a worktree, from its `+` or with `guild session new`. Each runs its own CLI in Guild’s terminal, the way it runs anywhere else."
+  lead="Start Claude Code, Codex, OpenCode or Pi in a worktree, from its `+` or with `guild session new`. Each runs its own CLI in Guild’s terminal, the way it runs anywhere else."
   link="https://github.com/proshik/guild/blob/main/docs/guide.md#terminal-sessions-in-the-desktop"
   alt="Codex at work in a worktree’s tab: it edits tides.go, adds a test and runs go test"
 >}}
 {{< landing/detail title="Your launch command" >}}
-A prefix and arguments per agent, for a wrapper or a model of your choice.
+Choose model arguments per agent. Use a launch wrapper for Claude Code, Codex or OpenCode and `env NAME=value` for Pi’s environment.
 {{< /landing/detail >}}
 {{< landing/detail title="Areas and panes" >}}
 Split the screen into areas, and a tab into panes, each with its own agent.
@@ -127,8 +118,8 @@ Each command the window ran, with git’s own words back.
   lead="Everything else the window does, by area, and where to find it."
 >}}
 {{< landing/area id="agents" name="Agents & terminal" >}}
-{{< landing/entry name="Three agents" where="+ beside the tabs" >}}
-Claude Code, Codex and OpenCode, each its own CLI in a terminal of Guild’s own.
+{{< landing/entry name="Four agents" where="+ beside the tabs" >}}
+Claude Code, Codex, OpenCode and Pi, each its own CLI in a terminal of Guild’s own.
 {{< /landing/entry >}}
 {{< landing/entry name="Status from the agent" where="Tab and column marks" >}}
 Working, waiting for you, finished, and unread until you have looked.
@@ -143,7 +134,7 @@ With `claude --ide`, an edit arrives as a diff with Apply and Refuse.
 Worktrees, sessions and waiting on another agent, from the agent’s own terminal.
 {{< /landing/entry >}}
 {{< landing/entry name="Your launch command" where="Settings ▸ Tabs & agents" >}}
-A prefix and arguments per agent, for a wrapper or a model of your choice.
+Choose model arguments per agent. Use a launch wrapper for Claude Code, Codex or OpenCode and `env NAME=value` for Pi’s environment.
 {{< /landing/entry >}}
 {{< landing/entry name="Links in the terminal" where="⌘-click" >}}
 A file path opens in a tab at its line; a link is followed.
@@ -250,7 +241,7 @@ A new nightly shows up as Update, with what it brings.
 {{< landing/tile size="lead" title="The agents’ own CLIs" shot="tile-start"
   alt="A worktree’s start screen in Guild: Claude Code, OpenCode, Codex and a terminal to start"
 >}}
-Claude Code, Codex and OpenCode each run their own command line, permission prompts and slash
+Claude Code, Codex, OpenCode and Pi each run their own command line, permission prompts and slash
 commands included, in a terminal of Guild’s own.
 {{< /landing/tile >}}
 {{< landing/tile size="side" figure="21" title="named git writes, and nothing else" >}}
@@ -272,9 +263,15 @@ One Rust workspace on GPUI. The terminal is Guild’s own, on alacritty_terminal
   link="https://github.com/proshik/guild#readme" linktext="The README goes into the detail"
 >}}
 {{< landing/qa q="Which agents does Guild run?" >}}
-Claude Code, Codex and OpenCode, each in its own CLI. Their status needs Claude Code 2.1.295,
-Codex 0.163.0 or OpenCode 2.2 or later.
+Claude Code, Codex, OpenCode and Pi, each in its own CLI. Their status needs Claude Code 2.1.295,
+Codex 0.163.0, OpenCode 2.2 or Pi 1.7.0 or later.
 [Terminal sessions](https://github.com/proshik/guild/blob/main/docs/guide.md#terminal-sessions-in-the-desktop)
+{{< /landing/qa >}}
+{{< landing/qa q="What can Guild do with Pi sessions?" >}}
+Reopen a managed Pi conversation from Recent or Sessions and pick up on its selected branch,
+even after restarting Guild. In a Pi tab, Usage shows token counts from the saved conversation
+and the estimated cost when recorded. Pi support is available in the
+[nightly builds](https://github.com/proshik/guild/releases).
 {{< /landing/qa >}}
 {{< landing/qa q="Can an agent drive Guild?" >}}
 Yes. Every session Guild starts has `guild` on its PATH: an agent can make a worktree, start

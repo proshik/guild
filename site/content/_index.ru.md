@@ -1,7 +1,7 @@
 ---
 title: Guild
 layout: hextra-home
-description: "Guild — нативное окно для macOS, чтобы вести много ИИ-агентов сразу: оно создаёт worktree, запускает в них Claude Code, Codex и OpenCode, показывает, кто ждёт вас первым, и отвечает на командную строку, которой пользуются и ваши агенты."
+description: "Guild — нативное окно для macOS, чтобы вести много ИИ-агентов сразу: оно создаёт worktree, запускает в них Claude Code, Codex, OpenCode и Pi, показывает, кто ждёт вас первым, и отвечает на командную строку, которой пользуются и ваши агенты."
 ---
 
 {{< landing/hero
@@ -12,29 +12,20 @@ description: "Guild — нативное окно для macOS, чтобы ве�
 >}}
 
 {{< landing/cli id="cli" title="Управляйте из командной строки"
-  lead="Проекты, рабочие области, worktree и сессии создаются через `guild` так же, как в окне, — вами или агентом в одной из вкладок."
-  note="У каждой сессии, которую запускает Guild, `guild` есть в PATH. Агент, который сам получил задачу, запустить другого с задачей не может."
+  lead="Дайте агенту задачу в отдельном worktree, дождитесь окончания хода и прочитайте ответ."
+  note="У каждой сессии, которую запускает Guild, `guild` есть в PATH. Агент, который сам получил задачу, делегировать её не может."
   link="https://github.com/proshik/guild/blob/main/docs/guide.md#the-window"
   video="orchestrate"
-  alt="Claude Code выполняет guild worktree create и guild agent wait; в колонке появляется worktree readme, и в нём работает Codex"
+  caption="Claude Code запускает Codex в worktree readme и ждёт, пока он закончит ход."
 >}}
-{{< landing/cmd run="guild workspace create NAME" >}}
-Именованный набор проектов; `guild workspace select` переключает на него.
+{{< landing/cmd title="Запустите агента" run=`guild worktree create readme --harness codex --prompt "Summarize this repo in README.md"` >}}
+Выполните команду в открытом проекте. Guild выведет ID новой сессии.
 {{< /landing/cmd >}}
-{{< landing/cmd run="guild worktree open PATH" >}}
-Репозиторий появляется в колонке вместе со всеми worktree, которые знает git.
+{{< landing/cmd title="Дождитесь конца хода" run="guild agent wait SESSION" >}}
+Подставьте этот ID вместо `SESSION`. Если агент задаст вопрос, ответьте в его вкладке.
 {{< /landing/cmd >}}
-{{< landing/cmd run="guild worktree create NAME --prompt TEXT" >}}
-Новый worktree и агент, запущенный в нём с задачей.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild session new --group NAME" >}}
-Сессия в папке группы, где её проекты лежат рядом.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild agent list" >}}
-Все сессии и то, чем занят каждый агент.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild agent wait SESSION" >}}
-Ждёт, пока агент закончит ход; `guild agent read` возвращает, что он ответил.
+{{< landing/cmd title="Прочитайте ответ" run="guild agent read SESSION" >}}
+Используйте тот же ID, чтобы прочитать сохранённый разговор.
 {{< /landing/cmd >}}
 {{< /landing/cli >}}
 
@@ -59,12 +50,12 @@ description: "Guild — нативное окно для macOS, чтобы ве�
 {{< /landing/phase >}}
 {{< landing/phase id="start" label="Запуск" icon="terminal" video="delegate"
   title="Агент на worktree, во вкладке"
-  lead="Запустите Claude Code, Codex или OpenCode в worktree — кнопкой `+` или командой `guild session new`. Каждый работает в своём CLI в терминале Guild, как и везде."
+  lead="Запустите Claude Code, Codex, OpenCode или Pi в worktree — кнопкой `+` или командой `guild session new`. Каждый работает в своём CLI в терминале Guild, как и везде."
   link="https://github.com/proshik/guild/blob/main/docs/guide.md#terminal-sessions-in-the-desktop"
   alt="Codex работает во вкладке worktree: правит tides.go, добавляет тест и запускает go test"
 >}}
 {{< landing/detail title="Своя команда запуска" >}}
-Префикс и аргументы для каждого агента — под обёртку или нужную модель.
+Задайте параметры модели для каждого агента. Для Claude Code, Codex или OpenCode можно выбрать обёртку запуска, а для Pi задать переменные окружения через `env NAME=value`.
 {{< /landing/detail >}}
 {{< landing/detail title="Области и панели" >}}
 Делите экран на области, а вкладку на панели — в каждой свой агент.
@@ -127,8 +118,8 @@ description: "Guild — нативное окно для macOS, чтобы ве�
   lead="Всё остальное, что умеет окно, по областям — и где это найти."
 >}}
 {{< landing/area id="agents" name="Агенты и терминал" >}}
-{{< landing/entry name="Три агента" where="+ рядом со вкладками" >}}
-Claude Code, Codex и OpenCode — каждый в своём CLI, в терминале самого Guild.
+{{< landing/entry name="Четыре агента" where="+ рядом со вкладками" >}}
+Claude Code, Codex, OpenCode и Pi — каждый в своём CLI, в терминале самого Guild.
 {{< /landing/entry >}}
 {{< landing/entry name="Статус от агента" where="Метки вкладок и колонки" >}}
 Работает, ждёт вас, закончил — и не прочитан, пока вы не посмотрели.
@@ -143,7 +134,7 @@ Claude Code, Codex и OpenCode — каждый в своём CLI, в терми
 Worktree, сессии и ожидание другого агента — прямо из терминала агента.
 {{< /landing/entry >}}
 {{< landing/entry name="Своя команда запуска" where="Настройки ▸ Вкладки и агенты" >}}
-Префикс и аргументы для каждого агента — под обёртку или нужную модель.
+Задайте параметры модели для каждого агента. Для Claude Code, Codex или OpenCode можно выбрать обёртку запуска, а для Pi задать переменные окружения через `env NAME=value`.
 {{< /landing/entry >}}
 {{< landing/entry name="Ссылки в терминале" where="⌘-клик" >}}
 Путь к файлу открывается во вкладке на нужной строке; по ссылке можно перейти.
@@ -250,7 +241,7 @@ Worktree, сессии и ожидание другого агента — пр�
 {{< landing/tile size="lead" title="Собственные CLI агентов" shot="tile-start"
   alt="Стартовый экран worktree в Guild: можно запустить Claude Code, OpenCode, Codex или терминал"
 >}}
-Claude Code, Codex и OpenCode работают в своих командных строках — с запросами разрешений и
+Claude Code, Codex, OpenCode и Pi работают в своих командных строках — с запросами разрешений и
 slash-командами — в терминале самого Guild.
 {{< /landing/tile >}}
 {{< landing/tile size="side" figure="21" title="именованная запись в git, и больше ничего" >}}
@@ -272,9 +263,15 @@ Guild отдаёт свои хуки только тем сессиям, кот�
   link="https://github.com/proshik/guild#readme" linktext="Подробности — в README"
 >}}
 {{< landing/qa q="Каких агентов запускает Guild?" >}}
-Claude Code, Codex и OpenCode, каждого в своём CLI. Статус работает с Claude Code 2.1.295,
-Codex 0.163.0 или OpenCode 2.2 и новее.
+Claude Code, Codex, OpenCode и Pi, каждого в своём CLI. Статус работает с Claude Code 2.1.295,
+Codex 0.163.0, OpenCode 2.2 или Pi 1.7.0 и новее.
 [Сессии в терминале](https://github.com/proshik/guild/blob/main/docs/guide.md#terminal-sessions-in-the-desktop)
+{{< /landing/qa >}}
+{{< landing/qa q="Что Guild умеет делать с сессиями Pi?" >}}
+Сессию Pi, которой управляет Guild, можно открыть из «Недавних» или «Сессий» и продолжить
+с выбранной ветки разговора даже после перезапуска Guild. Во вкладке Pi меню «Использование»
+показывает число токенов из сохранённого разговора и примерную стоимость, если она записана.
+Поддержка Pi доступна в [ночных сборках](https://github.com/proshik/guild/releases).
 {{< /landing/qa >}}
 {{< landing/qa q="Может ли агент управлять Guild?" >}}
 Да. У каждой сессии, которую запускает Guild, `guild` есть в PATH: агент может создать

@@ -75,6 +75,48 @@ asked again):
 - **The phone layer waits for a separate task tool's first version** and is
   not planned here.
 
+### Desktop rollout (agreed)
+
+- **One Guild.app, one desktop UI, one terminal core** ([GLD-009](GLD-009-terminal-core-crate.md)).
+  During rollout there are two process ownership modes: standalone (the
+  existing embedded backend) and server mode. Standalone is the default for
+  existing and new installs; an absent setting means standalone. It neither
+  starts nor requires `guild-server`. Ordinary updates keep the selected mode
+  and the existing standalone path working. Server mode is an explicit,
+  experimental opt-in. It identifies unavailable features rather than
+  silently falling back or sending their operations to the other backend.
+- **Switches take effect only on the next desktop launch, in either direction.**
+  No live PTY or screen is handed to the other owner, and a switch does not
+  promise to carry a running process over. If switching would interrupt work,
+  name the affected live sessions and ask for confirmation; cancelling keeps
+  the current mode and owners. If the server still owns live sessions after
+  the window leaves, returning to standalone must not silently end them or
+  restore duplicates. Server launch, handshake and attach failures must be
+  clear and leave an explicit way back to standalone even without a server
+  connection; none of those failures starts the embedded backend. Settings,
+  projects, layout and saved conversations must still be readable after a
+  round trip; no irreversible change to shared state may break rollback.
+- **Ownership and lifetime are separate.** The mode selects the owner;
+  keep-running ([GLD-013](GLD-013-session-server-keep-running.md)) changes only
+  the selected server's lifetime. GLD-013 still owns the menu bar item and
+  its Open Guild and Stop behavior, including showing the running server
+  regardless of whether keep-running is on or a window is open.
+- **Default change requires parity and a proven rollback.** Verify parity
+  in real use and across ordinary updates: terminal input, resize and
+  scrollback; agent conversation launch and resume, identity,
+  status and permission handling; the CLI; terminal jobs and receipts;
+  overlays; workflows; state persistence; and release-build responsiveness
+  and throughput. Verify the return to standalone as well. Only then make
+  server mode the default, keeping standalone as a working fallback. Remove
+  the mode flag and embedded backend in a separate later step, after stable
+  updates with the new default. There is no date commitment; TUI, SSH and
+  ACP Chat are not required for parity with the current build.
+
+[GLD-011](GLD-011-session-server-terminals.md) is the terminal-only opt-in
+slice, not the default change or removal. Settings format, routing and UX
+remain design work; this agreed requirement does not close the design or
+consume its spec review.
+
 ## What the design must cover
 
 - **Shape.** One server process for all sessions, or one host process per
@@ -163,7 +205,7 @@ recommendation, and recorded with its date — never assumed.
 | --- | --- |
 | One server, or one process per session | One server per state directory |
 | PTY bytes plus snapshot, or cell deltas | Bytes plus snapshot, one emulator crate on both sides |
-| Where Claude's IDE endpoint lives | On the server, forwarding calls to the attached **local** window; with no window it says plainly there is no IDE; never forwarded to a remote-machine window. `CLAUDE_CODE_SSE_PORT` is set at launch (`crates/desktop/src/terminal/view/mod.rs:1664`) *(code)*, so a window-hosted endpoint breaks across a window restart |
+| Where Claude's IDE endpoint lives | On the server, forwarding calls to the attached **local** window; with no window it says plainly there is no IDE; never forwarded to a remote-machine window. `CLAUDE_CODE_SSE_PORT` is set at launch ([`terminal/view/mod.rs:1993`](../crates/desktop/src/terminal/view/mod.rs#L1993)) *(code)*, so a window-hosted endpoint breaks across a window restart |
 | Who shows the menu bar item | The server through a small AppKit module, or a windowless app — decided with the cost of both |
 | The grace period after the last client leaves | Short, on the order of a minute |
 | Who speaks LSP to a language server | The window, through the server, which passes its frames to the process it owns. The window keeps its buffers and providers, and the server owns only the process, its lifetime and its group |
@@ -216,9 +258,12 @@ section.
 - [ ] Overlays are in the protocol outline: the board's snapshot and
       changes, how a terminal overlay reaches its job's stream, and whether
       visibility is shared or each client's own.
-- [ ] Lifetime: the server always owns sessions; by default it ends when the
-      last client leaves (after the decided grace); outliving the window is a
-      setting (GLD-013).
+- [ ] The design and the slice boundaries follow the agreed
+      [desktop rollout](#desktop-rollout-agreed), including explicit rollback
+      and the parity gate before any change of default.
+- [ ] Lifetime: in server mode the server owns the sessions moved to it; by
+      default it ends when the last client leaves (after the decided grace).
+      Outliving the window is a separate server lifetime setting (GLD-013).
 - [ ] Each of the open points above has an answer or is named as open with
       the task that will decide it.
 - [ ] GLD-011–016 are edited in the same branch to match the decision

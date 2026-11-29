@@ -12,29 +12,20 @@ description: "Guild is a native macOS window for running many AI agents: it make
 >}}
 
 {{< landing/cli id="cli" title="Drive it from the command line"
-  lead="Projects, workspaces, worktrees and sessions come from `guild` as well as from the window, typed by you or by an agent in one of its tabs."
-  note="Every session Guild starts has `guild` on its PATH. An agent that was itself given a task cannot start another one."
+  lead="Give an agent a task in a separate worktree, wait for its turn to end, and read what it reported."
+  note="Every session Guild starts has `guild` on its PATH. An agent working on an assigned task cannot delegate another one."
   link="https://github.com/proshik/guild/blob/main/docs/guide.md#the-window"
   video="orchestrate"
-  alt="Claude Code runs guild worktree create and guild agent wait; a readme worktree appears in the column and Codex works in it"
+  caption="Claude Code starts Codex in a worktree named readme and waits for its turn to end."
 >}}
-{{< landing/cmd run="guild workspace create NAME" >}}
-A named set of projects; `guild workspace select` switches to it.
+{{< landing/cmd title="Start the agent" run=`guild worktree create readme --harness codex --prompt "Summarize this repo in README.md"` >}}
+Run this in an open project. Guild prints the new agent’s session ID.
 {{< /landing/cmd >}}
-{{< landing/cmd run="guild worktree open PATH" >}}
-A repository joins the column, with every worktree git lists for it.
+{{< landing/cmd title="Wait for its turn" run="guild agent wait SESSION" >}}
+Replace `SESSION` with that ID. If the agent asks a question, answer it in its tab.
 {{< /landing/cmd >}}
-{{< landing/cmd run="guild worktree create NAME --prompt TEXT" >}}
-A new worktree, and an agent started in it with the task.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild session new --group NAME" >}}
-A session over a group’s folder, where its projects sit side by side.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild agent list" >}}
-Every session, and what its agent is doing.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild agent wait SESSION" >}}
-Waits for the agent’s turn to end; `guild agent read` returns what it said.
+{{< landing/cmd title="Read its answer" run="guild agent read SESSION" >}}
+Use the same ID to read the saved conversation.
 {{< /landing/cmd >}}
 {{< /landing/cli >}}
 

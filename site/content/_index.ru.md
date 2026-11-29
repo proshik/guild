@@ -12,29 +12,20 @@ description: "Guild — нативное окно для macOS, чтобы ве�
 >}}
 
 {{< landing/cli id="cli" title="Управляйте из командной строки"
-  lead="Проекты, рабочие области, worktree и сессии создаются через `guild` так же, как в окне, — вами или агентом в одной из вкладок."
-  note="У каждой сессии, которую запускает Guild, `guild` есть в PATH. Агент, который сам получил задачу, запустить другого с задачей не может."
+  lead="Дайте агенту задачу в отдельном worktree, дождитесь окончания хода и прочитайте ответ."
+  note="У каждой сессии, которую запускает Guild, `guild` есть в PATH. Агент, который сам получил задачу, делегировать её не может."
   link="https://github.com/proshik/guild/blob/main/docs/guide.md#the-window"
   video="orchestrate"
-  alt="Claude Code выполняет guild worktree create и guild agent wait; в колонке появляется worktree readme, и в нём работает Codex"
+  caption="Claude Code запускает Codex в worktree readme и ждёт, пока он закончит ход."
 >}}
-{{< landing/cmd run="guild workspace create NAME" >}}
-Именованный набор проектов; `guild workspace select` переключает на него.
+{{< landing/cmd title="Запустите агента" run=`guild worktree create readme --harness codex --prompt "Summarize this repo in README.md"` >}}
+Выполните команду в открытом проекте. Guild выведет ID новой сессии.
 {{< /landing/cmd >}}
-{{< landing/cmd run="guild worktree open PATH" >}}
-Репозиторий появляется в колонке вместе со всеми worktree, которые знает git.
+{{< landing/cmd title="Дождитесь конца хода" run="guild agent wait SESSION" >}}
+Подставьте этот ID вместо `SESSION`. Если агент задаст вопрос, ответьте в его вкладке.
 {{< /landing/cmd >}}
-{{< landing/cmd run="guild worktree create NAME --prompt TEXT" >}}
-Новый worktree и агент, запущенный в нём с задачей.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild session new --group NAME" >}}
-Сессия в папке группы, где её проекты лежат рядом.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild agent list" >}}
-Все сессии и то, чем занят каждый агент.
-{{< /landing/cmd >}}
-{{< landing/cmd run="guild agent wait SESSION" >}}
-Ждёт, пока агент закончит ход; `guild agent read` возвращает, что он ответил.
+{{< landing/cmd title="Прочитайте ответ" run="guild agent read SESSION" >}}
+Используйте тот же ID, чтобы прочитать сохранённый разговор.
 {{< /landing/cmd >}}
 {{< /landing/cli >}}
 

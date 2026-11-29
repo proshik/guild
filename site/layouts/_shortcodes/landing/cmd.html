@@ -1,9 +1,11 @@
 {{- /*
-One command of landing/cli: the command as typed, and what it does (Markdown body).
+One step in landing/cli.
 
-@param {string} run The command line, without the prompt.
+@param {string} title What the user does.
+@param {string} run   The command line, without the prompt.
 */ -}}
-<div class="g-cmd">
-  <dt><code>{{ .Get "run" }}</code></dt>
-  <dd>{{ .Inner | strings.TrimSpace | markdownify }}</dd>
-</div>
+<li class="g-cmd">
+  <h3>{{ .Get "title" }}</h3>
+  <code class="g-cmd__run">{{ .Get "run" }}</code>
+  <p>{{ .Inner | strings.TrimSpace | markdownify }}</p>
+</li>

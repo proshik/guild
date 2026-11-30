@@ -43,10 +43,14 @@ status bar or the column — is decided on the Penpot mockup.
       its project and its reason; WHEN it stops waiting THEN its row goes.
 - [ ] WHEN the person clicks a row THEN that machine's window (the local one
       or GLD-066's) is raised with that session in front; nothing is typed
-      or answered from the list.
+      or answered from the list. If it is a remote ACP session without a
+      supported surface, raise the machine's listing on that session and
+      explain the unavailable view rather than opening another session.
 - [ ] WHEN a remote session starts waiting THEN the chime and the Dock badge
-      behave as for a local one, and WHEN one machine is connected twice
-      THEN one wait is chimed and counted once, never twice.
+      behave as for a local one, and WHEN the same server is reached through
+      two aliases or a repeated snapshot THEN one wait is chimed and counted
+      once. Key the row by endpoint and session; key the chime by wait
+      episode.
 - [ ] WHEN a machine disconnects THEN its rows are marked as from a
       disconnected machine or dropped, as the Penpot design says — never
       shown as live.

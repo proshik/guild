@@ -33,7 +33,10 @@ send`, managed live input) goes through the same rule.
       its keys stop reaching the PTY, before the new holder's first key is
       written.
 - [ ] WHEN a holder disconnects THEN the right is released, not passed on
-      silently.
+      silently. An admitted old-generation write finishes or is settled
+      before handover; queued stale writes are not admitted to the PTY.
+      Recheck the holder and epoch at the writer, including resize, paste,
+      programmatic input and structured permission answers.
 - [ ] WHEN `agent send` or managed live input writes THEN it is refused while
       a person holds input in that terminal, with a reason that says so — or
       the rule GLD-010/GLD-014 decided instead, recorded in the spec.
@@ -45,8 +48,11 @@ send`, managed live input) goes through the same rule.
 
 ## Checks
 
-- Tests first in the server for the rights state machine and ordering;
-  `just check`; a dev-window check with two clients and a stand-in program.
+- Tests first in the server for the rights state machine and ordering,
+  including a slow observer, half-written input and lost transport. Both
+  observers receive snapshots/deltas against their own baselines, not a
+  second PTY parser. `just check`; a dev-window check with two clients and a
+  stand-in program.
 
 ## Limits / non-goals
 

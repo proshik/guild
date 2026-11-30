@@ -17,6 +17,8 @@ touches:
   - crates/desktop/src/hooks/**
   - crates/desktop/src/ide.rs
   - crates/desktop/src/ide/**
+  - scripts/bundle.sh
+  - justfile
   - crates/desktop/src/terminal_job.rs
   - crates/desktop/src/root/overlay.rs
   - docs/overlays.md
@@ -37,18 +39,26 @@ terminal jobs with their receipts, and the overlay board, whose terminal
 overlays show those jobs (decided 2026-11-27, GLD-010). The window reads all
 of it from the server.
 
-Whether Claude's IDE server (`ide/`) moves here is GLD-010's answer:
-`CLAUDE_CODE_SSE_PORT` is fixed at launch, so if the window hosts it, IDE
-integration breaks across a window restart.
+GLD-010 selects a separate bundled local IDE adapter. Its existing loopback
+protocol lasts with the runtime, not the window; `guild-server` itself has
+only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 
 ## Acceptance
 
 - [ ] WHEN the window reloads while the server runs THEN every agent's
       status, kind, unread state, turn count and conversation identity are
       as before, and no completion is chimed twice or lost.
-- [ ] WHEN a hook posts THEN it reaches the server's socket, and the
-      provenance rule (a payload naming no session of the server's is
-      dropped) holds there.
+- [ ] WHEN a supported managed harness starts or resumes THEN the server
+      owns the exact session and conversation through the existing launch,
+      permission and positive-quiescence guards. A retry after losing the
+      reply inspects the original outcome; it cannot spawn a duplicate.
+- [ ] WHEN `GUILD_HOOK_SOCKET` is set on a managed launch THEN the hook
+      reaches the server. Unknown, stale or misbound provenance is refused;
+      the person's hook settings are not modified.
+- [ ] WHEN Desktop detaches or reloads THEN the Claude IDE adapter retains
+      the exact port set at agent launch. With no eligible local window it
+      refuses, including a parked diff from the old window lifetime. No
+      remote IDE routing, no server TCP listener and no write by Guild.
 - [ ] WHEN managed live input is asked for THEN its gate reads the server's
       latch and the server's input epochs, and is never looser than today —
       the existing managed-input tests pass against it.
@@ -59,9 +69,13 @@ integration breaks across a window restart.
       content and hidden or shown state, and a terminal overlay still shows
       its job's output. Today the board is window-local and such an overlay
       is lost (`docs/overlays.md`).
-- [ ] WHEN two clients show the same session THEN both see its overlays,
-      and an update from the session reaches both. The 64-surface and 1 MiB
-      caps hold on the server.
+- [ ] WHEN more than one client is subscribed to a session THEN each sees
+      its overlays and an update from the session reaches all of them;
+      showing or hiding in one is seen in the others. Focus, geometry and
+      scrolling are per client. A terminal overlay references its
+      authorized job's stream, without copying it. Hiding does not cancel.
+      The 64-surface and 1 MiB caps hold on the server. Several observers
+      of one terminal arrive in GLD-015; this is the model they draw.
 - [ ] `docs/runtime-ownership.md` and `docs/overlays.md` say what the server
       owns and what the
       window still owns.
@@ -77,11 +91,14 @@ integration breaks across a window restart.
 
 - **Not here:** remote connection — GLD-065 (the ssh bridge) and GLD-066
   (the remote-machine window). Out of scope altogether: files, git, search
-  and buffers on the server (language servers: GLD-010); a TUI editor; surviving a server crash;
-  launch at login.
+  and buffers on the server (language servers: GLD-098); a TUI editor;
+  surviving a server crash; launch at login.
 - The `guild` CLI keeps talking to the window in this task; the common API
   is GLD-014.
-- GLD-010 may split this task (for example jobs apart from statuses).
+- Keep the workflow queue and its Git effects in Desktop. The moved
+  runtime exposes only guarded process operations and receipts; GLD-014
+  qualifies window-dependent routing and verifies attached workflow parity.
+- GLD-015 owns multiple interactive observers, not the shared overlay model.
 
 ## Context
 

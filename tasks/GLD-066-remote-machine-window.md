@@ -59,8 +59,8 @@ to its own machine's server.
       built from the optional project and worktree path GLD-014 adds; a
       session without one is still listed.
 - [ ] WHEN the person opens a session THEN it is a terminal tab drawn from
-      the remote server's snapshot and stream, taking input through GLD-015's
-      handover, with resize following GLD-015's rule.
+      the remote server's render snapshot and deltas, taking input through
+      GLD-015's handover, with resize following GLD-015's rule.
 - [ ] WHEN a remote session has overlays (`guild overlay open` run there)
       THEN its tab shows them as a local tab does: text, or a job's terminal
       drawn from the remote job's stream. Closing or hiding them in this
@@ -87,8 +87,9 @@ to its own machine's server.
   state.
 - `just check`, with `GUILD_STATE_DIR` set for anything that touches state.
 - A check in an isolated dev window against `ssh localhost`, with a stand-in
-  agent (no provider): connect, answer in the terminal, drop the
-  connection, reconnect.
+  agent (no provider) and GLD-065's explicit remote state directory: connect,
+  answer in the terminal, drop the connection, reconnect. Do not attach to
+  the person's default server.
 
 ## Limits / non-goals
 
@@ -97,7 +98,10 @@ to its own machine's server.
 - The shared "who is waiting" list across machines is GLD-067.
 - The machine list itself and the transport are GLD-065's; this task only
   offers them in the window.
-- No phone access; it waits for a separate task tool's first version.
+- No remote ACP Chat. No web or phone access: that layer waits for a
+  separate task tool's first version and gets a plan of its own (GLD-010,
+  *Limits*). A remote ACP wait can appear in GLD-067 without a Chat view in
+  this window.
 
 ## Context
 

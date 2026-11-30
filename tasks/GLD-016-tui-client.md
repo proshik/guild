@@ -37,8 +37,8 @@ more. `guild` stays small: the TUI is its own binary.
       directory (or says none is running) and shows the session list with
       statuses updating live.
 - [ ] WHEN the person attaches to a session THEN its screen is drawn from
-      the server's snapshot and changes, keys go to it while the TUI holds
-      input, and a detach key returns to the list.
+      the server's render snapshot and row deltas; keys reach it while the
+      TUI holds input, and a detach key returns to the list.
 - [ ] WHEN a session is waiting for the person THEN the list shows it and
       its reason, as the window's column does.
 - [ ] WHEN the TUI connects THEN it does so through a transport
@@ -55,11 +55,15 @@ more. `guild` stays small: the TUI is its own binary.
 
 ## Limits / non-goals
 
+- After the existing Desktop and CLI client; the first new interactive
+  client. No raw PTY replay. The TUI neither starts a server nor requires
+  a remote workspace or ACP Chat to ship. The conversation view is a
+  separate follow-up defined by GLD-018 after this terminal-only slice.
 - **No TUI editor**, no file tree, git or language features — those are the window's.
 - **Not here:** remote connection — the TUI attaches to a local socket
   only, and `--remote host` is GLD-065's. **Deferred:** launch at login.
 
 ## Context
 
-- GLD-014, GLD-015; GLD-010's protocol.
-- Session-server plan, stage 6.
+- GLD-014, GLD-015; GLD-010's protocol and Plan.
+- `tasks/tasks.toml` — the `tui` component and its release rule.

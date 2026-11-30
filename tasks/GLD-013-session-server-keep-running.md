@@ -8,6 +8,8 @@ component: desktop
 depends_on: [GLD-012]
 touches:
   - crates/server/**
+  - scripts/bundle.sh
+  - justfile
   - crates/session/src/settings.rs
   - crates/desktop/src/root/quit.rs
   - crates/desktop/src/root/settings.rs
@@ -22,8 +24,9 @@ created: "2026-11-07"
 
 ## Goal
 
-The server always owns sessions. An off-by-default setting decides whether
-it outlives the last window, leaving agents and terminals running. A macOS
+In experimental server mode the server owns sessions. A separate setting
+decides whether it outlives the last window, leaving agents and terminals
+running. A macOS
 menu bar item shows that the local `guild-server` is running, with or without
 an open window. From it, the person can open Guild on that same server or
 stop the server after confirming which work would end.
@@ -35,9 +38,10 @@ working, the server also keeps the Mac from idle sleep.
 
 ## Acceptance
 
-- [ ] WHEN the setting is off (the default) and the last window closes THEN
-      the server ends as in GLD-011, after the same questions `cmd-q` asks
-      today about interrupted work.
+- [ ] WHEN the setting is off (the default) and the last interactive client
+      detaches THEN GLD-011's 60-second grace applies. `cmd-q` retains its
+      confirmation for interrupted work; a one-shot CLI, hook or job cannot
+      keep the server alive. Standalone starts no server or helper.
 - [ ] WHEN the setting is on and the window quits THEN the server and its
       sessions keep running.
 - [ ] WHEN the local `guild-server` is running THEN the macOS menu bar item
@@ -52,22 +56,30 @@ working, the server also keeps the Mac from idle sleep.
       restarts live sessions. When Guild is reopened, every tab comes back
       with its exact screen and status.
 - [ ] WHEN the person chooses Stop in the menu bar item THEN a confirmation
-      lists the sessions and jobs that would end (working agents first), and
-      only a confirmed stop ends them.
+      lists the sessions and jobs that would end, including admitted launches
+      (working agents first). A confirmed stop compares the boot and inventory
+      revision while closing admission. WHEN work starts or changes before
+      confirmation THEN no work is stopped on the old confirmation; the
+      person sees the current list and decides again.
 - [ ] WHEN any agent is working THEN the server holds a no-idle-sleep power
       assertion (an `IOPMAssertion`, as `caffeinate -i` takes), and WHEN
       every agent rests THEN it is released; a closed lid on battery is not
       covered (*Limits*).
-- [ ] Where the menu bar item lives (the server or a windowless app) follows
-      GLD-010's decision; AppKit code stays in `desktop::system` or the
-      server's own equivalent module.
+- [ ] The menu bar item is the signed macOS accessory helper inside the same
+      Guild.app. WHEN it exits THEN the server is not stopped; WHEN the
+      exact server boot ends THEN the helper removes its item and exits.
+      Open Guild attaches to that boot or reports it gone, with no restart.
+      AppKit stays in the helper's platform code, outside the core.
 - [ ] `CHANGELOG.md`; the settings row, the menu bar item and the stop sheet
       designed in Penpot and approved before they are coded (`docs/penpot.md`).
 
 ## Checks
 
-- Tests first for the lifetime rule (setting × last client), the stop list
-  and when the power assertion is held and released; `just check`.
+- Tests first for lifetime (setting × interactive attachments, including
+  keeping and then disabling an empty server) and the power assertion. In
+  the Stop test, admit a job after capturing the inventory: the stale
+  confirmation must leave both old and new work running until reconfirmed.
+  Run `just check`.
 - The assertion seen held by the server's PID (`pmset -g assertions`) while
   a stand-in agent works, and gone once it rests.
 - A dev-window check: with the setting off and the server running, verify
@@ -86,7 +98,7 @@ working, the server also keeps the Mac from idle sleep.
 - **Launch at login is not part of this task** — an optional later item.
 - **Not here:** remote connection — GLD-065 and GLD-066. Out of scope
   altogether: surviving a server crash (a crash ends the sessions); files
-  and git on the server (language servers: GLD-010); a TUI editor.
+  and git on the server (language servers: GLD-098); a TUI editor.
 - Keeping a Mac awake with its lid closed on battery, and any change to the
   person's energy settings.
 
@@ -94,4 +106,5 @@ working, the server also keeps the Mac from idle sleep.
 
 - GLD-010 (lifetime and menu bar decisions), GLD-011, GLD-012.
 - `root/quit.rs`, `closing.rs` — what `cmd-q` asks today.
-- Session-server plan, decision 3.
+- `docs/decisions.md` — decision 61: keep-running changes lifetime, not
+  ownership.

@@ -11,6 +11,8 @@ touches:
   - crates/session/src/**
   - crates/cli/src/**
   - crates/desktop/src/root/command.rs
+  - crates/desktop/src/root/workflow.rs
+  - crates/desktop/src/root/workflow/**
   - docs/decisions.md
 harness: any
 reviews: {spec: 1, code: 2}
@@ -28,19 +30,29 @@ the caller — becomes the server's.
 
 ## Acceptance
 
-- [ ] WHEN `guild agent list|wait|send`, `session new`, `terminal` job
-      commands and `worktree create` run THEN the server answers, with the
-      same `--json` words as today (`session/command.rs`), whether a window
-      is attached or not — except commands that are window deeds by nature
-      (opening a tab in a window), which say plainly that no window is
-      attached.
+- [ ] WHEN supported `guild agent list|wait|send`, session or terminal-job
+      commands reach the server THEN the CLI preserves its existing JSON
+      and exit semantics. A runtime-only action can work without an attached
+      window, subject to provenance and input restrictions. A request for
+      a tab, workspace, worktree, workflow or another window deed routes
+      only to the qualified local Desktop; for a fresh request without it,
+      return `WindowRequired` before a reservation or effect. No headless
+      git or workflow.
 - [ ] WHEN a client subscribes THEN it receives a snapshot with a sequence
       number and every change after it, in order; WHEN it reconnects with its
       last sequence number THEN it receives what it missed, or a new snapshot
       when that is gone.
-- [ ] WHEN a command carrying a request id is sent twice (a retry after a
-      lost connection) THEN it executes once and both calls get its result —
-      as terminal jobs and `session resume --request-id` already do.
+- [ ] WHEN a mutation is retried with the exact operation ID, caller and
+      arguments inside its advertised lifetime THEN return its original
+      pending state or result, not a second effect. Changed intent conflicts.
+      An expired or wrong-boot request is unknown without a matching durable
+      receipt; the existing durable job and continuation contracts stay intact.
+- [ ] WHEN a qualified Desktop's reply is lost after a guarded deed THEN
+      the original Desktop writer retains the result by operation ID and
+      reconciles it with the server on reattach. A retry checks the admission
+      before deciding whether a window is required. If the writer is lost
+      and the outcome cannot be proved, return unknown; a replacement writer
+      does not repeat the action.
 - [ ] WHEN a caller names a session THEN the server checks provenance
       (decision 35) against its own records; the 0600 socket stays the outer
       gate.
@@ -62,7 +74,11 @@ the caller — becomes the server's.
 
 - Tests first: the CLI tests that run the binary against a socket playing
   the owner, now playing the server; idempotency and reconnect tests in
-  crates without GPUI.
+  crates without GPUI. Exercise attached workflow through its guarded window
+  path and headless refusals. Drop the control link after a successful
+  write but before its reply, retry before and after the original Desktop
+  rejoins, and separately lose that Desktop entirely. Assert no repeated
+  git, spawn or external review. No live provider is needed.
 - `just check` (`guild-cli` still links only `guild-session` and
   `serde_json`, or `just boundaries` is updated deliberately, with the reason
   in decisions).
@@ -77,12 +93,12 @@ the caller — becomes the server's.
 - **Not here:** remote connection — the ssh bridge is GLD-065, the
   remote-machine window GLD-066; this task only makes the API fit for them.
   Out of scope altogether: files and git on the server (language servers:
-  GLD-010); a TUI editor;
-  surviving a server crash.
+  GLD-098); a TUI editor; surviving a server crash.
 
 ## Context
 
 - Today provenance is the `GUILD_SESSION` value looked up by the window with
-  the 0600 socket as the only gate (`root/command.rs:1327-1365`).
+  the 0600 socket as the outer gate ([caller
+  resolution](../crates/desktop/src/root/command.rs#L1701)) *(code)*.
 - `docs/decisions.md` — decision 35 (provenance).
 - GLD-010's protocol.

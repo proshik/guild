@@ -859,3 +859,38 @@ here; the comment beside the citation carries the rule it names.
       saved tree and presents Pi's estimated USD cost when all counted
       usage supplies cost. The read gives neither launch authority nor
       account allowance.
+
+61. **The experimental session server owns runtime, not the desktop's
+    work.** [GLD-010](../tasks/GLD-010-session-server-design.md#design)
+    specifies one exclusive owner per state directory and one bundled
+    Desktop. Standalone is the default during rollout. Opt-in and rollback
+    take effect on relaunch, never hand off a live PTY, and never substitute
+    the other backend after a failure. Keep-running changes lifetime, not
+    ownership. Stop confirms one boot and revision of its affected work.
+    A bundle swap preserves the selected mode and fences launches across
+    all state directories using that installation; a live or unverified
+    server defers it. Default change requires parity and tested rollback;
+    embedded retirement is a separate later step.
+    - A separate lease gives one Desktop process per state directory the
+      ordered state writer and workflow queue (decision 17). The server
+      never owns either. Window deeds retain their admission and result
+      across a link loss, or report an unknown outcome without replay.
+    - The server parses terminal output once. Attached clients draw a
+      revisioned render snapshot and changes, not a replayed VT parser.
+      Only the owner writes replies and checks input at the writer. A
+      lagging or disconnected client does not govern PTY progress; a lost
+      connection is not an ended session. Explicit input handover fences
+      old writes, and a lost mutation reply is not grounds for a new one.
+    - Stable Guild endpoints start with capabilities and a protocol
+      generation, use one bounded framed stream over a private Unix socket
+      or SSH stdio, and are not ACP or LSP endpoints. No server TCP listener.
+      The server applies decision 35's provenance to server-mode commands;
+      window deeds still use the qualified local Desktop. No headless
+      workflows, Git, file/editor service or new permission bypass. The
+      local-only Claude IDE adapter preserves decision 27 without opening
+      a server port or exposing the IDE to remote clients.
+    - In server mode the server also owns shared local LSP processes and
+      mediates one authoritative document stream per URI. Desktop keeps
+      buffers, providers and disk writes under decision 25. ACP agents are
+      a separate server-owned session kind; ACP terminates at the server,
+      which projects Guild events and offers no ACP filesystem capability.

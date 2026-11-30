@@ -35,33 +35,34 @@ GLD-010's protocol, after it.
 - **A client never speaks ACP.** ACP runs only between the server and the
   agent. The window and the TUI speak Guild's own protocol (GLD-010), for a
   terminal session and a conversation alike.
-- **Terminal sessions are used as today.** The server holds the PTY and the
-  screen; a client draws them with its own emulator and sends input through
-  the server, one keyboard at a time (GLD-015).
+- **Terminal sessions are used as today.** GLD-010 confirmed that the server
+  alone parses the PTY and owns the screen. A client draws its render
+  snapshot and changes and sends input through the server, one keyboard
+  at a time (GLD-015). Neither Chat nor a terminal client needs a replica
+  terminal parser.
 - **A conversation's interface is Guild's own.** The server sends the
   conversation as events (messages, tool calls, plans, permission requests)
   under the same snapshot and sequence rules as a terminal. The window or the
   TUI draws them, and answers to permissions and cancellation go back
-  through the server. The server keeps the conversation itself, so a new
-  client gets all of it without relying on the agent's `session/load`.
+  through the server. The server keeps the conversation itself within
+  the announced retention bounds; reattach does not rely on the agent's
+  `session/load`.
 
-**Still open:**
+**Agreed in GLD-010 (2026-11-29):** the server translates supported ACP
+updates to Guild's event types and advertises no `fs/*`. `terminal/*` uses
+server-owned terminals, not the window or a separate shell API. A remote
+window remains terminal-only, though a conversation can be in its machine's
+waiting list. [GLD-099](GLD-099-server-acp-runtime.md) implements the runtime
+after this card chooses and qualifies the first agent.
 
-- **The events' form** is GLD-010's to decide. ACP's own types can go almost
-  as they are inside Guild's envelope: less work, and a client draws straight
-  from ACP's schema. Or they can be translated into Guild's types: clients
-  then do not depend on ACP's versions, at the cost of keeping a translation.
-  Recommendation: ACP's types inside the envelope, since ACP carries versions
-  and capabilities.
+**Chat decisions still here:**
+
 - **No switch in place.** An agent started in a terminal and the same agent
   over ACP are two processes with no shared history (Acceptance, *history and
   resume*).
 - **Which agents speak ACP.** opencode is believed to support it natively,
   and Claude Code and Codex through adapters. This is not verified, and the
   first agent's check below verifies it.
-- **A remote machine's conversation.** ACP would reach a remote server
-  through ssh without anything new, but the remote-machine window is
-  terminal-only (2026-11-22). The question is open in GLD-010.
 
 **Not yet agreed with the person.** Beyond the points above, this is a
 candidate carried over from the former `docs/backlog/future-improvements.md`
@@ -74,7 +75,7 @@ person's decision come before code.
 
 - [ ] WHEN the task is taken THEN a mockup (Guild's components and tokens) and
       the open choices are put to the person, and the approved shape recorded
-      before code; nothing below is binding until then.
+      before code; the rollout below scopes the work, not the open UI choices.
 - [ ] WHEN the official Rust `agent-client-protocol` SDK is evaluated THEN its
       fit with Guild's process ownership, runtime and dependency boundaries is
       recorded, with the stable protocol surface preferred.
@@ -96,6 +97,12 @@ person's decision come before code.
 - [ ] WHEN history and resume are considered THEN only what the chosen agent
       supports is promised: terminal and ACP sessions are not assumed to share
       history or switch surfaces in place.
+- [ ] WHEN the rollout is specified THEN file the implementation slices for
+      local Desktop Chat, the TUI conversation view and explicit `guild`
+      access, each after GLD-099 and its client base. Record the supported
+      actions per client, including how a permission answer is issued only
+      by the current input holder. None of these slices gates current-feature
+      parity, adds remote Chat or enlarges the terminal-only slices.
 - [ ] Terminal stays available for provider features ACP lacks.
 
 ## Checks
@@ -109,8 +116,7 @@ person's decision come before code.
 - No implementation; agent choice, interaction design and rollout are this
   task's output.
 - Out of scope: cross-agent conversation transfer, automatic recovery, and a
-  remote machine's conversation (GLD-066's window is terminal-only unless
-  GLD-010 changes it).
+  remote machine's conversation in GLD-066's terminal-only window.
 
 ## Context
 

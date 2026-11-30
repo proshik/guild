@@ -5,7 +5,7 @@ kind: feature
 status: backlog
 priority: 4
 component: server
-depends_on: [GLD-014]
+depends_on: [GLD-014, GLD-016]
 touches:
   - crates/cli/src/**
   - crates/cli/tests/**
@@ -34,11 +34,10 @@ GLD-066.
 0600 Unix socket, remotely the same stream through `ssh host guild server
 bridge`; a dropped connection is *disconnected*, never *ended*.
 
-**The approach planned on 2026-11-26** (as GLD-010 confirms or changes it):
-the bridge joins its stdio to the server's socket and does nothing else; the
-client runs the system `ssh`, so hosts come from `~/.ssh/config` and keys
-from the person's agent, with `BatchMode=yes`, `ControlMaster` and
-compression.
+**Confirmed in GLD-010 (2026-11-29):** one system SSH connection per server
+endpoint, carrying the same framed stream, with no Guild-managed
+`ControlMaster`. Hosts come from `~/.ssh/config` and keys from the person's
+agent. Guild does not rewrite multiplexing or compression preferences.
 
 ## Acceptance
 
@@ -46,13 +45,16 @@ compression.
       of its own state directory and copies bytes both ways between that
       socket and its stdio until either side closes; it starts no server,
       runs no command and opens no listener of its own. WHEN no server is
-      running THEN it exits non-zero with a plain message.
+      running THEN it exits non-zero with a plain message. An explicit
+      absolute `--state-dir` selects a directory on the remote host; omission
+      uses that process's usual state resolution. If the selected endpoint
+      is absent or cannot be verified, do not try a different directory.
 - [ ] WHEN a client uses the ssh transport for a host THEN it runs the
-      system `ssh` with `BatchMode=yes`, `ControlMaster` and compression,
-      the host resolved by `~/.ssh/config`, and runs `guild server bridge`
-      there. WHEN ssh cannot sign in without asking (a password, no key)
-      THEN the client fails with "set up a key for <host>" instead of
-      hanging, since a window cannot ask for a password.
+      system `ssh -T` with `BatchMode=yes`, verified host keys, a bounded
+      startup and keepalive. Use the host alias from `~/.ssh/config`, no
+      forwarding, and the fixed bridge command. A missing usable key and an
+      untrusted host key have separate non-interactive setup errors; neither
+      weakens SSH settings or hangs waiting for input.
 - [ ] WHEN the client runs the bridge on a host THEN the remote command
       does not depend on the `PATH` of a non-interactive ssh shell, which
       does not reach the binary inside `Guild.app`. By default it is the
@@ -72,9 +74,12 @@ compression.
       to that machine's sessions exactly as it does locally — one more
       transport behind GLD-016's abstraction, no change to the list or attach
       code.
-- [ ] Saved machines are the hosts the person names, kept as `~/.ssh/config`
-      host names plus a small settings file of Guild's that lists which of
-      them to offer; Guild never writes `~/.ssh/config`.
+- [ ] Saved machines are the hosts the person names, kept in a small Guild
+      settings file as SSH aliases with optional remote executable and state
+      directory paths. CLI/TUI invocations can select the same endpoint or
+      specify its remote directory explicitly. Both paths reach the remote
+      shell as literal arguments, not command fragments. Guild never writes
+      `~/.ssh/config`.
 - [ ] WHEN client and server meet over the bridge THEN the handshake names
       the machine, the server and its version. WHEN the generation matches
       THEN different builds work together, and a method one side lacks
@@ -82,8 +87,8 @@ compression.
       the client says "update Guild on <machine>" and attaches nothing.
 - [ ] WHEN the connection drops THEN every remote session shows as
       disconnected, never ended; the client reconnects with backoff and
-      catches up by sequence number, or by a new snapshot when the missed
-      changes are gone.
+      catches up by cursor when the same endpoint/boot retained the changes,
+      or takes a fresh snapshot. No restart or input handover on reconnect.
 - [ ] Security, stated in the spec and checked by tests: the server still
       listens on no TCP port; its socket stays 0600; the bridge only connects
       to that socket; the provenance rule (decision 35) is not loosened by
@@ -94,13 +99,17 @@ compression.
 - Tests first, without a network: the ssh transport's command is
   replaceable, so tests run the bridge through a command transport
   (`sh -c` in place of `ssh`) against a test server — handshake, version
-  skew, disconnect and reconnect with catch-up.
+  skew, disconnect and reconnect with catch-up. Use two isolated state
+  directories and a literal path with spaces and a quote; assert the
+  intended endpoint is selected and a missing explicit path never falls
+  back to the default endpoint.
 - `just check`, with `guild-cli` still linking only `guild-session` and
   `serde_json`, or `just boundaries` changed deliberately with the reason in
   `docs/decisions.md`.
 - A manual check against `ssh localhost` with a stand-in agent (no
-  provider): the TUI with `--remote localhost`, a dropped connection, the
-  reconnect.
+  provider): keep the default endpoint separate, use an explicit remote
+  state directory with `--remote localhost`, drop the connection, and
+  reconnect to that same isolated server.
 
 ## Limits / non-goals
 

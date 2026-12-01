@@ -1,7 +1,10 @@
 //! Task-owned native frame trial, using production Root and navigator rendering.
 use crate::{Body, Root};
 use gpui::{App, AppContext, Entity, Window};
-use guild_session::{Desk, Runs, Seat, SessionMode, SessionRecord, status::Signal};
+use guild_session::{
+    Desk, Runs, Seat, SessionMode, SessionRecord,
+    status::{Kind, Reported},
+};
 use std::path::Path;
 
 pub fn root(fixture: &Path, _window: &mut Window, cx: &mut App) -> anyhow::Result<Entity<Root>> {
@@ -28,21 +31,21 @@ pub fn root(fixture: &Path, _window: &mut Window, cx: &mut App) -> anyhow::Resul
             project,
         };
         let mut first = None;
-        for (title, runs, signal) in [
+        for (title, runs, report) in [
             (
                 "Frame navigation and sessions",
                 Runs::Codex(SessionMode::Terminal),
-                Some(Signal::PromptSubmitted),
+                Some(Reported::Working),
             ),
             (
                 "Review the workspace layout",
                 Runs::Claude(SessionMode::Terminal),
-                Some(Signal::PermissionAsked),
+                Some(Reported::Blocked(Some(Kind::Permission))),
             ),
             (
                 "Verify tool placement",
                 Runs::OpenCode(SessionMode::Terminal),
-                Some(Signal::TurnCompleted),
+                Some(Reported::Done),
             ),
             (
                 "Session without observed activity",
@@ -63,9 +66,7 @@ pub fn root(fixture: &Path, _window: &mut Window, cx: &mut App) -> anyhow::Resul
                 cx,
             );
             first.get_or_insert(tab);
-            if let Some(signal) = signal {
-                root.board.apply(session, signal);
-            }
+            root.board.report(session, report);
         }
         root.active_tab = first;
         root.focusing_front = true;

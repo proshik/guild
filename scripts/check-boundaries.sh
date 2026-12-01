@@ -4,7 +4,8 @@
 set -euo pipefail
 check() {
     local crate=$1 forbidden=$2 tree
-    if ! tree=$(cargo tree -p "$crate"); then
+    shift 2
+    if ! tree=$(cargo tree -p "$crate" "$@"); then
         echo "boundary check failed: cannot inspect $crate dependencies" >&2
         exit 1
     fi
@@ -16,5 +17,6 @@ check() {
 }
 check guild-session gpui
 check guild-cli gpui
+check guild-terminal gpui --all-features
 check guild-desktop 'bezel-gpui|gpui-terminal'
-echo "boundaries hold: no gpui in session or cli, no gpui fork in the desktop"
+echo "boundaries hold: no gpui in session, cli or terminal, no gpui fork in the desktop"

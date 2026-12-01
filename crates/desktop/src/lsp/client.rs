@@ -323,7 +323,11 @@ impl Client {
         #[cfg(test)]
         if FAIL_PARTIAL.with(|f| f.replace(false)) {
             PARTIAL_OWNER.with(|o| {
-                *o.borrow_mut() = Some((owned_pid, workers.finished.clone(), workers.handles.len()))
+                *o.borrow_mut() = Some((
+                    owned_pid,
+                    workers.finished_for_test(),
+                    workers.handles.len(),
+                ))
             });
             return Err(std::io::Error::other(
                 "owned fixture: stderr thread creation failed",
@@ -690,7 +694,7 @@ mod pressure_tests {
         }
     }
     fn finish(c: Client) {
-        let done = c.workers.as_ref().unwrap().finished.clone();
+        let done = c.workers.as_ref().unwrap().finished_for_test();
         drop(c);
         until(|| done.load(Ordering::Acquire));
     }
@@ -740,7 +744,7 @@ time.sleep(12)
             }
             observed == 300
         });
-        let done = c.workers.as_ref().unwrap().finished.clone();
+        let done = c.workers.as_ref().unwrap().finished_for_test();
         c.stop();
         until(|| c.connection.events.usage() == (0, 0));
         until(|| done.load(Ordering::Acquire));
@@ -907,7 +911,7 @@ while True:read()
         let lease = c.request("held", Value::Null);
         until(|| !c.is_alive());
         assert!(lease.take_answer().unwrap().unwrap_err().contains("16 MiB"));
-        let done = c.workers.as_ref().unwrap().finished.clone();
+        let done = c.workers.as_ref().unwrap().finished_for_test();
         let stop = Instant::now();
         c.stop();
         assert!(stop.elapsed() < Duration::from_millis(100));
@@ -986,7 +990,7 @@ signal.alarm(15);s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);s.connect({so
             std::thread::sleep(Duration::from_millis(2));
         }
         c.notify("blocked", Value::String("x".repeat(5 * 1024 * 1024)));
-        let finished = c.workers.as_ref().unwrap().finished.clone();
+        let finished = c.workers.as_ref().unwrap().finished_for_test();
         let start = Instant::now();
         c.stop();
         assert!(start.elapsed() < Duration::from_millis(100));
@@ -1075,7 +1079,7 @@ time.sleep(12)
         .unwrap();
         until(|| c.connection.events.queued_items() == 256);
         let batch = c.poll();
-        let finished = c.workers.as_ref().unwrap().finished.clone();
+        let finished = c.workers.as_ref().unwrap().finished_for_test();
         c.stop();
         until(|| finished.load(Ordering::Acquire));
         assert_eq!(c.connection.events.usage().0, 256);
@@ -1167,7 +1171,7 @@ mod incomplete_frame_tests {
                     .unwrap_err()
                     .contains("deadline")
             );
-            let finished = c.workers.as_ref().unwrap().finished.clone();
+            let finished = c.workers.as_ref().unwrap().finished_for_test();
             drop(c);
             while !finished.load(Ordering::Acquire) {
                 assert!(Instant::now() < end);
@@ -1192,7 +1196,7 @@ mod idle_wait_tests {
     fn silent_client_has_no_periodic_transport_timeouts() {
         let mut c = Client::start("/bin/sleep", &["10".into()], Path::new("/")).unwrap();
         let stop = c.connection.stop.clone();
-        let done = c.workers.as_ref().unwrap().finished.clone();
+        let done = c.workers.as_ref().unwrap().finished_for_test();
         let end = Instant::now() + Duration::from_secs(3);
         while stop.waiting.load(Ordering::SeqCst) < 3 {
             assert!(Instant::now() < end);

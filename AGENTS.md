@@ -231,23 +231,17 @@ crates/desktop/
     review_activity.rs process_view.rs  a review's evidence, read-only and bounded;
                    the Process page's projection, read-only
     network.rs     the proxy, applied only where a launch asks for it — git, a pty, HTTP
-    transport.rs   byte and item permits, and Unix IO a stop can interrupt
     frame.rs panel_corners.rs observer.rs swipe.rs  the footer line and the room a
                    window keeps; the areas' frame geometry; an overlay's geometry; a
                    two-finger swipe classified
     watch.rs       the disk watched: batches of the directories touched
-    terminal/      our own terminal on alacritty_terminal
-      emulator font keys mouse paint palette scroll shell
-      select find find_worker links reply resize sprite xtversion program_status
-      facts geometry
-      refresh failure ownership launch_prefix shell_integration shell_state
-      semantic semantic_forward
-                   what it selects and finds, what it links, answers and draws
-                   itself; demand, failures, cleanup, wrappers, and the shell's metadata
-      emulator/    events and job: wakeups coalesced, a job's leader kept until cleanup
-      process_generation.c  a process's kernel metadata, zombies included; build.rs compiles it
+    terminal/      the window's terminal: view, paint, palette, font, keys, mouse, selection,
+                   scroll, find, links, shell choice, launch policy and frame scheduling
       view/        mod, drawing, input, pointer, hover, find_bar, platform_input,
                    prepared_rows, restore, adaptive, scheduling, commands
+      launch.rs    desktop launch values (hostname and app version) and the programmatic
+                   constructors; the PTY and grid belong to guild-terminal
+    The desktop re-exports the core modules and shared transport under their old paths.
     i18n/          mod, english, russian — a language is a file; commit and branch_update
                    words formatted when shown
     theme/         mod, palettes — Light and Dark; custom: a person's tint over them, tint:
@@ -268,7 +262,7 @@ crates/desktop/
   tests/fixtures/  what they read: git's output, fake language servers, images, Markdown
   examples/        isolated native trials and probes over the production Root, most
                    behind the native-preview features
-  build.rs         the vendored grammars and the terminal's C helper, compiled with cc
+  build.rs         the vendored grammars, compiled with cc
   vendor/          grammars whose crates pin an incompatible tree-sitter
   assets/queries/  queries of grammars that ship a parser without one, and of
                    two that ship no query at all — each with the licence of
@@ -281,7 +275,15 @@ crates/desktop/
     hooks/         guild-hook.sh, what a terminal session's hooks run: one POST; the
                    status line, the usage post, OpenCode's plugin, CLI discovery's,
                    and the branch-delete confirmation
-    shell/         the shell integration scripts for zsh, bash and fish
+```
+
+```
+crates/terminal/   guild-terminal (GLD-009), no GPUI
+  src/terminal/    emulator, PTY reader, replies, OSC 7/133/7501 and XTVERSION, the
+                   semantic queue, program status records and process ownership
+  src/transport.rs byte and item permits and interruptible Unix I/O, shared by the PTY and desktop LSP
+  src/process_generation.c  the process ownership helper, compiled by this crate's build.rs
+  assets/shell/    the zsh, bash and fish integration scripts
 ```
 
 **`guild-desktop` is a library with a thin binary.** Not a preference: a
@@ -311,8 +313,12 @@ That is why `terminal/view/drawing.rs` is a child rather than a neighbour —
 the alternative was opening up a type for
 the sake of the file layout, which is the wrong way round.
 
-**Beside the desktop, two crates, and neither links GPUI.**
-`guild-session` is what can be checked without a window — sessions,
+**Beside the desktop, three crates, and none links GPUI.**
+`guild-terminal` is the terminal core (GLD-009): the PTY emulator state, the reader,
+the OSC parsing (7, 133, 7501, XTVERSION and the semantic queue), the OSC 7501 record
+table, process ownership and the byte/item transport the desktop's LSP also uses.
+It has no GPUI and no fork of one, and `just boundaries` guards it. `guild-session`
+is what can be checked without a window — sessions,
 transcripts, the status board, the workspace and settings; the harnesses,
 `guild_session::harness` (which agent CLI a tab runs and what it
 can do) and `history` (what each one remembers of a folder); the division of a surface, `guild_session::layout` (one tree for both), `areas` (a
@@ -421,7 +427,12 @@ The compiler does not check them. `just boundaries` guards some; the rest is onl
 
 - **GPUI Kit and gpui-component are unmodified registry dependencies.** The desktop pins Kit/component 0.7.1 and the matching `gpui-pre` 0.3.8 runtime; do not introduce a second GPUI runtime or patch a dependency to implement Guild behavior. Upstream clips composed editor highlights to visible ranges; `tests/all/editor_runs.rs` reproduces viewport-straddling diagnostics and a scrolled-off definition hover with Cyrillic text. `editor/reveal.rs` implements Guild's centered jumps through public layout/scroll APIs, tested before first layout, at document edges and after a superseding movement. `FileTab` measures gutter and range geometry from the editor instead of copying its private padding. See `docs/gpui-kit-migration.md` before raising these versions.
 
-Three of them are guarded by `just boundaries` through `cargo tree`, and it is part of `just check`. Verified by breaking them: gpui slipped into `guild-session` fails the recipe with exit code 1 and prints the path, and so does `guild-desktop` added to `guild-cli`'s dependencies. **A guard whose subject no longer exists passes silently and looks alive**, so a guard goes with the crate it guards.
+`just boundaries`, part of `just check`, inspects four dependency trees with
+`cargo tree`. The `guild-terminal` check enables all features: an optional GPUI
+dependency behind `native-preview` fails the recipe with exit code 1 and prints
+the dependency. GPUI in `guild-session` or `guild-desktop` in `guild-cli` also
+fails the recipe. **A guard whose subject no longer exists passes silently and
+looks alive**, so a guard goes with the crate it guards.
 
 ---
 
@@ -476,7 +487,9 @@ parallelism that is not happening.
 
 **The toolchain is installed only through rustup.** Homebrew's `rust` conflicts: `/opt/homebrew/bin` comes before `~/.cargo/bin` in `PATH`, and brew's `cargo` is not rustup-aware and ignores `rust-toolchain.toml` — the build silently uses a different version. The check is `just toolchain`; it must print `overridden by '<repository>/rust-toolchain.toml'`.
 
-`just check` includes `just boundaries` — a check of the boundaries the compiler cannot see (listed above), and it holds **three**: no gpui in `guild-session` or `guild-cli`, and no GPUI fork in the `guild-desktop` tree. It looks at `cargo tree`, not just `grep` over the manifest: put a crate behind something the desktop already depends on and it arrives transitively while the desktop's manifest does not change by a single line. Verified both ways: in that situation `grep` stays silent and `cargo tree` prints the path.
+`just check` includes `just boundaries` — no GPUI in `guild-session`, `guild-cli`
+or `guild-terminal`, and no GPUI fork in `guild-desktop`. It inspects the
+transitive dependency trees, not just the manifests.
 
 ---
 

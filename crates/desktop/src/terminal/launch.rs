@@ -1,8 +1,13 @@
 //! The desktop prepares launch policy; the runtime owns the PTY and child.
-use super::emulator::{Emulator, GridSize, Launch, TerminalError};
+use super::emulator::{GridSize, TerminalError};
 use guild_session::network::Environment;
+use guild_terminal::terminal::emulator::{Emulator as CoreEmulator, Launch};
 use portable_pty::CommandBuilder;
-use std::{ffi::OsStr, path::Path};
+use std::{
+    ffi::OsStr,
+    ops::{Deref, DerefMut},
+    path::Path,
+};
 
 pub(super) struct DesktopLaunch {
     #[cfg(feature = "native-preview")]
@@ -17,13 +22,14 @@ impl DesktopLaunch {
         }
     }
 
-    pub(super) fn options(&self) -> Launch {
+    fn options(&self) -> Launch {
         Launch {
             hostname: crate::system::local_hostname().unwrap_or_default(),
+            version: env!("CARGO_PKG_VERSION").into(),
             #[cfg(feature = "native-preview")]
             probe: Some({
                 let generation = self.frame_generation.clone();
-                super::emulator::ReaderProbe {
+                guild_terminal::terminal::emulator::ReaderProbe {
                     grid_waited: crate::native_preview::resource_probe::grid_waited,
                     advanced: Box::new(move || generation.advance()),
                     parsed_bytes: crate::native_preview::resource_probe::parsed_bytes,
@@ -32,13 +38,22 @@ impl DesktopLaunch {
         }
     }
 
+    pub(super) fn program(
+        &self,
+        command: CommandBuilder,
+        cwd: &Path,
+        size: GridSize,
+    ) -> Result<Emulator, TerminalError> {
+        CoreEmulator::spawn_with(command, cwd, size, self.options(), false).map(Emulator)
+    }
+
     pub(super) fn job(
         &self,
         command: CommandBuilder,
         cwd: &Path,
         size: GridSize,
     ) -> Result<Emulator, TerminalError> {
-        Emulator::spawn_with(command, cwd, size, self.options(), true)
+        CoreEmulator::spawn_with(command, cwd, size, self.options(), true).map(Emulator)
     }
 
     pub(super) fn harness(
@@ -49,17 +64,18 @@ impl DesktopLaunch {
         prefix: &str,
         network: &Environment,
     ) -> Result<Emulator, TerminalError> {
-        Emulator::spawn_harness_with(command, cwd, size, self.options(), |command| {
+        CoreEmulator::spawn_harness_with(command, cwd, size, self.options(), |command| {
             let shell =
                 super::shell::program(command.get_env("SHELL").and_then(OsStr::to_str)).to_owned();
             super::launch_prefix::wrap_policy(command, prefix, cwd, &shell, network)
                 .map_err(TerminalError::Pty)
         })
+        .map(Emulator)
     }
 }
 
-// Keep the desktop's existing programmatic constructors. Views use the same
-// launch values and keep the paint side of the optional reader probe.
+pub struct Emulator(CoreEmulator);
+
 impl Emulator {
     /// Run a command in a pseudo-terminal.
     pub fn spawn(
@@ -67,7 +83,7 @@ impl Emulator {
         cwd: &Path,
         size: GridSize,
     ) -> Result<Self, TerminalError> {
-        Self::spawn_with(command, cwd, size, DesktopLaunch::new().options(), false)
+        DesktopLaunch::new().program(command, cwd, size)
     }
 
     /// Run a retained terminal job with independently supervised completion.
@@ -77,6 +93,20 @@ impl Emulator {
         size: GridSize,
     ) -> Result<Self, TerminalError> {
         DesktopLaunch::new().job(command, cwd, size)
+    }
+}
+
+impl Deref for Emulator {
+    type Target = CoreEmulator;
+
+    fn deref(&self) -> &CoreEmulator {
+        &self.0
+    }
+}
+
+impl DerefMut for Emulator {
+    fn deref_mut(&mut self) -> &mut CoreEmulator {
+        &mut self.0
     }
 }
 

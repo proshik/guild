@@ -32,7 +32,7 @@ impl Cleanup {
 
 /// One holder decision, relative to the cleanup evidence retained before ps/lsof.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Holder {
+pub enum Holder {
     Closing,
     Foreign,
     Changed,
@@ -41,10 +41,10 @@ pub(crate) enum Holder {
 
 /// Keep a witness across the process snapshot, without extending cleanup or its
 /// PID reservation. An inactive witness only requests a fresh observation.
-pub(crate) struct Snapshot(Vec<Arc<Cleanup>>);
+pub struct Snapshot(Vec<Arc<Cleanup>>);
 
 impl Snapshot {
-    pub(crate) fn capture() -> Self {
+    pub fn capture() -> Self {
         let closing = CLOSING.lock().unwrap();
         Self(
             closing
@@ -55,7 +55,7 @@ impl Snapshot {
         )
     }
 
-    pub(crate) fn holder(&self, pid: u32) -> Holder {
+    pub fn holder(&self, pid: u32) -> Holder {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
             return Holder::Uncertain;
         };
@@ -102,7 +102,7 @@ fn closing_owns(pid: u32) -> bool {
 
 /// Keep every holder in the final decision. Only a retained closing PTY earns
 /// bounded time to release it; an open terminal's background job is foreign.
-pub(crate) fn await_holders(conversation: &str) -> Result<Vec<(u32, u32, String)>, String> {
+pub fn await_holders(conversation: &str) -> Result<Vec<(u32, u32, String)>, String> {
     await_holders_observed(conversation, || {})
 }
 
@@ -328,10 +328,10 @@ mod cleanup_tests {
 }
 
 /// A read-only proof for a retained, unreaped PTY leader. Never signals a process.
-pub(crate) fn quiescent_session(leader: u32) -> Result<(), String> {
+pub fn quiescent_session(leader: u32) -> Result<(), String> {
     quiescent_session_observed(leader, || {})
 }
-pub(crate) fn quiescent_session_observed(
+pub(super) fn quiescent_session_observed(
     leader: u32,
     mut observed: impl FnMut(),
 ) -> Result<(), String> {
@@ -470,7 +470,7 @@ fn session_snapshot(
 
 // Public Darwin ABI already provided by libc. Exit ticks are deliberately not
 // consumed: they precede task termination and do not attest creation quiescence.
-pub(crate) fn monotonic_birth(pid: i32) -> Option<u64> {
+pub fn monotonic_birth(pid: i32) -> Option<u64> {
     let mut info: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
     let result = unsafe {
         libc::proc_pid_rusage(

@@ -2262,7 +2262,7 @@ pub fn open_command(
 ) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
     let size = start.map_or(GridSize::new(80, 24), StartSize::get);
     let launch = DesktopLaunch::new();
-    let emulator = Emulator::spawn_with(command, cwd, size, launch.options(), false)?;
+    let emulator = launch.program(command, cwd, size)?;
     let start = start.cloned();
 
     Ok(cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, launch, cx)))

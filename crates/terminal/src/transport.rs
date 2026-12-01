@@ -22,13 +22,13 @@ struct WakeOwner {
     initial: Option<Arc<WakeDescriptor>>,
     weak: std::sync::Weak<WakeDescriptor>,
 }
-pub(crate) struct Stop {
+pub struct Stop {
     flag: AtomicBool,
     wake: Mutex<WakeOwner>,
     targets: Mutex<Vec<std::sync::Weak<dyn StopTarget>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub waiting: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub timeouts: std::sync::atomic::AtomicUsize,
 }
 impl Stop {
@@ -50,9 +50,9 @@ impl Stop {
                 initial: Some(wake),
             }),
             targets: Mutex::new(Vec::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             waiting: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             timeouts: Default::default(),
         }))
     }
@@ -94,11 +94,11 @@ impl Stop {
             targets.push(Arc::downgrade(&target));
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn begin_wait(&self) {
         self.waiting.fetch_add(1, Ordering::SeqCst);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn end_wait(&self, timeout: bool) {
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         if timeout {
@@ -112,7 +112,7 @@ struct State<T> {
     bytes: usize,
     closed: bool,
 }
-pub(crate) struct Queue<T> {
+pub struct Queue<T> {
     state: Mutex<State<T>>,
     wake: Condvar,
     items: usize,
@@ -173,10 +173,10 @@ impl<T> Queue<T> {
             && !stop.load(Ordering::Acquire)
             && (s.items == self.items || bytes > self.bytes - s.bytes)
         {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             stop.begin_wait();
             s = self.wake.wait(s).unwrap();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             stop.end_wait(false);
         }
         if s.closed || stop.load(Ordering::Acquire) {
@@ -221,10 +221,10 @@ impl<T> Queue<T> {
             if !wait {
                 return None;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             stop.begin_wait();
             s = self.wake.wait(s).unwrap();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             stop.end_wait(false);
         }
     }
@@ -237,11 +237,11 @@ impl<T> Queue<T> {
         }
         self.wake.notify_all();
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn queued_items(&self) -> usize {
         self.state.lock().unwrap().queue.len()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn usage(&self) -> (usize, usize) {
         let s = self.state.lock().unwrap();
         (s.items, s.bytes)
@@ -252,7 +252,7 @@ impl<T: Send> StopTarget for Queue<T> {
         self.close();
     }
 }
-pub(crate) struct Permit<T> {
+pub struct Permit<T> {
     pub value: Option<T>,
     bytes: usize,
     queue: Arc<Queue<T>>,
@@ -269,7 +269,7 @@ impl<T> Drop for Permit<T> {
         self.queue.wake.notify_all();
     }
 }
-pub(crate) fn nonblocking(fd: i32) -> io::Result<()> {
+pub fn nonblocking(fd: i32) -> io::Result<()> {
     // SAFETY: caller owns fd; preserve existing status flags (and descriptor CLOEXEC).
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
@@ -277,8 +277,8 @@ pub(crate) fn nonblocking(fd: i32) -> io::Result<()> {
     }
     Ok(())
 }
-pub(crate) type Deadline = Arc<Mutex<Option<std::time::Instant>>>;
-pub(crate) struct Interruptible<T> {
+pub type Deadline = Arc<Mutex<Option<std::time::Instant>>>;
+pub struct Interruptible<T> {
     inner: T,
     stop: Arc<Stop>,
     wake: Arc<WakeDescriptor>,
@@ -338,12 +338,12 @@ impl<T: AsRawFd> Interruptible<T> {
                     revents: 0,
                 },
             ];
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.stop.begin_wait();
             // SAFETY: two live locally owned descriptors and writable pollfds.
             // Normal idle waits indefinitely; only an active frame has a timer.
             let n = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, timeout) };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.stop.end_wait(n == 0);
             if n > 0 {
                 if descriptors[1].revents != 0 {
@@ -404,7 +404,7 @@ fn owners() -> &'static Mutex<Vec<std::sync::Weak<Completion>>> {
     OWNERS.get_or_init(Default::default)
 }
 /// Snapshot only already-stopping owners; other Roots collect their own on quit.
-pub(crate) fn finish_closing() -> impl std::future::Future<Output = ()> {
+pub fn finish_closing() -> impl std::future::Future<Output = ()> {
     let pending: Vec<_> = owners()
         .lock()
         .unwrap()
@@ -426,23 +426,24 @@ pub(crate) fn finish_closing() -> impl std::future::Future<Output = ()> {
     }
 }
 /// Started before worker construction; owns cleanup and joins away from GPUI.
-pub(crate) struct Workers {
+pub struct Workers {
     pub stop: Arc<Stop>,
     pub handles: Vec<JoinHandle<()>>,
     reaper: Option<std::sync::mpsc::Sender<Vec<JoinHandle<()>>>>,
     completion: Arc<Completion>,
-    #[cfg(test)]
-    pub finished: Arc<AtomicBool>,
 }
 impl Workers {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn finished_for_test(&self) -> Arc<AtomicBool> {
+        self.completion.done.clone()
+    }
     pub fn new(cleanup: impl FnOnce() + Send + 'static) -> io::Result<Self> {
         let (stop, (send, receive)) = (
             Stop::new()?,
             std::sync::mpsc::channel::<Vec<JoinHandle<()>>>(),
         );
-        let finished = Arc::new(AtomicBool::new(false));
         let completion = Arc::new(Completion {
-            done: finished.clone(),
+            done: Arc::new(AtomicBool::new(false)),
             closing: AtomicBool::new(false),
             signal: tokio::sync::Notify::new(),
         });
@@ -468,8 +469,6 @@ impl Workers {
             handles: Vec::new(),
             reaper: Some(send),
             completion,
-            #[cfg(test)]
-            finished,
         })
     }
     /// Hand completed process workers to the reaper without interrupting the

@@ -12,11 +12,32 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 #[cfg(feature = "adaptive-terminal-refresh")]
-pub(super) mod demand;
+pub mod demand;
 mod events;
 mod job;
-#[cfg(all(test, feature = "adaptive-terminal-refresh"))]
-pub(super) use events::test_batched_output;
+#[cfg(all(feature = "test-support", feature = "adaptive-terminal-refresh"))]
+pub use events::test_batched_output;
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn wait_for<F: Fn() -> bool>(condition: F) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    condition()
+}
+#[cfg(any(test, feature = "test-support"))]
+pub fn text_of(emulator: &Emulator) -> String {
+    let term = emulator.term().lock().unwrap();
+    term.grid()
+        .display_iter()
+        .map(|cell| cell.c)
+        .collect::<String>()
+}
+
 use events::{Receiver, Sender, channel};
 use std::io::Write as _;
 use std::path::Path;
@@ -39,11 +60,11 @@ use portable_pty::{
     Child, CommandBuilder, ExitStatus, MasterPty, NativePtySystem, PtySize, PtySystem,
 };
 
-pub(crate) type JobCompletion = Arc<Mutex<Option<Result<ExitStatus, String>>>>;
+pub type JobCompletion = Arc<Mutex<Option<Result<ExitStatus, String>>>>;
 
 type Teardown = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
-pub(crate) const INPUT_BYTES: usize = 8 * 1024 * 1024;
+pub const INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 type PreparedPty = (std::fs::File, Box<dyn std::io::Read + Send>);
 
@@ -378,23 +399,34 @@ const IDENTITY: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "
 const NOT_OURS: [&str; 2] = ["TERM_PROGRAM", "TERM_PROGRAM_VERSION"];
 
 /// Values the embedding application knows before starting a terminal.
-#[cfg_attr(test, derive(Default))]
-pub(super) struct Launch {
-    pub(super) hostname: String,
+impl Default for Launch {
+    fn default() -> Self {
+        Self {
+            hostname: String::new(),
+            version: String::from(env!("CARGO_PKG_VERSION")),
+            #[cfg(feature = "native-preview")]
+            probe: None,
+        }
+    }
+}
+
+pub struct Launch {
+    pub hostname: String,
+    pub version: String,
     #[cfg(feature = "native-preview")]
-    pub(super) probe: Option<ReaderProbe>,
+    pub probe: Option<ReaderProbe>,
 }
 
 /// Native measurements run on the reader, at the existing lock/publication points.
 #[cfg(feature = "native-preview")]
-pub(super) struct ReaderProbe {
-    pub(super) grid_waited: fn(std::time::Duration),
-    pub(super) advanced: Box<dyn Fn() + Send>,
-    pub(super) parsed_bytes: fn(usize),
+pub struct ReaderProbe {
+    pub grid_waited: fn(std::time::Duration),
+    pub advanced: Box<dyn Fn() + Send>,
+    pub parsed_bytes: fn(usize),
 }
 
 impl Emulator {
-    pub(super) fn spawn_with(
+    pub fn spawn_with(
         command: CommandBuilder,
         cwd: &Path,
         size: GridSize,
@@ -414,7 +446,7 @@ impl Emulator {
 
     /// The caller may wrap an already prepared command. Retain a harness's
     /// leader until its ownership can be inspected or explicitly cleaned up.
-    pub(super) fn spawn_harness_with(
+    pub fn spawn_harness_with(
         command: CommandBuilder,
         cwd: &Path,
         size: GridSize,
@@ -661,7 +693,7 @@ impl Emulator {
             PARTIAL_INPUT_OWNER.with(|o| {
                 *o.borrow_mut() = Some((
                     exit_pid.unwrap(),
-                    io_workers.finished.clone(),
+                    io_workers.finished_for_test(),
                     io_workers.handles.len(),
                 ))
             });
@@ -669,6 +701,7 @@ impl Emulator {
                 "owned fixture: output thread creation failed",
             )));
         }
+        let application_version = launch.version;
         let read_stop = io_workers.stop.clone();
         let io_stop = io_workers.stop.clone();
         io_workers.handles.push(
@@ -713,8 +746,7 @@ impl Emulator {
                             Ok(count) => {
                                 sender.begin_batch();
                                 for _ in 0..version.feed(&buffer[..count]) {
-                                    let answer =
-                                        super::xtversion::answer(env!("CARGO_PKG_VERSION"));
+                                    let answer = super::xtversion::answer(&application_version);
                                     let _ = sender.send(TerminalEvent::Reply(Reply::Text(answer)));
                                 }
                                 for terminator in status_probe.feed(&buffer[..count]) {
@@ -843,11 +875,11 @@ impl Emulator {
         })
     }
 
-    pub(crate) fn hold_shell_material(&mut self, material: Option<tempfile::TempDir>) {
+    pub fn hold_shell_material(&mut self, material: Option<tempfile::TempDir>) {
         self.shell_material = material;
     }
 
-    pub(super) fn hold_launch_material(&mut self, material: tempfile::TempDir) {
+    pub fn hold_launch_material(&mut self, material: tempfile::TempDir) {
         self.launch_material = Some(material);
     }
 
@@ -1081,13 +1113,13 @@ impl Emulator {
     }
 
     /// Retained owner token for off-thread read-only session inspection.
-    pub(crate) fn recovery_leader(&self) -> Option<u32> {
+    pub fn recovery_leader(&self) -> Option<u32> {
         (self.retain_exit && self.observed_exit.is_some())
             .then(|| self.process_id())
             .flatten()
     }
     /// Only a quiescence witness for this still-unreaped owner may release it.
-    pub(crate) fn release_quiescent(&mut self, leader: u32) -> Result<(), String> {
+    pub fn release_quiescent(&mut self, leader: u32) -> Result<(), String> {
         if self.recovery_leader() != Some(leader) || !ended_unreaped(leader as libc::pid_t) {
             return Err("ownership_unqualified: retained PTY leader changed".into());
         }
@@ -1104,20 +1136,24 @@ impl Emulator {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn hold_supervised_publication(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_supervised_publication(
         &mut self,
     ) -> Arc<Mutex<Option<Result<ExitStatus, String>>>> {
         self.job.as_mut().unwrap().hold_publication()
     }
 
-    #[cfg(test)]
-    pub(super) fn transport_finished_for_test(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.io_workers.borrow().as_ref().unwrap().finished.clone()
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn transport_finished_for_test(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.io_workers
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .finished_for_test()
     }
 
     /// Supervised completion, including a cleanup failure, stable across polls.
-    pub(crate) fn job_completion_handle(&self) -> Option<JobCompletion> {
+    pub fn job_completion_handle(&self) -> Option<JobCompletion> {
         self.job.as_ref().map(job::Job::completion_handle)
     }
     pub fn job_completion(&self) -> Option<Result<ExitStatus, String>> {
@@ -1140,17 +1176,17 @@ impl Emulator {
     }
 
     /// The grid, for reading while painting.
-    pub(crate) fn live_cwd(&self) -> Option<std::path::PathBuf> {
+    pub fn live_cwd(&self) -> Option<std::path::PathBuf> {
         self.shell_state.lock().ok()?.cwd().map(Path::to_path_buf)
     }
-    pub(crate) fn output_cwd(&self, from: Point, to: Point) -> Option<std::path::PathBuf> {
+    pub fn output_cwd(&self, from: Point, to: Point) -> Option<std::path::PathBuf> {
         self.shell_state
             .lock()
             .ok()?
             .cwd_at(from, to)
             .map(Path::to_path_buf)
     }
-    pub(crate) fn command_context(&self, point: Option<Point>) -> (bool, bool, bool, Option<i32>) {
+    pub fn command_context(&self, point: Option<Point>) -> (bool, bool, bool, Option<i32>) {
         let Ok(term) = self.term.lock() else {
             return Default::default();
         };
@@ -1177,7 +1213,7 @@ impl Emulator {
             command.and_then(|c| c.status),
         )
     }
-    pub(crate) fn navigate_command(&self, older: bool) -> bool {
+    pub fn navigate_command(&self, older: bool) -> bool {
         let Ok(mut term) = self.term.lock() else {
             return false;
         };
@@ -1220,7 +1256,7 @@ impl Emulator {
         self.grid_changed();
         true
     }
-    pub(crate) fn select_command_output(&self, point: Option<Point>) -> bool {
+    pub fn select_command_output(&self, point: Option<Point>) -> bool {
         let Ok(mut term) = self.term.lock() else {
             return false;
         };
@@ -1265,13 +1301,13 @@ impl Emulator {
             .cloned()
     }
     #[cfg(test)]
-    pub(crate) fn commands(&self) -> Vec<super::shell_state::Command> {
+    pub(super) fn commands(&self) -> Vec<super::shell_state::Command> {
         self.shell_state
             .lock()
             .map(|s| s.commands())
             .unwrap_or_default()
     }
-    pub(crate) fn search_revision(&self) -> Arc<std::sync::atomic::AtomicU64> {
+    pub fn search_revision(&self) -> Arc<std::sync::atomic::AtomicU64> {
         self.search_revision.clone()
     }
 
@@ -1505,7 +1541,7 @@ impl Emulator {
     }
 
     #[cfg(feature = "adaptive-terminal-refresh")]
-    pub(crate) fn set_adaptive_enabled(&self, enabled: bool) {
+    pub fn set_adaptive_enabled(&self, enabled: bool) {
         if self.events.demand_enabled() == enabled {
             return;
         }
@@ -1513,42 +1549,42 @@ impl Emulator {
         self.events.set_demand_enabled(enabled);
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
-    pub(crate) fn visual_demand(&self) -> Option<Arc<demand::Demand>> {
+    pub fn visual_demand(&self) -> Option<Arc<demand::Demand>> {
         self.events.demand()
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
-    pub(crate) fn wake_current(&self) {
+    pub fn wake_current(&self) {
         self.events.wake_current();
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
     /// Caller holds the grid guard; publication is separate from mutation.
-    pub(super) fn grid_changed(&self) {
+    pub fn grid_changed(&self) {
         if let Some(d) = self.visual_demand() {
             d.advance();
         }
     }
 
-    pub(crate) fn has_pending_events(&self) -> bool {
+    pub fn has_pending_events(&self) -> bool {
         self.events.has_semantics()
     }
 
-    pub(crate) fn next_event(&self) -> Option<TerminalEvent> {
+    pub fn next_event(&self) -> Option<TerminalEvent> {
         self.events.next()
     }
 
     /// Event/deadline wake signal; no UI thread or polling runtime required.
-    pub(crate) fn event_signal(&self) -> Arc<tokio::sync::Notify> {
+    pub fn event_signal(&self) -> Arc<tokio::sync::Notify> {
         self.events.signal()
     }
 
-    pub(crate) fn sync_deadline(&self) -> Option<std::time::Instant> {
+    pub fn sync_deadline(&self) -> Option<std::time::Instant> {
         self.parser.lock().ok()?.sync_timeout().sync_timeout()
     }
 
     /// The process the terminal is running in front — its foreground
     /// process group's leader — M12.3. A shell at its prompt is itself;
     /// `claude` typed at it is `claude`.
-    pub(crate) fn owns_foreground_pid(&self, pid: u32) -> bool {
+    pub fn owns_foreground_pid(&self, pid: u32) -> bool {
         let Ok(pid) = i32::try_from(pid) else {
             return false;
         };
@@ -1573,7 +1609,7 @@ impl Emulator {
     pub fn send(&mut self, bytes: &[u8]) -> bool {
         self.send_before(bytes, || {})
     }
-    pub(crate) fn send_before(&mut self, bytes: &[u8], before: impl FnOnce()) -> bool {
+    pub fn send_before(&mut self, bytes: &[u8], before: impl FnOnce()) -> bool {
         if bytes.len() > INPUT_BYTES {
             return self.refuse_oversized_input();
         }
@@ -1592,15 +1628,15 @@ impl Emulator {
         }
         accepted
     }
-    pub(crate) fn refuse_oversized_input(&mut self) -> bool {
+    pub fn refuse_oversized_input(&mut self) -> bool {
         self.input_refusal = Some("Terminal input operation exceeds 8 MiB; nothing was queued");
         tracing::warn!("terminal input operation exceeds 8 MiB limit");
         false
     }
-    pub(crate) fn input_refusal(&self) -> Option<&'static str> {
+    pub fn input_refusal(&self) -> Option<&'static str> {
         self.input_refusal
     }
-    pub(crate) fn input_delivery_failed(&self) -> bool {
+    pub fn input_delivery_failed(&self) -> bool {
         self.input_failed.load(std::sync::atomic::Ordering::Acquire)
     }
     fn stop_io(&self) {
@@ -1624,7 +1660,7 @@ impl Emulator {
 
     /// Publish the reader's final frame before inspecting completed output.
     /// Only the reader completion event may bypass the live-frame timeout.
-    pub(crate) fn flush_completed_sync(&self) -> bool {
+    pub fn flush_completed_sync(&self) -> bool {
         self.flush_sync(true)
     }
 
@@ -1799,8 +1835,6 @@ pub fn command_line(pid: i32) -> Option<String> {
 }
 
 #[cfg(test)]
-pub(super) use tests::{text_of, wait_for};
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2259,30 +2293,41 @@ os._exit(0)
     /// halves of the handshake in one pty — the ptmx trap.
     #[test]
     fn it_answers_xtversion_and_then_mode_2026() {
-        let command = {
-            let mut command = CommandBuilder::new("sh");
-            command.args([
-                "-c",
-                r"printf '\033[>q'; sleep 1; printf '\033[?2026$p'; sleep 2",
-            ]);
-            command
-        };
-        let mut emulator = Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 24))
-            .expect("sh starts");
-        let mut replies: Vec<String> = Vec::new();
-        let mut answered = |prefix: &str| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                replies.extend(emulator_replies(&mut emulator));
-                if replies.iter().any(|text| text.starts_with(prefix)) {
-                    return true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        let fixture = tempfile::tempdir().unwrap();
+        let transcript = fixture.path().join("replies");
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"stty raw -echo || exit 1
+                printf '\033[>q'; dd bs=1 count=17 of="$1" 2>/dev/null
+                printf '\033[?2026$p'; dd bs=1 count=11 2>/dev/null >> "$1""#,
+            "fixture",
+        ]);
+        command.arg(&transcript);
+        let mut emulator = Emulator::spawn_with(
+            command,
+            fixture.path(),
+            GridSize::new(80, 24),
+            Launch {
+                version: "9.8.7".into(),
+                ..Launch::default()
+            },
+            false,
+        )
+        .expect("sh starts");
+        let expected = b"\x1bP>|Guild 9.8.7\x1b\\\x1b[?2026;2$y";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            for reply in emulator_replies(&mut emulator) {
+                assert!(emulator.send(reply.as_bytes()));
             }
-            false
-        };
-        assert!(answered("\x1bP>|Guild "), "no XTVERSION answer");
-        assert!(answered("\x1b[?2026;2$y"), "no DECRPM for 2026");
+            if std::fs::metadata(&transcript).is_ok_and(|file| file.len() >= expected.len() as u64)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(transcript).unwrap(), expected);
     }
 
     /// The first `count` text replies a program's output drew, waited for.
@@ -2657,19 +2702,6 @@ os._exit(0)
             .collect()
     }
 
-    pub(in crate::terminal) fn wait_for<F: Fn() -> bool>(condition: F) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-
-        while std::time::Instant::now() < deadline {
-            if condition() {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-
-        condition()
-    }
-
     /// The cursor's style, read the way painting reads it: through the
     /// grid's lock. There is no accessor on `Emulator` on purpose — one
     /// would be called from inside a frame that already holds the lock,
@@ -2688,14 +2720,6 @@ os._exit(0)
             .lock()
             .map(|term| term.mode().contains(TermMode::SHOW_CURSOR))
             .unwrap_or(true)
-    }
-
-    pub(in crate::terminal) fn text_of(emulator: &Emulator) -> String {
-        let term = emulator.term().lock().unwrap();
-        term.grid()
-            .display_iter()
-            .map(|cell| cell.c)
-            .collect::<String>()
     }
 
     /// Bytes from the process reach the grid. Without that everything
@@ -3480,22 +3504,37 @@ mod input_pressure_tests {
     fn retained_completed_grid_releases_workers_after_trailing_output() {
         // Companion to terminal_jobs' retained descriptor fixture: observe the
         // actual transport reaper while completed screens remain owned.
+        const FRAME: &[u8] = b"retained-output\r\n\x1b[31mFINAL-TAIL\x1b[0m";
         struct GatedReader {
             reader: Box<dyn std::io::Read + Send>,
             gate: Option<std::sync::mpsc::Receiver<()>>,
+            frame: [u8; FRAME.len()],
+            filled: usize,
         }
         impl std::io::Read for GatedReader {
             fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-                let count = self.reader.read(bytes)?;
-                // Drain the kernel before holding parser publication: Darwin's
-                // exiting child may wait for its pending tty output to drain.
-                if count > 0
-                    && let Some(gate) = self.gate.take()
-                {
-                    gate.recv_timeout(Duration::from_secs(5))
-                        .map_err(std::io::Error::other)?;
+                let Some(gate) = &self.gate else {
+                    return self.reader.read(bytes);
+                };
+                // Force a short first read; Darwin can hold the child in exit until the whole frame drains.
+                while self.filled < self.frame.len() {
+                    let end = if self.filled == 0 {
+                        1
+                    } else {
+                        self.frame.len()
+                    };
+                    let count = self.reader.read(&mut self.frame[self.filled..end])?;
+                    if count == 0 {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    self.filled += count;
                 }
-                Ok(count)
+                assert_eq!(&self.frame, FRAME);
+                gate.recv_timeout(Duration::from_secs(5))
+                    .map_err(std::io::Error::other)?;
+                self.gate.take();
+                bytes[..FRAME.len()].copy_from_slice(&self.frame);
+                Ok(FRAME.len())
             }
         }
         let mut retained = Vec::new();
@@ -3520,12 +3559,14 @@ mod input_pressure_tests {
                         Box::new(GatedReader {
                             reader,
                             gate: Some(gate),
+                            frame: [0; FRAME.len()],
+                            filled: 0,
                         }),
                     ))
                 },
             )
             .unwrap();
-            let done = e.io_workers.borrow().as_ref().unwrap().finished.clone();
+            let done = e.io_workers.borrow().as_ref().unwrap().finished_for_test();
             retained.push(e);
             let e = retained.last_mut().unwrap();
             until(|| e.job_completion().is_some());
@@ -3593,7 +3634,7 @@ while len(data)<8*1024*1024+4:data.extend(os.read(0,65536))
         until(|| dir.path().join("captured").exists());
         bytes.extend_from_slice(b"tail");
         assert_eq!(std::fs::read(dir.path().join("captured")).unwrap(), bytes);
-        let finished = e.io_workers.borrow().as_ref().unwrap().finished.clone();
+        let finished = e.io_workers.borrow().as_ref().unwrap().finished_for_test();
         let start = Instant::now();
         drop(e);
         assert!(start.elapsed() < Duration::from_millis(100));
@@ -3638,7 +3679,7 @@ while not (r/'exit').exists():time.sleep(.003)
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
         assert!(!e.send(b"later operation"));
-        let finished = e.io_workers.borrow().as_ref().unwrap().finished.clone();
+        let finished = e.io_workers.borrow().as_ref().unwrap().finished_for_test();
         e.stop_io();
         while !finished.load(std::sync::atomic::Ordering::Acquire) {
             assert!(std::time::Instant::now() < until);
@@ -3701,7 +3742,7 @@ mod idle_wait_tests {
         let (stop, done) = {
             let w = e.io_workers.borrow();
             let w = w.as_ref().unwrap();
-            (w.stop.clone(), w.finished.clone())
+            (w.stop.clone(), w.finished_for_test())
         };
         let end = Instant::now() + Duration::from_secs(3);
         while stop.waiting.load(Ordering::SeqCst) < 2 {

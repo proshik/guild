@@ -1,0 +1,48 @@
+[package]
+name = "guild-terminal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The terminal core owns the emulator state, the PTY reader, the OSC parsing
+# (OSC 7, 133, 7501, XTVERSION and the semantic queue), the OSC 7501 record
+# table, process ownership and the byte/item transport the desktop's LSP
+# shares with the PTY. There is no GPUI here and there will not be: a
+# headless process can own a terminal and a test can check it without a
+# window. `just boundaries` guards it. See `tasks/GLD-009-terminal-core-crate.md`.
+[features]
+default = ["adaptive-terminal-refresh"]
+
+# Kept identical to the desktop crate's feature of the same name: the
+# adaptive-refresh eligibility fields and methods live on the emulator type
+# and stay compiled (or not) exactly as the desktop's default build had them.
+adaptive-terminal-refresh = []
+native-preview = ["dep:serde_json"]
+# Test instrumentation the desktop's own tests call cross-crate.
+# A crate's cfg(test) does not reach dependent builds, so the move exposes
+# these helpers as a feature the desktop turns on in its dev-dependency.
+test-support = []
+
+[lib]
+name = "guild_terminal"
+path = "src/lib.rs"
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+portable-pty = { workspace = true }
+tokio = { version = "1.53", default-features = false, features = ["sync", "macros", "rt"] }
+libc = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+percent-encoding = "2.3.2"
+guild-session = { path = "../session" }
+tempfile = { workspace = true }
+serde_json = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1.53", default-features = false, features = ["rt", "time"] }

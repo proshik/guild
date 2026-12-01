@@ -13,8 +13,8 @@ path = "src/lib.rs"
 
 [features]
 default = ["adaptive-terminal-refresh"]
-native-preview = []
-adaptive-terminal-refresh = []
+native-preview = ["guild-terminal/native-preview"]
+adaptive-terminal-refresh = ["guild-terminal/adaptive-terminal-refresh"]
 native-policy-probe = ["native-preview", "gpui/profiler"]
 notice-preview = []
 
@@ -69,6 +69,7 @@ gif = "=0.14.2"
 shell-words = "1.1.1"
 percent-encoding = "2.3.2"
 guild-session = { path = "../session" }
+guild-terminal = { path = "../terminal", default-features = false }
 gpui = { workspace = true }
 gpui-kit = { workspace = true }
 alacritty_terminal = { workspace = true }
@@ -156,6 +157,7 @@ block2 = { workspace = true }
 cc = { workspace = true }
 
 [dev-dependencies]
+guild-terminal = { path = "../terminal", default-features = false, features = ["test-support"] }
 # The locked GPUI renderer trait returns this image type; tests record scenes only.
 image = { version = "=0.25.9", default-features = false }
 tokio = { version = "1.53", default-features = false, features = ["rt", "time"] }

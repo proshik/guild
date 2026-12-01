@@ -1,7 +1,7 @@
 //! Deterministic local harness failure fixture using the production pane/launcher.
 use crate::{Body, Root};
 use gpui::{App, AppContext, Entity, Window};
-use guild_session::{Desk, Runs, Seat, SessionMode, SessionRecord};
+use guild_session::{Desk, Seat, SessionRecord};
 use std::path::Path;
 
 pub fn root(fixture: &Path, _window: &mut Window, cx: &mut App) -> anyhow::Result<Entity<Root>> {
@@ -28,11 +28,7 @@ pub fn root(fixture: &Path, _window: &mut Window, cx: &mut App) -> anyhow::Resul
         root.settings.launch_prefixes.set(kind, program.to_string_lossy().into_owned());
         root.settings.language = if std::env::var("GUILD_FAILURE_RU").as_deref() == Ok("1") { guild_session::Language::Russian } else { guild_session::Language::English };
         let seat = Seat { workspace: root.desk.active_workspace(), project };
-        let runs = match kind {
-            guild_session::HarnessKind::Claude => Runs::Claude(SessionMode::Terminal),
-            guild_session::HarnessKind::Codex => Runs::Codex(SessionMode::Terminal),
-            guild_session::HarnessKind::OpenCode => Runs::OpenCode(SessionMode::Terminal),
-        };
+        let runs = root.runs_for_pick(kind);
         let session = root.desk.add_session(SessionRecord::new("Harness failure fixture".into(), seat, fixture.into(), runs));
         let body = Body::open(session, runs, fixture, Some(guild_session::Conversation::New(session.to_string())), &root.settings, root.theme,
             None, root.hook_launch(), Some("fixture initial assignment; NEVER REPLAY".into()), None, &root.start_size, cx);

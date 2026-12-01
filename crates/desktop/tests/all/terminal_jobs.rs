@@ -1,6 +1,39 @@
 use guild_desktop::terminal::emulator::{Emulator, GridSize};
+use guild_terminal::terminal::emulator::wait_for;
 use portable_pty::CommandBuilder;
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+fn assert_local_osc7(supervised: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args([
+        "-c",
+        r#"cd /tmp && printf '\033]7;file://%s/tmp\007' "$(/bin/hostname)""#,
+    ]);
+    let size = GridSize::new(80, 24);
+    let emulator = if supervised {
+        Emulator::spawn_job(command, temp.path(), size)
+    } else {
+        Emulator::spawn(command, temp.path(), size)
+    }
+    .unwrap();
+
+    assert!(wait_for(
+        || emulator.live_cwd().as_deref() != Some(temp.path())
+    ));
+    assert_eq!(emulator.live_cwd().as_deref(), Some(Path::new("/tmp")));
+}
+
+#[test]
+fn local_osc7_updates_a_programmatic_terminal() {
+    assert_local_osc7(false);
+}
+
+#[test]
+fn local_osc7_updates_a_programmatic_job() {
+    assert_local_osc7(true);
+}
 
 fn completed(emulator: &mut Emulator) -> portable_pty::ExitStatus {
     let until = Instant::now() + Duration::from_secs(8);

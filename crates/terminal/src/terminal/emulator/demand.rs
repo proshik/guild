@@ -4,20 +4,20 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
-pub(crate) const INTERVAL: Duration = Duration::from_nanos(8_333_334);
+pub const INTERVAL: Duration = Duration::from_nanos(8_333_334);
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Capture {
+pub struct Capture {
     pub epoch: u64,
     pub generation: u64,
 }
 #[derive(Debug, PartialEq)]
-pub(crate) enum Action {
+pub enum Action {
     Idle,
     Wait(Duration),
     Notify,
 }
 #[derive(Default)]
-pub(crate) struct Demand {
+pub struct Demand {
     state: Mutex<State>,
     pub signal: Arc<Notify>,
 }
@@ -35,7 +35,7 @@ struct State {
 }
 impl Demand {
     #[cfg(feature = "native-preview")]
-    pub(crate) fn probe_state(&self) -> serde_json::Value {
+    pub fn probe_state(&self) -> serde_json::Value {
         let s = self.state.lock().unwrap();
         serde_json::json!({"latest":s.latest,"ack":s.ack,"epoch":s.epoch,"shown":s.shown,"adaptive":s.adaptive,"queued":s.queued,"awaiting_paint":s.awaiting,"closed":s.closed})
     }

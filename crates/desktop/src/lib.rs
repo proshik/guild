@@ -2130,7 +2130,7 @@ pub mod local_search;
 
 pub mod project_search;
 
-mod transport;
+use guild_terminal::transport;
 
 mod source_occurrences;
 

@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 static ALIVE: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 
 /// A terminal tagged `tag` hung up: its process is going.
-pub(crate) fn begin(tag: &str) {
+pub(super) fn begin(tag: &str) {
     *ALIVE.lock().unwrap().entry(tag.to_owned()).or_default() += 1;
 }
 
 /// That terminal's process has been reaped.
-pub(crate) fn end(tag: &str) {
+pub(super) fn end(tag: &str) {
     let mut alive = ALIVE.lock().unwrap();
     if let Some(count) = alive.get_mut(tag) {
         *count -= 1;
@@ -28,6 +28,16 @@ pub(crate) fn end(tag: &str) {
             alive.remove(tag);
         }
     }
+}
+
+#[cfg(feature = "test-support")]
+pub fn begin_for_test(tag: &str) {
+    begin(tag);
+}
+
+#[cfg(feature = "test-support")]
+pub fn end_for_test(tag: &str) {
+    end(tag);
 }
 
 /// Whether a process of `tag`'s is still going.

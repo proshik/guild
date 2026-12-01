@@ -1,0 +1,8 @@
+//! The portable terminal core: the emulator state, the PTY reader, the OSC
+//! parsing (OSC 7, 133, 7501, XTVERSION and the semantic queue), the OSC 7501
+//! record table, process ownership, and the byte/item transport the desktop's
+//! LSP also uses. No GPUI: a headless process can own a terminal and a test
+//! can check it without a window. `just boundaries` forbids GPUI here.
+
+pub mod terminal;
+pub mod transport;

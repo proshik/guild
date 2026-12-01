@@ -180,7 +180,7 @@ impl Job {
     }
     // Keep the real cleanup worker, but let tests order the UI publication
     // independently of its reader event. The worker retains its original slot.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn hold_publication(&mut self) -> Arc<Mutex<Completion>> {
         self.result = Arc::new(Mutex::new(None));
         self.result.clone()

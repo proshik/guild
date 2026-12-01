@@ -532,11 +532,8 @@ mod adaptive_tests {
 }
 
 // The desktop eligibility test drives the same event batching as a PTY reader.
-#[cfg(all(test, feature = "adaptive-terminal-refresh"))]
-pub(in crate::terminal) fn test_batched_output(
-    experimental: bool,
-    adaptive: bool,
-) -> Vec<TerminalEvent> {
+#[cfg(all(feature = "test-support", feature = "adaptive-terminal-refresh"))]
+pub fn test_batched_output(experimental: bool, adaptive: bool) -> Vec<TerminalEvent> {
     let demand = Arc::new(Demand::default());
     demand.policy(true, adaptive);
     let shared = Arc::new(Shared {

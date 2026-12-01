@@ -4,7 +4,7 @@ use std::{io, path::Path};
 fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
-pub(crate) fn prepare(command: &mut CommandBuilder) -> io::Result<Option<tempfile::TempDir>> {
+pub fn prepare(command: &mut CommandBuilder) -> io::Result<Option<tempfile::TempDir>> {
     let shell = command
         .get_argv()
         .first()

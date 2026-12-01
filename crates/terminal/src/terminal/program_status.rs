@@ -307,7 +307,7 @@ pub const CHANGE_LIMIT: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootChange {
     pub sequence: u64,
-    pub(crate) at: std::time::Instant,
+    pub at: std::time::Instant,
     pub record: Option<Report>,
 }
 

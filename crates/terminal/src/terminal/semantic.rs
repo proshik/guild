@@ -10,7 +10,7 @@ const LIMIT: usize = 1024;
 const STATUS_LIMIT: usize = 1024;
 const PAYLOAD: usize = 8192;
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Semantic {
+pub enum Semantic {
     Cwd(String),
     Command(String),
     BeforeInput,
@@ -51,7 +51,7 @@ enum State {
     Overflow,
     OverflowEscape,
 }
-pub(crate) struct ShellProcessor {
+pub struct ShellProcessor {
     processor: Processor<StdSyncHandler>,
     state: State,
     held: Vec<u8>,
@@ -73,7 +73,7 @@ pub(crate) struct ShellProcessor {
 }
 impl ShellProcessor {
     /// Nonce is a fresh random session UUID, never exposed to the child.
-    pub(crate) fn new(nonce: String) -> Self {
+    pub fn new(nonce: String) -> Self {
         Self {
             processor: Processor::new(),
             state: State::Ground,
@@ -91,16 +91,16 @@ impl ShellProcessor {
         }
     }
     #[cfg(feature = "adaptive-terminal-refresh")]
-    pub(crate) fn visible_advanced(&self) -> bool {
+    pub fn visible_advanced(&self) -> bool {
         self.visible_advanced
     }
-    pub(crate) fn sync_timeout(&self) -> &StdSyncHandler {
+    pub fn sync_timeout(&self) -> &StdSyncHandler {
         self.processor.sync_timeout()
     }
-    pub(crate) fn sync_bytes_count(&self) -> usize {
+    pub fn sync_bytes_count(&self) -> usize {
         self.processor.sync_bytes_count()
     }
-    pub(crate) fn stop_sync<H: Handler>(
+    pub fn stop_sync<H: Handler>(
         &mut self,
         handler: &mut H,
         semantic: impl FnMut(&mut H, Semantic),
@@ -112,7 +112,7 @@ impl ShellProcessor {
             status_pending: &mut self.status_pending,
         });
     }
-    pub(crate) fn advance<H: Handler>(
+    pub fn advance<H: Handler>(
         &mut self,
         handler: &mut H,
         input: &[u8],

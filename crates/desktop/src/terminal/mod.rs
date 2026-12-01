@@ -10,32 +10,45 @@
 //! ANSI parsing is still done by `alacritty_terminal`. Ours here is only what
 //! touches the screen: colours, line runs, keys, size.
 //!
-//! - [`emulator`] — the process, the pty and the grid state. No GPUI: the
-//!   grid can be checked by feeding it bytes.
-//! - [`palette`] — from an ANSI code to a colour aligned with the design
-//!   system.
-//! - [`paint`] — from cells into runs of one style.
-//! - [`keys`] — from a key press into bytes.
-//! - [`mouse`] — reporting the wheel to a program that asked to read the
-//!   mouse itself, as `claude` does.
-//! - [`scroll`] — from a scroll event into rows of history; a trackpad
-//!   sends pixels, not notches.
-//! - [`shell`] — which shell to run in an ordinary terminal tab.
-//! - [`font`] — which font to draw with: shell prompts need a Nerd Font,
-//!   otherwise the glyphs turn into boxes.
-//! - [`reply`] — the answers to what a program asks the terminal: its
-//!   identity, where the cursor is, a colour, a size. M5.12.
-//! - [`find`] — a word found in the history, case and pattern as asked.
-//!   M5.12.
-//! - [`select`] — a selection by a double-click, a triple-click, a shift-click
-//!   and Select All. M5.12.
-//! - [`links`] — a URL or a `path:line:column` found in the output. M5.12.
-//! - [`facts`] — what the window knows about a tab without reading it.
-//! - [`view`] — the whole tab.
+//! The emulator core — the PTY, the grid state, the OSC parsing (OSC 7, 133,
+//! 7501, XTVERSION and the semantic queue), the OSC 7501 record table, process
+//! ownership and the byte/item transport — lives in `guild_terminal`, a crate
+//! without GPUI. The desktop re-exports it here so the rest of the window keeps
+//! its `crate::terminal::…` paths.
 
-pub mod emulator;
+pub mod emulator {
+    pub use super::launch::Emulator;
+    #[cfg(feature = "adaptive-terminal-refresh")]
+    pub(super) use guild_terminal::terminal::emulator::demand;
+    #[cfg(all(test, feature = "adaptive-terminal-refresh"))]
+    pub(super) use guild_terminal::terminal::emulator::test_batched_output;
+    pub use guild_terminal::terminal::emulator::{
+        GridSize, Listener, SharedTerm, TerminalError, TerminalEvent, command_line,
+    };
+    pub(crate) use guild_terminal::terminal::emulator::{INPUT_BYTES, JobCompletion};
+    #[cfg(test)]
+    pub(super) use guild_terminal::terminal::emulator::{text_of, wait_for};
+}
+pub use guild_terminal::terminal::failure;
+pub(crate) mod ownership {
+    pub(crate) use guild_terminal::terminal::ownership::{
+        Holder, Snapshot, await_holders, monotonic_birth, quiescent_session,
+    };
+}
+pub use guild_terminal::terminal::program_status;
+pub use guild_terminal::terminal::reply;
+pub use guild_terminal::terminal::resize;
+pub mod retiring {
+    pub use guild_terminal::terminal::retiring::{alive, wait_gone};
+    #[cfg(test)]
+    pub(crate) use guild_terminal::terminal::retiring::{
+        begin_for_test as begin, end_for_test as end,
+    };
+}
+pub(crate) use guild_terminal::terminal::shell_integration;
+pub use guild_terminal::terminal::xtversion;
+
 pub mod facts;
-pub mod failure;
 pub mod find;
 mod find_worker;
 pub mod font;
@@ -45,22 +58,13 @@ mod launch;
 mod launch_prefix;
 pub mod links;
 pub mod mouse;
-pub(crate) mod ownership;
 pub mod paint;
 pub mod palette;
-pub mod program_status;
-pub mod reply;
-pub mod resize;
-pub mod retiring;
 pub mod scroll;
 pub mod select;
-mod semantic;
 pub mod shell;
-pub(crate) mod shell_integration;
-mod shell_state;
 pub mod sprite;
 pub mod view;
-pub mod xtversion;
 
 #[cfg(feature = "adaptive-terminal-refresh")]
 pub(crate) mod refresh;

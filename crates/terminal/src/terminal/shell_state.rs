@@ -13,14 +13,14 @@ struct Span {
     cwd: Arc<Option<PathBuf>>,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct Command {
+pub struct Command {
     pub prompt: Point,
     pub input: Option<Point>,
     pub output: Option<Point>,
     pub end: Option<Point>,
     pub status: Option<i32>,
 }
-pub(crate) struct ShellState {
+pub struct ShellState {
     launch: PathBuf,
     current: Arc<Option<PathBuf>>,
     locations: BTreeMap<i64, Vec<Span>>,

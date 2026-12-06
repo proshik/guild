@@ -4,7 +4,7 @@ use guild_session::server::{
     rpc,
 };
 use guild_terminal::terminal::{
-    emulator::{Emulator, GridSize, Launch, TerminalEvent},
+    emulator::{CleanupReceipt, Emulator, GridSize, Launch, TerminalEvent},
     reply,
 };
 use portable_pty::CommandBuilder;
@@ -114,11 +114,13 @@ impl Terminal {
 pub(crate) struct Terminals {
     pub entries: Vec<Terminal>,
     pub revision: u64,
+    failed_starts: Vec<CleanupReceipt>,
+    unverified_start: bool,
 }
 
 impl Terminals {
     pub(crate) fn open(&mut self, command: Command, hostname: &str) -> Result<TerminalId, Failure> {
-        if self.entries.len() >= MAX_TERMINALS {
+        if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
             return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
         }
         let session = command.session.unwrap_or_default();
@@ -149,16 +151,21 @@ impl Terminals {
                     "terminal shell integration could not start",
                 )
             })?;
+        let cleanup = CleanupReceipt::default();
+        self.failed_starts.push(cleanup.clone());
         let mut emulator = Emulator::spawn_server(
             builder,
             &command.cwd,
             GridSize::new(command.geometry[0].into(), command.geometry[1].into()),
             Launch {
                 hostname: hostname.to_owned(),
+                cleanup: Some(cleanup),
                 ..Default::default()
             },
         )
         .map_err(|_| (rpc::ADMISSION_REFUSED, "terminal could not start"))?;
+        // A successful open now owes its cleanup through the inventory entry.
+        self.failed_starts.pop();
         emulator.hold_shell_material(material);
         let id = TerminalId {
             session,
@@ -203,7 +210,19 @@ impl Terminals {
         }
     }
 
+    fn settle_failed_starts(&mut self) {
+        self.failed_starts
+            .retain(|receipt| match receipt.settled() {
+                None => true,
+                Some(verified) => {
+                    self.unverified_start |= !verified;
+                    false
+                }
+            });
+    }
+
     pub(crate) fn tick(&mut self) {
+        self.settle_failed_starts();
         let mut i = 0;
         while i < self.entries.len() {
             let terminal = &mut self.entries[i];
@@ -270,7 +289,14 @@ impl Terminals {
                 receipt.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Ok(true)
             });
         }
-        if !confirmed {
+        while !self.failed_starts.is_empty() {
+            self.settle_failed_starts();
+            if self.failed_starts.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !confirmed || self.unverified_start || !self.failed_starts.is_empty() {
             return Err(unverified_cleanup());
         }
         Ok(())

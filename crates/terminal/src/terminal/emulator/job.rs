@@ -98,6 +98,21 @@ impl Drop for Owner {
     }
 }
 
+pub(super) fn finish_failed_start(
+    child: Box<dyn Child + Send + Sync>,
+    pid: libc::pid_t,
+    master_anchor: std::fs::File,
+) -> bool {
+    Owner {
+        child,
+        pid,
+        reaped: false,
+        master_anchor: Some(master_anchor),
+    }
+    .finish(true)
+    .is_ok()
+}
+
 fn only_leader_in_group(leader: libc::pid_t) -> bool {
     let mut members = [0 as libc::pid_t; 2];
     // Darwin can answer EPERM to killpg(0) for a lone zombie. Two slots
@@ -158,7 +173,17 @@ pub(super) fn session_groups(leader: libc::pid_t) -> Option<Vec<libc::pid_t>> {
             sid if sid == leader => {
                 let group = unsafe { libc::getpgid(pid) };
                 if group > 0 {
-                    groups.push(group);
+                    // The PID may have changed hands between the two queries.
+                    match unsafe { libc::getsid(pid) } {
+                        sid if sid == leader => groups.push(group),
+                        sid if sid < 0
+                            && std::io::Error::last_os_error().raw_os_error()
+                                != Some(libc::ESRCH) =>
+                        {
+                            return None;
+                        }
+                        _ => (),
+                    }
                 } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                     return None;
                 }

@@ -748,3 +748,25 @@ The saved review files still match their baseline SHA-256 digests.
 Throughput parity remains **FAIL**, system Copy remains **UNVERIFIED** and
 Clear Terminal is out of scope. No new benchmark, review, staging or
 publication took place.
+
+### Follow-up: two process-cleanup corrections
+
+Baseline `cfacd442fb041c62e204c88b5f3bf8b685b5228f`. The original Close
+Project trial on this commit passed; its receipt and screenshots remain in
+`cfacd44-check.upMLFHUg/native-state`.
+
+| Finding | Baseline and corrected evidence |
+| --- | --- |
+| `adversarial-1` | **RED → GREEN, simulated census.** With the same confirmed member and no child-group leader record, cleanup previously skipped the group. It now selects the group from a fresh session census while the PTY leader is still reserved. Old, absent and unconfirmed groups grant no signal authority. No synthetic process IDs reached OS calls (`cfacd44-check.upMLFHUg/census.log`, `cleanup-fix.Q6MUv9y3/census-green.log`, `targeted.log`). A real group with its own leader already reaped was not recreated: **UNVERIFIED**. |
+| `adversarial-8` | **RED → GREEN, real disposable PTY and simulated cleanup evidence.** Before the correction the server closed cleanly without checking the modeled outstanding work. Now the failed launch has a receipt registered before spawn. The reaper checks the owned session, and both runtime and installation witnesses remain after Stop or grace expiry if verification fails. Suppressing just the receipt after the real child was reaped also retained both witnesses at the shutdown deadline. The neighboring shell answered before shutdown. With real verified cleanup, and separately with a refusal before spawn, Stop retired both witnesses. An actual extra group during partial startup was not created: **UNVERIFIED** (`cfacd44-check.upMLFHUg/witness.log`, `cleanup-fix.Q6MUv9y3/witness-green.log`, `missing-receipt-green.log`). |
+
+The short Close Project check after the corrections also **PASS**: the
+signed non-key preview removed the exact project, tab and PTY; the other
+shell accepted input at the same PID and boot. See `close-project.log` and
+`native-state/` in `cleanup-fix.Q6MUv9y3`. All fault seams were confined to
+scratch. The isolated `just check`, separate `just test-headless`, and
+`git diff --check` passed with the rustup-selected Rust 1.98.0. The first
+attempt used a temporary path longer than Darwin's Unix socket limit; the
+successful runs used private short paths (`just-check-short.log`,
+`just-test-headless-short.log`). This follow-up does not change the rollout
+or close GLD-011.

@@ -266,25 +266,39 @@ impl Hangup {
             })
     }
 
-    /// Kill what is left: the leader's group, and every other group still
-    /// of the leader's session. Called while the leader is unreaped, so the
-    /// session's number is still ours and nobody else's.
-    fn kill_survivors(&self) {
-        if self.gone() {
+    fn kill_survivors(&mut self, verify_session: bool) {
+        let Some(leader) = self.leader else { return };
+        if !verify_session && self.gone() {
             return;
         }
-        for group in &self.groups {
-            // SAFETY: getsid asks; killpg goes to the leader's own group or
-            // to a group of its session.
-            let ours = Some(*group) == self.leader
-                || self
-                    .leader
-                    .is_some_and(|leader| unsafe { libc::getsid(*group) } == leader);
-            if ours {
-                unsafe { libc::killpg(*group, libc::SIGKILL) };
-            }
+        let targets = cleanup_targets(
+            leader,
+            (!verify_session).then_some(self.groups.as_slice()),
+            job::session_groups(leader),
+        );
+        for &group in &targets {
+            // SAFETY: the leader is unreaped; other groups came from this session's fresh census.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        if verify_session {
+            self.groups.extend(targets);
+            self.groups.sort_unstable();
+            self.groups.dedup();
         }
     }
+}
+
+fn cleanup_targets(
+    leader: libc::pid_t,
+    tty_scope: Option<&[libc::pid_t]>,
+    census: Option<Vec<libc::pid_t>>,
+) -> Vec<libc::pid_t> {
+    let mut groups = census.unwrap_or_default();
+    groups.retain(|group| *group == leader || tty_scope.is_none_or(|scope| scope.contains(group)));
+    if !groups.contains(&leader) {
+        groups.push(leader);
+    }
+    groups
 }
 
 /// The process groups with a process whose controlling terminal is
@@ -588,8 +602,8 @@ impl Emulator {
         // Fallible descriptor preparation must not leave an ordinary child
         // alive when construction returns an error. Local PTY owners drop here.
         let (pty_writer, mut reader) = prepare(pty.master.as_ref())?;
-        let starting_child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>> =
-            Arc::new(Mutex::new(None));
+        type StartingChild = (Box<dyn Child + Send + Sync>, Option<std::fs::File>);
+        let starting_child: Arc<Mutex<Option<StartingChild>>> = Arc::new(Mutex::new(None));
         let failed_start = starting_child.clone();
         let teardown: Teardown = Arc::new(Mutex::new(None));
         let closing = teardown.clone();
@@ -599,17 +613,23 @@ impl Emulator {
             if let Some(close) = closing.lock().unwrap().take() {
                 close();
             }
-            if let Some(mut child) = failed_start.lock().unwrap().take() {
-                // This ordinary leader is still unreaped: only its original group.
-                if let Some(pid) = child.process_id() {
-                    unsafe {
-                        libc::killpg(pid as i32, libc::SIGKILL);
+            if let Some((mut child, anchor)) = failed_start.lock().unwrap().take() {
+                let verified = match (child.process_id(), anchor) {
+                    (Some(pid), Some(anchor)) => {
+                        job::finish_failed_start(child, pid as libc::pid_t, anchor)
                     }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                    (pid, _) => {
+                        if let Some(pid) = pid {
+                            // SAFETY: this is the still-unreaped child's original group.
+                            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        false
+                    }
+                };
                 if let Some(receipt) = failed_cleanup {
-                    receipt.finished(false);
+                    receipt.finished(verified);
                 }
             }
         })
@@ -634,11 +654,9 @@ impl Emulator {
             ))
         })?;
 
-        let job_anchor = if supervised {
-            Some(pty_writer_anchor(pty.master.as_ref())?)
-        } else {
-            None
-        };
+        let anchor = (supervised || cleanup.is_some())
+            .then(|| pty_writer_anchor(pty.master.as_ref()))
+            .transpose()?;
         let child = pty
             .slave
             .spawn_command(command)
@@ -656,14 +674,14 @@ impl Emulator {
         let (child, job) = if supervised {
             // The supervisor retains a master alias until group cleanup/reap;
             // stopping local IO must not synthesize an early EOF for the child.
-            let anchor = job_anchor.expect("prepared supervisor anchor");
+            let anchor = anchor.expect("prepared supervisor anchor");
             let (job, supervisor) =
                 job::Job::start(child, sender.signal(), anchor, cleanup.clone())
                     .map_err(TerminalError::Supervise)?;
             io_workers.handles.push(supervisor);
             (None, Some(job))
         } else {
-            (Some(child), None)
+            (Some((child, anchor)), None)
         };
 
         *starting_child.lock().unwrap() = child;
@@ -930,7 +948,11 @@ impl Emulator {
             input_refusal: None,
             teardown,
             retire_tag: None,
-            child: starting_child.lock().unwrap().take(),
+            child: starting_child
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(child, _)| child),
             job,
             retain_exit: cleanup.is_some(),
             cleanup,
@@ -1118,12 +1140,7 @@ impl Emulator {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            if verify_session && let Some(groups) = hangup.leader.and_then(job::session_groups) {
-                hangup.groups.extend(groups);
-                hangup.groups.sort_unstable();
-                hangup.groups.dedup();
-            }
-            hangup.kill_survivors();
+            hangup.kill_survivors(verify_session);
             // Keep the tty alive until signals are sent, then close it before
             // wait: a dying Darwin leader can itself wait on the master.
             drop(discard);
@@ -1967,6 +1984,22 @@ pub fn command_line(pid: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_targets_follow_censused_members_not_old_tty_groups() {
+        let leader = 10;
+        let group_with_only_a_member = 21;
+        let no_longer_owned = 22;
+        let absent = 23;
+        let tty = [leader, group_with_only_a_member, no_longer_owned, absent];
+        let census = [leader, group_with_only_a_member, 24];
+        assert_eq!(
+            cleanup_targets(leader, Some(&tty), Some(census.to_vec())),
+            [leader, group_with_only_a_member],
+        );
+        assert_eq!(cleanup_targets(leader, None, Some(census.to_vec())), census);
+        assert_eq!(cleanup_targets(leader, Some(&tty), None), [leader]);
+    }
 
     #[test]
     fn recovery_quiescence_rechecks_a_member_that_forks_then_disappears() {
@@ -3879,6 +3912,53 @@ thread_local! {
 #[cfg(test)]
 mod partial_input_tests {
     use super::*;
+
+    #[test]
+    fn tracked_reader_setup_failure_settles_after_verified_reaping() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cleanup = CleanupReceipt::default();
+        let mut cmd = CommandBuilder::new("/bin/sleep");
+        cmd.arg("15");
+        FAIL_PARTIAL_INPUT.with(|f| f.set(true));
+        let result = Emulator::spawn_server(
+            cmd,
+            cwd.path(),
+            GridSize::new(80, 24),
+            Launch {
+                cleanup: Some(cleanup.clone()),
+                ..Launch::default()
+            },
+        );
+        assert!(matches!(result, Err(TerminalError::Supervise(_))));
+        let (pid, finished, _) = PARTIAL_INPUT_OWNER.with(|o| o.borrow_mut().take().unwrap());
+        assert!(wait_for(
+            || finished.load(std::sync::atomic::Ordering::Acquire)
+        ));
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert_eq!(cleanup.settled(), Some(true));
+    }
+
+    #[test]
+    fn tracked_refusal_before_spawn_leaves_no_cleanup_to_prove() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cleanup = CleanupReceipt::default();
+        let result = Emulator::spawn_server(
+            CommandBuilder::new("/bin/sh"),
+            &cwd.path().join("missing"),
+            GridSize::new(80, 24),
+            Launch {
+                cleanup: Some(cleanup.clone()),
+                ..Launch::default()
+            },
+        );
+        assert!(matches!(result, Err(TerminalError::Pty(_))));
+        assert_eq!(cleanup.settled(), Some(true));
+    }
+
     #[test]
     fn started_writer_and_supervisor_are_owned_when_reader_setup_fails() {
         for supervised in [false, true] {

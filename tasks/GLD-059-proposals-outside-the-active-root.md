@@ -23,7 +23,7 @@ An agent's edit proposal (`openDiff`) is placed by the deepest open root
 containing its file, but where it is shown and when it is withdrawn are
 still worked out from the active workspace and from the tree's project.
 For a file under a different root than the one in front — a member of a
-group folder, most often — three things go wrong:
+group folder, most often — the following problems have been reported:
 
 1. A session started without `--front` in workspace A, while B is in
    front, proposes an edit to a member file held only by A: the proposal is
@@ -37,6 +37,14 @@ group folder, most often — three things go wrong:
    member's root survives, and Accept can still send `FILE_SAVED` for the
    old path — the CLI would then write a file at a path the person has just
    moved away from.
+4. Claude Code calls `Edit` in a session for project A. While the edit is
+   awaiting confirmation and project B is active, a diff with an **Apply**
+   button appears over B. This is a user report, not yet reproduced. Guild's
+   `openDiff` is a candidate: it renders an Apply button
+   (`crates/desktop/src/view/diff.rs:234`) and activates and focuses the
+   proposal tab on arrival (`crates/desktop/src/root/ide.rs:553-554`).
+   Confirm whether the reported prompt came from that path or from Claude
+   Code's own permission UI.
 
 The third breaks what AGENTS.md promises about the IDE protocol: "The IDE
 protocol shows and answers; it never writes the person's files." The CLI
@@ -44,11 +52,10 @@ writes after `FILE_SAVED`; a stale path in that answer is a write the
 person did not ask for.
 
 When this task is finished, a proposal lands in a workspace that holds its
-root, is shown with its tab, and is withdrawn when its file moves, whichever
-Explorer moved it.
+root, is shown with its tab without interrupting another project, and is
+withdrawn when its file moves, whichever Explorer moved it.
 
-**Reported by code review of GLD-055, not reproduced yet** — three
-findings, one subject.
+Cases 1–3 were reported in code review of GLD-055 and have not been reproduced.
 
 ## Acceptance
 
@@ -71,7 +78,15 @@ findings, one subject.
       roots, both while the rename/move is pending and when it completes.
 - [ ] WHEN Accept is pressed on a proposal whose file is being moved or
       renamed from any Explorer THEN no `FILE_SAVED` is sent.
-- [ ] WHEN a proposal's file is in the active root THEN nothing changes.
+- [ ] WHEN A's request arrives while B is active, whether A and B share a
+      workspace or belong to different workspaces, THEN B keeps its active
+      tab and keyboard focus. Nothing opens over B or switches the project or
+      workspace. Any waiting indicator on A's session is passive.
+- [ ] WHEN the person returns to A's requesting session THEN the same pending
+      request is available exactly once. Apply answers the request once and the
+      CLI writes the edit; Reject answers it once without changing the file.
+- [ ] WHEN the requesting session and the file's root are already in focus
+      THEN the usual confirmation still opens and both Apply and Reject work.
 
 ## Checks
 
@@ -79,7 +94,13 @@ findings, one subject.
 - The tests drive the IDE handler and the Explorer's rename/move in a
   `Root`, with two workspaces and a group folder with a member, and assert
   on the IDE answer sent, not only on the tabs.
-- No live agent: a provider is not launched.
+- Reproduce case 4 with a temporary file in an isolated Guild window. Identify
+  which UI shows the prompt before changing code. Check Apply and Reject
+  separately with A and B in the same workspace, with A and B in different
+  workspaces, and with A already focused. Check both prompt placement and
+  file contents after each answer.
+- Automated checks do not launch a provider. Run the live Claude Code check
+  only with explicit permission; the person answers any real permission prompt.
 
 ## Limits / non-goals
 

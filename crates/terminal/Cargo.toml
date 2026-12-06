@@ -22,7 +22,7 @@ native-preview = ["dep:serde_json"]
 # Test instrumentation the desktop's own tests call cross-crate.
 # A crate's cfg(test) does not reach dependent builds, so the move exposes
 # these helpers as a feature the desktop turns on in its dev-dependency.
-test-support = []
+test-support = ["guild-session/test-support"]
 
 [lib]
 name = "guild_terminal"
@@ -30,6 +30,7 @@ path = "src/lib.rs"
 
 [dependencies]
 alacritty_terminal = { workspace = true }
+unicode-width = "0.2.0"
 portable-pty = { workspace = true }
 tokio = { version = "1.53", default-features = false, features = ["sync", "macros", "rt"] }
 libc = { workspace = true }
@@ -45,4 +46,5 @@ serde_json = { workspace = true, optional = true }
 cc = { workspace = true }
 
 [dev-dependencies]
+guild-session = { path = "../session", features = ["test-support"] }
 tokio = { version = "1.53", default-features = false, features = ["rt", "time"] }

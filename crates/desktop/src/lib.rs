@@ -127,9 +127,13 @@ pub mod workspaces;
 /// or there were none, and the `terminate:` this sends must not be
 /// cancelled to ask them again. M5.11's decision 20.
 pub fn quit(cx: &mut gpui::App) {
-    system::allow_termination();
-    cx.quit();
+    if !root::server::quit_after_standalone_cleanup(cx) {
+        system::allow_termination();
+        cx.quit();
+    }
 }
+
+pub use root::server::DesktopStartup;
 
 pub use actions::{
     About, AddProject, ClearRecent, ClearTerminal, ClosePanel, CloseProject, CloseTab,
@@ -816,6 +820,9 @@ pub struct Root {
     /// The popup a project's `+` opens, while it is up — M12.2.
     new_worktree: Option<crate::view::new_worktree::NewWorktree>,
     worktree_removal: Option<crate::view::worktree_removal::Confirmation>,
+    session_server_prompt: Option<crate::view::session_server::Prompt>,
+    session_server_recovery: bool,
+    blocked_terminal_restores: std::collections::HashSet<SessionId>,
     worktree_tooltips: gpui::Entity<gpui_kit::base::TooltipOverlay>,
     /// The row whose action last asked `worktree_tooltips` to show.
     worktree_tooltip_owner: std::rc::Rc<std::cell::RefCell<Option<String>>>,
@@ -1436,6 +1443,9 @@ impl Root {
             clone_project: None,
             new_worktree: None,
             worktree_removal: None,
+            session_server_prompt: None,
+            session_server_recovery: false,
+            blocked_terminal_restores: Default::default(),
             worktree_tooltips: gpui::AppContext::new(cx, |_| gpui_kit::base::TooltipOverlay::new()),
             worktree_tooltip_owner: Default::default(),
             hovered_worktree: None,
@@ -1612,6 +1622,7 @@ impl Root {
                 heard.set(heard.get().wrapping_add(1));
             }
         }));
+        root.observe_session_server(cx);
         root
     }
 

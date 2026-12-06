@@ -1,0 +1,886 @@
+//! Local session-server admission and lifetime, independent of Desktop and GPUI.
+
+mod peer;
+mod terminals;
+mod viewing;
+
+use base64::Engine as _;
+use guild_session::server::{
+    client::{Command, Display, TerminalId},
+    handshake::{
+        Capability, Endpoint, Hello, Limits, MAX_PASTE_BYTES, PASTE_PART_BYTES, PASTE_TIMEOUT,
+        negotiate,
+    },
+    local::StateDirectory,
+    receipts::{Admission, OperationId, Pool, ReceiptError, Receipts},
+    rpc::{self, Outcome, Reply, Request},
+    socket::LocalListener,
+};
+use peer::{Call, Decision, Peer, ScreenWork};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+/// Time allowed for a new interactive Desktop after publication or detach.
+pub const GRACE_PERIOD: Duration = Duration::from_secs(60);
+const MAX_PEERS: usize = 8;
+const DESKTOP_PEER_RESERVE: usize = 2;
+const CONTROL_TICK: Duration = Duration::from_millis(20);
+const RECEIPT_RETRY: Duration = Duration::from_secs(30);
+
+/// Serve one published endpoint until the interactive grace period expires.
+/// Returns after closing the endpoint and joining every connection worker.
+pub fn serve(
+    listener: LocalListener<'_>,
+    state: &StateDirectory,
+    endpoint: Endpoint,
+    grace: Duration,
+) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let (queue, inbox) = mpsc::sync_channel::<Call>(MAX_PEERS);
+    let mut peers: Vec<Peer> = Vec::new();
+    let mut owner = Owner {
+        state,
+        receipts: Receipts::new(endpoint.boot, 5120, 4 * 1024 * 1024, RECEIPT_RETRY)
+            .with_reserve(Pool::Control, 64, 128 * 1024)
+            .with_reserve(Pool::Input, 4096, 2 * 1024 * 1024),
+        endpoint,
+        grace,
+        deadline: listener.published_at() + grace,
+        interactive: None,
+        terminals: terminals::Terminals::default(),
+        paste: None,
+        stopping: None,
+    };
+    let run = loop {
+        if owner.paste.as_ref().is_some_and(|paste| !paste.active()) {
+            owner.paste = None;
+        }
+        owner.terminals.tick();
+        if let Some(attachment) = owner.interactive
+            && !state
+                .qualifies_desktop(attachment.pid, attachment.writer)
+                .unwrap_or(false)
+        {
+            owner.detach(attachment.peer);
+            if let Some(peer) = peers.iter().find(|peer| peer.id == attachment.peer) {
+                peer.cancel();
+            }
+        }
+        peers.retain(|peer| {
+            if peer.ended() {
+                owner.detach(peer.id);
+                false
+            } else {
+                true
+            }
+        });
+        let now = Instant::now();
+        if let Some((peer, expires)) = owner.stopping {
+            if now >= expires || !peers.iter().any(|current| current.id == peer) {
+                break Ok(());
+            }
+        } else if owner.interactive.is_none() && now >= owner.deadline {
+            break Ok(());
+        }
+        let mut accept_error = None;
+        for _ in peers.len()..MAX_PEERS {
+            match listener.accept() {
+                Ok(peer) => {
+                    if peers.len() >= MAX_PEERS - DESKTOP_PEER_RESERVE
+                        && !state.is_desktop_writer_pid(peer.pid).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if let Ok(peer) = Peer::start(peer, queue.clone()) {
+                        peers.push(peer);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::NotConnected
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    accept_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = accept_error {
+            break Err(error);
+        }
+        let wait = if owner.interactive.is_some() || owner.stopping.is_some() {
+            CONTROL_TICK
+        } else {
+            CONTROL_TICK.min(owner.deadline.saturating_duration_since(now))
+        };
+        if let Ok(call) = inbox.recv_timeout(wait) {
+            if Instant::now() >= call.expires {
+                continue;
+            }
+            if let Some(peer) = peers
+                .iter_mut()
+                .find(|peer| peer.id == call.peer && !peer.ended())
+            {
+                let decision = owner.dispatch(peer, call.request);
+                if call.response.try_send(decision).is_err() {
+                    owner.detach(peer.id);
+                    peer.cancel();
+                }
+            }
+        }
+    };
+    drop(inbox);
+    for peer in &peers {
+        peer.cancel();
+    }
+    drop(peers);
+    let closed = listener.close();
+    let cleanup = owner.terminals.stop();
+    run.and(closed).and(cleanup)
+}
+
+struct Owner<'a> {
+    state: &'a StateDirectory,
+    endpoint: Endpoint,
+    grace: Duration,
+    deadline: Instant,
+    interactive: Option<Attachment>,
+    receipts: Receipts,
+    terminals: terminals::Terminals,
+    paste: Option<Paste>,
+    stopping: Option<(Uuid, Instant)>,
+}
+
+struct Paste {
+    id: Uuid,
+    terminal: TerminalId,
+    grant: std::sync::Arc<guild_session::transport::WriteGrant>,
+    expires: Instant,
+    bytes: Vec<u8>,
+    total: usize,
+}
+
+impl Paste {
+    fn active(&self) -> bool {
+        Instant::now() < self.expires && self.grant.is_active()
+    }
+}
+
+#[derive(Deserialize)]
+struct PasteBegin {
+    #[serde(flatten)]
+    target: Target,
+    total: usize,
+}
+
+#[derive(Deserialize)]
+struct PastePart {
+    attachment: Uuid,
+    transfer: Uuid,
+    offset: usize,
+    bytes: String,
+}
+
+#[derive(Clone, Copy)]
+struct Attachment {
+    peer: Uuid,
+    pid: u32,
+    writer: Uuid,
+    id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardedStop {
+    attachment: Uuid,
+    operation: OperationId,
+    boot: Uuid,
+    inventory_revision: u64,
+}
+
+#[derive(Deserialize)]
+struct Open {
+    attachment: Uuid,
+    operation: OperationId,
+    command: Command,
+}
+
+#[derive(Deserialize)]
+struct DesktopProof {
+    writer: Uuid,
+}
+
+#[derive(Deserialize)]
+struct AttachmentProof {
+    attachment: Uuid,
+}
+
+#[derive(Deserialize)]
+struct Close {
+    #[serde(flatten)]
+    target: Target,
+    operation: OperationId,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    attachment: Uuid,
+    terminal: TerminalId,
+}
+
+#[derive(Deserialize)]
+struct Next {
+    #[serde(flatten)]
+    target: Target,
+    transfer: Uuid,
+    offset: usize,
+}
+
+#[derive(Deserialize)]
+struct Delta {
+    #[serde(flatten)]
+    target: Target,
+    base: u64,
+}
+
+#[derive(Deserialize)]
+struct Acknowledge {
+    #[serde(flatten)]
+    target: Target,
+    transfer: Uuid,
+    revision: u64,
+}
+
+#[derive(Deserialize)]
+struct Resize {
+    #[serde(flatten)]
+    target: Target,
+    operation: OperationId,
+    geometry: [u16; 2],
+    display: Option<Display>,
+}
+
+#[derive(Deserialize)]
+struct Input {
+    #[serde(flatten)]
+    target: Target,
+    operation: OperationId,
+    bytes: String,
+}
+
+impl Owner<'_> {
+    fn detach(&mut self, peer: Uuid) -> bool {
+        if self
+            .interactive
+            .is_some_and(|attachment| attachment.peer == peer)
+        {
+            self.interactive = None;
+            self.paste = None;
+            self.terminals.clear_views();
+            self.deadline = Instant::now() + self.grace;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn dispatch(&mut self, peer: &mut Peer, request: Request) -> Decision {
+        if self.stopping.is_some() {
+            return Decision::Reply(
+                answer(
+                    request.id,
+                    Err((rpc::ADMISSION_REFUSED, "session server is stopping")),
+                ),
+                true,
+            );
+        }
+        if !peer.greeted {
+            let welcome = if request.method == "hello" {
+                match serde_json::from_value::<Hello>(request.params) {
+                    Ok(hello) => negotiate(
+                        &hello,
+                        &self.endpoint,
+                        &[
+                            Capability::TerminalScreenV1,
+                            Capability::TerminalDeltaPartsV1,
+                            Capability::TerminalPastePartsV1,
+                            Capability::TerminalProxyV1,
+                        ],
+                        &[
+                            "session.list",
+                            "desktop.attach",
+                            "desktop.detach",
+                            "desktop.epoch",
+                            "terminal.open",
+                            "terminal.close",
+                            "terminal.resize",
+                            "terminal.input",
+                            "terminal.paste.begin",
+                            "terminal.paste.part",
+                            "terminal.attach",
+                            "terminal.next",
+                            "terminal.ack",
+                            "terminal.delta",
+                            "terminal.detach",
+                            "terminal.effects",
+                            "server.stop",
+                        ],
+                    )
+                    .map(|welcome| {
+                        peer.delta_parts = welcome
+                            .capabilities
+                            .contains(&Capability::TerminalDeltaPartsV1);
+                        peer.paste_parts = welcome
+                            .capabilities
+                            .contains(&Capability::TerminalPastePartsV1);
+                        peer.terminal_proxy =
+                            welcome.capabilities.contains(&Capability::TerminalProxyV1);
+                        json!(welcome)
+                    })
+                    .map_err(|_| (rpc::HANDSHAKE_REFUSED, "incompatible session server hello")),
+                    Err(_) => Err((-32602, "invalid hello parameters")),
+                }
+            } else {
+                Err((rpc::HELLO_REQUIRED, "hello must be the first request"))
+            };
+            peer.greeted = welcome.is_ok();
+            return Decision::Reply(answer(request.id, welcome), !peer.greeted);
+        }
+        let id = request.id;
+        let params = request.params;
+        let method = request.method.as_str();
+        match method {
+            "server.stop" => {
+                let reply = self.stop(peer, id, params);
+                return Decision::Reply(reply, self.stopping.is_some());
+            }
+            "terminal.open" => return Decision::Reply(self.open(peer, id, params), false),
+            "terminal.resize" => return Decision::Reply(self.resize(peer, id, params), false),
+            "terminal.close" => {
+                return Decision::Reply(self.close_terminal(peer, id, params), false);
+            }
+            "terminal.input" => return Decision::Reply(self.input(peer, id, params), false),
+            _ => {}
+        }
+        let result = match method {
+            "terminal.attach" => return screen(id, self.subscribe(peer, params)),
+            "terminal.next" => return screen(id, self.next(peer, params)),
+            "terminal.delta" => return screen(id, self.delta(peer, params)),
+            "terminal.detach" => self.unsubscribe(peer, params),
+            "terminal.paste.begin" if peer.paste_parts => self.begin_paste(peer, params),
+            "terminal.paste.part" if peer.paste_parts => self.paste_part(peer, params),
+            "terminal.ack" => self.acknowledge(peer, params),
+            "terminal.effects" => self.effects(peer, params),
+            "session.list" => Ok(json!({
+                "boot": self.endpoint.boot,
+                "inventory_revision": self.terminals.revision,
+                "sessions": self.terminals.entries.iter().map(|entry| json!({
+                    "terminal": entry.id, "name": entry.name, "running": !entry.exited,
+                    "closing": entry.is_closing(),
+                    "cleanup_unverified": entry.cleanup_unverified(),
+                })).collect::<Vec<_>>()
+            })),
+            "desktop.attach" => self.attach(peer, params),
+            "desktop.epoch" => self.refresh_epoch(peer, params),
+            "desktop.detach" => {
+                if self.detach(peer.id) {
+                    return Decision::Reply(answer(id, Ok(Value::Null)), true);
+                } else {
+                    Err((rpc::NOT_QUALIFIED, "connection has no Desktop attachment"))
+                }
+            }
+            _ => Err((-32601, "method unavailable on this session server")),
+        };
+        Decision::Reply(answer(id, result), false)
+    }
+
+    fn qualified(&self, peer: &Peer, id: Uuid) -> Result<Attachment, Failure> {
+        self.interactive
+            .filter(|attachment| {
+                attachment.peer == peer.id
+                    && attachment.id == id
+                    && !peer.ended()
+                    && self
+                        .state
+                        .qualifies_desktop(peer.pid, attachment.writer)
+                        .unwrap_or(false)
+            })
+            .ok_or((
+                rpc::NOT_QUALIFIED,
+                "connection has no current Desktop attachment",
+            ))
+    }
+
+    fn subscribe(&mut self, peer: &Peer, params: Value) -> Result<ScreenWork, Failure> {
+        let target: Target = parse(params)?;
+        self.qualified(peer, target.attachment)?;
+        let entry = self.terminals.get(target.terminal)?;
+        let source = entry.emulator.render_source();
+        Ok(entry
+            .view
+            .get_or_insert_with(Default::default)
+            .begin(source))
+    }
+
+    fn unsubscribe(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let target: Target = parse(params)?;
+        self.qualified(peer, target.attachment)?;
+        self.terminals.get(target.terminal)?.view = None;
+        Ok(Value::Null)
+    }
+
+    fn refresh_epoch(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let proof: AttachmentProof = parse(params)?;
+        let attachment = self.qualified(peer, proof.attachment)?;
+        let (epoch, admission) = self
+            .receipts
+            .issue_with_lifetime(attachment.writer, Instant::now(), peer::IO_TIMEOUT * 2)
+            .map_err(|_| (rpc::ADMISSION_REFUSED, "admission unavailable"))?;
+        Ok(
+            json!({"epoch":epoch, "retry_ms":RECEIPT_RETRY.as_millis(), "admission_ms": admission.as_millis()}),
+        )
+    }
+
+    fn close_terminal(&mut self, peer: &Peer, id: rpc::RequestId, params: Value) -> Reply {
+        let close: Close = match parse(params) {
+            Ok(close) => close,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let attachment = match self.qualified(peer, close.target.attachment) {
+            Ok(attachment) => attachment,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let intent = serde_json::to_vec(&("terminal.close", close.target.terminal)).unwrap();
+        self.mutate(
+            id,
+            attachment.writer,
+            close.operation,
+            &intent,
+            Pool::Control,
+            |owner| {
+                owner.terminals.close(close.target.terminal)?;
+                Ok(json!({"closing":true}))
+            },
+        )
+    }
+
+    fn next(&mut self, peer: &Peer, params: Value) -> Result<ScreenWork, Failure> {
+        let next: Next = parse(params)?;
+        self.qualified(peer, next.target.attachment)?;
+        let view = self
+            .terminals
+            .get(next.target.terminal)?
+            .view
+            .as_ref()
+            .ok_or(viewing::RESYNC)?;
+        Ok(view.next(next.transfer, next.offset))
+    }
+
+    fn acknowledge(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let ack: Acknowledge = parse(params)?;
+        self.qualified(peer, ack.target.attachment)?;
+        let entry = self.terminals.get(ack.target.terminal)?;
+        entry.view.as_mut().ok_or(viewing::RESYNC)?.acknowledge(
+            peer,
+            ack.transfer,
+            ack.revision,
+            &entry.emulator,
+        )
+    }
+
+    fn effects(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let target: Target = parse(params)?;
+        self.qualified(peer, target.attachment)?;
+        let entry = self.terminals.get(target.terminal)?;
+        let grant = entry
+            .view
+            .as_ref()
+            .and_then(|view| view.grant(entry.emulator.surface_epoch()))
+            .ok_or(viewing::RESYNC)?;
+        Ok(json!(entry.emulator.screen_effects(&grant)))
+    }
+
+    fn delta(&mut self, peer: &Peer, params: Value) -> Result<ScreenWork, Failure> {
+        let delta: Delta = parse(params)?;
+        self.qualified(peer, delta.target.attachment)?;
+        let entry = self.terminals.get(delta.target.terminal)?;
+        let result = entry.view.as_ref().ok_or(viewing::RESYNC)?.delta(
+            &entry.emulator,
+            delta.base,
+            peer.delta_parts,
+        );
+        if result.is_err() {
+            entry.view = None;
+        }
+        result
+    }
+
+    fn resize(&mut self, peer: &Peer, id: rpc::RequestId, params: Value) -> Reply {
+        let resize: Resize = match parse(params) {
+            Ok(resize) => resize,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let attachment = match self.qualified(peer, resize.target.attachment) {
+            Ok(attachment) => attachment,
+            Err(error) => return answer(id, Err(error)),
+        };
+        if !terminals::valid_geometry(resize.geometry)
+            || resize
+                .display
+                .as_ref()
+                .is_some_and(|display| !terminals::valid_display(display))
+        {
+            return answer(id, Err((-32602, "invalid terminal geometry or display")));
+        }
+        let intent = serde_json::to_vec(&(
+            "terminal.resize",
+            resize.target.terminal,
+            resize.geometry,
+            &resize.display,
+        ))
+        .unwrap();
+        self.mutate(
+            id,
+            attachment.writer,
+            resize.operation,
+            &intent,
+            Pool::Ordinary,
+            |owner| {
+                let entry = owner.terminals.get(resize.target.terminal)?;
+                if entry
+                    .view
+                    .as_ref()
+                    .and_then(|view| view.grant(entry.emulator.surface_epoch()))
+                    .is_none()
+                {
+                    return Err(viewing::RESYNC);
+                }
+                entry.resize(resize.geometry, resize.display);
+                Ok(Value::Null)
+            },
+        )
+    }
+
+    fn begin_paste(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let begin: PasteBegin = parse(params)?;
+        self.qualified(peer, begin.target.attachment)?;
+        if begin.total <= Limits::V1.input_bytes || begin.total > MAX_PASTE_BYTES {
+            return Err((-32602, "invalid paste size"));
+        }
+        if self.paste.as_ref().is_some_and(Paste::active) {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "a terminal paste is already pending",
+            ));
+        }
+        let entry = self.terminals.get(begin.target.terminal)?;
+        let grant = entry
+            .view
+            .as_ref()
+            .and_then(|view| view.grant(entry.emulator.surface_epoch()))
+            .ok_or(viewing::RESYNC)?;
+        if entry.exited {
+            return Err((rpc::ADMISSION_REFUSED, "terminal paste was not queued"));
+        }
+        let id = Uuid::new_v4();
+        self.paste = Some(Paste {
+            id,
+            terminal: begin.target.terminal,
+            grant,
+            expires: Instant::now() + PASTE_TIMEOUT,
+            bytes: Vec::new(),
+            total: begin.total,
+        });
+        Ok(json!({"transfer": id}))
+    }
+
+    fn paste_part(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let part: PastePart = parse(params)?;
+        self.qualified(peer, part.attachment)?;
+        let Some(mut paste) = self
+            .paste
+            .take()
+            .filter(|paste| paste.id == part.transfer && paste.active())
+        else {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "terminal paste is no longer pending",
+            ));
+        };
+        let entry = self.terminals.get(paste.terminal)?;
+        let grant = entry
+            .view
+            .as_ref()
+            .and_then(|view| view.grant(entry.emulator.surface_epoch()))
+            .filter(|grant| std::sync::Arc::ptr_eq(grant, &paste.grant))
+            .ok_or(viewing::RESYNC)?;
+        if part.offset != paste.bytes.len() || part.bytes.len() > PASTE_PART_BYTES.div_ceil(3) * 4 {
+            return Err((-32602, "invalid terminal paste part"));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(part.bytes)
+            .ok()
+            .filter(|bytes| {
+                !bytes.is_empty()
+                    && bytes.len() <= PASTE_PART_BYTES
+                    && bytes.len() <= paste.total - paste.bytes.len()
+            })
+            .ok_or((-32602, "invalid terminal paste bytes"))?;
+        paste.bytes.extend_from_slice(&bytes);
+        let complete = paste.bytes.len() == paste.total;
+        if !complete {
+            self.paste = Some(paste);
+        } else if entry.exited || !entry.emulator.send_granted(&paste.bytes, grant) {
+            return Err((rpc::ADMISSION_REFUSED, "terminal paste was not queued"));
+        }
+        Ok(json!({"accepted": complete}))
+    }
+
+    fn input(&mut self, peer: &Peer, id: rpc::RequestId, params: Value) -> Reply {
+        let input: Input = match parse(params) {
+            Ok(input) => input,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let attachment = match self.qualified(peer, input.target.attachment) {
+            Ok(attachment) => attachment,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let limit = Limits::V1.input_bytes;
+        let decoded = (input.bytes.len() <= limit.div_ceil(3) * 4)
+            .then(|| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&input.bytes)
+                    .ok()
+            })
+            .flatten()
+            .filter(|bytes| !bytes.is_empty() && bytes.len() <= limit);
+        let Some(bytes) = decoded else {
+            return answer(id, Err((-32602, "invalid terminal input bytes")));
+        };
+        let intent =
+            serde_json::to_vec(&("terminal.input", input.target.terminal, input.bytes)).unwrap();
+        self.mutate(
+            id,
+            attachment.writer,
+            input.operation,
+            &intent,
+            Pool::Input,
+            |owner| {
+                let entry = owner.terminals.get(input.target.terminal)?;
+                let epoch = entry.emulator.surface_epoch();
+                let grant = entry
+                    .view
+                    .as_ref()
+                    .and_then(|view| view.grant(epoch))
+                    .ok_or(viewing::RESYNC)?;
+                if entry.exited || !entry.emulator.send_granted(&bytes, grant) {
+                    return Err((rpc::ADMISSION_REFUSED, "terminal input was not queued"));
+                }
+                Ok(json!({"accepted": true}))
+            },
+        )
+    }
+
+    fn stop(&mut self, peer: &Peer, id: rpc::RequestId, params: Value) -> Reply {
+        let stop: GuardedStop = match parse(params) {
+            Ok(stop) => stop,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let attachment = match self.qualified(peer, stop.attachment) {
+            Ok(attachment) => attachment,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let intent =
+            serde_json::to_vec(&("server.stop", stop.boot, stop.inventory_revision)).unwrap();
+        self.mutate(
+            id,
+            attachment.writer,
+            stop.operation,
+            &intent,
+            Pool::Control,
+            |owner| {
+                if stop.boot != owner.endpoint.boot
+                    || stop.inventory_revision != owner.terminals.revision
+                {
+                    return Err((
+                        rpc::INVENTORY_CHANGED,
+                        "session server or terminal inventory changed",
+                    ));
+                }
+                owner.stopping = Some((peer.id, Instant::now() + peer::IO_TIMEOUT));
+                owner.terminals.clear_views();
+                Ok(json!({"stopping": true}))
+            },
+        )
+    }
+
+    fn open(&mut self, peer: &Peer, id: rpc::RequestId, params: Value) -> Reply {
+        let Ok(open) = serde_json::from_value::<Open>(params) else {
+            return answer(id, Err((-32602, "invalid terminal open")));
+        };
+        let attachment = match self.qualified(peer, open.attachment) {
+            Ok(attachment) => attachment,
+            Err(error) => return answer(id, Err(error)),
+        };
+        if open.command.proxy.is_some() && !peer.terminal_proxy {
+            return answer(
+                id,
+                Err((
+                    rpc::ADMISSION_REFUSED,
+                    "terminal proxy policy was not negotiated",
+                )),
+            );
+        }
+        if let Err(error) = terminals::validate(&open.command) {
+            return answer(id, Err(error));
+        }
+        let intent = serde_json::to_vec(&("terminal.open", &open.command)).unwrap();
+        self.mutate(
+            id,
+            attachment.writer,
+            open.operation,
+            &intent,
+            Pool::Ordinary,
+            |owner| {
+                let terminal = owner
+                    .terminals
+                    .open(open.command, &owner.endpoint.machine_label)?;
+                Ok(json!({"terminal": terminal}))
+            },
+        )
+    }
+
+    fn mutate(
+        &mut self,
+        id: rpc::RequestId,
+        writer: Uuid,
+        operation: OperationId,
+        intent: &[u8],
+        pool: Pool,
+        run: impl FnOnce(&mut Self) -> Result<Value, Failure>,
+    ) -> Reply {
+        let now = Instant::now();
+        let result_budget = match pool {
+            Pool::Input => 256,
+            Pool::Ordinary | Pool::Control => 1024,
+        };
+        let admission =
+            self.receipts
+                .admit_from(pool, writer, operation, intent, result_budget, now);
+        match admission {
+            Ok(Admission::New) => {}
+            Ok(Admission::Pending) => {
+                return answer(
+                    id,
+                    Err((rpc::UNKNOWN_OUTCOME, "operation is still pending")),
+                );
+            }
+            Ok(Admission::Replay(saved)) => {
+                let outcome =
+                    serde_json::from_slice::<Outcome>(saved).expect("recorded RPC outcome");
+                return match outcome {
+                    Outcome::Success { result } => Reply::success(id, result),
+                    Outcome::Error { error } => Reply::error(Some(id), error.code, error.message),
+                };
+            }
+            Err(error) => {
+                return answer(
+                    id,
+                    Err(match error {
+                        ReceiptError::UnknownOutcome => {
+                            (rpc::UNKNOWN_OUTCOME, "unknown operation outcome")
+                        }
+                        ReceiptError::ConflictingIntent => (
+                            rpc::OPERATION_CONFLICT,
+                            "operation ID was already used for different arguments",
+                        ),
+                        ReceiptError::Full => (
+                            rpc::ADMISSION_REFUSED,
+                            "operation receipt capacity exceeded",
+                        ),
+                    }),
+                );
+            }
+        }
+        let reply = answer(id.clone(), run(self));
+        let data = serde_json::to_vec(&reply.outcome).expect("serializable RPC outcome");
+        if self.receipts.finish(operation, &data).is_err() {
+            return answer(id, Err((rpc::UNKNOWN_OUTCOME, "unknown operation outcome")));
+        }
+        reply
+    }
+
+    fn attach(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let proof = serde_json::from_value::<DesktopProof>(params)
+            .map_err(|_| (-32602, "invalid Desktop proof"))?;
+        if !self
+            .state
+            .qualifies_desktop(peer.pid, proof.writer)
+            .unwrap_or(false)
+        {
+            return Err((
+                rpc::NOT_QUALIFIED,
+                "connection is not the current Desktop writer",
+            ));
+        }
+        if self.interactive.is_some() {
+            return Err((
+                rpc::DESKTOP_BUSY,
+                "an interactive Desktop is already attached",
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err((rpc::ADMISSION_REFUSED, "session server is closing"));
+        }
+        let (epoch, admission) = self
+            .receipts
+            .issue_with_lifetime(proof.writer, Instant::now(), peer::IO_TIMEOUT * 2)
+            .map_err(|_| (rpc::ADMISSION_REFUSED, "admission unavailable"))?;
+        let id = Uuid::new_v4();
+        self.interactive = Some(Attachment {
+            peer: peer.id,
+            pid: peer.pid,
+            writer: proof.writer,
+            id,
+        });
+        peer.mark_attached();
+        Ok(
+            json!({"attachment": id, "epoch": epoch, "retry_ms": RECEIPT_RETRY.as_millis(), "admission_ms": admission.as_millis()}),
+        )
+    }
+}
+
+type Failure = (i32, &'static str);
+
+fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, Failure> {
+    serde_json::from_value(params).map_err(|_| (-32602, "invalid request parameters"))
+}
+
+fn screen(id: rpc::RequestId, work: Result<ScreenWork, Failure>) -> Decision {
+    match work {
+        Ok(work) => Decision::Screen(id, work),
+        Err(error) => Decision::Reply(answer(id, Err(error)), false),
+    }
+}
+
+fn answer(id: rpc::RequestId, result: Result<Value, Failure>) -> Reply {
+    match result {
+        Ok(value) => Reply::success(id, value),
+        Err((code, message)) => Reply::error(Some(id), code, message),
+    }
+}

@@ -451,7 +451,20 @@ impl Root {
             .filter(|tab| tab.seat == seat)
             .flat_map(crate::Tab::sessions)
             .collect();
-        self.tabs.retain(|tab| tab.seat != seat);
+        let mut removed_terminals = Vec::new();
+        self.tabs.retain(|tab| {
+            if tab.seat != seat {
+                return true;
+            }
+            removed_terminals.extend(tab.bodies().filter_map(|body| match body {
+                crate::Body::Terminal { view, .. } => Some(view.clone()),
+                _ => None,
+            }));
+            false
+        });
+        for view in removed_terminals {
+            self.close_remote_terminal(&view, cx);
+        }
         self.trees.remove(&seat);
         self.closed.forget_seat(seat);
         self.stage.forget(seat);

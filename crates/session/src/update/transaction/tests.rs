@@ -100,6 +100,193 @@ impl Platform for Fake {
         }
     }
 }
+fn shared_installation_gate(app: &Path) -> std::io::Result<fs::File> {
+    use std::{os::fd::AsRawFd, os::unix::fs::OpenOptionsExt};
+    let path = app.with_file_name(".Guild.app.guild-server.lock");
+    let file = fs::OpenOptions::new()
+        .mode(0o600)
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        Ok(file)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[test]
+fn swap_defers_until_both_state_directory_owners_release_the_installation() {
+    use crate::server::local::StateDirectory;
+    let fixture = Fixture::new();
+    let platform = Fake {
+        fail_launch: true,
+        launches: Cell::new(0),
+    };
+    let receipt = fixture.begin(&platform);
+    let owner = |name: &str| {
+        let lease = StateDirectory::open(&fixture.root.path().join(name))
+            .unwrap()
+            .runtime()
+            .unwrap();
+        (
+            shared_installation_gate(&fixture.destination).unwrap(),
+            lease,
+        )
+    };
+    let (first_gate, first) = owner("a");
+    let (second_gate, second) = owner("b");
+    let execute = || {
+        fixture.store().execute_with(
+            receipt.id(),
+            &AtomicBool::new(false),
+            &platform,
+            Duration::ZERO,
+            &mut |_, _| Ok(()),
+        )
+    };
+    assert!(matches!(execute(), Err(Failure::ServerInUse)));
+    assert_eq!(
+        fixture.store().load(receipt.id()).unwrap().phase(),
+        Phase::Prepared
+    );
+    first.retire().unwrap();
+    drop(first_gate);
+    assert!(matches!(execute(), Err(Failure::ServerInUse)));
+    assert_eq!(
+        fixture.store().load(receipt.id()).unwrap().phase(),
+        Phase::Prepared
+    );
+    second.retire().unwrap();
+    drop(second_gate);
+    assert!(matches!(execute(), Err(Failure::Launch)));
+    assert_eq!(
+        fixture.store().load(receipt.id()).unwrap().phase(),
+        Phase::Restored
+    );
+}
+
+#[test]
+fn an_arriving_server_cannot_enter_during_swap_or_failed_launch_rollback() {
+    let fixture = Fixture::new();
+    struct CheckRollback<'a> {
+        fixture: &'a Fixture,
+        fake: Fake,
+    }
+    impl Platform for CheckRollback<'_> {
+        fn proof(&self, app: &Path, cancel: &AtomicBool) -> Result<Proof, Failure> {
+            self.fake.proof(app, cancel)
+        }
+        fn launch(&self, _: &Receipt, old: bool, _: &Path) -> Result<(), Failure> {
+            assert!(shared_installation_gate(&self.fixture.destination).is_err());
+            if old { Ok(()) } else { Err(Failure::Launch) }
+        }
+    }
+    let platform = CheckRollback {
+        fixture: &fixture,
+        fake: Fake {
+            fail_launch: true,
+            launches: Cell::new(0),
+        },
+    };
+    let receipt = fixture.begin(&platform.fake);
+    assert!(matches!(
+        fixture.store().execute_with(
+            receipt.id(),
+            &AtomicBool::new(false),
+            &platform,
+            Duration::ZERO,
+            &mut |boundary, _| {
+                if matches!(boundary, Boundary::OldMoved | Boundary::NewMoved) {
+                    assert!(shared_installation_gate(&fixture.destination).is_err());
+                }
+                Ok(())
+            },
+        ),
+        Err(Failure::Launch)
+    ));
+    assert_eq!(
+        fixture.store().load(receipt.id()).unwrap().phase(),
+        Phase::Restored
+    );
+    assert!(shared_installation_gate(&fixture.destination).is_ok());
+}
+
+#[test]
+fn free_gate_without_cleanup_proof_still_defers_swap() {
+    let fixture = Fixture::new();
+    let platform = Fake {
+        fail_launch: false,
+        launches: Cell::new(0),
+    };
+    let receipt = fixture.begin(&platform);
+    let witnesses = fixture
+        .destination
+        .with_file_name(".Guild.app.guild-server");
+    fs::create_dir(&witnesses).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&witnesses, fs::Permissions::from_mode(0o700)).unwrap();
+    let witness = witnesses.join(Uuid::new_v4().to_string());
+    bundle::write_new(&witness, b"active\n", true).unwrap();
+    assert!(matches!(
+        fixture.store().execute_with(
+            receipt.id(),
+            &AtomicBool::new(false),
+            &platform,
+            Duration::ZERO,
+            &mut |_, _| Ok(())
+        ),
+        Err(Failure::ServerUnverified)
+    ));
+    assert_eq!(
+        fixture.store().load(receipt.id()).unwrap().phase(),
+        Phase::Prepared
+    );
+    assert!(witness.exists());
+}
+
+#[test]
+fn manual_recovery_defers_while_a_server_owns_the_replacement() {
+    let fixture = Fixture::new();
+    let platform = Fake {
+        fail_launch: false,
+        launches: Cell::new(0),
+    };
+    let receipt = fixture.begin(&platform);
+    let cancel = AtomicBool::new(false);
+    let store = fixture.store();
+    assert!(matches!(
+        store.execute_with(
+            receipt.id(),
+            &cancel,
+            &platform,
+            Duration::ZERO,
+            &mut |_, _| Ok(())
+        ),
+        Err(Failure::MissingAck)
+    ));
+    let owner = shared_installation_gate(&fixture.destination).unwrap();
+    assert!(
+        store
+            .recover_with(receipt.id(), Recovery::RestorePrevious, &cancel, &platform)
+            .is_err()
+    );
+    assert_eq!(
+        platform.proof(&fixture.destination, &cancel).unwrap(),
+        fixture.new
+    );
+    drop(owner);
+    assert_eq!(
+        store
+            .recover_with(receipt.id(), Recovery::RestorePrevious, &cancel, &platform)
+            .unwrap()
+            .phase(),
+        Phase::Restored
+    );
+}
+
 #[test]
 fn missing_ack_keeps_previous_app_and_explicit_restore_recovers_it() {
     let fixture = Fixture::new();

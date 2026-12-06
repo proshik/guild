@@ -19,6 +19,7 @@ pub enum Value {
     Permission(PermissionMode),
     Diff(DiffView),
     Markdown(guild_session::markdown::Mode),
+    TerminalMode(Option<guild_session::server::local::Mode>),
     UpdateSource(guild_session::update::Source),
     UpdateChannel(guild_session::update::Channel),
 }
@@ -64,6 +65,13 @@ impl Value {
             .into_iter()
             .map(Self::Permission)
             .collect(),
+            Self::TerminalMode(_) => [
+                guild_session::server::local::Mode::Standalone,
+                guild_session::server::local::Mode::ExperimentalServer,
+            ]
+            .into_iter()
+            .map(|mode| Self::TerminalMode(Some(mode)))
+            .collect(),
             Self::Markdown(_) => [
                 guild_session::markdown::Mode::Editor,
                 guild_session::markdown::Mode::Split,
@@ -102,6 +110,7 @@ impl Value {
             Self::Language(value) => value.endonym(),
             Self::Tab(value) => default_tab_label(ui, value),
             Self::Permission(value) => value.as_cli_value(),
+            Self::TerminalMode(mode) => crate::view::session_server::mode_label(mode, ui),
             Self::Markdown(value) => ui.text(match value {
                 guild_session::markdown::Mode::Editor => Text::MarkdownEditor,
                 guild_session::markdown::Mode::Split => Text::MarkdownSplit,
@@ -124,6 +133,12 @@ impl Root {
                     label: Label::Named(value.label(self.ui()).to_owned()),
                     mark: match value {
                         Value::Tab(tab) => Mark::Harness(tab),
+                        Value::TerminalMode(Some(
+                            guild_session::server::local::Mode::Standalone,
+                        )) => Mark::Icon("ui/workspace-terminal.svg"),
+                        Value::TerminalMode(Some(
+                            guild_session::server::local::Mode::ExperimentalServer,
+                        )) => Mark::Icon("ui/workspace-monitor.svg"),
                         _ => Mark::None,
                     },
                     deed: Deed::Setting(value),
@@ -138,6 +153,7 @@ impl Root {
     }
     pub(crate) fn take_setting(&mut self, value: Value, cx: &mut Context<Self>) {
         match value {
+            Value::TerminalMode(_) => return,
             Value::Network(value) => self.settings.network.mode = value,
             Value::HarnessNetwork(harness, route) => {
                 self.settings

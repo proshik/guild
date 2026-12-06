@@ -64,7 +64,12 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
             )
         })
     };
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
+    assert!(
+        cx.debug_bounds("titlebar-session-server").is_none(),
+        "Standalone hides only the real trigger"
+    );
+    assert!(cx.debug_bounds("action-bar-row-session_server").is_some());
     let source = cx
         .debug_bounds("action-bar-handle-terminal_jobs")
         .expect("search draws Action Bar rows")
@@ -111,21 +116,21 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|window, cx| window.focused(cx)), focus);
     cx.simulate_mouse_up(target, gpui::MouseButton::Left, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
     // Release outside every valid row must not commit the preview.
     cx.simulate_mouse_down(source, gpui::MouseButton::Left, Default::default());
     let outside = gpui::point(px(1190.), px(800.));
     cx.simulate_mouse_move(outside, gpui::MouseButton::Left, Default::default());
     cx.simulate_mouse_up(outside, gpui::MouseButton::Left, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
     assert!(!cx.update(|_, cx| cx.has_active_drag()));
     cx.simulate_mouse_down(source, gpui::MouseButton::Left, Default::default());
     cx.simulate_mouse_move(target, gpui::MouseButton::Left, Default::default());
     settle(cx);
     cx.simulate_mouse_up(target, gpui::MouseButton::Left, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [TerminalJobs, Usage, OpenIn]);
+    assert_eq!(order(cx), [TerminalJobs, Usage, OpenIn, SessionServer]);
     let jobs = cx.debug_bounds("terminal-jobs-trigger").unwrap();
     let usage = cx.debug_bounds("titlebar-usage").unwrap();
     let open = cx.debug_bounds("titlebar-open-in").unwrap();
@@ -135,7 +140,7 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
         assert!(open.contains(&root.open_in_at.get().unwrap().center()));
     });
     settle(cx);
-    assert_eq!(order(cx), [TerminalJobs, Usage, OpenIn]);
+    assert_eq!(order(cx), [TerminalJobs, Usage, OpenIn, SessionServer]);
     guild_session::store::flush();
     let saved =
         guild_session::Store::<guild_session::Settings>::new(dir.path().join("settings.json"))
@@ -143,17 +148,18 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
             .unwrap();
     assert_eq!(
         action_bar::visible(&saved.action_bar_order, &saved.action_bar_excluded),
-        [TerminalJobs, Usage, OpenIn]
+        [TerminalJobs, Usage, OpenIn, SessionServer]
     );
     let reset = cx.debug_bounds("action-bar-reset").unwrap().center();
     cx.simulate_click(reset, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
     // Preview samples configure order only; a click must not open the real controls.
     for selector in [
         "action-bar-sample-usage",
         "action-bar-sample-open_in",
         "action-bar-sample-terminal_jobs",
+        "action-bar-sample-session_server",
     ] {
         let sample = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(sample, Default::default());
@@ -174,7 +180,7 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| cx.has_active_drag()));
     cx.simulate_mouse_up(target, gpui::MouseButton::Left, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [TerminalJobs, Usage, OpenIn]);
+    assert_eq!(order(cx), [TerminalJobs, Usage, OpenIn, SessionServer]);
     // Press/move/release on the nested removal control cannot start a card drag.
     let remove = cx.debug_bounds("action-bar-remove-usage").unwrap().center();
     cx.simulate_mouse_down(remove, gpui::MouseButton::Left, Default::default());
@@ -183,21 +189,25 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
     assert!(!cx.update(|_, cx| cx.has_active_drag()));
     cx.simulate_mouse_up(target, gpui::MouseButton::Left, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [TerminalJobs, Usage, OpenIn]);
+    assert_eq!(order(cx), [TerminalJobs, Usage, OpenIn, SessionServer]);
     cx.simulate_click(remove, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [TerminalJobs, OpenIn]);
+    assert_eq!(order(cx), [TerminalJobs, OpenIn, SessionServer]);
     assert!(cx.debug_bounds("titlebar-usage").is_none());
     let focused = root.read_with(cx, |root, _| {
         root.action_bar_scroll.items.borrow()["open_in"].clone()
     });
     assert!(cx.update(|window, _| focused.is_focused(window)));
-    cx.simulate_keystrokes("alt-right");
+    cx.simulate_keystrokes("alt-right alt-right");
     settle(cx);
-    assert_eq!(order(cx), [TerminalJobs, OpenIn], "subset boundary no-op");
-    cx.simulate_keystrokes("alt-left");
+    assert_eq!(
+        order(cx),
+        [TerminalJobs, SessionServer, OpenIn],
+        "subset boundary no-op"
+    );
+    cx.simulate_keystrokes("alt-left alt-left");
     settle(cx);
-    assert_eq!(order(cx), [OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer]);
     // The menu contains only excluded items; selecting one appends and focuses it.
     let add = cx.debug_bounds("action-bar-add").unwrap().center();
     cx.simulate_click(add, Default::default());
@@ -206,14 +216,14 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     settle(cx);
     assert!(cx.debug_bounds("menu-item-0").is_none());
-    assert_eq!(order(cx), [OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer]);
     let add = cx.debug_bounds("action-bar-add").unwrap().center();
     cx.simulate_click(add, Default::default());
     settle(cx);
     let add_usage = cx.debug_bounds("menu-item-0").unwrap().center();
     cx.simulate_click(add_usage, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [OpenIn, TerminalJobs, Usage]);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer, Usage]);
     let focus = root.read_with(cx, |root, _| {
         root.action_bar_scroll.items.borrow()["usage"].clone()
     });
@@ -222,6 +232,7 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
         "action-bar-remove-usage",
         "action-bar-remove-open_in",
         "action-bar-remove-terminal_jobs",
+        "action-bar-remove-session_server",
     ] {
         let remove = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(remove, Default::default());
@@ -273,7 +284,8 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
                 [
                     Mark::Harness(front.mark()),
                     Mark::Icon("ui/title-open-in.svg"),
-                    Mark::Icon("ui/workspace-terminal.svg")
+                    Mark::Icon("ui/workspace-terminal.svg"),
+                    Mark::Icon("ui/workspace-monitor.svg"),
                 ],
                 "Add identifies each real action"
             );
@@ -287,7 +299,7 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
     let reset = cx.debug_bounds("action-bar-reset").unwrap().center();
     cx.simulate_click(reset, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
     root.read_with(cx, |root, _| {
         assert!(root.settings.action_bar_order.is_empty());
         assert!(root.settings.action_bar_excluded.is_empty());
@@ -385,7 +397,7 @@ fn real_keyboard_moves_use_the_saved_mutation(cx: &mut TestAppContext) {
     let search_focus = cx.update(|window, cx| window.focused(cx));
     cx.simulate_keystrokes("alt-left alt-right");
     settle(cx);
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
     assert_eq!(cx.update(|window, cx| window.focused(cx)), search_focus);
     cx.simulate_keystrokes("tab");
     settle(cx);
@@ -397,18 +409,22 @@ fn real_keyboard_moves_use_the_saved_mutation(cx: &mut TestAppContext) {
     // One stable item handles both directions. A boundary is a true no-op.
     cx.simulate_keystrokes("alt-left");
     settle(cx);
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
     cx.simulate_keystrokes("alt-right");
     settle(cx);
     assert_eq!(
         order(cx),
-        [OpenIn, Usage, TerminalJobs],
+        [OpenIn, Usage, TerminalJobs, SessionServer],
         "Option+Right reorders the focused item"
     );
     assert_item_visible(cx, "action-bar-row-usage", &usage_focus);
     cx.simulate_keystrokes("alt-right");
     settle(cx);
-    assert_eq!(order(cx), [OpenIn, TerminalJobs, Usage]);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, Usage, SessionServer]);
+    assert_item_visible(cx, "action-bar-row-usage", &usage_focus);
+    cx.simulate_keystrokes("alt-right");
+    settle(cx);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer, Usage]);
     assert_item_visible(cx, "action-bar-row-usage", &usage_focus);
     let explicit = root.read_with(cx, |root, _| root.settings.action_bar_order.clone());
     cx.simulate_keystrokes("alt-right");
@@ -418,28 +434,29 @@ fn real_keyboard_moves_use_the_saved_mutation(cx: &mut TestAppContext) {
         explicit
     );
     assert_item_visible(cx, "action-bar-row-usage", &usage_focus);
-    for _ in 0..2 {
+    for _ in 0..3 {
         cx.simulate_keystrokes("alt-left");
         settle(cx);
         assert_item_visible(cx, "action-bar-row-usage", &usage_focus);
     }
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
     cx.simulate_keystrokes("alt-left");
     settle(cx);
-    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [Usage, OpenIn, TerminalJobs, SessionServer]);
     assert_item_visible(cx, "action-bar-row-usage", &usage_focus);
     // Tab reaches the item and its accessible removal button, including clipped cards.
     let mut visited = vec![usage_focus.clone()];
-    for selector in ["action-bar-row-open_in", "action-bar-row-terminal_jobs"] {
+    for (selector, previous_remove) in [
+        ("action-bar-row-open_in", "action-bar-remove-usage"),
+        ("action-bar-row-terminal_jobs", "action-bar-remove-open_in"),
+        (
+            "action-bar-row-session_server",
+            "action-bar-remove-terminal_jobs",
+        ),
+    ] {
         cx.simulate_keystrokes("tab");
         settle(cx);
-        let remove = cx
-            .debug_bounds(if selector.ends_with("open_in") {
-                "action-bar-remove-usage"
-            } else {
-                "action-bar-remove-open_in"
-            })
-            .unwrap();
+        let remove = cx.debug_bounds(previous_remove).unwrap();
         let viewport = cx.debug_bounds("action-bar-order-scroll").unwrap();
         assert!(viewport.contains(&remove.center()));
         cx.simulate_keystrokes("tab");
@@ -456,6 +473,7 @@ fn real_keyboard_moves_use_the_saved_mutation(cx: &mut TestAppContext) {
         visited.push(focus);
     }
     for (selector, focus) in [
+        ("action-bar-row-terminal_jobs", &visited[2]),
         ("action-bar-row-open_in", &visited[1]),
         ("action-bar-row-usage", &usage_focus),
     ] {
@@ -467,9 +485,9 @@ fn real_keyboard_moves_use_the_saved_mutation(cx: &mut TestAppContext) {
         cx.debug_bounds("action-bar-usage-right").is_none(),
         "no visible directional move buttons"
     );
-    cx.simulate_keystrokes("alt-right alt-right");
+    cx.simulate_keystrokes("alt-right alt-right alt-right");
     settle(cx);
-    assert_eq!(order(cx), [OpenIn, TerminalJobs, Usage]);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer, Usage]);
     cx.update(|window, cx| window.blur(cx));
     cx.simulate_resize(gpui::size(px(300.), px(500.)));
     settle(cx);
@@ -525,7 +543,7 @@ fn real_keyboard_moves_use_the_saved_mutation(cx: &mut TestAppContext) {
     cx.update(|window, cx| usage_focus.focus(window, cx));
     cx.simulate_keystrokes("alt-left");
     settle(cx);
-    assert_eq!(order(cx), [OpenIn, Usage, TerminalJobs]);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, Usage, SessionServer]);
     assert_item_visible(cx, "action-bar-row-usage", &usage_focus);
     // Remove through the keyboard-accessible nested button, then add at the narrow end.
     cx.simulate_keystrokes("tab enter");
@@ -533,21 +551,28 @@ fn real_keyboard_moves_use_the_saved_mutation(cx: &mut TestAppContext) {
         keystroke: gpui::Keystroke::parse("enter").unwrap(),
     });
     settle(cx);
-    assert_eq!(order(cx), [OpenIn, TerminalJobs]);
-    let jobs_focus = root.read_with(cx, |root, _| {
-        root.action_bar_scroll.items.borrow()["terminal_jobs"].clone()
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer]);
+    let server_focus = root.read_with(cx, |root, _| {
+        root.action_bar_scroll.items.borrow()["session_server"].clone()
     });
-    assert_item_visible(cx, "action-bar-row-terminal_jobs", &jobs_focus);
+    assert_item_visible(cx, "action-bar-row-session_server", &server_focus);
     cx.simulate_keystrokes("alt-right");
     settle(cx);
-    assert_eq!(order(cx), [OpenIn, TerminalJobs]);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer]);
+    cx.simulate_keystrokes("alt-left");
+    settle(cx);
+    assert_eq!(order(cx), [OpenIn, SessionServer, TerminalJobs]);
+    assert_item_visible(cx, "action-bar-row-session_server", &server_focus);
+    cx.simulate_keystrokes("alt-right");
+    settle(cx);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer]);
     let add = cx.debug_bounds("action-bar-add").unwrap().center();
     cx.simulate_click(add, Default::default());
     settle(cx);
     let usage = cx.debug_bounds("menu-item-0").unwrap().center();
     cx.simulate_click(usage, Default::default());
     settle(cx);
-    assert_eq!(order(cx), [OpenIn, TerminalJobs, Usage]);
+    assert_eq!(order(cx), [OpenIn, TerminalJobs, SessionServer, Usage]);
     assert_item_visible(cx, "action-bar-row-usage", &usage_focus);
     // Long localized footer labels must stay inside the narrow card at enlarged scale.
     root.update(cx, |root, cx| {
@@ -873,7 +898,7 @@ fn real_button_insets_and_removal_centers(cx: &mut TestAppContext) {
                         assert!(text.top() >= bounds.top() && text.bottom() <= bounds.bottom());
                     }
                     for item in if disabled {
-                        vec![Usage, OpenIn, TerminalJobs]
+                        vec![Usage, OpenIn, TerminalJobs, SessionServer]
                     } else {
                         vec![OpenIn, TerminalJobs]
                     } {
@@ -882,6 +907,10 @@ fn real_button_insets_and_removal_centers(cx: &mut TestAppContext) {
                             OpenIn => (
                                 "action-bar-remove-open_in",
                                 "action-bar-remove-glyph-open_in",
+                            ),
+                            SessionServer => (
+                                "action-bar-remove-session_server",
+                                "action-bar-remove-glyph-session_server",
                             ),
                             TerminalJobs => (
                                 "action-bar-remove-terminal_jobs",

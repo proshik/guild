@@ -861,7 +861,24 @@ fn say(answer: &Answer, json: bool) -> ExitCode {
             eprintln!("guild: {because}");
             ExitCode::FAILURE
         }
-        Answer::Status { projects } => {
+        Answer::Status {
+            projects,
+            terminal_backend,
+        } => {
+            use guild_session::command::{ServerConnection, TerminalBackend};
+            match terminal_backend {
+                Some(TerminalBackend::Standalone) => println!("Terminal backend: standalone"),
+                Some(TerminalBackend::ExperimentalServer { connection }) => match connection {
+                    ServerConnection::Connecting => println!("Session server: connecting"),
+                    ServerConnection::Running { boot } => {
+                        println!("Session server: running ({boot})")
+                    }
+                    ServerConnection::Unverified => {
+                        println!("Session server: connection not verified")
+                    }
+                },
+                None => (),
+            }
             if projects.is_empty() {
                 println!("no projects open");
             }

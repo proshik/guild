@@ -57,6 +57,7 @@ impl Root {
             },
             Command::Status => Answer::Status {
                 projects: self.command_projects(),
+                terminal_backend: super::server::command_status(cx),
             },
             Command::WorktreeList => Answer::Worktrees {
                 worktrees: self.command_worktrees(),
@@ -268,6 +269,14 @@ impl Root {
         answer: std::sync::mpsc::Sender<Answer>,
         cx: &mut Context<Root>,
     ) {
+        if task.is_some()
+            && let Err(error) = super::server::require_embedded(cx)
+        {
+            let _ = answer.send(Answer::Refused {
+                because: error.to_string(),
+            });
+            return;
+        }
         // Refuse before even reading the default base from Git. The native
         // writer repeats this shared guard for the popup and explicit bases.
         if let Err(because) = crate::column::worktree_name(&name) {
@@ -508,6 +517,12 @@ impl Root {
         answer: std::sync::mpsc::Sender<Answer>,
         cx: &mut Context<Root>,
     ) {
+        if let Err(error) = super::server::require_embedded(cx) {
+            let _ = answer.send(Answer::Refused {
+                because: error.to_string(),
+            });
+            return;
+        }
         let (id, conversation) = match self.resumable(session, caller) {
             Ok(found) => found,
             Err(because) => {
@@ -859,6 +874,11 @@ impl Root {
         selection: Option<guild_session::harness::LaunchSelection>,
         cx: &mut Context<Root>,
     ) -> Answer {
+        if let Err(error) = super::server::require_embedded(cx) {
+            return Answer::Refused {
+                because: error.to_string(),
+            };
+        }
         if let Err(because) =
             self.command_session_refusal(prompt.as_deref(), caller, harness, selection.as_ref())
         {
@@ -987,6 +1007,11 @@ impl Root {
         harness: guild_session::HarnessKind,
         cx: &mut Context<Root>,
     ) -> Answer {
+        if let Err(error) = super::server::require_embedded(cx) {
+            return Answer::Refused {
+                because: error.to_string(),
+            };
+        }
         if let Err(because) = self.command_session_refusal(prompt.as_deref(), caller, harness, None)
         {
             return Answer::Refused { because };

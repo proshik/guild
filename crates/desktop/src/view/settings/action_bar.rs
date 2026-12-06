@@ -49,6 +49,7 @@ fn label(item: Item) -> Text {
         Item::Usage => Text::ActionBarUsage,
         Item::OpenIn => Text::OpenInButton,
         Item::TerminalJobs => Text::TerminalJobs,
+        Item::SessionServer => Text::SessionServer,
     }
 }
 
@@ -206,6 +207,7 @@ impl Root {
                         Item::Usage => Mark::Harness(self.usage_front().mark()),
                         Item::OpenIn => Mark::Icon("ui/title-open-in.svg"),
                         Item::TerminalJobs => Mark::Icon("ui/workspace-terminal.svg"),
+                        Item::SessionServer => Mark::Icon("ui/workspace-monitor.svg"),
                     },
                     deed: Deed::ActionBarAdd(item),
                     check: None,
@@ -255,14 +257,15 @@ impl Root {
                     .child(reading.map_or_else(|| "-".to_owned(), |left| format!("{left}%")))
                     .into_any_element()
             }
-            Item::OpenIn | Item::TerminalJobs => sample
+            Item::OpenIn | Item::TerminalJobs | Item::SessionServer => sample
                 .size(theme::space::STATUS_BUTTON)
                 .justify_center()
                 .child(
-                    crate::icons::toolbar(if item == Item::OpenIn {
-                        "ui/title-open-in.svg"
-                    } else {
-                        "ui/workspace-terminal.svg"
+                    crate::icons::toolbar(match item {
+                        Item::OpenIn => "ui/title-open-in.svg",
+                        Item::TerminalJobs => "ui/workspace-terminal.svg",
+                        Item::SessionServer => "ui/workspace-monitor.svg",
+                        Item::Usage => unreachable!(),
                     })
                     .text_color(rgb(theme.text.tertiary)),
                 )

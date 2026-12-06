@@ -66,7 +66,7 @@ quick:
 test:
     cargo test --workspace -- --test-threads=4
 
-# Headless CI on supported Unix runners; no window or installed model CLI needed.
+# Portable headless CI; Darwin terminal and server crates run with the macOS workspace.
 test-headless:
     cargo test -p guild-session -p guild-cli --locked -- --test-threads=4
 
@@ -105,7 +105,7 @@ desktop: prepare-diagrams
 # assets/icon.png so that building needs no Python or SVG renderer.
 # assets/icon.py renders the committed PNG from the editable assets/icon.svg.
 bundle: prepare-diagrams
-    cargo build --release -p guild-desktop -p guild-cli --locked
+    cargo build --release -p guild-desktop -p guild-cli -p guild-server --locked
     bash scripts/bundle.sh target/release/Guild.app target/release target/diagram-runtime
 
 # Build and open Guild.app.
@@ -282,7 +282,7 @@ desktop-dev dir state=(env_var("HOME") / ".config/guild-dev"):
         exit 1
     fi
     just prepare-diagrams
-    cargo build -p guild-desktop -p guild-cli
+    cargo build -p guild-desktop -p guild-cli -p guild-server
     cd "$dir"
     GUILD_DIAGRAM_RESOURCES="{{justfile_directory()}}/target/diagram-runtime" GUILD_STATE_DIR="{{state}}" exec "{{justfile_directory()}}/target/debug/guild-desktop"
 

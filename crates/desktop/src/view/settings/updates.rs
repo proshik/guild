@@ -754,6 +754,9 @@ impl Root {
 fn update_error(error: &runtime::Failure, ui: crate::i18n::Ui) -> String {
     use crate::update::preparation;
     use guild_session::update::transaction;
+    if let Some(notice) = error.installation_notice() {
+        return ui.text(notice).into();
+    }
     let text = match error {
         runtime::Failure::Remote(remote::Error::MissingGh | remote::Error::Access) => {
             Text::UpdaterAccessError

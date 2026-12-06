@@ -155,6 +155,11 @@ impl Root {
         invocation: run::tabs::Invocation,
         cx: &mut Context<Self>,
     ) {
+        if let Err(error) = super::server::require_embedded(cx) {
+            self.fail(error.to_string());
+            cx.notify();
+            return;
+        }
         let Some(mut command) = run::command(&invocation.line) else {
             return;
         };

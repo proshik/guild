@@ -32,7 +32,13 @@ impl<H: Handler, F: FnMut(&mut H, Semantic)> Handler for Forward<'_, H, F> {
         self.handler.set_cursor_shape(a0);
     }
     fn input(&mut self, a0: char) {
-        (self.semantic)(self.handler, Semantic::BeforeInput);
+        if self
+            .allow_input
+            .is_some_and(|allow| !allow(self.handler, a0))
+        {
+            return;
+        }
+        (self.semantic)(self.handler, Semantic::BeforeInput(a0));
         self.handler.input(a0);
         (self.semantic)(self.handler, Semantic::AfterInput);
     }
@@ -160,9 +166,10 @@ impl<H: Handler, F: FnMut(&mut H, Semantic)> Handler for Forward<'_, H, F> {
     }
     fn reset_state(&mut self) {
         (self.semantic)(self.handler, Semantic::Reset);
-        (self.semantic)(self.handler, Semantic::Invalidate);
         self.handler.reset_state();
+        self.handler.set_title(None);
         (self.semantic)(self.handler, Semantic::Region(1, None));
+        (self.semantic)(self.handler, Semantic::CheckScreen);
     }
     fn reverse_index(&mut self) {
         (self.semantic)(self.handler, Semantic::Invalidate);

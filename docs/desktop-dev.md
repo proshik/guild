@@ -80,8 +80,22 @@ notice adds its line under `## [Unreleased]` in `CHANGELOG.md` in its own
 branch, before it is merged (`AGENTS.md`); a release only renames the
 section.
 
-To go back: `git switch --detach nightly-<date> && just install` — a dev
-build of the old release, installed while Guild is quit.
+To go back, build the selected nightly with `just bundle` in a separate
+checkout, or use its verified release artifact. Keep the old bundle away
+from the destination until it has been built and verified. Quit Guild, then
+run the **current**, lock-aware replacement helper, not the old checkout's
+`just install`:
+
+```bash
+"/path/to/current/Guild.app/Contents/MacOS/guild-desktop" --guild-legacy-swap \
+  "/path/to/separate/verified/Guild.app" "/Applications/Guild.app"
+```
+
+The helper consumes the staged bundle on success; use a copy if you need to
+keep it. Replacement defers while a server owns that installation or its
+cleanup cannot be verified. Do not bypass the lock or remove its witnesses.
+After an unclean exit with a valid witness for the current boot, restart
+macOS and retry; an unreadable witness still requires recovery.
 
 ## The Guild being developed
 

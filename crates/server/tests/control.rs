@@ -1,0 +1,2195 @@
+use guild_server::serve;
+use guild_session::server::{
+    handshake::{Endpoint, Identity},
+    local::StateDirectory,
+    screen::{Frame, Item, Projection, Screen, Width},
+    socket::SocketPath,
+    wire::{read_frame, write_frame},
+};
+use serde_json::{Value, json};
+use std::{
+    io::{BufReader, Write},
+    os::unix::net::UnixStream,
+    sync::mpsc,
+    time::Duration,
+};
+use uuid::Uuid;
+
+const GRACE: Duration = Duration::from_millis(500);
+
+#[test]
+fn a_reused_epoch_reports_its_remaining_admission_time() {
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let renewed = result(call(
+            &mut desktop,
+            3,
+            "desktop.epoch",
+            json!({
+                "attachment": attached["attachment"]
+            }),
+        ));
+        assert_eq!(renewed["epoch"], attached["epoch"]);
+        let first = attached["admission_ms"]
+            .as_u64()
+            .expect("Attach announces admission lifetime");
+        let next = renewed["admission_ms"]
+            .as_u64()
+            .expect("Refresh announces admission lifetime");
+        assert!(next > 0 && next <= first && first <= 30_000);
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn desktop_connection_opens_reads_and_reattaches_a_shell() {
+    use guild_session::server::client::{Client, Command};
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let expected = Identity {
+            machine: "fixture-machine".into(),
+            state: "fixture-state".into(),
+        };
+        let stop = guild_session::transport::Stop::new().unwrap();
+        let mut client =
+            Client::connect(socket, &expected, writer.generation(), stop.clone()).unwrap();
+        let terminal = client
+            .open(&Command {
+                program: "/bin/sh".into(),
+                cwd: fixture.path().into(),
+                name: "Shell".into(),
+                session: None,
+                args: vec![
+                    "-c".into(),
+                    r#"stty -echo; printf '\033]2;ready\007'; IFS= read -r line; printf '%s\033]2;received\007' "$line"; IFS= read -r unused"#.into(),
+                ],
+                geometry: [40, 10],
+                display: Default::default(),
+            proxy: None,
+            })
+            .unwrap();
+        let boot = client.endpoint().boot;
+        let mut view = Projection::default();
+        client.baseline(terminal, &mut view).unwrap();
+        assert!(view.is_live());
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while view.current().unwrap().header.title.as_deref() != Some("ready") {
+            client.delta(terminal, &mut view, || ()).unwrap();
+            assert!(std::time::Instant::now() < until);
+        }
+        client.input(terminal, b"desktop-shell\n").unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while view.current().unwrap().header.title.as_deref() != Some("received") {
+            client.delta(terminal, &mut view, || ()).unwrap();
+            assert!(std::time::Instant::now() < until);
+        }
+        let before = view.current().unwrap().clone();
+        assert!(before.rows[0].plain_text().starts_with("desktop-shell"));
+        client.detach().unwrap();
+        view.invalidate();
+        let stop = guild_session::transport::Stop::new().unwrap();
+        let mut client = Client::connect(socket, &expected, writer.generation(), stop).unwrap();
+        assert_eq!(client.endpoint().boot, boot);
+        assert_eq!(client.inventory().unwrap().sessions[0].terminal, terminal);
+        client.baseline(terminal, &mut view).unwrap();
+        assert_eq!(view.current(), Some(&before));
+        client.close(terminal).unwrap();
+    });
+}
+
+#[test]
+fn an_idle_greeted_peer_expires_without_disturbing_the_desktop() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        desktop_attachment(&mut desktop, writer.generation());
+        let mut idle = connect(socket);
+        let endpoint = hello(&mut idle)["endpoint"].clone();
+        idle.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(7)))
+            .unwrap();
+        assert!(read_frame(&mut idle).unwrap().is_none());
+        assert_eq!(
+            result(call(&mut desktop, 3, "session.list", json!({})))["boot"],
+            endpoint["boot"]
+        );
+    });
+}
+
+#[test]
+fn a_custom_terminal_proxy_is_applied_to_a_disposable_pty() {
+    use guild_session::{
+        network::{Mode, Network, Scope},
+        server::client::{Client, Command, TerminalProxy},
+        transport::Stop,
+    };
+    const CHILD: &str = "GUILD_TEST_SERVER_INHERITED_PROXY";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_custom_terminal_proxy_is_applied_to_a_disposable_pty",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("ALL_PROXY", "http://upper.fixture.invalid:4567")
+            .env("all_proxy", "http://lower.fixture.invalid:4567")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let identity = Identity {
+            machine: "fixture-machine".into(),
+            state: "fixture-state".into(),
+        };
+        let mut client =
+            Client::connect(socket, &identity, writer.generation(), Stop::new().unwrap()).unwrap();
+        let policy = Network {
+            mode: Mode::Custom,
+            address: "http://fixture.invalid:4567".into(),
+            bypass: "local.fixture.invalid".into(),
+            ..Network::default()
+        };
+        let proxy = policy.policy(Scope::Terminal).unwrap().unwrap();
+        let mut check = |script: &str, title: &str, proxy| {
+            let terminal = client
+                .open(&Command {
+                    name: "Shell".into(),
+                    session: None,
+                    program: "/bin/sh".into(),
+                    cwd: cwd.path().into(),
+                    args: vec!["-c".into(), script.into()],
+                    geometry: [40, 3],
+                    display: Default::default(),
+                    proxy,
+                })
+                .unwrap();
+            let mut view = Projection::default();
+            client.baseline(terminal, &mut view).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while view.current().unwrap().header.title.as_deref() != Some(title) {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "PTY did not report {title}"
+                );
+                client.delta(terminal, &mut view, || ()).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            client.close(terminal).unwrap();
+        };
+        check(
+            r#"if [ "$ALL_PROXY" = 'http://upper.fixture.invalid:4567' ] && [ "$all_proxy" = 'http://lower.fixture.invalid:4567' ]; then printf '\033]2;proxy-inherited\007'; fi; read -r _"#,
+            "proxy-inherited",
+            None,
+        );
+        check(
+            r#"if [ "$HTTP_PROXY" = 'http://fixture.invalid:4567' ] && [ "$http_proxy" = "$HTTP_PROXY" ] && [ "$HTTPS_PROXY" = "$HTTP_PROXY" ] && [ "$https_proxy" = "$HTTP_PROXY" ] && [ "$NO_PROXY" = "$no_proxy" ] && [ -z "${ALL_PROXY+x}${all_proxy+x}" ]; then case ",$NO_PROXY," in *,local.fixture.invalid,*) printf '\033]2;proxy-applied\007';; esac; fi; read -r _"#,
+            "proxy-applied",
+            Some(TerminalProxy::new(&proxy)),
+        );
+    });
+}
+
+#[test]
+fn ordinary_login_shell_reports_its_working_directory_and_command_boundaries() {
+    use guild_session::{
+        server::client::{Client, Command},
+        transport::Stop,
+    };
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let start = tempfile::tempdir().unwrap();
+        let next = start.path().join("next dir");
+        std::fs::create_dir(&next).unwrap();
+        let endpoint = Identity {
+            machine: "fixture-machine".into(),
+            state: "fixture-state".into(),
+        };
+        let mut client =
+            Client::connect(socket, &endpoint, writer.generation(), Stop::new().unwrap()).unwrap();
+        let terminal = client
+            .open(&Command {
+                program: "/bin/zsh".into(),
+                cwd: start.path().into(),
+                name: "Shell".into(),
+                session: None,
+                args: vec!["-l".into()],
+                geometry: [80, 15],
+                display: Default::default(),
+                proxy: None,
+            })
+            .unwrap();
+        let mut view = Projection::default();
+        client.baseline(terminal, &mut view).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !view.current().unwrap().header.integrated {
+            assert!(
+                std::time::Instant::now() < until,
+                "login shell did not report its first prompt"
+            );
+            client.delta(terminal, &mut view, || ()).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client
+            .input(terminal, b"cd 'next dir'; print diary.txt; false\r")
+            .unwrap();
+        let expected = next.canonicalize().unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            client.delta(terminal, &mut view, || ()).unwrap();
+            let screen = view.current().unwrap();
+            if screen
+                .header
+                .cwd
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p) == expected)
+                && screen
+                    .rows
+                    .iter()
+                    .any(|row| row.commands.iter().any(|command| command.status == Some(1)))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "command boundary or working directory was missing"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.close(terminal).unwrap();
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn signed_bundled_processes_hold_the_same_installation_until_both_exit() {
+    use guild_session::{
+        server::client::Client,
+        transport::Stop,
+        update::{bundle, installation},
+    };
+    use std::{
+        fs,
+        path::Path,
+        process::{Child, Command, Stdio},
+        sync::atomic::AtomicBool,
+        time::Instant,
+    };
+
+    struct Owner(Child);
+    impl Owner {
+        fn exit(&mut self) -> std::process::ExitStatus {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status;
+                }
+                assert!(Instant::now() < until, "bundled server did not exit");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            if self.0.try_wait().is_ok_and(|status| status.is_none()) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("Guild.app");
+    let bin = app.join("Contents/MacOS");
+    let resources = app.join("Contents/Resources");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&resources).unwrap();
+    fs::write(resources.join("session-server"), b"1\n").unwrap();
+    fs::write(app.join("Contents/Info.plist"), r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.guild.desktop</string><key>CFBundleExecutable</key><string>guild-desktop</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string></dict></plist>"#).unwrap();
+    let cancel = AtomicBool::new(false);
+    let sign = |path: &Path| {
+        bundle::tool(
+            "/usr/bin/codesign",
+            &[
+                "--force".as_ref(),
+                "--sign".as_ref(),
+                "-".as_ref(),
+                path.as_os_str(),
+            ],
+            &cancel,
+        )
+        .unwrap();
+    };
+    for name in ["guild-desktop", "guild", "guild-server"] {
+        let path = bin.join(name);
+        fs::copy(env!("CARGO_BIN_EXE_guild-server"), &path).unwrap();
+        sign(&path);
+    }
+    sign(&app);
+    let server = bundle::verified_server(&app, &cancel).unwrap();
+    let prepare = |name: &str| {
+        let state = StateDirectory::open(&root.path().join(name)).unwrap();
+        let expected = Endpoint::local(&state, "fixture").unwrap();
+        let socket = SocketPath::new(&state, Path::new("/tmp")).unwrap();
+        let writer = state.writer().unwrap();
+        let mut command = Command::new(&server);
+        command.arg("--state-dir").arg(state.path());
+        (command, expected, socket, writer)
+    };
+    let launch = |name: &str| {
+        let (mut command, endpoint, socket, writer) = prepare(name);
+        let gate = installation::launch(&app).unwrap();
+        let mut owner = Owner(command.stdin(gate).spawn().unwrap());
+        drop(command);
+        let until = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            match Client::connect(
+                &socket,
+                &endpoint.identity,
+                writer.generation(),
+                Stop::new().unwrap(),
+            ) {
+                Ok(client) => break client,
+                Err(error) => {
+                    assert!(
+                        owner.0.try_wait().unwrap().is_none(),
+                        "server exited before attach: {error}"
+                    );
+                    assert!(Instant::now() < until, "server did not attach: {error}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        (owner, client, writer)
+    };
+
+    let replacement = installation::Replacement::acquire(&app).unwrap();
+    assert!(installation::launch(&app).is_err());
+    let mut direct = Owner(prepare("unfenced").0.stdin(Stdio::null()).spawn().unwrap());
+    assert!(!direct.exit().success());
+    drop(replacement);
+
+    let (mut first, mut first_client, _first_writer) = launch("first");
+    let (mut second, mut second_client, _second_writer) = launch("second");
+    assert_ne!(first_client.endpoint().boot, second_client.endpoint().boot);
+    assert!(installation::Replacement::acquire(&app).is_err());
+    let inventory = first_client.inventory().unwrap();
+    first_client
+        .guarded_stop(inventory.boot, inventory.inventory_revision)
+        .unwrap();
+    assert!(first.exit().success());
+    assert!(installation::Replacement::acquire(&app).is_err());
+    let inventory = second_client.inventory().unwrap();
+    second_client
+        .guarded_stop(inventory.boot, inventory.inventory_revision)
+        .unwrap();
+    assert!(second.exit().success());
+    drop(installation::Replacement::acquire(&app).unwrap());
+
+    let (mut crashed, _client, _writer) = launch("crashed");
+    crashed.0.kill().unwrap();
+    assert!(!crashed.exit().success());
+    assert!(matches!(
+        installation::Replacement::acquire(&app),
+        Err(installation::Blocked::RestartMac)
+    ));
+}
+
+#[test]
+fn hello_and_one_shot_requests_do_not_pin_the_published_server() {
+    with_server(|state, socket, ended| {
+        let mut client = connect(socket);
+        let denied = call(&mut client, 1, "session.list", json!({}));
+        assert_eq!(denied["error"]["code"], -32001);
+        drop(client);
+        let mut client = connect(socket);
+        let welcome = hello(&mut client);
+        assert_eq!(welcome["generation"], 1);
+        let methods = welcome["methods"].as_array().unwrap();
+        assert!(methods.contains(&json!("session.list")));
+        assert!(methods.contains(&json!("terminal.open")));
+        assert_eq!(welcome["capabilities"], json!([]));
+        assert_eq!(
+            call(&mut client, 2, "session.list", json!({}))["result"]["sessions"],
+            json!([])
+        );
+        ended
+            .recv_timeout(GRACE * 3)
+            .expect("server hung without an interactive attachment");
+        assert!(!socket.path().exists());
+        let new_owner = state.runtime().unwrap();
+        new_owner.retire().unwrap();
+    });
+}
+
+#[test]
+fn only_a_qualified_desktop_pins_the_server_and_reconnect_cancels_grace() {
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut unqualified = connect(socket);
+        hello(&mut unqualified);
+        assert_eq!(
+            call(
+                &mut unqualified,
+                2,
+                "desktop.attach",
+                json!({"writer": Uuid::new_v4()})
+            )["error"]["code"],
+            -32002
+        );
+        let mut desktop = connect(socket);
+        let first_boot = hello(&mut desktop)["endpoint"]["boot"].clone();
+        let first = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({"writer": writer.generation()}),
+        );
+        assert!(first["result"]["attachment"].is_string(), "{first}");
+        let mut other = connect(socket);
+        hello(&mut other);
+        assert_eq!(
+            call(
+                &mut other,
+                2,
+                "desktop.attach",
+                json!({"writer": writer.generation()})
+            )["error"]["code"],
+            -32003
+        );
+        assert_eq!(
+            ended.recv_timeout(GRACE * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert_eq!(
+            call(&mut desktop, 3, "desktop.detach", json!({}))["result"],
+            json!(null)
+        );
+        drop(desktop);
+        let mut desktop = connect(socket);
+        assert_eq!(hello(&mut desktop)["endpoint"]["boot"], first_boot);
+        let second = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({"writer": writer.generation()}),
+        );
+        assert!(second["result"]["attachment"].is_string());
+        assert_ne!(
+            first["result"]["attachment"],
+            second["result"]["attachment"]
+        );
+        assert_eq!(
+            ended.recv_timeout(GRACE * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(desktop);
+        ended
+            .recv_timeout(GRACE * 3)
+            .expect("server hung after final disconnect");
+    });
+}
+
+#[test]
+fn a_peer_with_an_incomplete_hello_does_not_block_other_connections_or_teardown() {
+    with_server(|_, socket, ended| {
+        let mut partial = connect(socket);
+        partial
+            .get_mut()
+            .write_all(b"Content-Length: 120\r\n\r\n{")
+            .unwrap();
+        let mut client = connect(socket);
+        assert_eq!(hello(&mut client)["generation"], 1);
+        ended
+            .recv_timeout(GRACE * 3)
+            .expect("shutdown waited for the peer");
+        assert!(read_frame(&mut partial).unwrap().is_none());
+    });
+}
+
+#[test]
+fn a_retried_open_keeps_one_pty_and_returns_the_original_runtime() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let starts = fixture.path().join("starts");
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attach = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({"writer": writer.generation()}),
+        );
+        let epoch = &attach["result"]["epoch"];
+        let mut request = json!({
+            "attachment": attach["result"]["attachment"],
+            "operation": {"epoch": epoch, "nonce": Uuid::new_v4()},
+            "command": {
+                "name": "Disposable terminal",
+                "program": "/bin/sh",
+                "args": ["-c", "printf 'started\\n' >> \"$1\"; IFS= read -r unused", "fixture", starts],
+                "cwd": fixture.path(),
+                "geometry": [80, 24]
+            }
+        });
+        let opened = call(&mut desktop, 3, "terminal.open", request.clone());
+        assert!(
+            opened["result"]["terminal"]["generation"].is_string(),
+            "{opened}"
+        );
+        let repeated = call(&mut desktop, 4, "terminal.open", request.clone());
+        assert_eq!(repeated["result"], opened["result"]);
+        request["command"]["name"] = json!("Different intent");
+        let conflict = call(&mut desktop, 5, "terminal.open", request);
+        assert_eq!(conflict["error"]["code"], -32007);
+        let inventory = call(&mut desktop, 6, "session.list", json!({}));
+        assert_eq!(inventory["result"]["sessions"].as_array().unwrap().len(), 1);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !starts.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\n");
+    });
+}
+
+#[test]
+fn a_complete_screen_unlocks_input_and_reattach_keeps_the_same_pty() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let opened = call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name": "Read fixture", "program": "/bin/sh", "cwd": fixture.path(),
+                    "geometry": [80, 24], "args": ["-c", "stty -echo; printf 'ready:%s' $$; while IFS= read -r word; do printf '\\nseen:%s\\033[?2004h' \"$word\"; done"] }
+            }),
+        );
+        let terminal = &opened["result"]["terminal"];
+        assert!(terminal.is_object(), "{opened}");
+        let target = json!({"attachment": attached["attachment"], "terminal": terminal});
+        let begin = result(call(&mut desktop, 4, "terminal.attach", target.clone()));
+        assert_eq!(begin["kind"], "begin");
+        let mut premature = target.clone();
+        premature["operation"] = operation(&attached);
+        premature["bytes"] = json!("cHJlbWF0dXJlCg==");
+        assert_eq!(
+            call(&mut desktop, 5, "terminal.input", premature)["error"]["code"],
+            -32009
+        );
+        let mut ack = target.clone();
+        ack["transfer"] = begin["transfer"].clone();
+        ack["revision"] = begin["header"]["revision"].clone();
+        assert_eq!(
+            call(&mut desktop, 6, "terminal.ack", ack)["error"]["code"],
+            -32009
+        );
+        let (original, base) = wait_for_screen(&mut desktop, &target, "ready:");
+        let mut input = target.clone();
+        input["operation"] = operation(&attached);
+        input["bytes"] = json!("ZnJlc2gK");
+        assert_eq!(
+            result(call(&mut desktop, 9, "terminal.input", input))["accepted"],
+            true
+        );
+        let mut from = target.clone();
+        from["base"] = base.clone();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let delta = loop {
+            let update = result(call(&mut desktop, 11, "terminal.delta", from.clone()));
+            if update["kind"] != "unchanged" {
+                break update;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "terminal did not consume input"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(delta["kind"], "delta");
+        assert_eq!(delta["base"], base);
+        assert_eq!(delta["header"]["modes"]["bracketed_paste"], true);
+        let changed: Vec<guild_session::server::screen::Row> =
+            serde_json::from_value(delta["rows"].clone()).unwrap();
+        assert!(
+            changed
+                .iter()
+                .any(|row| row.plain_text().contains("seen:fresh"))
+        );
+        assert_eq!(
+            call(&mut desktop, 12, "terminal.delta", from)["error"]["code"],
+            -32009
+        );
+        let mut refused = target.clone();
+        refused["operation"] = operation(&attached);
+        refused["bytes"] = json!("bG9zdAo=");
+        assert_eq!(
+            call(&mut desktop, 13, "terminal.input", refused)["error"]["code"],
+            -32009
+        );
+        drop(desktop);
+
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let reattached = desktop_attachment(&mut desktop, writer.generation());
+        let target = json!({"attachment": reattached["attachment"], "terminal": terminal});
+        let (screen, _) = wait_for_screen(&mut desktop, &target, "seen:fresh");
+        assert_eq!(screen.lines().next(), original.lines().next());
+        assert!(!screen.contains("premature"));
+        let mut resize = target.clone();
+        resize["operation"] = operation(&reattached);
+        resize["geometry"] = json!([100, 30]);
+        result(call(&mut desktop, 14, "terminal.resize", resize));
+        let resized = result(call(&mut desktop, 15, "terminal.attach", target.clone()));
+        assert_eq!(resized["header"]["geometry"], json!([100, 30]));
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+        state.runtime().unwrap().retire().unwrap();
+    });
+}
+
+#[test]
+fn projected_history_and_semantics_survive_an_alternate_screen_round_trip() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let script = r#"
+            stty -echo
+            printf '\033]7;file:///first\007\033]133;A\007\033]8;id=old;https://example.test/old\007old\033]8;;\007\033]133;C\007\n'
+            printf '12345678901界é\nready\n'
+            IFS= read -r unused
+            printf '\033[?2026hfirst\n\033]133;D;7\007\033]7;file:///next\007\033]7501;state=working\007last\033]2;update\007\033[?2026l'
+            IFS= read -r unused
+            printf '\033[?1049h\033]7;file:///alternate\007alternate\033]2;alternate\007'
+            IFS= read -r unused
+            printf '\033[?1049l\033]2;returned\007'
+            IFS= read -r unused
+        "#;
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Projection", "program":"/bin/sh", "cwd":fixture.path(),
+                    "geometry":[12,3], "args":["-c", script]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let mut projected = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut projected, |screen| {
+            screen
+                .rows
+                .iter()
+                .any(|row| row.plain_text().starts_with("ready"))
+        });
+
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_projection_delta(&mut desktop, &target, &mut projected, "update", false);
+        let normal = projected.current().unwrap().clone();
+        let old = normal
+            .rows
+            .iter()
+            .find(|row| row.plain_text().starts_with("old"))
+            .unwrap();
+        assert!(old.line < normal.header.viewport_row);
+        assert_eq!(old.runs[0].link.as_ref().unwrap().id, "old");
+        assert_eq!(old.locations[0].cwd, "/first");
+        assert_eq!(old.commands[0].status, Some(7));
+        assert!(normal.rows.iter().any(|row| row.wrapped));
+        assert!(
+            normal
+                .rows
+                .iter()
+                .flat_map(|row| &row.runs)
+                .flat_map(|run| &run.cells)
+                .any(|cell| cell.base == '界' && cell.width == Width::Wide)
+        );
+        assert!(
+            normal
+                .rows
+                .iter()
+                .any(|row| row.plain_text().contains("e\u{301}"))
+        );
+        assert_eq!(normal.header.cwd.as_deref(), Some("/next"));
+        assert_eq!(normal.header.reports[0].state, "working");
+
+        let mut baseline = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut baseline, |_| true);
+        assert_eq!(baseline.current(), Some(&normal));
+
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_projection_delta(&mut desktop, &target, &mut projected, "alternate", true);
+        assert!(!projected.is_live());
+        assert_eq!(projected.current(), Some(&normal));
+        wait_for_projection(&mut desktop, &target, &mut projected, |screen| {
+            screen.header.title.as_deref() == Some("alternate")
+        });
+        let alternate = projected.current().unwrap();
+        assert!(alternate.header.modes.alternate_screen);
+        assert_eq!(alternate.header.first_row, alternate.header.viewport_row);
+        assert_ne!(alternate.header.epoch, normal.header.epoch);
+
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_projection_delta(&mut desktop, &target, &mut projected, "returned", true);
+        wait_for_projection(&mut desktop, &target, &mut projected, |screen| {
+            screen.header.title.as_deref() == Some("returned")
+        });
+        let returned = projected.current().unwrap();
+        assert!(!returned.header.modes.alternate_screen);
+        assert_eq!(returned.header.first_row, normal.header.first_row);
+        assert_eq!(returned.header.cwd, normal.header.cwd);
+        assert_eq!(
+            returned.rows, normal.rows,
+            "returning must restore main-screen metadata as well as cells"
+        );
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn split_synchronized_output_publishes_cells_and_metadata_together() {
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let script = r#"
+            stty -echo
+            printf '\033]2;before\007ready'
+            IFS= read -r unused
+            printf '\033[?2026h\r\n\033]7;file:///after\007\033]133;A\007half\033]2;half\007'
+            : > started
+            IFS= read -r unused
+            printf '\r\nfinished\033]7501;state=working\007\033]2;after\007\033[?2026l'
+            IFS= read -r unused
+        "#;
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command":{"name":"Synchronized output", "program":"/bin/sh", "cwd":fixture.path(),
+                    "geometry":[30,6], "args":["-c", script]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let mut view = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut view, |screen| {
+            screen.header.title.as_deref() == Some("before")
+                && screen.rows[0].plain_text().starts_with("ready")
+        });
+        let before = view.current().unwrap().clone();
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_file(&fixture.path().join("started"));
+        let until = std::time::Instant::now() + Duration::from_millis(40);
+        loop {
+            let mut from = target.clone();
+            from["base"] = json!(view.current().unwrap().header.revision);
+            let reply = result(call(&mut desktop, 11, "terminal.delta", from));
+            view.apply(serde_json::from_value(reply).unwrap()).unwrap();
+            let visible = view.current().unwrap();
+            assert_eq!(visible.header.title, before.header.title);
+            assert_eq!(visible.header.cwd, before.header.cwd);
+            assert_eq!(visible.header.cursor, before.header.cursor);
+            assert_eq!(visible.rows, before.rows);
+            if std::time::Instant::now() >= until {
+                break;
+            }
+        }
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_projection_delta(&mut desktop, &target, &mut view, "after", false);
+        let after = view.current().unwrap();
+        assert_eq!(after.header.cwd.as_deref(), Some("/after"));
+        assert_eq!(after.header.reports[0].state, "working");
+        assert!(after.rows[1].plain_text().starts_with("half"));
+        assert_eq!(after.rows[1].commands[0].prompt, (after.rows[1].line, 0));
+        assert!(after.rows[2].plain_text().starts_with("finished"));
+        let mut fresh = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut fresh, |_| true);
+        assert_eq!(fresh.current(), Some(after));
+    });
+}
+
+#[test]
+fn resize_reflows_cells_and_requires_a_complete_new_basis_for_input() {
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let script = r#"
+            stty -echo
+            printf 'abcdef界éxyz'
+            IFS= read -r unused
+            printf '\r\nreceived\033]2;received\007'
+            IFS= read -r unused
+        "#;
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command":{"name":"Reflow", "program":"/bin/sh", "cwd":fixture.path(),
+                    "geometry":[20,5], "args":["-c", script]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let mut view = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut view, |screen| {
+            screen.rows[0].plain_text().starts_with("abcdef界éxyz")
+        });
+        let before = view.current().unwrap().clone();
+        let mut resize = target.clone();
+        resize["operation"] = operation(&attached);
+        resize["geometry"] = json!([8, 5]);
+        result(call(&mut desktop, 4, "terminal.resize", resize));
+        wait_for_projection_delta(&mut desktop, &target, &mut view, "", true);
+        assert_eq!(view.current(), Some(&before));
+        assert!(!view.is_live());
+        let mut input = target.clone();
+        input["operation"] = operation(&attached);
+        input["bytes"] = json!("Cg==");
+        assert!(call(&mut desktop, 5, "terminal.input", input)["error"].is_object());
+        wait_for_projection(&mut desktop, &target, &mut view, |screen| {
+            screen.header.geometry == [8, 5]
+        });
+        let reflowed = view.current().unwrap();
+        assert_ne!(reflowed.header.epoch, before.header.epoch);
+        assert!(reflowed.rows[0].wrapped);
+        assert_eq!(reflowed.rows[0].plain_text().trim_end(), "abcdef界");
+        assert_eq!(reflowed.rows[1].plain_text().trim_end(), "éxyz");
+        let mut fresh = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut fresh, |_| true);
+        assert_eq!(fresh.current(), Some(reflowed));
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_projection_delta(&mut desktop, &target, &mut fresh, "received", false);
+        assert!(
+            fresh
+                .current()
+                .unwrap()
+                .rows
+                .iter()
+                .any(|row| row.plain_text().starts_with("received"))
+        );
+    });
+}
+
+#[test]
+fn one_scroll_does_not_resend_the_history() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let script = r#"
+            stty -echo
+            n=0
+            while [ "$n" -lt 100 ]; do printf 'row-%s\n' "$n"; n=$((n+1)); done
+            printf '\033]2;ready\007'
+            IFS= read -r unused
+            printf 'new row\n\033]2;scrolled\007'
+            IFS= read -r unused
+        "#;
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"History", "program":"/bin/sh", "cwd":fixture.path(),
+                    "geometry":[100,5], "args":["-c", script]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let mut projected = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut projected, |screen| {
+            screen.header.title.as_deref() == Some("ready")
+        });
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_projection_delta(&mut desktop, &target, &mut projected, "scrolled", false);
+        let mut baseline = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut baseline, |_| true);
+        assert_eq!(baseline.current(), projected.current());
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn a_wide_glyph_advances_the_viewport_when_scrollback_is_full() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let script = r#"
+            stty -echo
+            n=0
+            while [ "$n" -lt 10004 ]; do printf 'ab\n'; n=$((n+1)); done
+            printf '界\033]2;ready\007'
+            IFS= read -r unused
+            printf '字\033]2;scrolled\007'
+            IFS= read -r unused
+        "#;
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Wide wrap", "program":"/bin/sh", "cwd":fixture.path(),
+                    "geometry":[2,2], "args":["-c", script]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let mut projected = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut projected, |screen| {
+            screen.header.title.as_deref() == Some("ready")
+        });
+        let old = &projected.current().unwrap().header;
+        let (first, viewport) = (old.first_row, old.viewport_row);
+        assert_eq!(viewport - first, 10_000);
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_projection_delta(&mut desktop, &target, &mut projected, "scrolled", false);
+        let scrolled = projected.current().unwrap();
+        assert_eq!(scrolled.header.viewport_row, viewport + 1);
+        assert_eq!(scrolled.header.first_row, first + 1);
+        assert_eq!(scrolled.rows.last().unwrap().plain_text(), "字");
+        let mut baseline = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut baseline, |_| true);
+        assert!(
+            baseline.current() == projected.current(),
+            "delta differs from a new capture"
+        );
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn clipboard_and_bell_only_reach_the_live_terminal_attachment() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let script = r#"
+            stty -echo
+            printf '\007\033]52;c;b2xk\007\033]2;ready\007'
+            IFS= read -r unused
+            printf '\007\033]52;c;ZnJlc2g=\007\033]2;fresh\007'
+            IFS= read -r unused
+        "#;
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Effects", "program":"/bin/sh", "cwd":fixture.path(),
+                    "geometry":[80,24], "args":["-c", script]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let mut projected = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut projected, |screen| {
+            screen.header.title.as_deref() == Some("ready")
+        });
+        let effects =
+            |desktop: &mut _| result(call(desktop, 12, "terminal.effects", target.clone()));
+        assert_eq!(effects(&mut desktop), json!([]));
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_projection_delta(&mut desktop, &target, &mut projected, "fresh", false);
+        assert_eq!(
+            effects(&mut desktop),
+            json!([
+                {"kind":"bell"}, {"kind":"clipboard_store", "text":"fresh"}
+            ])
+        );
+        assert_eq!(effects(&mut desktop), json!([]));
+        wait_for_projection(&mut desktop, &target, &mut projected, |_| true);
+        assert_eq!(effects(&mut desktop), json!([]));
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn terminal_detach_releases_input_and_close_reaps_only_the_named_pty() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let pid_file = fixture.path().join("pid");
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Close fixture", "program":"/bin/sh", "cwd":fixture.path(),
+                    "geometry":[80,24], "args":["-c", "printf '%s' $$ > \"$1\"; printf ready; IFS= read -r unused", "fixture", pid_file]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let mut projected = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut projected, |screen| {
+            screen.rows[0].plain_text().starts_with("ready")
+        });
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_eq!(
+            result(call(&mut desktop, 12, "terminal.detach", target.clone())),
+            Value::Null
+        );
+        let mut input = target.clone();
+        input["operation"] = operation(&attached);
+        input["bytes"] = json!("Cg==");
+        assert_eq!(
+            call(&mut desktop, 13, "terminal.input", input)["error"]["code"],
+            -32009
+        );
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "detach closed the PTY");
+
+        let epoch = result(call(
+            &mut desktop,
+            14,
+            "desktop.epoch",
+            json!({"attachment": attached["attachment"]}),
+        ));
+        assert_eq!(epoch["epoch"], attached["epoch"]);
+        let mut close = target;
+        close["operation"] = operation(&epoch);
+        let mut observer = connect(socket);
+        hello(&mut observer);
+        assert_eq!(
+            call(&mut observer, 15, "terminal.close", close.clone())["error"]["code"],
+            -32002
+        );
+        assert_eq!(
+            result(call(&mut desktop, 16, "terminal.close", close.clone())),
+            json!({"closing":true})
+        );
+        assert_eq!(
+            result(call(&mut desktop, 17, "terminal.close", close)),
+            json!({"closing":true})
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let inventory = result(call(&mut observer, 18, "session.list", json!({})));
+            if inventory["sessions"] == json!([]) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "closed terminal remains in inventory"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "inventory removed the PTY before reaping"
+        );
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn a_row_larger_than_one_wire_frame_survives_attach_intact() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let script = r#"
+            n=0
+            while [ "$n" -lt 150 ]; do
+                printf '\033]8;id=%s;https://example.test/%02000d\007x' "$n" "$n"
+                n=$((n+1))
+            done
+            printf '\033]8;;\007\033]2;ready\007'
+            IFS= read -r unused
+        "#;
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Large row", "program":"/bin/sh", "cwd":fixture.path(),
+                    "geometry":[200,3], "args":["-c", script]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let mut projected = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut projected, |screen| {
+            screen.header.title.as_deref() == Some("ready")
+        });
+        let row = &projected.current().unwrap().rows[0];
+        assert_eq!(row.plain_text().trim_end(), "x".repeat(150));
+        let links: Vec<_> = row
+            .runs
+            .iter()
+            .filter_map(|run| run.link.as_ref())
+            .collect();
+        assert_eq!(links.len(), 150);
+        for (n, link) in links.iter().enumerate() {
+            assert_eq!(link.id, n.to_string());
+            assert_eq!(link.uri, format!("https://example.test/{n:02000}"));
+        }
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn the_owner_replies_to_display_queries_without_a_screen_subscriber() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let answers = fixture.path().join("answers");
+        let done = fixture.path().join("done");
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let expected = b"\x1b[4;384;640t\x1b]10;rgb:0101/0202/0303\x07\x1b[0n";
+        let opened = call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"VT queries", "program":"/bin/sh", "cwd":fixture.path(), "geometry":[80,24],
+                "display": {"cell_pixels":[8,16], "colours": vec![[1u8,2,3]; 259]},
+                "args":["-c", "stty raw -echo min 0 time 5; printf '\\033[14t\\033]10;?\\007\\033[5n'; /bin/cat > \"$1\"; : > \"$2\"", "fixture", answers, done]}
+            }),
+        );
+        result(opened);
+        wait_for_file(&done);
+        assert_eq!(std::fs::read(answers).unwrap(), expected);
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn a_client_that_stops_reading_screen_frames_does_not_pin_pty_output() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let go = fixture.path().join("go");
+        let finished = fixture.path().join("finished");
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Output fixture", "program":"/bin/sh", "cwd":fixture.path(),
+                "geometry":[160, 32], "args":["-c", "while [ ! -f \"$1\" ]; do sleep .01; done; n=0; while [ \"$n\" -lt 1400 ]; do printf '\\033]2;event-%s\\007line-%s\\n' \"$n\" \"$n\"; n=$((n+1)); done; : > \"$2\"; IFS= read -r unused", "fixture", go, finished]}
+            }),
+        ));
+        let target = json!({"attachment": attached["attachment"], "terminal": opened["terminal"]});
+        let begin = result(call(&mut desktop, 4, "terminal.attach", target.clone()));
+        let mut next = target;
+        next["transfer"] = begin["transfer"].clone();
+        next["offset"] = json!(0);
+        let request = json!({"jsonrpc":"2.0", "id":5, "method":"terminal.next", "params":next});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        std::fs::write(go, []).unwrap();
+
+        let mut one_shot = connect(socket);
+        hello(&mut one_shot);
+        let listed = result(call(&mut one_shot, 2, "session.list", json!({})));
+        assert_eq!(listed["sessions"][0]["terminal"], opened["terminal"]);
+        wait_for_file(&finished);
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
+fn multipart_delta_matches_a_fresh_snapshot_without_resending_history() {
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let (target, attached, mut projection, begin) =
+            burst_delta(&mut desktop, writer.generation(), fixture.path(), true);
+        let before = projection.current().unwrap().clone();
+        let mut next = target.clone();
+        next["transfer"] = begin["transfer"].clone();
+        let mut ack = next.clone();
+        ack["revision"] = begin["revision"].clone();
+        projection
+            .apply(serde_json::from_value(begin).unwrap())
+            .unwrap();
+        let mut offset = 0;
+        let mut chunks = 0;
+        loop {
+            assert!(!projection.is_live());
+            assert_eq!(projection.current(), Some(&before));
+            next["offset"] = json!(offset);
+            let part = result(call(&mut desktop, 31, "terminal.next", next.clone()));
+            if let Some(rows) = part["rows"].as_array() {
+                chunks += 1;
+                offset += rows.len();
+            }
+            if let Some((transfer, revision)) = projection
+                .apply(serde_json::from_value(part).unwrap())
+                .unwrap()
+            {
+                assert_eq!(ack["transfer"], json!(transfer));
+                assert_eq!(ack["revision"], revision);
+                break;
+            }
+        }
+        assert!(chunks > 1, "the burst must span multiple bounded frames");
+        let mut input = target.clone();
+        input["operation"] = operation(&attached);
+        input["bytes"] = json!("cHJlbWF0dXJlCg==");
+        assert_eq!(
+            call(&mut desktop, 32, "terminal.input", input.clone())["error"]["code"],
+            -32009
+        );
+        result(call(&mut desktop, 33, "terminal.ack", ack));
+
+        let screen = projection.current().unwrap();
+        assert!(screen.rows[0].plain_text().starts_with("old history"));
+        assert!(std::sync::Arc::ptr_eq(&before.rows[0], &screen.rows[0]));
+        assert_eq!(screen.header.title.as_deref(), Some("burst complete"));
+        assert!(screen.header.modes.bracketed_paste);
+        assert!(
+            screen
+                .rows
+                .iter()
+                .any(|row| row.runs.iter().any(|run| run.link.is_some()))
+        );
+        std::fs::write(fixture.path().join("use-input"), []).unwrap();
+        input["operation"] = operation(&attached);
+        input["bytes"] = json!("ZnJlc2gK");
+        assert_eq!(
+            result(call(&mut desktop, 34, "terminal.input", input))["accepted"],
+            true
+        );
+        wait_for_file(&fixture.path().join("seen"));
+        assert_eq!(
+            std::fs::read_to_string(fixture.path().join("seen")).unwrap(),
+            "fresh\n"
+        );
+        let mut fresh = Projection::default();
+        wait_for_projection(&mut desktop, &target, &mut fresh, |screen| {
+            screen.header.title.as_deref() == Some("burst complete")
+        });
+        assert_eq!(fresh.current(), Some(screen));
+    });
+}
+
+#[test]
+fn multipart_delta_reset_or_disconnect_keeps_the_old_screen_and_refuses_input() {
+    for disconnect in [false, true] {
+        with_server(|state, socket, _| {
+            let fixture = tempfile::tempdir().unwrap();
+            let writer = state.writer().unwrap();
+            let mut desktop = connect(socket);
+            let (mut target, mut attached, mut projection, begin) =
+                burst_delta(&mut desktop, writer.generation(), fixture.path(), true);
+            let before = projection.current().unwrap().clone();
+            let mut next = target.clone();
+            next["transfer"] = begin["transfer"].clone();
+            next["offset"] = json!(0);
+            let mut ack = target.clone();
+            ack["transfer"] = begin["transfer"].clone();
+            ack["revision"] = begin["revision"].clone();
+            projection
+                .apply(serde_json::from_value(begin).unwrap())
+                .unwrap();
+            let first = result(call(&mut desktop, 30, "terminal.next", next.clone()));
+            assert_eq!(first["kind"], "chunk");
+            projection
+                .apply(serde_json::from_value(first).unwrap())
+                .unwrap();
+            assert_eq!(
+                call(&mut desktop, 31, "terminal.ack", ack.clone())["error"]["code"],
+                -32009
+            );
+            let mut input = target.clone();
+            input["operation"] = operation(&attached);
+            input["bytes"] = json!("cHJlbWF0dXJlCg==");
+            assert_eq!(
+                call(&mut desktop, 32, "terminal.input", input.clone())["error"]["code"],
+                -32009
+            );
+            assert!(!projection.is_live());
+            assert_eq!(projection.current(), Some(&before));
+            if disconnect {
+                drop(desktop);
+                desktop = connect(socket);
+                hello(&mut desktop);
+                attached = desktop_attachment(&mut desktop, writer.generation());
+                target["attachment"] = attached["attachment"].clone();
+                ack["attachment"] = attached["attachment"].clone();
+            } else {
+                assert_eq!(
+                    call(&mut desktop, 33, "terminal.next", next)["error"]["code"],
+                    -32009
+                );
+            }
+            projection.invalidate();
+            assert_eq!(
+                call(&mut desktop, 34, "terminal.ack", ack)["error"]["code"],
+                -32009
+            );
+            input["attachment"] = target["attachment"].clone();
+            input["operation"] = operation(&attached);
+            assert_eq!(
+                call(&mut desktop, 35, "terminal.input", input)["error"]["code"],
+                -32009
+            );
+            assert!(!fixture.path().join("seen").exists());
+            assert_eq!(projection.current(), Some(&before));
+            wait_for_projection(&mut desktop, &target, &mut projection, |screen| {
+                screen.header.title.as_deref() == Some("burst complete")
+            });
+            assert!(projection.is_live());
+        });
+    }
+}
+
+#[test]
+fn multipart_delta_backpressure_does_not_block_the_owner_or_pty() {
+    use guild_session::server::{handshake::Limits, wire::read_length};
+    use std::{io::Read, os::fd::AsRawFd, time::Instant};
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let (mut next, _, _, begin) =
+            burst_delta(&mut desktop, writer.generation(), fixture.path(), true);
+        next["transfer"] = begin["transfer"].clone();
+        next["offset"] = json!(0);
+        let buffer = 4096_i32;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    desktop.get_ref().as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const buffer).cast(),
+                    std::mem::size_of_val(&buffer) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        let request = json!({"jsonrpc":"2.0", "id":30, "method":"terminal.next", "params":next});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        let length = read_length(&mut desktop).unwrap().unwrap();
+        assert!((128 * 1024..=Limits::V1.terminal_frame_bytes).contains(&length));
+        let mut prefix = [0; 1];
+        desktop.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix, *b"{");
+        std::fs::write(fixture.path().join("go-again"), []).unwrap();
+        let started = Instant::now();
+        let mut control = connect(socket);
+        hello(&mut control);
+        let listed = result(call(&mut control, 2, "session.list", json!({})));
+        assert_eq!(listed["sessions"][0]["terminal"], next["terminal"]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "owner waited on the screen writer"
+        );
+        wait_for_file(&fixture.path().join("kept-reading"));
+        let mut rest = vec![0; length - 1];
+        desktop.read_exact(&mut rest).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&[prefix.as_slice(), &rest].concat()).unwrap()["result"]
+                ["kind"],
+            "chunk"
+        );
+        let listed = result(call(&mut desktop, 31, "session.list", json!({})));
+        assert_eq!(listed["sessions"][0]["terminal"], next["terminal"]);
+    });
+}
+
+#[test]
+fn a_legacy_peer_gets_resync_not_an_unnegotiated_multipart_delta() {
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let (target, _, mut projection, reply) =
+            burst_delta(&mut desktop, writer.generation(), fixture.path(), false);
+        assert_eq!(reply["error"]["code"], -32009);
+        wait_for_projection(&mut desktop, &target, &mut projection, |screen| {
+            screen.header.title.as_deref() == Some("burst complete")
+        });
+    });
+}
+
+fn burst_delta(
+    desktop: &mut BufReader<UnixStream>,
+    writer: Uuid,
+    fixture: &std::path::Path,
+    multipart: bool,
+) -> (Value, Value, Projection, Value) {
+    let capabilities = if multipart {
+        json!(["terminal.screen.v1", "terminal.delta.parts.v1"])
+    } else {
+        json!(["terminal.screen.v1"])
+    };
+    let _welcome = result(call(
+        desktop,
+        1,
+        "hello",
+        json!({"generations":[1],"build":"fixture","capabilities":capabilities}),
+    ));
+    let attached = desktop_attachment(desktop, writer);
+    std::fs::write(
+        fixture.join("burst"),
+        format!("{}\r\n", "0123456789".repeat(14)).repeat(2400),
+    )
+    .unwrap();
+    let script = r#"stty -echo; printf 'old history\n\033]2;before burst\007';
+        while [ ! -f go ]; do sleep .01; done;
+        stty raw -echo; /bin/cat burst;
+        printf '\033]8;id=burst;file:///fixture\007linked\033]8;;\007\r\n\033[?2004h\033]2;burst complete\007\033[5n';
+        dd bs=1 count=4 of=answer 2>/dev/null; stty icanon; : > done;
+        while [ ! -f go-again ]; do
+            if [ -f use-input ]; then IFS= read -r line; printf '%s\n' "$line" > seen; IFS= read -r unused; exit; fi;
+            sleep .01;
+        done;
+        stty raw -echo; /bin/cat burst; printf '\033[5n';
+        dd bs=1 count=4 of=answer-again 2>/dev/null; : > kept-reading; IFS= read -r unused"#;
+    let opened = result(call(
+        desktop,
+        2,
+        "terminal.open",
+        json!({
+            "attachment":attached["attachment"], "operation":operation(&attached),
+            "command":{"name":"Burst fixture","program":"/bin/sh","cwd":fixture,"geometry":[160,24],"args":["-c",script]}
+        }),
+    ));
+    let target = json!({"attachment":attached["attachment"], "terminal":opened["terminal"]});
+    let mut projection = Projection::default();
+    wait_for_projection(desktop, &target, &mut projection, |screen| {
+        screen.header.title.as_deref() == Some("before burst")
+    });
+    std::fs::write(fixture.join("go"), []).unwrap();
+    wait_for_file(&fixture.join("done"));
+    assert_eq!(std::fs::read(fixture.join("answer")).unwrap(), b"\x1b[0n");
+    let mut from = target.clone();
+    from["base"] = json!(projection.current().unwrap().header.revision);
+    let reply = call(desktop, 11, "terminal.delta", from);
+    let begin = if multipart {
+        assert_eq!(
+            reply["result"]["kind"], "delta_begin",
+            "large PTY burst must not require a new snapshot: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["base"],
+            projection.current().unwrap().header.revision
+        );
+        result(reply)
+    } else {
+        reply
+    };
+    (target, attached, projection, begin)
+}
+
+#[test]
+fn disconnect_revokes_server_input_even_while_the_pty_writer_is_full() {
+    use base64::Engine as _;
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let go = fixture.path().join("go");
+        let wrote = fixture.path().join("wrote");
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Blocked input fixture", "program":"/bin/sh", "cwd":fixture.path(),
+                "geometry":[80, 24], "args":["-c", "stty raw -echo; printf ready; while [ ! -f \"$1\" ]; do sleep .01; done; IFS= read -r row; printf '\\r\\nresult:%s' \"${row##*x}\"; : > \"$2\"; IFS= read -r unused", "fixture", go, wrote]}
+            }),
+        ));
+        let terminal = opened["terminal"].clone();
+        let target = json!({"attachment": attached["attachment"], "terminal": terminal});
+        wait_for_screen(&mut desktop, &target, "ready");
+        let filler = base64::engine::general_purpose::STANDARD.encode(vec![b'x'; 16 * 1024]);
+        let send =
+            |desktop: &mut BufReader<UnixStream>, target: &Value, attached: &Value, bytes: &str| {
+                let mut input = target.clone();
+                input["operation"] = operation(attached);
+                input["bytes"] = json!(bytes);
+                assert_eq!(
+                    result(call(desktop, 9, "terminal.input", input))["accepted"],
+                    true
+                );
+            };
+        for _ in 0..8 {
+            send(&mut desktop, &target, &attached, &filler);
+        }
+        send(&mut desktop, &target, &attached, "c3RhbGUK");
+        drop(desktop);
+        let mut second = connect(socket);
+        hello(&mut second);
+        let attached = desktop_attachment(&mut second, writer.generation());
+        let target = json!({"attachment": attached["attachment"], "terminal": terminal});
+        wait_for_screen(&mut second, &target, "ready");
+        send(&mut second, &target, &attached, "ZnJlc2gK");
+        std::fs::write(go, []).unwrap();
+        wait_for_file(&wrote);
+        let (text, _) = wait_for_screen(&mut second, &target, "result:fresh");
+        assert!(!text.contains("stale"));
+        drop(second);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while !path.exists() {
+        assert!(std::time::Instant::now() < until, "fixture did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn stopping_requires_the_displayed_inventory_and_reaps_the_owned_job() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let pids = fixture.path().join("pids");
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let empty = result(call(&mut desktop, 3, "session.list", json!({})));
+        result(call(
+            &mut desktop,
+            4,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Background job", "program":"/bin/zsh", "cwd":fixture.path(),
+                "geometry":[80, 24], "args":["-fmc", "/bin/sleep 30 & child=$!; printf '%s %s\\n' $$ $child > \"$1\"; wait", "fixture", pids]}
+            }),
+        ));
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let [shell, job] = loop {
+            if let Ok(line) = std::fs::read_to_string(&pids)
+                && let [shell, job] = line
+                    .split_whitespace()
+                    .map(str::parse::<i32>)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                && let (Ok(shell), Ok(job)) = (shell, job)
+            {
+                break [*shell, *job];
+            }
+            assert!(std::time::Instant::now() < until, "test job did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            unsafe { libc::getpgid(job) },
+            job,
+            "fixture must exercise a separate group"
+        );
+        let mut stop = json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "boot": welcome["endpoint"]["boot"], "inventory_revision": empty["inventory_revision"]
+        });
+        assert_eq!(
+            call(&mut desktop, 5, "server.stop", stop.clone())["error"]["code"],
+            -32010
+        );
+        assert_eq!(unsafe { libc::kill(job, 0) }, 0);
+        let inventory = result(call(&mut desktop, 6, "session.list", json!({})));
+        assert_eq!(inventory["sessions"][0]["name"], "Background job");
+        stop["operation"] = operation(&attached);
+        stop["inventory_revision"] = inventory["inventory_revision"].clone();
+        assert_eq!(
+            result(call(&mut desktop, 7, "server.stop", stop))["stopping"],
+            true
+        );
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(unsafe { libc::kill(shell, 0) }, -1);
+        assert_eq!(unsafe { libc::kill(job, 0) }, -1);
+        state.runtime().unwrap().retire().unwrap();
+    });
+}
+
+#[test]
+fn grace_shutdown_confirms_cleanup_after_the_shell_exits_first() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let pids = fixture.path().join("pids");
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Background job after shell exit", "program":"/bin/zsh",
+                "cwd":fixture.path(), "geometry":[80,24], "args":["-fmc",
+                    "unsetopt HUP; /bin/sleep 8 & printf '%s %s\\n' $$ $! > \"$1\"; exit",
+                    "fixture", pids]}
+            }),
+        ));
+        wait_for_file(&pids);
+        let pids = std::fs::read_to_string(&pids).unwrap();
+        let ids: Vec<i32> = pids
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        let [shell, job] = ids.try_into().unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        shell as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                },
+                0
+            );
+            if info.si_pid == shell {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "shell did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { libc::getsid(job) }, shell);
+        assert_eq!(unsafe { libc::getpgid(job) }, job);
+        drop(desktop);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(
+            unsafe { libc::kill(job, 0) },
+            -1,
+            "background job outlived the runtime"
+        );
+        state.runtime().unwrap().retire().unwrap();
+    });
+}
+
+#[test]
+fn grace_shutdown_kills_a_hup_resistant_job_in_the_leaders_group() {
+    with_server(|state, socket, ended| {
+        let fixture = tempfile::tempdir().unwrap();
+        let ready = fixture.path().join("ready");
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment": attached["attachment"], "operation": operation(&attached),
+                "command": {"name":"Same-group job", "program":"/bin/sh", "cwd":fixture.path(), "geometry":[80,24],
+                "args":["-c", "(trap '' HUP; exec /bin/sleep 4) & child=$!; printf '%s %s\\n' $$ $child > \"$1\"; wait", "fixture", ready]}
+            }),
+        ));
+        wait_for_file(&ready);
+        let pids = std::fs::read_to_string(ready).unwrap();
+        let pids: Vec<i32> = pids
+            .split_whitespace()
+            .map(|word| word.parse().unwrap())
+            .collect();
+        assert_eq!(unsafe { libc::getpgid(pids[1]) }, pids[0]);
+        drop(desktop);
+        ended
+            .recv_timeout(Duration::from_secs(3))
+            .expect("owned group did not finish before its fixture timeout");
+        assert_eq!(unsafe { libc::kill(pids[1], 0) }, -1);
+        state.runtime().unwrap().retire().unwrap();
+    });
+}
+
+fn operation(attached: &Value) -> Value {
+    json!({"epoch": attached["epoch"], "nonce": Uuid::new_v4()})
+}
+
+fn result(reply: Value) -> Value {
+    assert!(reply.get("error").is_none(), "{reply}");
+    reply["result"].clone()
+}
+
+fn desktop_attachment(desktop: &mut BufReader<UnixStream>, writer: Uuid) -> Value {
+    let until = std::time::Instant::now() + GRACE;
+    loop {
+        let reply = call(desktop, 2, "desktop.attach", json!({"writer": writer}));
+        if reply["error"]["code"] != -32003 || std::time::Instant::now() >= until {
+            return result(reply);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_screen(
+    desktop: &mut BufReader<UnixStream>,
+    target: &Value,
+    text: &str,
+) -> (String, Value) {
+    use guild_session::server::screen::Row;
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let begin = result(call(desktop, 7, "terminal.attach", target.clone()));
+        let mut next = target.clone();
+        next["transfer"] = begin["transfer"].clone();
+        let mut rows: Vec<Row> = Vec::new();
+        loop {
+            next["offset"] = json!(rows.len());
+            let part = result(call(desktop, 8, "terminal.next", next.clone()));
+            match part["kind"].as_str() {
+                Some("chunk") => {
+                    assert_eq!(part["offset"], rows.len());
+                    rows.extend(serde_json::from_value::<Vec<Row>>(part["rows"].clone()).unwrap());
+                }
+                Some("end") => {
+                    assert_eq!(begin["rows"], rows.len());
+                    assert_eq!(begin["header"]["revision"], part["revision"]);
+                    break;
+                }
+                _ => panic!("unexpected terminal part: {part}"),
+            }
+        }
+        let screen = rows
+            .iter()
+            .map(|row| row.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if screen.contains(text) {
+            let mut ack = target.clone();
+            ack["transfer"] = begin["transfer"].clone();
+            ack["revision"] = begin["header"]["revision"].clone();
+            result(call(desktop, 10, "terminal.ack", ack));
+            return (screen, begin["header"]["revision"].clone());
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "terminal never produced {text}: {screen}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn send_projection_input(desktop: &mut BufReader<UnixStream>, target: &Value, attached: &Value) {
+    let mut input = target.clone();
+    input["operation"] = operation(attached);
+    input["bytes"] = json!("Cg==");
+    assert_eq!(
+        result(call(desktop, 9, "terminal.input", input))["accepted"],
+        true
+    );
+}
+
+fn wait_for_projection(
+    desktop: &mut BufReader<UnixStream>,
+    target: &Value,
+    projection: &mut Projection,
+    ready: impl Fn(&Screen) -> bool,
+) {
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let previous = projection.current().cloned();
+        let begin = result(call(desktop, 7, "terminal.attach", target.clone()));
+        let mut next = target.clone();
+        next["transfer"] = begin["transfer"].clone();
+        assert!(
+            projection
+                .apply(serde_json::from_value(begin).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        let mut offset = 0;
+        let (transfer, revision) = loop {
+            assert!(!projection.is_live());
+            assert_eq!(projection.current(), previous.as_ref());
+            next["offset"] = json!(offset);
+            let part = result(call(desktop, 8, "terminal.next", next.clone()));
+            let frame: Frame = serde_json::from_value(part).unwrap();
+            match &frame {
+                Frame::Chunk { rows, .. } => offset += rows.len(),
+                Frame::Fragment {
+                    item: Item::Row { .. },
+                    last: true,
+                    ..
+                } => offset += 1,
+                _ => {}
+            }
+            if let Some(ticket) = projection.apply(frame).unwrap() {
+                break ticket;
+            }
+        };
+        if ready(projection.current().unwrap()) {
+            let mut ack = target.clone();
+            ack["transfer"] = json!(transfer);
+            ack["revision"] = json!(revision);
+            result(call(desktop, 10, "terminal.ack", ack));
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "baseline condition not met"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_projection_delta(
+    desktop: &mut BufReader<UnixStream>,
+    target: &Value,
+    projection: &mut Projection,
+    title: &str,
+    expect_resync: bool,
+) {
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut from = target.clone();
+        from["base"] = json!(projection.current().unwrap().header.revision);
+        let reply = call(desktop, 11, "terminal.delta", from);
+        if expect_resync && reply["error"]["code"] == -32009 {
+            projection.invalidate();
+            return;
+        }
+        let frame = serde_json::from_value(result(reply)).unwrap();
+        assert!(projection.apply(frame).unwrap().is_none());
+        if projection.current().unwrap().header.title.as_deref() == Some(title) {
+            assert!(!expect_resync, "surface changed without a new baseline");
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "terminal never produced {title}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "opt-in release A/B on an otherwise quiet host"]
+fn release_cat_and_build_log_throughput() {
+    use guild_session::{
+        server::client::{Client, Command as Request},
+        transport::Stop,
+    };
+    use guild_terminal::terminal::emulator::{Emulator, GridSize, Launch, TerminalEvent};
+    use std::{
+        cell::Cell,
+        fs,
+        path::Path,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    fn peak_rss(who: libc::c_int) -> u64 {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        assert_eq!(unsafe { libc::getrusage(who, usage.as_mut_ptr()) }, 0);
+        let maximum = unsafe { usage.assume_init() }.ru_maxrss as u64;
+        if cfg!(target_os = "macos") {
+            maximum
+        } else {
+            maximum * 1024
+        }
+    }
+    fn wait(mut check: impl FnMut() -> bool) -> Duration {
+        let start = Instant::now();
+        while !check() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "timed out awaiting PTY output"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        start.elapsed()
+    }
+    fn rss(pid: u32) -> u64 {
+        let output = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let cwd = fixture.path();
+    let cat = cwd.join("cat");
+    let build = cwd.join("build");
+    fs::write(
+        &cat,
+        b"The quick brown fox jumps over the lazy dog. 0123456789 abcdefghijklmnopqr\n"
+            .repeat(110_000),
+    )
+    .unwrap();
+    let recorded = std::env::var_os("GUILD_BENCH_BUILD_LOG").expect("path to a captured build log");
+    let log = fs::read(recorded).unwrap();
+    assert!(!log.is_empty());
+    fs::write(&build, log.repeat((8 * 1024 * 1024 / log.len()).max(1))).unwrap();
+    let instructions = r#"stty -echo; printf '\033]2;ready\007'; while IFS= read -r line; do case "$line" in cat|build) /bin/cat "$line";; esac; printf '\033]2;%s\007' "$line"; done"#;
+    let self_pid = std::process::id();
+    let volumes = ["cat", "build"].map(|name| (name, fs::metadata(cwd.join(name)).unwrap().len()));
+
+    let side = std::env::var("GUILD_BENCH_SIDE").unwrap_or_else(|_| "both".into());
+    assert!(matches!(side.as_str(), "both" | "standalone" | "server"));
+    if side != "server" {
+        let mut local_command = portable_pty::CommandBuilder::new("/bin/sh");
+        local_command.args(["-c", instructions]);
+        let idle = rss(self_pid);
+        let mut local = Emulator::spawn_with(
+            local_command,
+            cwd,
+            GridSize::new(100, 30),
+            Launch::default(),
+            false,
+        )
+        .unwrap();
+        let local_title = |term: &Emulator, wanted: &str| {
+            while let Some(event) = term.next_event() {
+                if matches!(event, TerminalEvent::Title(ref title) if title == wanted) {
+                    return true;
+                }
+            }
+            false
+        };
+        println!(
+            "standalone shell ready: {:?}",
+            wait(|| local_title(&local, "ready"))
+        );
+        assert!(local.send(b"ping\n"));
+        println!(
+            "standalone input → title: {:?}",
+            wait(|| local_title(&local, "ping"))
+        );
+        for (name, bytes) in volumes {
+            assert!(local.send(format!("{name}\n").as_bytes()));
+            let elapsed = wait(|| local_title(&local, name));
+            println!(
+                "standalone {name}: {bytes} bytes in {elapsed:?}, rss delta {} KiB",
+                rss(self_pid).saturating_sub(idle)
+            );
+        }
+        assert!(local.send(&[4]));
+        wait(|| local.exit_status().is_some());
+        drop(local);
+        if side == "standalone" {
+            println!("standalone peak RSS: {} bytes", peak_rss(libc::RUSAGE_SELF));
+            return;
+        }
+    }
+
+    let state = StateDirectory::open(&cwd.join("state")).unwrap();
+    let socket = SocketPath::new(&state, Path::new("/tmp")).unwrap();
+    let endpoint = Endpoint::local(&state, "bench").unwrap();
+    let writer = state.writer().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_guild-server"))
+        .arg("--state-dir")
+        .arg(state.path())
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut client = None;
+    let connect = wait(|| {
+        client = Client::connect(
+            &socket,
+            &endpoint.identity,
+            writer.generation(),
+            Stop::new().unwrap(),
+        )
+        .ok();
+        client.is_some()
+    });
+    let mut client = client.unwrap();
+    let terminal = client
+        .open(&Request {
+            name: "bench".into(),
+            program: "/bin/sh".into(),
+            cwd: cwd.into(),
+            session: None,
+            args: vec!["-c".into(), instructions.into()],
+            geometry: [100, 30],
+            display: Default::default(),
+            proxy: None,
+        })
+        .unwrap();
+    let mut view = Projection::default();
+    let now = Instant::now();
+    client.baseline(terminal, &mut view).unwrap();
+    println!(
+        "server connect: {connect:?}; baseline/ack: {:?}",
+        now.elapsed()
+    );
+    let multipart = Cell::new(0);
+    let resync = Cell::new(0);
+    let ready = |client: &mut Client, view: &mut Projection, title: &str| {
+        if view.current().unwrap().header.title.as_deref() == Some(title) {
+            return true;
+        }
+        if let Err(error) = client.delta(terminal, view, || multipart.set(multipart.get() + 1)) {
+            assert!(error.needs_baseline(), "{error}");
+            resync.set(resync.get() + 1);
+            client.baseline(terminal, view).unwrap();
+        }
+        view.current().unwrap().header.title.as_deref() == Some(title)
+    };
+    wait(|| ready(&mut client, &mut view, "ready"));
+    let started = Instant::now();
+    client.input(terminal, b"ping\n").unwrap();
+    wait(|| ready(&mut client, &mut view, "ping"));
+    println!("server input → title: {:?}", started.elapsed());
+    for (name, bytes) in volumes {
+        client
+            .input(terminal, format!("{name}\n").as_bytes())
+            .unwrap();
+        multipart.set(0);
+        resync.set(0);
+        let elapsed = wait(|| ready(&mut client, &mut view, name));
+        println!(
+            "server {name}: {bytes} bytes in {elapsed:?}, server rss {} KiB, client rss {} KiB, multipart {}, resync {}",
+            rss(child.id()),
+            rss(self_pid),
+            multipart.get(),
+            resync.get()
+        );
+    }
+    let inventory = client.inventory().unwrap();
+    client
+        .guarded_stop(inventory.boot, inventory.inventory_revision)
+        .unwrap();
+    wait(|| {
+        child
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+    assert!(state.runtime_is_clear().unwrap());
+    if side == "server" {
+        println!(
+            "client peak RSS: {} bytes; child peak RSS: {} bytes",
+            peak_rss(libc::RUSAGE_SELF),
+            peak_rss(libc::RUSAGE_CHILDREN)
+        );
+    }
+}
+
+fn with_server(test: impl FnOnce(&StateDirectory, &SocketPath, &mpsc::Receiver<()>)) {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let state = StateDirectory::open(&temp.path().join("state")).unwrap();
+    let socket = SocketPath::new(&state, temp.path()).unwrap();
+    let (published, ready) = mpsc::sync_channel(0);
+    let (completed, ended) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let state = &state;
+        let socket = &socket;
+        scope.spawn(move || {
+            let runtime = state.runtime().unwrap();
+            let listener = socket.listen(&runtime).unwrap();
+            published.send(()).unwrap();
+            let endpoint = Endpoint {
+                identity: Identity {
+                    machine: "fixture-machine".into(),
+                    state: "fixture-state".into(),
+                },
+                machine_label: "Fixture".into(),
+                build: "fixture-server".into(),
+                boot: Uuid::new_v4(),
+            };
+            serve(listener, state, endpoint, GRACE).unwrap();
+            runtime.retire().unwrap();
+            completed.send(()).unwrap();
+        });
+        ready.recv().unwrap();
+        test(state, socket, &ended);
+    });
+}
+
+fn connect(socket: &SocketPath) -> BufReader<UnixStream> {
+    let stream = socket.connect(Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    BufReader::new(stream)
+}
+
+fn hello(client: &mut BufReader<UnixStream>) -> Value {
+    let welcome = call(
+        client,
+        1,
+        "hello",
+        json!({"generations": [1], "build": "fixture"}),
+    );
+    assert!(welcome.get("error").is_none(), "{welcome}");
+    welcome["result"].clone()
+}
+
+fn call(client: &mut BufReader<UnixStream>, id: u32, method: &str, params: Value) -> Value {
+    let request =
+        serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
+            .unwrap();
+    write_frame(client.get_mut(), &request).unwrap();
+    let message = read_frame(client).unwrap().unwrap();
+    let reply: Value = serde_json::from_slice(&message).unwrap();
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], id);
+    reply
+}

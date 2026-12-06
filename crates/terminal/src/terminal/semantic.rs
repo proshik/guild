@@ -9,11 +9,32 @@ const LIMIT: usize = 1024;
 /// by it.
 const STATUS_LIMIT: usize = 1024;
 const PAYLOAD: usize = 8192;
+
+pub(super) fn within_cell<T: alacritty_terminal::event::EventListener>(
+    term: &alacritty_terminal::term::Term<T>,
+    character: char,
+) -> bool {
+    use alacritty_terminal::term::cell::Flags;
+    use unicode_width::UnicodeWidthChar;
+    if character.width() != Some(0) {
+        return true;
+    }
+    let grid = term.grid();
+    let mut point = grid.cursor.point;
+    // Match the pinned grid's choice of base cell, including at a pending wrap.
+    if !grid.cursor.input_needs_wrap {
+        point.column.0 = point.column.0.saturating_sub(1);
+    }
+    if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        point.column.0 = point.column.0.saturating_sub(1);
+    }
+    grid[point].zerowidth().unwrap_or_default().len() < guild_session::server::screen::MAX_COMBINING
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Semantic {
     Cwd(String),
     Command(String),
-    BeforeInput,
+    BeforeInput(char),
     AfterInput,
     BeforeLinefeed,
     AfterLinefeed,
@@ -35,6 +56,7 @@ pub enum Semantic {
 }
 struct Forward<'a, H, F> {
     handler: &'a mut H,
+    allow_input: Option<fn(&H, char) -> bool>,
     semantic: F,
     pending: &'a mut HashMap<String, (Instant, Semantic)>,
     status_pending: &'a mut HashMap<String, (Instant, Semantic)>,
@@ -51,7 +73,8 @@ enum State {
     Overflow,
     OverflowEscape,
 }
-pub struct ShellProcessor {
+pub struct ShellProcessor<H> {
+    allow_input: Option<fn(&H, char) -> bool>,
     processor: Processor<StdSyncHandler>,
     state: State,
     held: Vec<u8>,
@@ -68,13 +91,13 @@ pub struct ShellProcessor {
     status_lost: u64,
     nonce: String,
     sequence: u64,
-    #[cfg(feature = "adaptive-terminal-refresh")]
     visible_advanced: bool,
 }
-impl ShellProcessor {
+impl<H: Handler> ShellProcessor<H> {
     /// Nonce is a fresh random session UUID, never exposed to the child.
     pub fn new(nonce: String) -> Self {
         Self {
+            allow_input: None,
             processor: Processor::new(),
             state: State::Ground,
             held: Vec::new(),
@@ -86,11 +109,9 @@ impl ShellProcessor {
             status_lost: 0,
             nonce,
             sequence: 0,
-            #[cfg(feature = "adaptive-terminal-refresh")]
             visible_advanced: false,
         }
     }
-    #[cfg(feature = "adaptive-terminal-refresh")]
     pub fn visible_advanced(&self) -> bool {
         self.visible_advanced
     }
@@ -100,19 +121,20 @@ impl ShellProcessor {
     pub fn sync_bytes_count(&self) -> usize {
         self.processor.sync_bytes_count()
     }
-    pub fn stop_sync<H: Handler>(
-        &mut self,
-        handler: &mut H,
-        semantic: impl FnMut(&mut H, Semantic),
-    ) {
+    pub fn with_input_gate(mut self, allow: fn(&H, char) -> bool) -> Self {
+        self.allow_input = Some(allow);
+        self
+    }
+    pub fn stop_sync(&mut self, handler: &mut H, semantic: impl FnMut(&mut H, Semantic)) {
         self.processor.stop_sync(&mut Forward {
             handler,
+            allow_input: self.allow_input,
             semantic,
             pending: &mut self.pending,
             status_pending: &mut self.status_pending,
         });
     }
-    pub fn advance<H: Handler>(
+    pub fn advance(
         &mut self,
         handler: &mut H,
         input: &[u8],
@@ -126,18 +148,14 @@ impl ShellProcessor {
         self.processor.advance(
             &mut Forward {
                 handler,
+                allow_input: self.allow_input,
                 semantic,
                 pending: &mut self.pending,
                 status_pending: &mut self.status_pending,
             },
             &bytes,
         );
-        #[cfg(feature = "adaptive-terminal-refresh")]
-        {
-            self.visible_advanced = self.sync_bytes_count() < buffered_before + bytes.len();
-        }
-        #[cfg(not(feature = "adaptive-terminal-refresh"))]
-        let _ = buffered_before;
+        self.visible_advanced = self.sync_bytes_count() < buffered_before + bytes.len();
     }
     fn finish(&mut self, output: &mut Vec<u8>) {
         let end = if self.held.ends_with(b"\x1b\\") { 2 } else { 1 };
@@ -555,7 +573,7 @@ mod tests {
     }
     #[test]
     fn oversized_shell_metadata_never_reaches_the_ansi_payload_buffer() {
-        let mut p = ShellProcessor::new("private-nonce".into());
+        let mut p = ShellProcessor::<Term<Listener>>::new("private-nonce".into());
         let mut output = Vec::new();
         for b in b"\x1b]7;file://remote/"
             .iter()

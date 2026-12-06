@@ -263,7 +263,37 @@ pub fn tool(
     result?;
     Ok(output)
 }
-/// Validate both executable slices, app identity, system compatibility and code seal.
+const SERVER_MARKER: &str = "Contents/Resources/session-server";
+const SERVER_EXECUTABLE: &str = "Contents/MacOS/guild-server";
+
+fn server_path(app: &Path) -> Result<Option<PathBuf>, String> {
+    let marker = app.join(SERVER_MARKER);
+    let path = app.join(SERVER_EXECUTABLE);
+    match fs::symlink_metadata(&marker) {
+        Ok(_) if read_small(&marker, 8)? == b"1\n" => {
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                return Err("missing regular bundled session server".into());
+            }
+            Ok(Some(path))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err("bundled session server is not declared".into()),
+            }
+        }
+        _ => Err("invalid bundled session server declaration".into()),
+    }
+}
+
+/// Resolve a signed sibling in this installation; caller holds the launch fence.
+pub fn verified_server(app: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    let path = server_path(app)?.ok_or("no bundled session server is available")?;
+    validate(app, None, cancel)?;
+    Ok(path)
+}
+
+/// Validate executable slices, app identity, system compatibility and code seal.
 pub fn validate(
     app: &Path,
     expected: Option<&BuildInfo>,
@@ -324,8 +354,14 @@ pub fn validate(
     {
         return Err("update requires a newer macOS version".into());
     }
-    for name in ["guild-desktop", "guild"] {
-        let executable = app.join("Contents/MacOS").join(name);
+    let server = server_path(app)?;
+    for executable in [
+        app.join("Contents/MacOS/guild-desktop"),
+        app.join("Contents/MacOS/guild"),
+    ]
+    .into_iter()
+    .chain(server.iter().cloned())
+    {
         if !executable.is_file()
             || !executable
                 .canonicalize()
@@ -336,6 +372,13 @@ pub fn validate(
         }
         check_cancel(cancel)?;
         macho::validate(&executable)?;
+    }
+    if let Some(server) = server {
+        tool(
+            "/usr/bin/codesign",
+            &["--verify".as_ref(), "--strict".as_ref(), server.as_os_str()],
+            cancel,
+        )?;
     }
     tool(
         "/usr/bin/codesign",
@@ -390,8 +433,7 @@ pub fn expanded_size(app: &Path, cancel: &AtomicBool) -> Result<u64, String> {
     }
     Ok(bytes)
 }
-/// Fingerprint the verified code seal and its resource envelope, not build time.
-/// Final-copy validation must also verify codesign and exact embedded metadata.
+/// The v1 journal hashes these three files. Bundle validation verifies the signed server separately.
 pub fn seal(app: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let mut digest = Sha256::new();
     digest.update(b"Guild bundle seal v1\0");
@@ -606,6 +648,108 @@ mod tests {
         .unwrap();
         app
     }
+    #[test]
+    fn a_signed_server_bundle_keeps_the_v1_fingerprint() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fixture(root.path(), &"d".repeat(40));
+        let cancel = AtomicBool::new(false);
+        fs::copy(
+            std::env::current_exe().unwrap(),
+            app.join(SERVER_EXECUTABLE),
+        )
+        .unwrap();
+        fs::write(app.join(SERVER_MARKER), b"1\n").unwrap();
+        tool(
+            "/usr/bin/codesign",
+            &[
+                "--force".as_ref(),
+                "--deep".as_ref(),
+                "--sign".as_ref(),
+                "-".as_ref(),
+                app.as_os_str(),
+            ],
+            &cancel,
+        )
+        .unwrap();
+        validate(&app, None, &cancel).unwrap();
+
+        let mut v1 = Sha256::new();
+        v1.update(b"Guild bundle seal v1\0");
+        for file in [
+            "Contents/MacOS/guild-desktop",
+            "Contents/MacOS/guild",
+            "Contents/_CodeSignature/CodeResources",
+        ] {
+            let bytes = fs::read(app.join(file)).unwrap();
+            v1.update((bytes.len() as u64).to_le_bytes());
+            v1.update(hex(&Sha256::digest(bytes)).as_bytes());
+        }
+        assert_eq!(seal(&app, &cancel).unwrap(), hex(&v1.finalize()));
+    }
+
+    #[test]
+    fn declared_server_must_be_present_native_and_signed() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fixture(root.path(), &"d".repeat(40));
+        let cancel = AtomicBool::new(false);
+        let server = app.join("Contents/MacOS/guild-server");
+        let sign = |path: &Path| {
+            tool(
+                "/usr/bin/codesign",
+                &[
+                    "--force".as_ref(),
+                    "--sign".as_ref(),
+                    "-".as_ref(),
+                    path.as_os_str(),
+                ],
+                &cancel,
+            )
+            .unwrap();
+        };
+        fs::write(app.join("Contents/Resources/session-server"), b"1\n").unwrap();
+        sign(&app);
+        assert!(
+            validate(&app, None, &cancel).is_err(),
+            "declared server is missing"
+        );
+
+        let wrong = root.path().join("wrong.c");
+        fs::write(&wrong, b"int main(void) { return 0; }\n").unwrap();
+        tool(
+            "/usr/bin/clang",
+            &[
+                "-arch".as_ref(),
+                "x86_64".as_ref(),
+                wrong.as_os_str(),
+                "-o".as_ref(),
+                server.as_os_str(),
+            ],
+            &cancel,
+        )
+        .unwrap();
+        sign(&server);
+        sign(&app);
+        assert!(
+            validate(&app, None, &cancel).is_err(),
+            "a signed x86_64 server is not an arm64 sibling"
+        );
+
+        fs::copy(std::env::current_exe().unwrap(), &server).unwrap();
+        sign(&server);
+        sign(&app);
+        validate(&app, None, &cancel).unwrap();
+        tool(
+            "/usr/bin/codesign",
+            &["--remove-signature".as_ref(), server.as_os_str()],
+            &cancel,
+        )
+        .unwrap();
+        assert!(
+            validate(&app, None, &cancel).is_err(),
+            "the sibling signature and its seal must hold"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn recipient_validation_does_not_need_developer_tools() {

@@ -30,6 +30,7 @@ pub mod persist;
 pub mod picker;
 pub mod process;
 pub mod project_state;
+pub mod server;
 pub mod session;
 pub mod session_id;
 pub mod settings;
@@ -37,6 +38,8 @@ pub mod split;
 pub mod status;
 pub mod store;
 pub mod transcript;
+#[allow(missing_docs)]
+pub mod transport;
 pub mod workspace;
 pub mod worktree_order;
 

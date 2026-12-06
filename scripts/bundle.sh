@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-app=${1:?app output}
+output=${1:?app output}
 bin=${2:?binary directory}
 runtime=${3:?prepared renderer}
-# This assembler replaces only owned build output, never an installed/user app.
-python3 - "$app" "$0" <<'PYOUTPUT'
+# Publish only owned build output, never an installed/user app.
+python3 - "$output" "$0" <<'PYOUTPUT'
 from pathlib import Path
 import sys
 root=Path(sys.argv[2]).resolve().parents[1]
@@ -16,10 +16,13 @@ PYOUTPUT
 version=$(grep '^version' crates/desktop/Cargo.toml | head -1 | cut -d'"' -f2)
 
 
-rm -rf "$app"
+mkdir -p "$(dirname "$output")"
+stage=$(mktemp -d "$(dirname "$output")/.guild-bundle.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/Guild.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
-icons=$(mktemp -d)/guild.iconset
+icons="$stage/guild.iconset"
 mkdir -p "$icons"
 for size in 16 32 128 256 512; do
     sips -z $size $size assets/icon.png --out "$icons/icon_${size}x${size}.png" >/dev/null
@@ -35,7 +38,8 @@ sed -e "s/VERSION/$version/g" -e "s/BUILD_NUMBER/$build_number/g" \
 cp "$bin/guild-desktop" "$app/Contents/MacOS/"
 # The command sessions call, beside the window that answers it: the
 # window puts this folder on every session's PATH (M13).
-cp "$bin/guild" "$app/Contents/MacOS/"
+cp "$bin/guild" "$bin/guild-server" "$app/Contents/MacOS/"
+printf '1\n' > "$app/Contents/Resources/session-server"
 cp assets/update-keys.json "$app/Contents/Resources/"
 if [ "${GITHUB_ACTIONS:-false}" = true ] || [ "${GUILD_PRODUCTION_BUNDLE:-0}" = 1 ]; then
     "$bin/guild-release" keys-check assets/update-keys.json
@@ -55,7 +59,7 @@ cp tools/diagrams/renderer/LICENSE "$app/Contents/Resources/diagrams/HELPER-LICE
 # Existing ad-hoc trust route: sign secondary executables first. The outer
 # app signing signs the primary executable and seals its resource envelope.
 lipo "$app/Contents/MacOS/guild-desktop" -verify_arch arm64
-for executable in guild guild-diagram-renderer; do
+for executable in guild guild-server guild-diagram-renderer; do
     codesign --force --sign - "$app/Contents/MacOS/$executable"
     lipo "$app/Contents/MacOS/$executable" -verify_arch arm64
 done
@@ -92,4 +96,5 @@ os.utime(app,(epoch,epoch))
 PYTIME
 fi
 codesign --verify --deep --strict "$app"
-echo "built: $app"
+"$bin/guild-desktop" --guild-legacy-swap "$app" "$output"
+echo "built: $output"

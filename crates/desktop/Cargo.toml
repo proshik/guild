@@ -54,6 +54,10 @@ required-features = ["native-preview"]
 name = "smart-selection-preview"
 required-features = ["native-policy-probe"]
 
+[[example]]
+name = "session-server-preview"
+required-features = ["native-policy-probe"]
+
 [[bin]]
 name = "guild-desktop"
 path = "src/main.rs"

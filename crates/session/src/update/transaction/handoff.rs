@@ -216,6 +216,9 @@ impl Store {
             }
             match parent.read(&mut ready) {
                 Ok(1) if ready == *b"R" => break,
+                Ok(1) if ready == *b"D" => return Err(Failure::ServerInUse),
+                Ok(1) if ready == *b"B" => return Err(Failure::ServerRestartMac),
+                Ok(1) if ready == *b"U" => return Err(Failure::ServerUnverified),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -266,6 +269,19 @@ pub fn run_helper(state: PathBuf, id: Uuid) -> Result<(), Failure> {
     stream
         .set_write_timeout(Some(Duration::from_millis(100)))
         .map_err(|_| Failure::Launch)?;
+    let reservation = match super::store::reserve(&receipt) {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            let reply = match error {
+                Failure::ServerInUse => b"D",
+                Failure::ServerRestartMac => b"B",
+                Failure::ServerUnverified => b"U",
+                _ => return Err(error),
+            };
+            stream.write_all(reply).map_err(|_| Failure::Launch)?;
+            return Err(error);
+        }
+    };
     stream.write_all(b"R").map_err(|_| Failure::Launch)?;
     admission(
         &mut stream,
@@ -276,7 +292,9 @@ pub fn run_helper(state: PathBuf, id: Uuid) -> Result<(), Failure> {
             (unsafe { libc::getppid() }) as u32 == original_parent
         },
     )?;
-    store.execute(id, &AtomicBool::new(false)).map(|_| ())
+    store
+        .execute_reserved(receipt, reservation, &AtomicBool::new(false))
+        .map(|_| ())
 }
 #[cfg(test)]
 mod tests {

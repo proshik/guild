@@ -41,12 +41,22 @@ impl TerminalTab {
         if let Some(preview) = &restoring {
             preview.shown(std::time::Instant::now());
         }
+        if let super::source::Source::Server(remote, local) = &self.emulator {
+            if let Some((screen, revision)) = remote.search_screen() {
+                let selection = local.range(&screen);
+                let scroll = remote.scroll_for(&screen);
+                self.paint_remote(
+                    screen, revision, scroll, selection, bounds, cell, family, font_size, window,
+                    cx,
+                );
+            }
+            return;
+        }
         let selection = restoring
             .is_none()
             .then(|| self.emulator.selection_range())
             .flatten();
-
-        let Ok(term) = self.emulator.term().lock() else {
+        let Some(term) = self.emulator.term().and_then(|term| term.lock().ok()) else {
             return;
         };
 
@@ -116,11 +126,6 @@ impl TerminalTab {
         }
         let visible = find_bar::visible_matches(&mut self.find, &term);
         let columns = grid.columns();
-        // What a drawn box line is as thick as, and the device pixel its
-        // edges are snapped to — task 10.
-        let light = (f32::from(font_size) / 12.0).floor().max(1.0);
-        let scale = window.scale_factor();
-
         self.prepared_rows.begin(colors, grid.screen_lines());
         let mut prepared_frame = Vec::with_capacity(grid.screen_lines());
         for (row_index, row) in grid
@@ -186,7 +191,58 @@ impl TerminalTab {
                 )
             });
         drop(term);
+        self.paint_frame(
+            &prepared_frame,
+            cursor,
+            under,
+            origin,
+            cell,
+            family,
+            font_size,
+            window,
+            cx,
+        );
 
+        #[cfg(feature = "native-preview")]
+        if let Some(text) = observed_text {
+            #[cfg(feature = "adaptive-terminal-refresh")]
+            if crate::native_preview::resource_probe::wants_generations()
+                && let Some((_, capture)) = captured.as_ref()
+                && let Some(rest) = text.split("Owned policy probe generation ").nth(1)
+                && let Ok(marker) = rest.chars().take(6).collect::<String>().parse::<u64>()
+            {
+                println!(
+                    "{{\"terminal_generation\":{},\"epoch\":{},\"content_marker\":{marker}}}",
+                    capture.generation, capture.epoch
+                );
+            }
+            crate::native_preview::resource_probe::painted_text(|| text);
+        }
+        if let Some(bar) = bar {
+            self.paint_scrollbar(bar, bounds, window);
+        }
+        #[cfg(feature = "adaptive-terminal-refresh")]
+        if let Some((demand, capture)) = captured {
+            // App effects run after this draw, not as a pending frame ticket.
+            super::super::refresh::painted(demand, capture, cx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_frame(
+        &mut self,
+        prepared_frame: &[std::rc::Rc<super::prepared_rows::Prepared>],
+        cursor: Cursor,
+        under: Option<paint::Run>,
+        origin: gpui::Point<Pixels>,
+        cell: gpui::Size<Pixels>,
+        family: &str,
+        font_size: Pixels,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let light = (f32::from(font_size) / 12.0).floor().max(1.0);
+        let scale = window.scale_factor();
         // These rows own their values. Shaping, rasterization and Metal scene
         // construction cannot block the PTY parser on the live grid mutex.
         for (row_index, prepared) in prepared_frame.iter().enumerate() {
@@ -328,29 +384,135 @@ impl TerminalTab {
             );
             let _ = line.paint(at, cell.height, gpui::TextAlign::Left, None, window, cx);
         }
+    }
 
-        #[cfg(feature = "native-preview")]
-        if let Some(text) = observed_text {
-            #[cfg(feature = "adaptive-terminal-refresh")]
-            if crate::native_preview::resource_probe::wants_generations()
-                && let Some((_, capture)) = captured.as_ref()
-                && let Some(rest) = text.split("Owned policy probe generation ").nth(1)
-                && let Ok(marker) = rest.chars().take(6).collect::<String>().parse::<u64>()
-            {
-                println!(
-                    "{{\"terminal_generation\":{},\"epoch\":{},\"content_marker\":{marker}}}",
-                    capture.generation, capture.epoch
-                );
+    #[allow(clippy::too_many_arguments)]
+    fn paint_remote(
+        &mut self,
+        screen: std::sync::Arc<guild_session::server::screen::Screen>,
+        revision: u64,
+        offset: usize,
+        selection: Option<alacritty_terminal::selection::SelectionRange>,
+        bounds: Bounds<Pixels>,
+        cell: gpui::Size<Pixels>,
+        family: &str,
+        font_size: Pixels,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        use alacritty_terminal::{
+            index::{Column, Line, Point},
+            term::{cell::Flags, color::Colors},
+            vte::ansi::{CursorStyle, Rgb},
+        };
+        let header = &screen.header;
+        let history = (header.viewport_row - header.first_row) as usize;
+        let offset = offset.min(history);
+        let row_count = usize::from(header.geometry[1]);
+        let content = crate::terminal::geometry::content(bounds);
+        let mut colors = Colors::default();
+        for &(index, [r, g, b]) in &header.palette {
+            colors[index as usize] = Some(Rgb { r, g, b });
+        }
+        self.prepared_rows.begin(&colors, row_count);
+        let visible = &screen.rows[history - offset..history - offset + row_count];
+        let (line, column) = header.cursor.position;
+        let line = (line - header.viewport_row) as i32;
+        let mut column = usize::from(column);
+        let mut under = None;
+        let mut cursor_columns = 1;
+        let mut frame = Vec::with_capacity(row_count);
+        for (index, row) in visible.iter().enumerate() {
+            let cells = row
+                .runs
+                .iter()
+                .flat_map(|run| run.cells.iter().map(|glyph| projected_cell(run, glyph)))
+                .collect::<Vec<_>>();
+            if index as i32 == line + offset as i32 {
+                if cells[column].flags.contains(Flags::WIDE_CHAR_SPACER) && column != 0 {
+                    column -= 1;
+                }
+                if cells[column].flags.contains(Flags::WIDE_CHAR) {
+                    cursor_columns = 2;
+                }
+                under = paint::runs_of_row(
+                    std::iter::once((&cells[column], paint::Mark::default())),
+                    &self.palette,
+                    &colors,
+                )
+                .into_iter()
+                .next()
+                .filter(|run| !run.text.trim().is_empty());
             }
-            crate::native_preview::resource_probe::painted_text(|| text);
+            let found = find_bar::published_matches(&self.find, revision);
+            frame.push(self.prepared_rows.get(
+                index,
+                cells.iter().enumerate().map(|(column, cell)| {
+                    let point = Point::new(
+                        Line((row.line - header.viewport_row) as i32),
+                        Column(column),
+                    );
+                    let mark = paint::Mark {
+                        selected: selection
+                            .as_ref()
+                            .is_some_and(|range| range.contains(point)),
+                        found: find_bar::found(&self.find, found, point),
+                        link: hover::underlined(&self.hover, point),
+                    };
+                    (cell, mark)
+                }),
+                &self.palette,
+                &colors,
+            ));
         }
-        if let Some(bar) = bar {
+        let cursor = Cursor {
+            point: Point::new(Line(line), Column(column)),
+            columns: cursor_columns,
+            offset,
+            screen_lines: row_count,
+            style: CursorStyle {
+                shape: projected_cursor(header.cursor.shape),
+                blinking: header.cursor.blinking,
+            },
+            visible: header.cursor.visible,
+        };
+        self.composition.caret = paint::cursor_row(line, offset, row_count).map(|row| {
+            Bounds::new(
+                gpui::point(
+                    content.origin.x + cell.width * column as f32,
+                    content.origin.y + cell.height * row as f32,
+                ),
+                cell,
+            )
+        });
+        self.paint_frame(
+            &frame,
+            cursor,
+            under,
+            content.origin,
+            cell,
+            family,
+            font_size,
+            window,
+            cx,
+        );
+        #[cfg(feature = "native-preview")]
+        if crate::native_preview::resource_probe::wants_text() {
+            crate::native_preview::resource_probe::painted_text(|| {
+                visible
+                    .iter()
+                    .map(|row| row.plain_text())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        }
+        if let Some(bar) = scroll::bar(
+            screen.rows.len(),
+            row_count,
+            offset,
+            f32::from(content.size.height),
+        ) {
             self.paint_scrollbar(bar, bounds, window);
-        }
-        #[cfg(feature = "adaptive-terminal-refresh")]
-        if let Some((demand, capture)) = captured {
-            // App effects run after this draw, not as a pending frame ticket.
-            super::super::refresh::painted(demand, capture, cx);
         }
     }
 
@@ -536,6 +698,89 @@ impl TerminalTab {
 /// and fall on fractions of a pixel, and two blocks one above the other
 /// must share an edge exactly, or the line they were drawn to remove
 /// comes back as a seam.
+fn projected_cursor(shape: guild_session::server::screen::CursorShape) -> CursorShape {
+    use guild_session::server::screen::CursorShape as Wire;
+    match shape {
+        Wire::Block => CursorShape::Block,
+        Wire::Underline => CursorShape::Underline,
+        Wire::Beam => CursorShape::Beam,
+        Wire::HollowBlock => CursorShape::HollowBlock,
+        Wire::Hidden => CursorShape::Hidden,
+    }
+}
+
+fn projected_cell(
+    run: &guild_session::server::screen::Run,
+    glyph: &guild_session::server::screen::Glyph,
+) -> alacritty_terminal::term::cell::Cell {
+    use alacritty_terminal::{
+        term::cell::{Cell, Flags},
+        vte::ansi::{Color, NamedColor as N, Rgb},
+    };
+    use guild_session::server::screen::{Color as C, Underline, Width};
+    let color = |wire| match wire {
+        C::Rgb([r, g, b]) => Color::Spec(Rgb { r, g, b }),
+        C::Palette(index) => Color::Indexed(index),
+        C::Foreground => Color::Named(N::Foreground),
+        C::Background => Color::Named(N::Background),
+        C::Cursor => Color::Named(N::Cursor),
+        C::BrightForeground => Color::Named(N::BrightForeground),
+        C::DimForeground => Color::Named(N::DimForeground),
+        C::Dim(index) => Color::Named(
+            [
+                N::DimBlack,
+                N::DimRed,
+                N::DimGreen,
+                N::DimYellow,
+                N::DimBlue,
+                N::DimMagenta,
+                N::DimCyan,
+                N::DimWhite,
+            ]
+            .get(index as usize)
+            .copied()
+            .unwrap_or(N::DimForeground),
+        ),
+    };
+    let style = run.style;
+    let mut flags = match glyph.width {
+        Width::Single => Flags::empty(),
+        Width::Wide => Flags::WIDE_CHAR,
+        Width::Continuation => Flags::WIDE_CHAR_SPACER,
+        Width::WrapPadding => Flags::LEADING_WIDE_CHAR_SPACER,
+    };
+    flags |= match style.underline {
+        Underline::None => Flags::empty(),
+        Underline::Single => Flags::UNDERLINE,
+        Underline::Double => Flags::DOUBLE_UNDERLINE,
+        Underline::Curly => Flags::UNDERCURL,
+        Underline::Dotted => Flags::DOTTED_UNDERLINE,
+        Underline::Dashed => Flags::DASHED_UNDERLINE,
+    };
+    for (flag, set) in [
+        (Flags::INVERSE, style.inverse),
+        (Flags::BOLD, style.bold),
+        (Flags::DIM, style.dim),
+        (Flags::ITALIC, style.italic),
+        (Flags::HIDDEN, style.hidden),
+        (Flags::STRIKEOUT, style.strikeout),
+    ] {
+        flags.set(flag, set);
+    }
+    let mut cell = Cell {
+        c: glyph.base,
+        fg: color(style.fg),
+        bg: color(style.bg),
+        flags,
+        ..Cell::default()
+    };
+    cell.set_underline_color(style.underline_color.map(color));
+    for &character in &glyph.combining {
+        cell.push_zerowidth(character);
+    }
+    cell
+}
+
 fn paint_sprite(
     drawn: &sprite::Sprite,
     corner: GpuiPoint<Pixels>,

@@ -89,6 +89,7 @@ impl Root {
             Setting::UiFont => Text::UiFontTitle,
             Setting::UiSize => Text::UiFontSizeHint,
             Setting::CodeFont => Text::CodeFontHint,
+            Setting::TerminalMode => Text::TerminalModeHint,
             Setting::TerminalFont => Text::TerminalFontHint,
             Setting::TerminalSize => Text::FontSizeHint,
             Setting::DevelopmentWorkflows => Text::DevelopmentWorkflowsHint,
@@ -192,7 +193,11 @@ impl Root {
                                 div()
                                     .text_size(theme::size::META)
                                     .text_color(rgb(theme.text.tertiary))
-                                    .child(self.setting_hint(setting)),
+                                    .child(if setting == Setting::TerminalMode {
+                                        self.terminal_mode_hint(cx)
+                                    } else {
+                                        self.setting_hint(setting)
+                                    }),
                             ),
                     )
                     .when(setting == Setting::OpenInApps, |row| {
@@ -247,13 +252,13 @@ impl Root {
                     .flex_col()
                     .gap(theme::space::CARD_GAP)
                     .flex_none()
-                    .child(
-                        div()
+                    .when(title != Text::TerminalMode || !self.settings_query.trim().is_empty(), |group| {
+                        group.child(div()
                             .text_size(theme::size::META)
                             .text_color(rgb(theme.text.tertiary))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(heading.to_uppercase()),
-                    )
+                            .child(heading.to_uppercase()))
+                    })
                     .child(
                         div()
                             .flex()
@@ -522,6 +527,11 @@ impl Root {
             }
             Setting::UiFont => self.render_font_button(crate::fonts::Which::Ui, cx),
             Setting::CodeFont => self.render_font_choice(crate::fonts::Which::Code, cx),
+            Setting::TerminalMode => self.settings_choice(
+                "setting-terminal-mode",
+                super::choices::Value::TerminalMode(crate::root::server::modes(cx).1),
+                cx,
+            ),
             Setting::TerminalFont => self.render_font_choice(crate::fonts::Which::Terminal, cx),
             #[cfg(all(target_os = "macos", feature = "adaptive-terminal-refresh"))]
             Setting::AdaptiveRefresh => toggle(

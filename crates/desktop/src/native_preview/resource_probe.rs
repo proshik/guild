@@ -59,6 +59,11 @@ pub fn parsed_bytes(count: usize) {
     }
 }
 
+pub(crate) fn arm_paint_latency(sequence: usize) {
+    LATENCY_ENABLED.store(true, Ordering::Relaxed);
+    *LATENCY.lock().unwrap() = Some((sequence, Instant::now()));
+}
+
 /// Invoked under the existing grid guard, only in this diagnostic feature.
 pub fn painted_text(text: impl FnOnce() -> String) {
     if LATENCY_ENABLED.load(Ordering::Relaxed) {

@@ -1,0 +1,688 @@
+//! Ordered local Desktop connection. Only its owner calls it, off the UI thread.
+
+#![allow(missing_docs)] // Private client and wire vocabulary shared by crates.
+
+use super::{
+    handshake::{
+        Capability, Endpoint, GENERATION, HELLO_BYTES, Hello, Identity, Limits, MAX_PASTE_BYTES,
+        PASTE_PART_BYTES, PASTE_TIMEOUT, Welcome,
+    },
+    receipts::{Epoch, OperationId},
+    rpc::{self, BorrowedReply, Request, RequestId},
+    screen::{
+        Effect, Frame, Item, MAX_DELTA_BYTES, Projection, Resync, TRANSFER_TIMEOUT, decode_frame,
+    },
+    socket::SocketPath,
+    wire::{read_length, write_frame},
+};
+use crate::{
+    SessionId,
+    transport::{Deadline, Interruptible, Stop},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufReader, Read},
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(4);
+const REFRESH_EPOCH: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct TerminalId {
+    pub session: SessionId,
+    pub generation: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Command {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    pub program: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub geometry: [u16; 2],
+    #[serde(default)]
+    pub display: Display,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<TerminalProxy>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalProxy {
+    address: String,
+    bypass: String,
+}
+
+impl TerminalProxy {
+    pub fn new(proxy: &crate::network::Proxy) -> Self {
+        Self {
+            address: proxy.url(),
+            bypass: proxy.no_proxy(),
+        }
+    }
+
+    pub fn environment(&self) -> Result<crate::network::Environment, &'static str> {
+        use crate::network::{Mode, Network};
+        let proxy = Network {
+            mode: Mode::Custom,
+            address: self.address.clone(),
+            bypass: self.bypass.clone(),
+            ..Network::default()
+        }
+        .custom()?;
+        Ok(proxy.environment())
+    }
+}
+
+#[derive(Default, Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Display {
+    pub cell_pixels: Option<[u16; 2]>,
+    #[serde(default)]
+    pub colours: Vec<[u8; 3]>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Inventory {
+    pub boot: Uuid,
+    pub inventory_revision: u64,
+    pub sessions: Vec<Entry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Entry {
+    pub terminal: TerminalId,
+    pub name: String,
+    pub running: bool,
+    pub closing: bool,
+    #[serde(default)]
+    pub cleanup_unverified: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("session server returned an unexpected reply")]
+    Protocol,
+    #[error("session server: {}", .0.message)]
+    Refused(rpc::Error),
+    #[error(transparent)]
+    Resync(#[from] Resync),
+    #[error("session server request exceeds the negotiated size limit")]
+    RequestTooLarge,
+    #[error("could not obtain a current session server admission ticket")]
+    AdmissionExpired,
+    #[error("this session server does not support large terminal pastes")]
+    PasteUnsupported,
+    #[error("this session server does not support the configured terminal proxy")]
+    ProxyUnsupported,
+}
+
+impl Error {
+    pub fn definite_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused(_)
+                | Self::RequestTooLarge
+                | Self::AdmissionExpired
+                | Self::PasteUnsupported
+                | Self::ProxyUnsupported
+        ) && !self.code(rpc::UNKNOWN_OUTCOME)
+    }
+    pub fn code(&self, code: i32) -> bool {
+        matches!(self, Self::Refused(error) if error.code == code)
+    }
+
+    pub fn needs_baseline(&self) -> bool {
+        matches!(self, Self::Resync(_)) || self.code(rpc::RESYNC_REQUIRED)
+    }
+}
+
+pub struct Client {
+    wire: Wire,
+    endpoint: Endpoint,
+    attached: Attached,
+    peer_pid: u32,
+    delta_parts: bool,
+    paste_parts: bool,
+    terminal_proxy: bool,
+    refresh_at: Instant,
+    accept_until: Option<Instant>,
+}
+
+#[derive(Deserialize)]
+struct Issued {
+    epoch: Epoch,
+    admission_ms: Option<u64>,
+}
+
+impl Issued {
+    fn deadline(&self, sent_at: Instant) -> Option<Instant> {
+        self.admission_ms
+            .map(|ms| sent_at + Duration::from_millis(ms.min(30_000)))
+    }
+}
+
+fn renewal_time(sent_at: Instant, accept_until: Option<Instant>) -> Instant {
+    accept_until.map_or(sent_at + REFRESH_EPOCH, |until| until - IO_TIMEOUT * 2)
+}
+
+#[derive(Deserialize)]
+struct Attached {
+    attachment: Uuid,
+    #[serde(flatten)]
+    issued: Issued,
+}
+
+impl Client {
+    pub fn connect(
+        socket: &SocketPath,
+        expected: &Identity,
+        writer: Uuid,
+        stop: Arc<Stop>,
+    ) -> Result<Self, Error> {
+        let stream = socket.connect(IO_TIMEOUT)?;
+        let peer_pid = super::socket::qualify_peer(&stream)?;
+        let mut wire = Wire::new(stream, stop)?;
+        let welcome: Welcome = wire.call(
+            "hello",
+            json!(Hello {
+                generations: vec![GENERATION],
+                build: env!("CARGO_PKG_VERSION").into(),
+                capabilities: vec![
+                    Capability::TerminalScreenV1,
+                    Capability::TerminalDeltaPartsV1,
+                    Capability::TerminalPastePartsV1,
+                    Capability::TerminalProxyV1,
+                ],
+                expected: Some(expected.clone()),
+            }),
+            None,
+        )?;
+        if welcome.generation != GENERATION
+            || welcome.endpoint.identity != *expected
+            || welcome.endpoint.boot.is_nil()
+            || welcome.limits != Limits::V1
+            || !welcome.capabilities.contains(&Capability::TerminalScreenV1)
+            || ![
+                "desktop.attach",
+                "terminal.open",
+                "terminal.attach",
+                "terminal.next",
+                "terminal.ack",
+                "terminal.delta",
+                "terminal.input",
+            ]
+            .into_iter()
+            .all(|method| welcome.methods.iter().any(|m| m == method))
+        {
+            return Err(Error::Protocol);
+        }
+        wire.request_bytes = welcome.limits.request_bytes;
+        let sent_at = Instant::now();
+        let attached: Attached = wire.call("desktop.attach", json!({"writer": writer}), None)?;
+        let accept_until = attached.issued.deadline(sent_at);
+        Ok(Self {
+            wire,
+            endpoint: welcome.endpoint,
+            attached,
+            peer_pid,
+            delta_parts: welcome
+                .capabilities
+                .contains(&Capability::TerminalDeltaPartsV1),
+            paste_parts: welcome
+                .capabilities
+                .contains(&Capability::TerminalPastePartsV1),
+            terminal_proxy: welcome.capabilities.contains(&Capability::TerminalProxyV1),
+            refresh_at: renewal_time(sent_at, accept_until),
+            accept_until,
+        })
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The process the kernel identified on this socket, not an RPC field.
+    pub fn peer_pid(&self) -> u32 {
+        self.peer_pid
+    }
+
+    pub fn inventory(&mut self) -> Result<Inventory, Error> {
+        let inventory: Inventory = self.wire.call("session.list", json!({}), None)?;
+        if inventory.boot != self.endpoint.boot {
+            return Err(Error::Protocol);
+        }
+        Ok(inventory)
+    }
+
+    fn operation(&mut self) -> Result<OperationId, Error> {
+        let sent_at = Instant::now();
+        if sent_at >= self.refresh_at {
+            let issued: Issued = self.wire.call(
+                "desktop.epoch",
+                json!({"attachment": self.attached.attachment}),
+                None,
+            )?;
+            self.accept_until = issued.deadline(sent_at);
+            self.refresh_at = renewal_time(sent_at, self.accept_until);
+            self.attached.issued = issued;
+        }
+        if self
+            .accept_until
+            .is_some_and(|until| until <= Instant::now() + IO_TIMEOUT)
+        {
+            return Err(Error::AdmissionExpired);
+        }
+        Ok(OperationId::new(self.attached.issued.epoch))
+    }
+
+    pub fn open(&mut self, command: &Command) -> Result<TerminalId, Error> {
+        if command.proxy.is_some() && !self.terminal_proxy {
+            return Err(Error::ProxyUnsupported);
+        }
+        #[derive(Deserialize)]
+        struct Opened {
+            terminal: TerminalId,
+        }
+        let operation = self.operation()?;
+        let opened: Opened = self.wire.call("terminal.open", json!({"attachment": self.attached.attachment, "operation": operation, "command": command}), None)?;
+        Ok(opened.terminal)
+    }
+
+    pub fn input(&mut self, terminal: TerminalId, bytes: &[u8]) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        struct Accepted {
+            accepted: bool,
+        }
+        let operation = self.operation()?;
+        let accepted: Accepted = self.wire.call(
+            "terminal.input",
+            json!({"attachment": self.attached.attachment, "terminal": terminal,
+            "operation": operation, "bytes": STANDARD.encode(bytes)}),
+            None,
+        )?;
+        accepted.accepted.then_some(()).ok_or(Error::Protocol)
+    }
+
+    /// A large paste is staged before any bytes enter the terminal writer.
+    pub fn paste(&mut self, terminal: TerminalId, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() <= Limits::V1.input_bytes {
+            return self.input(terminal, bytes);
+        }
+        if bytes.len() > MAX_PASTE_BYTES {
+            return Err(Error::RequestTooLarge);
+        }
+        if !self.paste_parts {
+            return Err(Error::PasteUnsupported);
+        }
+        #[derive(Deserialize)]
+        struct Begun {
+            transfer: Uuid,
+        }
+        #[derive(Deserialize)]
+        struct Part {
+            accepted: bool,
+        }
+        let attachment = self.attached.attachment;
+        let by = Instant::now() + PASTE_TIMEOUT;
+        let begun: Begun = self.wire.call(
+            "terminal.paste.begin",
+            json!({
+                "attachment": attachment, "terminal": terminal, "total": bytes.len()
+            }),
+            Some(by),
+        )?;
+        let mut offset = 0;
+        for chunk in bytes.chunks(PASTE_PART_BYTES) {
+            let part: Part = self.wire.call(
+                "terminal.paste.part",
+                json!({
+                    "attachment": attachment, "transfer": begun.transfer,
+                    "offset": offset, "bytes": STANDARD.encode(chunk)
+                }),
+                Some(by),
+            )?;
+            offset += chunk.len();
+            if part.accepted != (offset == bytes.len()) {
+                return Err(Error::Protocol);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resize(
+        &mut self,
+        terminal: TerminalId,
+        geometry: [u16; 2],
+        display: &Display,
+    ) -> Result<(), Error> {
+        let operation = self.operation()?;
+        self.wire.call::<Value>(
+            "terminal.resize",
+            json!({"attachment": self.attached.attachment, "terminal": terminal,
+            "operation": operation, "geometry": geometry, "display": display}),
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub fn close(&mut self, terminal: TerminalId) -> Result<(), Error> {
+        let operation = self.operation()?;
+        self.wire.call::<Value>("terminal.close", json!({"attachment": self.attached.attachment, "terminal": terminal, "operation": operation}), None)?;
+        Ok(())
+    }
+
+    pub fn guarded_stop(&mut self, boot: Uuid, inventory_revision: u64) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        struct Stopping {
+            stopping: bool,
+        }
+        let operation = self.operation()?;
+        let reply: Stopping = self.wire.call(
+            "server.stop",
+            json!({"attachment": self.attached.attachment, "operation": operation, "boot": boot, "inventory_revision": inventory_revision}),
+            None,
+        )?;
+        reply.stopping.then_some(()).ok_or(Error::Protocol)
+    }
+
+    pub fn detach(mut self) -> Result<(), Error> {
+        self.wire.call::<Value>("desktop.detach", json!({}), None)?;
+        Ok(())
+    }
+
+    pub fn baseline(&mut self, terminal: TerminalId, view: &mut Projection) -> Result<(), Error> {
+        view.invalidate();
+        let result = self.receive_baseline(terminal, view);
+        if result.is_err() {
+            view.invalidate();
+        }
+        result
+    }
+
+    fn receive_baseline(
+        &mut self,
+        terminal: TerminalId,
+        view: &mut Projection,
+    ) -> Result<(), Error> {
+        let by = Instant::now() + TRANSFER_TIMEOUT;
+        let attachment = self.attached.attachment;
+        let (begin, decode) = self.wire.call_with(
+            "terminal.attach",
+            json!({"attachment": attachment, "terminal": terminal}),
+            Some(by),
+            |json| Ok(decode_frame(json)?),
+        )?;
+        let Frame::Begin { transfer, .. } = begin else {
+            return Err(Resync.into());
+        };
+        view.apply(begin)?;
+        drop(decode);
+        self.finish_transfer(terminal, view, transfer, by, None)
+    }
+
+    fn finish_transfer(
+        &mut self,
+        terminal: TerminalId,
+        view: &mut Projection,
+        transfer: Uuid,
+        by: Instant,
+        mut remaining: Option<usize>,
+    ) -> Result<(), Error> {
+        let attachment = self.attached.attachment;
+        let mut offset = 0;
+        loop {
+            let (frame, _decode) = self.wire.call_with(
+                "terminal.next",
+                json!({"attachment": attachment, "terminal": terminal, "transfer": transfer, "offset": offset}),
+                Some(by),
+                |json| {
+                    if let Some(remaining) = &mut remaining {
+                        *remaining = remaining.checked_sub(json.len()).ok_or(Resync)?;
+                    }
+                    Ok(decode_frame(json)?)
+                },
+            )?;
+            match &frame {
+                Frame::Chunk { rows, .. } => offset += rows.len(),
+                Frame::Fragment {
+                    item: Item::Row { .. },
+                    last: true,
+                    ..
+                } => offset += 1,
+                Frame::Fragment { .. } | Frame::End { .. } => (),
+                _ => return Err(Resync.into()),
+            }
+            if let Some((transfer, revision)) = view.apply(frame)? {
+                self.wire.call::<Value>("terminal.ack", json!({"attachment": attachment, "terminal": terminal, "transfer": transfer, "revision": revision}), Some(by))?;
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn delta(
+        &mut self,
+        terminal: TerminalId,
+        view: &mut Projection,
+        suspend_input: impl FnOnce(),
+    ) -> Result<bool, Error> {
+        let result = (|| {
+            let base = view
+                .current()
+                .filter(|_| view.is_live())
+                .ok_or(Resync)?
+                .header
+                .revision;
+            let by = Instant::now() + TRANSFER_TIMEOUT;
+            let ((frame, _decode), length) = self.wire.call_with(
+                "terminal.delta",
+                json!({"attachment": self.attached.attachment, "terminal": terminal, "base": base}),
+                Some(by),
+                |json| Ok((decode_frame(json)?, json.len())),
+            )?;
+            match frame {
+                Frame::DeltaBegin { transfer, .. } if self.delta_parts => {
+                    suspend_input();
+                    view.apply(frame)?;
+                    self.finish_transfer(
+                        terminal,
+                        view,
+                        transfer,
+                        by,
+                        Some(MAX_DELTA_BYTES - length),
+                    )?;
+                    Ok(true)
+                }
+                Frame::Delta { .. } | Frame::Unchanged { .. } => {
+                    let changed = matches!(frame, Frame::Delta { .. });
+                    view.apply(frame)?;
+                    Ok(changed)
+                }
+                _ => Err(Resync.into()),
+            }
+        })();
+        if result.is_err() {
+            view.invalidate();
+        }
+        result
+    }
+
+    pub fn effects(&mut self, terminal: TerminalId) -> Result<Vec<Effect>, Error> {
+        self.wire.call(
+            "terminal.effects",
+            json!({"attachment": self.attached.attachment, "terminal": terminal}),
+            None,
+        )
+    }
+}
+
+struct Wire {
+    input: BufReader<Interruptible<UnixStream>>,
+    output: Interruptible<UnixStream>,
+    read_by: Deadline,
+    write_by: Deadline,
+    last: i64,
+    request_bytes: usize,
+}
+
+impl Wire {
+    fn new(socket: UnixStream, stop: Arc<Stop>) -> io::Result<Self> {
+        let read_by = Arc::new(Mutex::new(None));
+        let write_by = Arc::new(Mutex::new(None));
+        Ok(Self {
+            input: BufReader::new(
+                Interruptible::new(socket.try_clone()?, stop.clone())?
+                    .with_deadline(read_by.clone()),
+            ),
+            output: Interruptible::new(socket, stop)?.with_deadline(write_by.clone()),
+            read_by,
+            write_by,
+            last: 0,
+            request_bytes: HELLO_BYTES,
+        })
+    }
+
+    fn call<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+        by: Option<Instant>,
+    ) -> Result<T, Error> {
+        self.call_with(method, params, by, |json| Ok(serde_json::from_str(json)?))
+    }
+
+    fn call_with<T>(
+        &mut self,
+        method: &str,
+        params: Value,
+        by: Option<Instant>,
+        decode: impl FnOnce(&str) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let deadline = |now: Instant| (now + IO_TIMEOUT).min(by.unwrap_or(now + IO_TIMEOUT));
+        let now = Instant::now();
+        if by.is_some_and(|by| by <= now) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        let id = RequestId::Number(self.last + 1);
+        let request = serde_json::to_vec(&Request::new(id.clone(), method, params))?;
+        if request.len() > self.request_bytes {
+            return Err(Error::RequestTooLarge);
+        }
+        self.last += 1;
+        *self.write_by.lock().unwrap() = Some(deadline(now));
+        write_frame(&mut self.output, &request)?;
+        *self.read_by.lock().unwrap() = Some(deadline(Instant::now()));
+        let length = read_length(&mut self.input)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        if length > Limits::V1.terminal_frame_bytes {
+            return Err(Error::Protocol);
+        }
+        let mut body = vec![0; length];
+        self.input.read_exact(&mut body)?;
+        let reply: BorrowedReply<'_> = serde_json::from_slice(&body)?;
+        if reply.id != Some(id) {
+            return Err(Error::Protocol);
+        }
+        match (reply.result, reply.error) {
+            (Some(result), None) => decode(result.get()),
+            (None, Some(error)) => Err(Error::Refused(error)),
+            _ => Err(Error::Protocol),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_stop_requires_positive_acknowledgment() {
+        for (result, expected) in [
+            (json!({"stopping": false}), false),
+            (json!({}), false),
+            (json!({"stopping": "true"}), false),
+            (json!({"stopping": true}), true),
+        ] {
+            let (desktop, mut peer) = UnixStream::pair().unwrap();
+            let boot = Uuid::new_v4();
+            let mut client = Client {
+                wire: Wire::new(desktop, Stop::new().unwrap()).unwrap(),
+                endpoint: Endpoint {
+                    boot,
+                    identity: Identity {
+                        machine: "test".into(),
+                        state: "test".into(),
+                    },
+                    build: "test".into(),
+                    machine_label: "test".into(),
+                },
+                attached: serde_json::from_value(json!({
+                    "attachment": Uuid::new_v4(),
+                    "epoch": {"boot": boot, "serial": Uuid::new_v4()}
+                }))
+                .unwrap(),
+                peer_pid: std::process::id(),
+                delta_parts: false,
+                paste_parts: false,
+                terminal_proxy: false,
+                refresh_at: Instant::now() + REFRESH_EPOCH,
+                accept_until: None,
+            };
+            let reply = json!({"jsonrpc": "2.0", "id": 1, "result": result});
+            write_frame(&mut peer, &serde_json::to_vec(&reply).unwrap()).unwrap();
+            assert_eq!(client.guarded_stop(boot, 1).is_ok(), expected, "{reply}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_first_request_is_not_written_and_the_socket_remains_usable() {
+        let (desktop, mut peer) = UnixStream::pair().unwrap();
+        let mut wire = Wire::new(desktop, Stop::new().unwrap()).unwrap();
+        write_frame(&mut peer, br#"{"jsonrpc":"2.0","id":1,"result":null}"#).unwrap();
+        assert!(
+            wire.call::<()>(
+                "too-large",
+                json!("x".repeat(super::super::handshake::HELLO_BYTES)),
+                None
+            )
+            .is_err()
+        );
+        wire.call::<()>("fixture", Value::Null, None).unwrap();
+        let mut peer = BufReader::new(peer);
+        let len = read_length(&mut peer).unwrap().unwrap();
+        let mut body = vec![0; len];
+        peer.read_exact(&mut body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Request>(&body).unwrap().method,
+            "fixture"
+        );
+    }
+
+    #[test]
+    fn wire_accepts_an_explicit_null_result_but_not_two_outcomes() {
+        for (body, accepted) in [
+            (br#"{"jsonrpc":"2.0","id":1,"result":null}"#.as_slice(), true),
+            (br#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-32000,"message":"refused"}}"#.as_slice(), false),
+        ] {
+            let (desktop, mut peer) = UnixStream::pair().unwrap();
+            let mut wire = Wire::new(desktop, Stop::new().unwrap()).unwrap();
+            write_frame(&mut peer, body).unwrap();
+            assert_eq!(wire.call::<()>("fixture", Value::Null, None).is_ok(), accepted);
+        }
+    }
+}

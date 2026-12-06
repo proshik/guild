@@ -235,7 +235,13 @@ impl TerminalTab {
     /// pointer out into the padding, or onto the panel beside it.
     pub(super) fn link_point(&self, position: GpuiPoint<Pixels>) -> Option<Point> {
         let (line, column, _) = self.cell_at(position)?;
-        let term = self.emulator.term().lock().ok()?;
+        if let Some(remote) = self.emulator.remote() {
+            let screen = remote.snapshot().screen?;
+            return (line < usize::from(screen.header.geometry[1])
+                && column < usize::from(screen.header.geometry[0]))
+            .then(|| self.emulator.point_at(line, column));
+        }
+        let term = self.emulator.term()?.lock().ok()?;
         let grid = term.grid();
         if line >= grid.screen_lines() || column >= grid.columns() {
             return None;
@@ -248,8 +254,14 @@ impl TerminalTab {
     /// — except a path an agent CLI wrapped onto the next row itself, which
     /// is one link only when the joined path names a file.
     fn link_in_grid(&self, point: Point) -> Option<Found> {
-        let term = self.emulator.term().lock().ok()?;
-        let mut found = links::at(&term, point, |found| self.resolved(found).is_some())?;
+        let mut found = if let Some(remote) = self.emulator.remote() {
+            super::projected::link(remote.snapshot().screen.as_deref()?, point, |found| {
+                self.resolved(found).is_some()
+            })?
+        } else {
+            let term = self.emulator.term()?.lock().ok()?;
+            links::at(&term, point, |found| self.resolved(found).is_some())?
+        };
         if let Target::File { path, .. } = &found.target
             && path.is_relative()
         {
@@ -351,7 +363,7 @@ mod tests {
                 tab.set_link_root(Some(root.clone()));
                 let mut parser: Processor<StdSyncHandler> = Processor::new();
                 parser.advance(
-                    &mut *tab.emulator.term().lock().unwrap(),
+                    &mut *tab.emulator.term().unwrap().lock().unwrap(),
                     format!("\x1b[2J\x1b[H{text}").as_bytes(),
                 );
                 let bounds = Bounds::new(point(px(0.), px(0.)), size(px(2026.), px(394.)));
@@ -437,7 +449,7 @@ mod tests {
             tab.update(cx, |tab, cx| {
                 let mut parser: Processor<StdSyncHandler> = Processor::new();
                 parser.advance(
-                    &mut *tab.emulator.term().lock().unwrap(),
+                    &mut *tab.emulator.term().unwrap().lock().unwrap(),
                     format!("\x1b[2J\x1b[H{text}").as_bytes(),
                 );
                 let position = crate::terminal::geometry::content(tab.bounds.unwrap()).origin
@@ -469,7 +481,7 @@ mod tests {
         tab.update(cx, |tab, cx| {
             let mut parser: Processor<StdSyncHandler> = Processor::new();
             parser.advance(
-                &mut *tab.emulator.term().lock().unwrap(),
+                &mut *tab.emulator.term().unwrap().lock().unwrap(),
                 b"\x1b[2J\x1b[Hhttps://example.org/page.html",
             );
             let position = crate::terminal::geometry::content(tab.bounds.unwrap()).origin

@@ -168,27 +168,51 @@ impl TerminalTab {
     fn start_search(&mut self, cx: &mut Context<Self>) {
         self.cancel_search();
         self.find.matches.clear();
-        self.find.origin = self.emulator.term().lock().ok().map(|term| {
-            Point::new(
-                alacritty_terminal::index::Line(
-                    term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32,
-                ),
-                term.last_column(),
-            )
+        let live = self.emulator.term().cloned();
+        let projected = self.emulator.remote().and_then(|remote| {
+            remote.search_screen().map(|(screen, revision)| {
+                let scroll = remote.scroll_for(&screen);
+                (screen, revision, scroll)
+            })
         });
-        if !matches!(self.find.search, Some(Ok(_))) {
+        self.find.origin = if let Some((screen, _, scroll)) = &projected {
+            use alacritty_terminal::index::{Column, Line};
+            Some(Point::new(
+                Line(i32::from(screen.header.geometry[1]) - 1 - *scroll as i32),
+                Column(usize::from(screen.header.geometry[0]) - 1),
+            ))
+        } else {
+            live.as_ref().and_then(|live| live.lock().ok()).map(|term| {
+                Point::new(
+                    alacritty_terminal::index::Line(
+                        term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32,
+                    ),
+                    term.last_column(),
+                )
+            })
+        };
+        if (live.is_none() && projected.is_none()) || !matches!(self.find.search, Some(Ok(_))) {
+            self.find.revision = self
+                .emulator
+                .search_revision()
+                .load(std::sync::atomic::Ordering::Acquire);
             cx.notify();
             return;
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.find.cancel = Some(SearchCancel(cancel.clone()));
-        let live = self.emulator.term().clone();
         let revision = self.emulator.search_revision();
         let query = self.find.query.clone();
         let executor = cx.background_executor().clone();
         let work = cx.background_executor().spawn(async move {
             executor.timer(std::time::Duration::from_millis(30)).await;
-            crate::terminal::find_worker::search(live, revision, cancel, query)
+            if let Some((screen, expected, _)) = projected {
+                crate::terminal::find_worker::search_projection(
+                    screen, expected, revision, cancel, query,
+                )
+            } else {
+                crate::terminal::find_worker::search(live?, revision, cancel, query)
+            }
         });
         self.find.task = Some(cx.spawn(async move |tab, cx| {
             let result = work.await;
@@ -277,12 +301,23 @@ impl TerminalTab {
             };
             Some(self.find.matches[index].clone())
         };
-        match find::navigate_snapshot(
-            self.emulator.term(),
-            &self.emulator.search_revision(),
-            self.find.revision,
-            found.as_ref(),
-        ) {
+        let navigation = if let Some(result) = self
+            .emulator
+            .reveal_projected_match(self.find.revision, found.as_ref())
+        {
+            result
+        } else {
+            let Some(term) = self.emulator.term() else {
+                return;
+            };
+            find::navigate_snapshot(
+                term,
+                &self.emulator.search_revision(),
+                self.find.revision,
+                found.as_ref(),
+            )
+        };
+        match navigation {
             Ok(true) => {
                 #[cfg(feature = "adaptive-terminal-refresh")]
                 self.emulator.grid_changed();
@@ -663,6 +698,14 @@ pub(super) fn visible_matches(finding: &mut Finding, term: &Term<Listener>) -> V
 /// cell. **The current match is marked only while it is among what was
 /// found**, so output that moved the grid since *next* was pressed does not
 /// leave brass on cells that no longer hold it.
+pub(super) fn published_matches(finding: &Finding, revision: u64) -> &[Match] {
+    if finding.open && finding.revision == revision {
+        &finding.matches
+    } else {
+        &[]
+    }
+}
+
 pub(super) fn found(finding: &Finding, visible: &[Match], point: Point) -> paint::Found {
     if !finding.open {
         return paint::Found::No;
@@ -791,7 +834,7 @@ mod asynchronous_tests {
                 alacritty_terminal::vte::ansi::StdSyncHandler,
             > = Default::default();
             parser.advance(
-                &mut *tab.emulator.term().lock().unwrap(),
+                &mut *tab.emulator.term().unwrap().lock().unwrap(),
                 b"OLD OLD OLD\r\nneedle\r\nneedle",
             );
             tab.find.open = true;

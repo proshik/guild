@@ -12,10 +12,12 @@ pub(crate) mod pi;
 mod platform_input;
 mod pointer;
 mod prepared_rows;
+pub(super) mod projected;
 mod restore;
 mod scheduling;
 #[cfg(test)]
 mod scheduling_tests;
+mod source;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,7 +34,9 @@ use portable_pty::CommandBuilder;
 
 use alacritty_terminal::event::WindowSize;
 
-use super::emulator::{Emulator, GridSize, TerminalError, TerminalEvent};
+#[cfg(test)]
+use super::emulator::Emulator;
+use super::emulator::{GridSize, TerminalError, TerminalEvent};
 use super::launch::DesktopLaunch;
 use super::palette::Palette;
 use super::reply::{Formatter, Reply};
@@ -59,7 +63,7 @@ struct Cursor {
 }
 
 /// A coalesced admission refusal, separate from managed submission errors.
-pub(crate) struct InputRefused(pub &'static str);
+pub(crate) struct InputRefused(pub String);
 impl gpui::EventEmitter<InputRefused> for TerminalTab {}
 
 /// A terminal tab.
@@ -67,6 +71,8 @@ pub struct TerminalTab {
     #[cfg(feature = "native-preview")]
     frame_generation: std::sync::Arc<crate::native_preview::frame_meter::Generation>,
     composition: platform_input::Composition,
+    #[cfg(feature = "native-preview")]
+    pub(crate) probe_clipboard: Option<(String, bool)>,
     command_point: Option<Point>,
     pending_meta: Option<gpui::Keystroke>,
     dispatch_meta: bool,
@@ -90,7 +96,7 @@ pub struct TerminalTab {
     prepared_rows: prepared_rows::Rows,
     painted: bool,
     painted_at: Option<std::time::Instant>,
-    emulator: Emulator,
+    emulator: source::Source,
     input_refusal_subscription: Option<gpui::Subscription>,
     pending_input_refusal: Option<&'static str>,
     /// The window's start size, which every fit of a body tab moves.
@@ -212,7 +218,14 @@ impl TerminalTab {
     /// Synthetic fixture observation only; never reads/writes the clipboard.
     #[cfg(feature = "native-preview")]
     pub(crate) fn probe_interaction_state(&self) -> (usize, bool) {
-        let term = self.emulator.term().lock().unwrap();
+        if let Some(remote) = self.emulator.remote() {
+            return (remote.scroll_offset(), self.has_selection());
+        }
+        let term = self
+            .emulator
+            .term()
+            .and_then(|term| term.lock().ok())
+            .unwrap();
         (term.grid().display_offset(), term.selection.is_some())
     }
 
@@ -223,13 +236,14 @@ impl TerminalTab {
     /// inside `cx.new`, which must return a value, and we would get a live
     /// tab around a dead process.
     fn new(
-        emulator: Emulator,
+        emulator: impl Into<source::Source>,
         look: Look,
         cwd: PathBuf,
         start: Option<StartSize>,
         launch: DesktopLaunch,
         cx: &mut Context<Self>,
     ) -> Self {
+        let emulator = emulator.into();
         #[cfg(not(feature = "native-preview"))]
         let _ = launch;
         #[cfg(feature = "adaptive-terminal-refresh")]
@@ -251,6 +265,8 @@ impl TerminalTab {
             #[cfg(test)]
             text_client: false,
             composition: Default::default(),
+            #[cfg(feature = "native-preview")]
+            probe_clipboard: None,
             command_point: None,
             pending_meta: None,
             dispatch_meta: false,
@@ -496,6 +512,66 @@ impl TerminalTab {
 
     /// Whether the process has ended while the tab is open — M5.12, for
     /// the close's question and `guild agent wait`.
+    fn server_screen_feedback(&self) -> Option<gpui::AnyElement> {
+        let snapshot = self.emulator.remote()?.snapshot();
+        if snapshot.live {
+            return None;
+        }
+        let theme = self.theme;
+        let ui = self.ui;
+        if snapshot.screen.is_some() {
+            return Some(
+                div()
+                    .id("server-terminal-stale")
+                    .debug_selector(|| "server-terminal-stale".into())
+                    .absolute()
+                    .right(theme::space::NOTICE_INSET)
+                    .bottom(theme::space::NOTICE_INSET)
+                    .w(theme::space::NOTICE)
+                    .max_w_full()
+                    .rounded(theme::radius::CARD)
+                    .p(theme::space::CARD_PADDING)
+                    .border_1()
+                    .border_color(gpui::rgb(theme.accent.brass))
+                    .bg(theme::control_hover(theme, theme.surface.raised))
+                    .text_size(theme::size::BODY)
+                    .text_color(gpui::rgb(theme.text.primary))
+                    .child(ui.text(if snapshot.previous_server {
+                        crate::i18n::Text::ServerPreviousInstance
+                    } else {
+                        crate::i18n::Text::ServerStale
+                    }))
+                    .into_any_element(),
+            );
+        }
+        snapshot.problem.map(|problem| {
+            div()
+                .id("server-terminal-missing")
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(gpui::rgb(theme.text.secondary))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme::space::CARD_GAP)
+                        .p(theme::space::CARD_PADDING)
+                        .child(ui.text(crate::i18n::Text::ServerTerminalUnavailable))
+                        .child(problem),
+                )
+                .into_any_element()
+        })
+    }
+
+    pub(crate) fn awaits_remote_screen(&self) -> bool {
+        self.emulator
+            .remote()
+            .is_some_and(|remote| remote.snapshot().screen.is_none())
+    }
+
     pub fn exited(&self) -> bool {
         self.facts.exited()
     }
@@ -571,6 +647,10 @@ impl TerminalTab {
     /// Tag the terminal with the session it runs: `terminal::retiring`.
     pub fn set_retire_tag(&mut self, tag: String) {
         self.emulator.set_retire_tag(tag);
+    }
+
+    pub(crate) fn server_view(&self) -> Option<&crate::root::server::Remote> {
+        self.emulator.remote()
     }
 
     /// Hang the program up and say when it has gone — M13.3, the
@@ -828,6 +908,33 @@ impl TerminalTab {
                         tab.wake_count += 1;
                     }
                     let mut dirty = tab.emulator.flush_stale_sync();
+                    let mut remote_title = None;
+                    if let Some(refused) = tab
+                        .emulator
+                        .remote()
+                        .and_then(|remote| remote.take_paste_notice())
+                    {
+                        cx.emit(InputRefused(refused));
+                    }
+                    if let Some(remote) = tab.emulator.remote()
+                        && remote.changed()
+                    {
+                        dirty = true;
+                        remote_title = remote
+                            .snapshot()
+                            .screen
+                            .as_ref()
+                            .and_then(|screen| screen.header.title.clone());
+                        for effect in remote.effects() {
+                            if let guild_session::server::screen::Effect::ClipboardStore { text } =
+                                effect.as_ref()
+                            {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    text.clone(),
+                                ));
+                            }
+                        }
+                    }
                     // Retained screens do not retain completed job PTY resources.
                     let completed_job = tab.emulator.job_completion().is_some();
                     // Whether a fact the window reads changed — the one
@@ -836,6 +943,9 @@ impl TerminalTab {
                     // The supervisor can publish after the reader exit event. Its
                     // result (including cleanup failure) is final independently.
                     let mut heard = completed_job && tab.facts.set_exited();
+                    if let Some(title) = remote_title {
+                        heard |= tab.facts.set_title(title);
+                    }
                     dirty |= heard;
                     // A size the program has not been told, once the hand
                     // has paused or LONGEST has passed.
@@ -939,8 +1049,8 @@ impl TerminalTab {
                             && tab
                                 .emulator
                                 .term()
-                                .lock()
-                                .is_ok_and(|term| preview.ready(&term, now, tab.facts.exited()))
+                                .and_then(|term| term.lock().ok())
+                                .is_some_and(|term| preview.ready(&term, now, tab.facts.exited()))
                         {
                             tab.restoring = None;
                             dirty = true;
@@ -1059,6 +1169,11 @@ impl TerminalTab {
 
     /// Only human gestures and passive protocol replies use this route. Managed
     /// submit returns its own error and must not also create a window notice.
+    #[cfg(feature = "native-policy-probe")]
+    pub(crate) fn live_server_geometry(&self) -> Option<[u16; 2]> {
+        self.emulator.remote()?.live_fitted_geometry()
+    }
+
     fn send_visible(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> bool {
         let admitted = self.emulator.send(bytes);
         if !admitted {
@@ -1080,7 +1195,7 @@ impl TerminalTab {
                 cx.defer(move |cx| {
                     let _ = source.update(cx, |tab, cx| {
                         if let Some(reason) = tab.pending_input_refusal.take() {
-                            cx.emit(InputRefused(reason));
+                            cx.emit(InputRefused(reason.into()));
                         }
                     });
                 });
@@ -1090,7 +1205,11 @@ impl TerminalTab {
 
     fn reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
         let overrides = match &reply {
-            Reply::Colour(..) => self.emulator.term().lock().map(|term| *term.colors()).ok(),
+            Reply::Colour(..) => self
+                .emulator
+                .term()
+                .and_then(|term| term.lock().ok())
+                .map(|term| *term.colors()),
             Reply::Text(_) | Reply::Size(_) => None,
         };
         let overrides = overrides.unwrap_or_default();
@@ -1178,7 +1297,7 @@ impl TerminalTab {
         // Never replace a good cache with a half-loaded startup screen.
         if self.restoring.is_none()
             && let Some(cache) = self.screen_cache.take()
-            && let Ok(term) = self.emulator.term().lock()
+            && let Some(term) = self.emulator.term().and_then(|term| term.lock().ok())
             && let Err(error) = cache.save(&term)
         {
             tracing::warn!(%error, "could not save the Codex terminal screen");
@@ -1227,7 +1346,7 @@ impl TerminalTab {
     /// The history and the screen as text, without touching the selection.
     #[cfg(test)]
     pub(crate) fn text_for_test(&self) -> String {
-        let Ok(mut term) = self.emulator.term().lock() else {
+        let Some(mut term) = self.emulator.term().and_then(|term| term.lock().ok()) else {
             return String::new();
         };
         let kept = term.selection.take();
@@ -1298,6 +1417,28 @@ impl TerminalTab {
             if content.size.width >= cell.width && content.size.height >= cell.height {
                 start.remember(cols, rows);
             }
+        }
+        if let source::Source::Server(remote, _) = &mut self.emulator {
+            let colors = alacritty_terminal::term::color::Colors::default();
+            let display = guild_session::server::client::Display {
+                cell_pixels: self
+                    .cell_px
+                    .filter(|&(width, height)| {
+                        (1..=120).contains(&width) && (1..=120).contains(&height)
+                    })
+                    .map(|(width, height)| [width, height]),
+                colours: (0..259)
+                    .map(|index| {
+                        let color = self.palette.answer_colour(index, &colors);
+                        [color.r, color.g, color.b]
+                    })
+                    .collect(),
+            };
+            remote.fit(
+                [cols.clamp(2, 512) as u16, rows.clamp(1, 256) as u16],
+                display,
+            );
+            return;
         }
         // **The first size at once, the rest when the hand pauses** —
         // M5.14. A held `cmd-alt-arrow` is thirty sizes a second, and
@@ -1523,6 +1664,7 @@ impl Render for TerminalTab {
             // Over the grid rather than above it: a bar that took a row
             // would resize the pty — section 6.30.
             .children(self.render_find_bar(window, cx))
+            .children(self.server_screen_feedback())
     }
 }
 
@@ -1704,6 +1846,7 @@ pub(crate) fn open_prepared(
     managed_pi: Option<crate::root::pi_managed::PreparedPi>,
     cx: &mut gpui::App,
 ) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
+    crate::root::server::require_embedded(cx)?;
     let resumed = match conversation {
         Conversation::Resume(id) => Some(id.as_str()),
         _ => None,
@@ -1882,8 +2025,8 @@ pub(crate) fn open_prepared(
         );
         command.get_argv_mut().splice(..0, wrapper);
     }
-    let launch = DesktopLaunch::new();
-    let emulator = launch.harness(command, cwd, start.get(), prefix, &network)?;
+    let launch = DesktopLaunch::embedded(cx)?;
+    let mut emulator = launch.harness(command, cwd, start.get(), prefix, &network)?;
     let pi_owner = if let Some(prepared) = managed_pi {
         let pid = emulator
             .process_id()
@@ -1903,15 +2046,15 @@ pub(crate) fn open_prepared(
     } else {
         None
     };
+    if let Some(material) = material {
+        emulator.hold_launch_material(material.into_directory());
+    }
+    emulator.hold_shell_material(pi_material);
     let start = Some(start.clone());
     let view = cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, launch, cx));
+    crate::root::server::track_view(&view, cx);
     view.update(cx, |view, _| {
         // An argv task is already input to this process, before its first hook.
-        if let Some(material) = material {
-            view.emulator
-                .hold_launch_material(material.into_directory());
-        }
-        view.emulator.hold_shell_material(pi_material);
         view.pi = pi_tracker;
         view.pi_owner = pi_owner;
         view.launched_harness = Some(harness);
@@ -2107,6 +2250,54 @@ fn apply_selection(
     Ok(())
 }
 
+pub(crate) fn open_server_shell(
+    session: guild_session::SessionId,
+    cwd: &Path,
+    restore: bool,
+    look: Look,
+    start: &StartSize,
+    cx: &mut gpui::App,
+) -> Result<gpui::Entity<TerminalTab>, String> {
+    let command = if restore {
+        None
+    } else {
+        let proxy = crate::network::policy(guild_session::network::Scope::Terminal)
+            .map_err(str::to_owned)?;
+        let size = start.get();
+        let shell = std::env::var("SHELL").ok();
+        Some(guild_session::server::client::Command {
+            name: "Shell".into(),
+            session: Some(session),
+            program: super::shell::program(shell.as_deref()).into(),
+            args: vec!["-l".into()],
+            cwd: cwd.into(),
+            geometry: [
+                size.cols.clamp(2, 512) as u16,
+                size.rows.clamp(1, 256) as u16,
+            ],
+            display: Default::default(),
+            proxy: proxy
+                .as_ref()
+                .map(guild_session::server::client::TerminalProxy::new),
+        })
+    };
+    let source = source::Source::Server(
+        crate::root::server::shell(cx, session, command)?,
+        Default::default(),
+    );
+    let launch = DesktopLaunch::new();
+    Ok(cx.new(|cx| {
+        TerminalTab::new(
+            source,
+            look,
+            cwd.to_owned(),
+            Some(start.clone()),
+            launch,
+            cx,
+        )
+    }))
+}
+
 /// Open a tab with an ordinary shell in the project directory.
 ///
 /// There is no conversation here and cannot be: a shell is not a Claude
@@ -2121,6 +2312,7 @@ pub fn open_shell(
     start: &StartSize,
     cx: &mut gpui::App,
 ) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
+    crate::root::server::require_embedded(cx)?;
     let mut command = super::shell::command();
     super::shell::align_theme(&mut command, look.theme.kind);
     if let Some(hooks) = hooks {
@@ -2261,11 +2453,12 @@ pub fn open_command(
     cx: &mut gpui::App,
 ) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
     let size = start.map_or(GridSize::new(80, 24), StartSize::get);
-    let launch = DesktopLaunch::new();
+    let launch = DesktopLaunch::embedded(cx)?;
     let emulator = launch.program(command, cwd, size)?;
     let start = start.cloned();
-
-    Ok(cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, launch, cx)))
+    let view = cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), start, launch, cx));
+    crate::root::server::track_view(&view, cx);
+    Ok(view)
 }
 
 /// Open a supervised job using the same emulator, grid and renderer as a tab.
@@ -2275,9 +2468,11 @@ pub fn open_job(
     look: Look,
     cx: &mut gpui::App,
 ) -> Result<gpui::Entity<TerminalTab>, TerminalError> {
-    let launch = DesktopLaunch::new();
+    let launch = DesktopLaunch::embedded(cx)?;
     let emulator = launch.job(command, cwd, GridSize::new(80, 24))?;
-    Ok(cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), None, launch, cx)))
+    let view = cx.new(|cx| TerminalTab::new(emulator, look, cwd.to_path_buf(), None, launch, cx));
+    crate::root::server::track_view(&view, cx);
+    Ok(view)
 }
 
 /// The size of one cell.
@@ -2428,6 +2623,7 @@ mod tests {
             let text: String = tab.read_with(cx, |tab, _| {
                 tab.emulator
                     .term()
+                    .unwrap()
                     .lock()
                     .unwrap()
                     .grid()
@@ -2476,6 +2672,8 @@ mod tests {
                 .unwrap()
                 .read(cx)
                 .emulator
+                .embedded()
+                .unwrap()
                 .transport_finished_for_test();
             let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
@@ -2485,6 +2683,7 @@ mod tests {
                     .read(cx)
                     .emulator
                     .term()
+                    .unwrap()
                     .lock()
                     .unwrap()
                     .grid()

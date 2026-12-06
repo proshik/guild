@@ -380,6 +380,13 @@ pub struct Found {
 }
 
 impl Found {
+    pub(crate) fn shift_lines(mut self, rows: i32) -> Self {
+        for (start, end) in &mut self.runs {
+            start.line += rows;
+            end.line += rows;
+        }
+        self
+    }
     /// The link's cells, one run per row it covers, top to bottom.
     pub fn runs(&self) -> &[(Point, Point)] {
         &self.runs

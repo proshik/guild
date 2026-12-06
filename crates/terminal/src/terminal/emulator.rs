@@ -15,8 +15,10 @@ use std::ffi::OsStr;
 pub mod demand;
 mod events;
 mod job;
+mod render;
 #[cfg(all(feature = "test-support", feature = "adaptive-terminal-refresh"))]
 pub use events::test_batched_output;
+pub use render::RenderSource;
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn wait_for<F: Fn() -> bool>(condition: F) -> bool {
@@ -106,6 +108,8 @@ fn pty_writer_anchor(master: &dyn MasterPty) -> Result<std::fs::File, TerminalEr
 /// What prevented opening the terminal.
 #[derive(Debug, thiserror::Error)]
 pub enum TerminalError {
+    #[error("{0}")]
+    Backend(String),
     /// A saved per-session selection cannot be safely applied to this harness.
     #[error("could not apply session selection: {0}")]
     Selection(String),
@@ -198,6 +202,14 @@ impl EventListener for Listener {
         let translated = match event {
             Event::Wakeup => TerminalEvent::Wakeup,
             Event::Title(title) => TerminalEvent::Title(title),
+            Event::ResetTitle => {
+                self.0.clear_title();
+                TerminalEvent::Wakeup
+            }
+            Event::Bell => {
+                self.0.bell();
+                TerminalEvent::Wakeup
+            }
             Event::ClipboardStore(ClipboardType::Clipboard, data) => {
                 TerminalEvent::ClipboardStore(data)
             }
@@ -245,38 +257,48 @@ impl Hangup {
     /// group empty.
     fn gone(&self) -> bool {
         self.leader.is_none_or(ended_unreaped)
-            && self
-                .groups
-                .iter()
-                .filter(|group| Some(**group) != self.leader)
-                // SAFETY: a signal 0 is a question, and sends nothing.
-                .all(|group| {
-                    // Darwin killpg excludes zombies. Completion must also
-                    // wait for the captured foreground leader to disappear.
-                    // These are observations only, never additional signals.
-                    unsafe { libc::killpg(*group, 0) != 0 && libc::kill(*group, 0) != 0 }
-                })
+            && self.groups.iter().all(|&group| {
+                // Darwin killpg ignores zombies, including our retained leader. Its
+                // group can still contain a running process that ignored the hangup.
+                let absent = unsafe { libc::killpg(group, 0) } < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                absent && (Some(group) == self.leader || unsafe { libc::kill(group, 0) } < 0)
+            })
     }
 
-    /// Kill what is left: the leader's group, and every other group still
-    /// of the leader's session. Called while the leader is unreaped, so the
-    /// session's number is still ours and nobody else's.
-    fn kill_survivors(&self) {
-        if self.gone() {
+    fn kill_survivors(&mut self, verify_session: bool) {
+        let Some(leader) = self.leader else { return };
+        if !verify_session && self.gone() {
             return;
         }
-        for group in &self.groups {
-            // SAFETY: getsid asks; killpg goes to the leader's own group or
-            // to a group of its session.
-            let ours = Some(*group) == self.leader
-                || self
-                    .leader
-                    .is_some_and(|leader| unsafe { libc::getsid(*group) } == leader);
-            if ours {
-                unsafe { libc::killpg(*group, libc::SIGKILL) };
-            }
+        let targets = cleanup_targets(
+            leader,
+            (!verify_session).then_some(self.groups.as_slice()),
+            job::session_groups(leader),
+        );
+        for &group in &targets {
+            // SAFETY: the leader is unreaped; other groups came from this session's fresh census.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        if verify_session {
+            self.groups.extend(targets);
+            self.groups.sort_unstable();
+            self.groups.dedup();
         }
     }
+}
+
+fn cleanup_targets(
+    leader: libc::pid_t,
+    tty_scope: Option<&[libc::pid_t]>,
+    census: Option<Vec<libc::pid_t>>,
+) -> Vec<libc::pid_t> {
+    let mut groups = census.unwrap_or_default();
+    groups.retain(|group| *group == leader || tty_scope.is_none_or(|scope| scope.contains(group)));
+    if !groups.contains(&leader) {
+        groups.push(leader);
+    }
+    groups
 }
 
 /// The process groups with a process whose controlling terminal is
@@ -355,6 +377,11 @@ fn wait_until_exit(pid: u32, stop: &crate::transport::Stop) {
 /// The grid, shared with the reader thread.
 pub type SharedTerm = Arc<Mutex<Term<Listener>>>;
 
+struct InputOperation {
+    bytes: Vec<u8>,
+    grant: Option<Arc<crate::transport::WriteGrant>>,
+}
+
 /// A live terminal: the process, the grid and the channels to them.
 pub struct Emulator {
     term: SharedTerm,
@@ -363,10 +390,10 @@ pub struct Emulator {
     /// The parser, shared with the reader so the tab's tick can end a
     /// synchronized frame that never ended — M5.14. **Locked before the
     /// term, everywhere**: the reader holds both while it parses.
-    parser: Arc<Mutex<super::semantic::ShellProcessor>>,
+    parser: Arc<Mutex<super::semantic::ShellProcessor<Term<Listener>>>>,
     master: RefCell<Option<Box<dyn MasterPty + Send>>>,
     /// Input for the program, written on a thread of its own — M5.14.
-    writer: RefCell<Option<Arc<crate::transport::Queue<Vec<u8>>>>>,
+    writer: RefCell<Option<Arc<crate::transport::Queue<InputOperation>>>>,
     io_workers: RefCell<Option<crate::transport::Workers>>,
     input_failed: Arc<std::sync::atomic::AtomicBool>,
     io_stop: Arc<crate::transport::Stop>,
@@ -378,7 +405,8 @@ pub struct Emulator {
     /// `None` once the tab has closed and handed it to the reaper.
     child: Option<Box<dyn Child + Send + Sync>>,
     job: Option<job::Job>,
-    // Harness leaders stay unreaped until read-only quiescence or explicit cleanup.
+    cleanup: Option<CleanupReceipt>,
+    // Owned leaders stay unreaped until read-only quiescence or explicit cleanup.
     retain_exit: bool,
     observed_exit: Option<ExitStatus>,
     launch_material: Option<tempfile::TempDir>,
@@ -404,6 +432,7 @@ impl Default for Launch {
         Self {
             hostname: String::new(),
             version: String::from(env!("CARGO_PKG_VERSION")),
+            cleanup: None,
             #[cfg(feature = "native-preview")]
             probe: None,
         }
@@ -413,8 +442,34 @@ impl Default for Launch {
 pub struct Launch {
     pub hostname: String,
     pub version: String,
+    pub cleanup: Option<CleanupReceipt>,
     #[cfg(feature = "native-preview")]
     pub probe: Option<ReaderProbe>,
+}
+
+/// A single launch's cleanup evidence, independent of the lifetime of its view.
+#[derive(Clone, Default)]
+pub struct CleanupReceipt(Arc<std::sync::atomic::AtomicU8>);
+
+impl CleanupReceipt {
+    pub fn settled(&self) -> Option<bool> {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            1 => None,
+            2 => Some(false),
+            _ => Some(true),
+        }
+    }
+
+    fn started(&self) {
+        self.0.store(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn finished(&self, verified: bool) {
+        self.0.store(
+            u8::from(!verified) * 2,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
 }
 
 /// Native measurements run on the reader, at the existing lock/publication points.
@@ -442,6 +497,18 @@ impl Emulator {
             Ok,
             prepare_descriptors,
         )
+    }
+
+    /// A server owns the leader identity even after the child has exited.
+    pub fn spawn_server(
+        command: CommandBuilder,
+        cwd: &Path,
+        size: GridSize,
+        launch: Launch,
+    ) -> Result<Self, TerminalError> {
+        let mut terminal = Self::spawn_with(command, cwd, size, launch, false)?;
+        terminal.retain_exit = true;
+        Ok(terminal)
     }
 
     /// The caller may wrap an already prepared command. Retain a harness's
@@ -535,24 +602,35 @@ impl Emulator {
         // Fallible descriptor preparation must not leave an ordinary child
         // alive when construction returns an error. Local PTY owners drop here.
         let (pty_writer, mut reader) = prepare(pty.master.as_ref())?;
-        let starting_child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>> =
-            Arc::new(Mutex::new(None));
+        type StartingChild = (Box<dyn Child + Send + Sync>, Option<std::fs::File>);
+        let starting_child: Arc<Mutex<Option<StartingChild>>> = Arc::new(Mutex::new(None));
         let failed_start = starting_child.clone();
         let teardown: Teardown = Arc::new(Mutex::new(None));
         let closing = teardown.clone();
+        let cleanup = launch.cleanup;
+        let failed_cleanup = cleanup.clone();
         let mut io_workers = crate::transport::Workers::new(move || {
             if let Some(close) = closing.lock().unwrap().take() {
                 close();
             }
-            if let Some(mut child) = failed_start.lock().unwrap().take() {
-                // This ordinary leader is still unreaped: only its original group.
-                if let Some(pid) = child.process_id() {
-                    unsafe {
-                        libc::killpg(pid as i32, libc::SIGKILL);
+            if let Some((mut child, anchor)) = failed_start.lock().unwrap().take() {
+                let verified = match (child.process_id(), anchor) {
+                    (Some(pid), Some(anchor)) => {
+                        job::finish_failed_start(child, pid as libc::pid_t, anchor)
                     }
+                    (pid, _) => {
+                        if let Some(pid) = pid {
+                            // SAFETY: this is the still-unreaped child's original group.
+                            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        false
+                    }
+                };
+                if let Some(receipt) = failed_cleanup {
+                    receipt.finished(verified);
                 }
-                let _ = child.kill();
-                let _ = child.wait();
             }
         })
         .map_err(TerminalError::Supervise)?;
@@ -576,11 +654,9 @@ impl Emulator {
             ))
         })?;
 
-        let job_anchor = if supervised {
-            Some(pty_writer_anchor(pty.master.as_ref())?)
-        } else {
-            None
-        };
+        let anchor = (supervised || cleanup.is_some())
+            .then(|| pty_writer_anchor(pty.master.as_ref()))
+            .transpose()?;
         let child = pty
             .slave
             .spawn_command(command)
@@ -589,19 +665,23 @@ impl Emulator {
                 source,
             })?;
 
+        if let Some(receipt) = &cleanup {
+            receipt.started();
+        }
         let exit_pid = child.process_id();
         let (sender, events) = channel();
         // Install the owner before later descriptor/thread setup can fail.
         let (child, job) = if supervised {
             // The supervisor retains a master alias until group cleanup/reap;
             // stopping local IO must not synthesize an early EOF for the child.
-            let anchor = job_anchor.expect("prepared supervisor anchor");
-            let (job, supervisor) = job::Job::start(child, sender.signal(), anchor)
-                .map_err(TerminalError::Supervise)?;
+            let anchor = anchor.expect("prepared supervisor anchor");
+            let (job, supervisor) =
+                job::Job::start(child, sender.signal(), anchor, cleanup.clone())
+                    .map_err(TerminalError::Supervise)?;
             io_workers.handles.push(supervisor);
             (None, Some(job))
         } else {
-            (Some(child), None)
+            (Some((child, anchor)), None)
         };
 
         *starting_child.lock().unwrap() = child;
@@ -623,7 +703,8 @@ impl Emulator {
         // reading; on the window's thread that hung every tab, with no
         // way left to send the `ctrl-c` that would free it. The thread
         // ends when the emulator is dropped or the pty refuses a write.
-        let writer = crate::transport::Queue::<Vec<u8>>::new(256, INPUT_BYTES, &io_workers.stop);
+        let writer =
+            crate::transport::Queue::<InputOperation>::new(256, INPUT_BYTES, &io_workers.stop);
         let input = writer.clone();
         let input_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let failed = input_failed.clone();
@@ -631,8 +712,12 @@ impl Emulator {
         let write_stop = io_workers.stop.clone();
         io_workers.handles.push(std::thread::Builder::new().name("pty-input".into()).spawn(move || {
             while let Some(mut permit) = input.pop(true, &write_stop) {
-                let bytes = permit.value.take().unwrap();
-                if let Err(err) = pty_writer.write_all(&bytes) {
+                let operation = permit.value.take().unwrap();
+                let written = match operation.grant {
+                    Some(grant) => pty_writer.write_granted(&operation.bytes, &grant).map(|_| ()),
+                    None => pty_writer.write_all(&operation.bytes),
+                };
+                if let Err(err) = written {
                     if !write_stop.load(std::sync::atomic::Ordering::Acquire) {
                         failed.store(true, std::sync::atomic::Ordering::Release);
                         let _ = write_events.send(TerminalEvent::Wakeup);
@@ -684,8 +769,9 @@ impl Emulator {
             launch.hostname,
         )));
         let reader_shell = shell_state.clone();
-        let parser: Arc<Mutex<super::semantic::ShellProcessor>> = Arc::new(Mutex::new(
-            super::semantic::ShellProcessor::new(guild_session::SessionId::new().to_string()),
+        let parser = Arc::new(Mutex::new(
+            super::semantic::ShellProcessor::new(guild_session::SessionId::new().to_string())
+                .with_input_gate(super::semantic::within_cell),
         ));
         let reader_parser = Arc::clone(&parser);
         #[cfg(test)]
@@ -771,8 +857,12 @@ impl Emulator {
                                                 &buffer[..count],
                                                 |term, event| state.observe(term, event),
                                             );
-                                            reader_revision
-                                                .fetch_add(1, std::sync::atomic::Ordering::Release);
+                                            if parser.visible_advanced() {
+                                                reader_revision.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
+                                            }
                                             #[cfg(feature = "native-preview")]
                                             if let Some(probe) = &probe {
                                                 (probe.advanced)();
@@ -829,22 +919,17 @@ impl Emulator {
                     // flush on `Exited` would bring a buffered `working` back.
                     // The parser stays held until the records are cleared, so a
                     // flush from the window cannot slip in between.
-                    let mut parser = reader_parser.lock().ok();
-                    if let Some(parser) = parser.as_mut()
-                        && parser.sync_timeout().sync_timeout().is_some()
-                        && let Ok(mut term) = reader_term.lock()
-                    {
-                        parser.stop_sync(&mut *term, |term, event| {
-                            if let Ok(mut state) = reader_shell.lock() {
-                                state.observe(term, event);
-                            }
-                        });
+                    if let (Ok(mut parser), Ok(mut term), Ok(mut state)) = (
+                        reader_parser.lock(),
+                        reader_term.lock(),
+                        reader_shell.lock(),
+                    ) {
+                        if parser.sync_timeout().sync_timeout().is_some() {
+                            parser.stop_sync(&mut *term, |term, event| state.observe(term, event));
+                        }
+                        state.process_exited();
                         reader_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
-                    if let Ok(mut state) = reader_shell.lock() {
-                        state.process_exited();
-                    }
-                    drop(parser);
                     let _ = sender.send(TerminalEvent::Exited);
                 })
                 .map_err(TerminalError::Supervise)?,
@@ -863,9 +948,14 @@ impl Emulator {
             input_refusal: None,
             teardown,
             retire_tag: None,
-            child: starting_child.lock().unwrap().take(),
+            child: starting_child
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(child, _)| child),
             job,
-            retain_exit: false,
+            retain_exit: cleanup.is_some(),
+            cleanup,
             observed_exit: None,
             launch_material: None,
             shell_material: None,
@@ -895,6 +985,10 @@ impl Emulator {
     pub fn kill(&mut self) {
         if let Some(job) = &self.job {
             job.cancel();
+            return;
+        }
+        if self.retain_exit {
+            let _ = self.let_go_with_grace(std::time::Duration::ZERO, false, |_| ());
             return;
         }
         let Some(child) = self.child.as_mut() else {
@@ -941,7 +1035,7 @@ impl Emulator {
     /// stranger's, the rule `kill` states. M5.14.
     fn hang_up(&mut self) -> Option<Hangup> {
         let child = self.child.as_mut()?;
-        if !matches!(child.try_wait(), Ok(None)) {
+        if !self.retain_exit && !matches!(child.try_wait(), Ok(None)) {
             return None;
         }
         let leader = child.process_id().map(|pid| pid as libc::pid_t);
@@ -989,18 +1083,26 @@ impl Emulator {
             self.stop_io();
             return;
         }
-        let _ = self.let_go_with_grace(QUIT_GRACE);
+        let _ = self.let_go_with_grace(QUIT_GRACE, false, |_| ());
     }
 
     /// Revoke admission immediately; the pre-owned reaper keeps the original
     /// groups/leader reserved through hangup, bounded drain, kill and reap.
     pub fn let_go(&mut self) -> Option<std::sync::mpsc::Receiver<()>> {
-        self.let_go_with_grace(HANG_UP_GRACE)
+        self.let_go_with_grace(HANG_UP_GRACE, false, |_| ())
     }
-    fn let_go_with_grace(
+
+    /// Confirm reaping and quiescence of the whole owned session.
+    pub fn let_go_verified(&mut self) -> Option<std::sync::mpsc::Receiver<bool>> {
+        self.let_go_with_grace(HANG_UP_GRACE, true, |confirmed| confirmed)
+    }
+
+    fn let_go_with_grace<T: Send + 'static>(
         &mut self,
         grace: std::time::Duration,
-    ) -> Option<std::sync::mpsc::Receiver<()>> {
+        verify_session: bool,
+        completion: impl FnOnce(bool) -> T + Send + 'static,
+    ) -> Option<std::sync::mpsc::Receiver<T>> {
         let Some(hangup) = self.hang_up() else {
             self.stop_io();
             return None;
@@ -1018,8 +1120,11 @@ impl Emulator {
         let mut discard = master_anchor
             .as_ref()
             .and_then(|m| pty_writer_anchor(m.as_ref()).ok());
+        let cleanup = self.cleanup.clone();
+        let verify_session = verify_session || cleanup.is_some();
         let (done, over) = std::sync::mpsc::channel();
         *self.teardown.lock().unwrap() = Some(Box::new(move || {
+            let mut hangup = hangup;
             let deadline = std::time::Instant::now() + grace;
             // Darwin can wait for tty output to drain during leader exit. The
             // UI reader is already stopped: drain bounded chunks here without
@@ -1035,7 +1140,7 @@ impl Emulator {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            hangup.kill_survivors();
+            hangup.kill_survivors(verify_session);
             // Keep the tty alive until signals are sent, then close it before
             // wait: a dying Darwin leader can itself wait on the master.
             drop(discard);
@@ -1044,18 +1149,29 @@ impl Emulator {
             while std::time::Instant::now() < settle && !hangup.gone() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            let reserved = !verify_session
+                || hangup
+                    .leader
+                    .is_some_and(|leader| job::session_quiescent(leader, &hangup.groups));
             hangup.ownership.finish();
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = child.kill();
             }
-            let _ = child.wait();
+            let reaped = child.wait().is_ok();
+            let confirmed = reserved
+                && reaped
+                && hangup.leader.is_some()
+                && hangup.groups.iter().copied().all(job::group_gone);
             drop(hangup);
             drop(material);
             drop(shell_material);
             if let Some(tag) = &tag {
                 super::retiring::end(tag);
             }
-            let _ = done.send(());
+            if let Some(receipt) = cleanup {
+                receipt.finished(confirmed);
+            }
+            let _ = done.send(completion(confirmed));
         }));
         self.stop_io();
         Some(over)
@@ -1133,6 +1249,9 @@ impl Emulator {
         self.master.borrow_mut().take();
         self.launch_material.take();
         self.shell_material.take();
+        if let Some(receipt) = &self.cleanup {
+            receipt.finished(true);
+        }
         Ok(())
     }
 
@@ -1610,6 +1729,24 @@ impl Emulator {
         self.send_before(bytes, || {})
     }
     pub fn send_before(&mut self, bytes: &[u8], before: impl FnOnce()) -> bool {
+        self.queue_input(bytes, None, before)
+    }
+
+    /// Queue client input bound to an authority checked again at each PTY write.
+    pub fn send_granted(&mut self, bytes: &[u8], grant: Arc<crate::transport::WriteGrant>) -> bool {
+        if !grant.is_active() {
+            self.input_refusal = Some("Terminal input authority was revoked; nothing was queued");
+            return false;
+        }
+        self.queue_input(bytes, Some(grant), || {})
+    }
+
+    fn queue_input(
+        &mut self,
+        bytes: &[u8],
+        grant: Option<Arc<crate::transport::WriteGrant>>,
+        before: impl FnOnce(),
+    ) -> bool {
         if bytes.len() > INPUT_BYTES {
             return self.refuse_oversized_input();
         }
@@ -1618,7 +1755,16 @@ impl Emulator {
             .borrow()
             .as_ref()
             .ok_or("terminal writer closed")
-            .and_then(|q| q.try_push_before(bytes.to_vec(), bytes.len(), before));
+            .and_then(|q| {
+                q.try_push_before(
+                    InputOperation {
+                        bytes: bytes.to_vec(),
+                        grant,
+                    },
+                    bytes.len(),
+                    before,
+                )
+            });
         self.input_refusal = admission.as_ref().err().map(|_|"Terminal input writer is closed or its 256-operation/8-MiB capacity is full; nothing was queued");
         let accepted = admission.is_ok();
         if !accepted {
@@ -1718,7 +1864,7 @@ impl Emulator {
             self.search_revision
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
             if let Ok(mut state) = self.shell_state.lock() {
-                state.invalidate();
+                state.resize();
             }
             term.resize(size);
             #[cfg(feature = "adaptive-terminal-refresh")]
@@ -1838,6 +1984,22 @@ pub fn command_line(pid: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_targets_follow_censused_members_not_old_tty_groups() {
+        let leader = 10;
+        let group_with_only_a_member = 21;
+        let no_longer_owned = 22;
+        let absent = 23;
+        let tty = [leader, group_with_only_a_member, no_longer_owned, absent];
+        let census = [leader, group_with_only_a_member, 24];
+        assert_eq!(
+            cleanup_targets(leader, Some(&tty), Some(census.to_vec())),
+            [leader, group_with_only_a_member],
+        );
+        assert_eq!(cleanup_targets(leader, None, Some(census.to_vec())), census);
+        assert_eq!(cleanup_targets(leader, Some(&tty), None), [leader]);
+    }
 
     #[test]
     fn recovery_quiescence_rechecks_a_member_that_forks_then_disappears() {
@@ -2493,6 +2655,60 @@ os._exit(0)
             "send waited {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn render_cut_keeps_scrolled_cells_and_semantics_of_the_same_pty_frame() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"printf '\033[?2026h\033]7;file:///first\007\033]133;A\007old\033]133;B\007\033]133;C\007!\033]133;D;7\007\r\nsecond\r\nthird\r\n\033]7;file:///next\007\033[?2004h\033]2;Cut title\007\033]7501;state=working\007last\033[?2026l'; IFS= read -r unused"#,
+        ]);
+        let terminal = Emulator::spawn_fixture(command, temp.path(), GridSize::new(12, 3)).unwrap();
+        assert!(wait_for(|| text_of(&terminal).contains("last")));
+
+        let cut = terminal.render_cut();
+        let point = |line, column| (line, column);
+        assert_eq!(cut.header.geometry, [12, 3]);
+        assert_eq!(cut.header.first_row, 0);
+        assert_eq!(cut.header.viewport_row, 1);
+        assert_eq!(cut.header.cursor.position, point(3, 4));
+        assert!(cut.header.modes.bracketed_paste);
+        assert_eq!(cut.header.title.as_deref(), Some("Cut title"));
+        assert_eq!(cut.header.cwd.as_deref(), Some("/next"));
+        assert_eq!(cut.header.reports[0].state, "working");
+        assert_eq!(cut.rows[0].plain_text().trim_end(), "old!");
+        assert_eq!(cut.rows[0].locations[0].cwd, "/first");
+        assert_eq!(cut.rows[0].commands[0].prompt, point(0, 0));
+        assert_eq!(cut.rows[0].commands[0].end, Some(point(0, 4)));
+        assert_eq!(cut.rows[0].commands[0].status, Some(7));
+        assert_eq!(cut.rows[3].plain_text().trim_end(), "last");
+    }
+
+    #[test]
+    fn terminal_writer_discards_a_revoked_operation_already_in_its_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let reads = temp.path().join("reads");
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"stty raw -echo; printf ready; while [ ! -f "$1" ]; do sleep 0.01; done; IFS= read -r row; printf 'result:%s' "${row##*x}""#,
+            "fixture",
+        ]);
+        command.arg(&reads);
+        let mut terminal =
+            Emulator::spawn_fixture(command, temp.path(), GridSize::new(80, 24)).unwrap();
+        assert!(wait_for(|| text_of(&terminal).contains("ready")));
+        let stale = Arc::new(crate::transport::WriteGrant::new().unwrap());
+        let live = Arc::new(crate::transport::WriteGrant::new().unwrap());
+        assert!(terminal.send(&vec![b'x'; 64 * 1024]));
+        assert!(terminal.send_granted(b"stale\n", stale.clone()));
+        stale.revoke();
+        assert!(terminal.send_granted(b"fresh\n", live));
+        std::fs::write(reads, []).unwrap();
+        assert!(wait_for(|| text_of(&terminal).contains("result:fresh")));
+        assert!(!text_of(&terminal).contains("stale"));
     }
 
     /// **Closing a tab hangs up its shell and its jobs** — M5.14. The
@@ -3696,6 +3912,53 @@ thread_local! {
 #[cfg(test)]
 mod partial_input_tests {
     use super::*;
+
+    #[test]
+    fn tracked_reader_setup_failure_settles_after_verified_reaping() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cleanup = CleanupReceipt::default();
+        let mut cmd = CommandBuilder::new("/bin/sleep");
+        cmd.arg("15");
+        FAIL_PARTIAL_INPUT.with(|f| f.set(true));
+        let result = Emulator::spawn_server(
+            cmd,
+            cwd.path(),
+            GridSize::new(80, 24),
+            Launch {
+                cleanup: Some(cleanup.clone()),
+                ..Launch::default()
+            },
+        );
+        assert!(matches!(result, Err(TerminalError::Supervise(_))));
+        let (pid, finished, _) = PARTIAL_INPUT_OWNER.with(|o| o.borrow_mut().take().unwrap());
+        assert!(wait_for(
+            || finished.load(std::sync::atomic::Ordering::Acquire)
+        ));
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert_eq!(cleanup.settled(), Some(true));
+    }
+
+    #[test]
+    fn tracked_refusal_before_spawn_leaves_no_cleanup_to_prove() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cleanup = CleanupReceipt::default();
+        let result = Emulator::spawn_server(
+            CommandBuilder::new("/bin/sh"),
+            &cwd.path().join("missing"),
+            GridSize::new(80, 24),
+            Launch {
+                cleanup: Some(cleanup.clone()),
+                ..Launch::default()
+            },
+        );
+        assert!(matches!(result, Err(TerminalError::Pty(_))));
+        assert_eq!(cleanup.settled(), Some(true));
+    }
+
     #[test]
     fn started_writer_and_supervisor_are_owned_when_reader_setup_fails() {
         for supervised in [false, true] {

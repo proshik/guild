@@ -263,6 +263,7 @@ pub(crate) enum Target {
         source: crate::view::settings::SettingsHost,
         return_focus: Option<gpui::FocusHandle>,
     },
+    SessionServer,
     Setting(crate::view::settings::choices::Value),
     /// A row of the file tree, by its path relative to the project.
     TreeRow {
@@ -507,6 +508,7 @@ impl Target {
             | Target::WorktreeActivity { .. }
             | Target::ActionBarAdd { .. }
             | Target::Setting(_)
+            | Target::SessionServer
             | Target::LogFilter(_)
             | Target::ProjectSort { .. }
             | Target::SessionRow { .. }
@@ -549,6 +551,7 @@ impl Target {
             | Target::WorktreeActivity { .. }
             | Target::ActionBarAdd { .. }
             | Target::Setting(_)
+            | Target::SessionServer
             | Target::LogFilter(_)
             | Target::ProjectSort { .. }
             | Target::SessionRow { .. }
@@ -588,6 +591,8 @@ pub enum PathDeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deed {
     ActionBarAdd(guild_session::action_bar::Item),
+    SessionServerRestart,
+    SessionServerRecovery,
     Setting(crate::view::settings::choices::Value),
     /// Something any row with a path offers.
     Path(PathDeed),
@@ -1231,6 +1236,7 @@ impl crate::Root {
                     Vec::new()
                 };
             }
+            Target::SessionServer => return self.session_server_menu(cx),
             Target::Setting(value) => return self.settings_choices(*value),
             Target::TerminalJobScopes { popup } => {
                 let Some(list) = self
@@ -2410,6 +2416,11 @@ impl crate::Root {
                 {
                     self.add_action_bar_item(item, window, cx);
                 }
+            }
+            Deed::SessionServerRestart => self.ask_session_server_restart(window, cx),
+            Deed::SessionServerRecovery => self.open_session_server_recovery(cx),
+            Deed::Setting(crate::view::settings::choices::Value::TerminalMode(Some(mode))) => {
+                self.choose_terminal_mode(mode, window, cx);
             }
             Deed::Setting(value) => self.take_setting(value, cx),
             Deed::ProjectSort(mode) => {

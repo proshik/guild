@@ -823,6 +823,7 @@ fn a_command_is_answered_over_the_same_socket() {
                 .answer
                 .send(Answer::Status {
                     projects: Vec::new(),
+                    terminal_backend: None,
                 })
                 .unwrap();
             answered = true;
@@ -837,7 +838,8 @@ fn a_command_is_answered_over_the_same_socket() {
     assert_eq!(
         serde_json::from_str::<Answer>(json).unwrap(),
         Answer::Status {
-            projects: Vec::new()
+            projects: Vec::new(),
+            terminal_backend: None,
         }
     );
 }

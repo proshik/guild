@@ -8,6 +8,7 @@ use crate::Root;
 use crate::Tab;
 use crate::TabId;
 use crate::closed::ClosedTab;
+use crate::i18n::Text;
 use crate::root::files::CloseTarget;
 use guild_session::Conversation;
 use guild_session::OpenTab;
@@ -570,6 +571,55 @@ impl Root {
             record.cwd.clone(),
         );
 
+        if super::server::restore_blocked(cx) {
+            self.blocked_terminal_restores.insert(id);
+            self.adopt(
+                Seat { workspace, project },
+                project,
+                Body::Broken {
+                    session: id,
+                    reason: self.ui().text(Text::TerminalRestoreBlocked).into(),
+                },
+                cx,
+            );
+            return;
+        }
+
+        if super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            let body = if runs == Runs::Shell {
+                Body::server_shell(
+                    id,
+                    &cwd,
+                    true,
+                    &self.settings,
+                    self.theme,
+                    &self.start_size,
+                    cx,
+                )
+            } else {
+                Body::Broken {
+                    session: id,
+                    reason: super::server::UNAVAILABLE.into(),
+                }
+            };
+            self.adopt(Seat { workspace, project }, project, body, cx);
+            return;
+        }
+
+        if let Some(body) = self.restored_embedded_body(id, runs, cwd, cx) {
+            self.adopt(Seat { workspace, project }, project, body, cx);
+        }
+    }
+
+    fn restored_embedded_body(
+        &mut self,
+        id: SessionId,
+        runs: Runs,
+        cwd: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<Body> {
         // A shell has no continuation: the process did not survive the
         // restart, so a new one opens in the same directory. That is
         // honest — there is nothing to pretend with. An agent continues
@@ -578,10 +628,7 @@ impl Root {
         let conversation = if matches!(runs, Runs::Pi(_)) {
             None
         } else {
-            let Some(conversation) = self.continue_or_forget(id) else {
-                return;
-            };
-            conversation
+            self.continue_or_forget(id)?
         };
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
         // A session coming back is never asked its first prompt again:
@@ -616,7 +663,49 @@ impl Root {
 
         self.desk.reopen_session(id);
         self.closed.forget(id);
-        self.adopt(Seat { workspace, project }, project, body, cx);
+        Some(body)
+    }
+
+    pub(super) fn finish_terminal_restore(&mut self, cx: &mut Context<Self>) {
+        let blocked = std::mem::take(&mut self.blocked_terminal_restores);
+        let slots: Vec<_> = self
+            .tabs
+            .iter()
+            .flat_map(|tab| {
+                tab.panes
+                    .bodies()
+                    .into_iter()
+                    .filter_map(|(pane, body)| {
+                        let Body::Broken { session, .. } = body else {
+                            return None;
+                        };
+                        blocked
+                            .contains(session)
+                            .then_some((tab.id, pane, *session))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (tab, pane, session) in slots {
+            let Some(record) = self.desk.session(session).filter(|record| record.open) else {
+                continue;
+            };
+            let restored = self
+                .restored_embedded_body(session, record.runs, record.cwd.clone(), cx)
+                .unwrap_or_else(|| Body::Broken {
+                    session,
+                    reason: self.ui().text(Text::ServerTerminalUnavailable).into(),
+                });
+            let tab = self
+                .tabs
+                .iter_mut()
+                .find(|candidate| candidate.id == tab)
+                .expect("restore keeps the tab");
+            tab.panes.take(pane);
+            assert!(tab.panes.fill(pane, restored).is_ok());
+        }
+        self.focusing_front = true;
+        self.save();
     }
 
     /// Write each project's tab list and the one in front, the way the
@@ -1938,7 +2027,20 @@ impl Root {
         if let Some((_, area, strip)) = &own {
             self.stage.closing(*area, strip, tab);
         }
-        self.tabs.retain(|open| open.id != tab);
+        let mut removed_terminals = Vec::new();
+        self.tabs.retain(|open| {
+            if open.id != tab {
+                return true;
+            }
+            removed_terminals.extend(open.bodies().filter_map(|body| match body {
+                Body::Terminal { view, .. } => Some(view.clone()),
+                _ => None,
+            }));
+            false
+        });
+        for view in removed_terminals {
+            self.close_remote_terminal(&view, cx);
+        }
         self.close_origin_process_views(&sessions, cx);
 
         if self.active_tab == Some(tab) {
@@ -2050,6 +2152,9 @@ impl Root {
             self.closed_focus.extend(handle);
         }
         if let Some(body) = body {
+            if let Body::Terminal { view, .. } = &body {
+                self.close_remote_terminal(view, cx);
+            }
             if let Some(session) = body.session() {
                 if !self
                     .tabs

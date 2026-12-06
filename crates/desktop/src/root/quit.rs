@@ -24,7 +24,8 @@ impl Root {
     /// `crate::quit` needs no `defer` here: GPUI's `Platform::quit` sends
     /// `terminate:` asynchronously.
     pub(crate) fn settle_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        system::set_quit_needs_asking(self.quit_needs_asking(cx));
+        let needs_asking = self.quit_needs_asking(cx);
+        system::set_quit_needs_routing(needs_asking || super::server::needs_quit_cleanup(cx));
         if !system::take_quit_request() {
             return;
         }
@@ -39,7 +40,9 @@ impl Root {
             Answer::Nothing => {}
             Answer::Show => bring_forward(window, cx),
             Answer::ShowAndAsk => {
-                bring_forward(window, cx);
+                if needs_asking {
+                    bring_forward(window, cx);
+                }
                 if self.may_close_window(window, cx) {
                     crate::quit(cx);
                 }

@@ -470,9 +470,8 @@ pub fn deminiaturize(window: &gpui::Window) {
 /// ask. Set by [`allow_termination`] and never cleared: a quit decided is
 /// not undecided.
 static QUITTING: AtomicBool = AtomicBool::new(false);
-/// Something would be lost by quitting now — written every tick of the
-/// watch loop by the window.
-static NEEDS_ASKING: AtomicBool = AtomicBool::new(false);
+/// The window must handle a quit for confirmation or verified cleanup.
+static QUIT_NEEDS_ROUTING: AtomicBool = AtomicBool::new(false);
 /// AppKit was asked to quit, cancelled, and the window has not asked yet.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -554,7 +553,7 @@ pub fn install_should_terminate() {
 extern "C" fn should_terminate(_this: &Object, _cmd: Sel, _sender: *mut Object) -> usize {
     match reply(
         QUITTING.load(Ordering::SeqCst),
-        NEEDS_ASKING.load(Ordering::SeqCst),
+        QUIT_NEEDS_ROUTING.load(Ordering::SeqCst),
     ) {
         Reply::Now => TERMINATE_NOW,
         Reply::CancelAndAsk => {
@@ -571,10 +570,9 @@ pub fn allow_termination() {
     QUITTING.store(true, Ordering::SeqCst);
 }
 
-/// Whether a quit now would lose something — written by the window every
-/// tick of the watch loop.
-pub fn set_quit_needs_asking(needs: bool) {
-    NEEDS_ASKING.store(needs, Ordering::SeqCst);
+/// Whether the window must handle an external termination request.
+pub(crate) fn set_quit_needs_routing(needs: bool) {
+    QUIT_NEEDS_ROUTING.store(needs, Ordering::SeqCst);
 }
 
 /// Whether AppKit cancelled a quit the window has not yet asked about —

@@ -6,12 +6,22 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-/// Exclusive lock on one owned inode. Dropping releases it; it is never unlinked.
+/// Advisory lock on one owned inode. It is never unlinked.
 #[derive(Debug)]
 pub struct FileLock(File);
 impl FileLock {
+    pub(crate) fn file(&self) -> &File {
+        &self.0
+    }
+
     /// Lock a canonical directory's named inode with a bounded wait.
     pub fn acquire(directory: &Path, name: &str, timeout: Duration) -> io::Result<Self> {
+        let file = Self::open(directory, name)?;
+        lock(&file, libc::LOCK_EX, timeout)?;
+        Ok(Self(file))
+    }
+
+    pub(crate) fn open(directory: &Path, name: &str) -> io::Result<File> {
         if name.contains('/') || name == "." || name == ".." {
             return Err(io::Error::other("invalid lock name"));
         }
@@ -31,39 +41,29 @@ impl FileLock {
         if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
             return Err(io::Error::other("lock is not a private owned regular file"));
         }
-        let deadline = Instant::now() + timeout;
-        loop {
-            // SAFETY: file owns a valid fd; flock changes only this open file's lock.
-            let result = unsafe {
-                libc::flock(
-                    std::os::fd::AsRawFd::as_raw_fd(&file),
-                    libc::LOCK_EX | libc::LOCK_NB,
-                )
-            };
-            if result == 0 {
-                return Ok(Self(file));
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EWOULDBLOCK)
-                && error.kind() != io::ErrorKind::Interrupted
-            {
-                return Err(error);
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "another update writer owns this directory",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        Ok(file)
     }
 }
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        // SAFETY: the fd remains owned until after this destructor; no path is deleted.
-        unsafe {
-            libc::flock(std::os::fd::AsRawFd::as_raw_fd(&self.0), libc::LOCK_UN);
+
+pub(crate) fn lock(file: &File, mode: i32, timeout: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+            return Ok(());
         }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EWOULDBLOCK)
+            && error.kind() != io::ErrorKind::Interrupted
+        {
+            return Err(error);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "another owner holds the lock",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }

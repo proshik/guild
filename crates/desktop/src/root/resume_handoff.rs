@@ -413,6 +413,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let prepared = (|| {
+            super::server::require_embedded(cx).map_err(|err| err.to_string())?;
             let attempt = self.continuation_attempt(session, key, prompt, caller, front)?;
             if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
                 return Ok((attempt, None, Some(receipt)));

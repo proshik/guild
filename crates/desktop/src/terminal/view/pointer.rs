@@ -125,21 +125,9 @@ impl TerminalTab {
             event.modifiers.shift,
             event.modifiers.shift && self.has_selection(),
         );
-        if let Ok(mut term) = self.emulator.term().lock() {
-            match press {
-                // A drag after this extends by the kind begun — whole words
-                // after a double-click — which `Selection::update` does.
-                select::Press::Begin(kind) => {
-                    term.selection = Some(select::selection_at(&term, point, side, kind));
-                }
-                select::Press::Extend => {
-                    if let Some(selection) = term.selection.as_mut() {
-                        selection.update(point, side);
-                    }
-                }
-            }
-            #[cfg(feature = "adaptive-terminal-refresh")]
-            self.emulator.grid_changed();
+        match press {
+            select::Press::Begin(kind) => self.emulator.begin_selection(point, side, kind),
+            select::Press::Extend => self.emulator.extend_selection(point, side),
         }
         self.grab = select::Grab::Select;
         cx.notify();
@@ -157,11 +145,7 @@ impl TerminalTab {
     /// the right button's. Copied at once when the person copies on select,
     /// as every other selection is.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        if let Ok(mut term) = self.emulator.term().lock() {
-            term.selection = Some(select::all(&term));
-            #[cfg(feature = "adaptive-terminal-refresh")]
-            self.emulator.grid_changed();
-        }
+        self.emulator.select_all();
         if self.copy_on_select {
             self.copy(cx);
         }
@@ -305,9 +289,9 @@ impl TerminalTab {
         let history = self
             .emulator
             .term()
-            .lock()
+            .and_then(|term| term.lock().ok())
             .map(|term| term.grid().history_size())
-            .unwrap_or(0);
+            .unwrap_or_else(|| self.emulator.remote().map_or(0, |remote| remote.history()));
         select::edge_scrolls(self.emulator.mode(), history)
     }
 

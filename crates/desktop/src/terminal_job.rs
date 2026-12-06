@@ -294,6 +294,7 @@ impl LiveJobs {
         if let Some(error) = &self.load_error {
             return Err(error.clone());
         }
+        crate::root::server::require_embedded(cx).map_err(|error| error.to_string())?;
         let reservation = self.book.reserve_in(owner, project, spec, context)?;
         let id = *reservation.job_id();
         if matches!(reservation, Reservation::Existing(_)) {

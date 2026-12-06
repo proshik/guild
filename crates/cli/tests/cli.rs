@@ -79,6 +79,7 @@ fn status_prints_what_the_window_holds() {
     let asked = window(
         listener,
         Answer::Status {
+            terminal_backend: None,
             projects: vec![
                 Project {
                     path: PathBuf::from("/w/guild"),
@@ -123,7 +124,37 @@ fn status_prints_what_the_window_holds() {
     assert!(printed.contains("  notes  /w/notes"), "{printed}");
 }
 
-/// **A refusal is a sentence, and the exit code only says that it
+#[test]
+fn status_names_the_window_owned_server() {
+    let dir = scratch("server-status");
+    let socket = dir.path().join("s.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fixture = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(request(&mut stream).contains(r#""command":"status""#));
+        let body = r#"{"answer":"status","projects":[],"terminal_backend":{"mode":"experimental_server","connection":"running","boot":"4b6455d3-f190-4ad7-ab41-85a2a98e1210"}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 \r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let out = guild()
+        .arg("status")
+        .env("GUILD_SOCKET", &socket)
+        .output()
+        .unwrap();
+    fixture.join().unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("Session server: running (4b6455d3-f190-4ad7-ab41-85a2a98e1210)")
+    );
+}
+
+/// A refusal is a sentence, and the exit code only says that it
 /// failed.** Every refusal in the window already has words — git's own or
 /// a guard's — and an agent can act on the words; a bare `1` throws them
 /// away.

@@ -367,6 +367,10 @@ impl Records {
         }
     }
 
+    pub(super) fn all(&self) -> impl Iterator<Item = &Report> {
+        self.root.iter().chain(self.children.values())
+    }
+
     /// The session's own record.
     pub fn root(&self) -> Option<&Report> {
         self.root.as_ref()

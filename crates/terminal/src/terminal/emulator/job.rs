@@ -1,5 +1,5 @@
 //! A terminal job keeps its session leader unreaped until descendant cleanup.
-use super::{Child, ExitStatus, ended_unreaped};
+use super::{Child, CleanupReceipt, ExitStatus, ended_unreaped};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,12 @@ struct Owner {
 }
 impl Owner {
     fn signal(&self, signal: i32) -> Result<(), String> {
+        let groups = session_groups(self.pid).unwrap_or_else(|| vec![self.pid]);
+        self.signal_groups(signal, &groups)
+    }
+    fn signal_groups(&self, signal: i32, groups: &[libc::pid_t]) -> Result<(), String> {
         let mut errors = Vec::new();
-        for group in session_groups(self.pid) {
+        for &group in groups {
             // SAFETY: the leader is our unreaped child. Additional groups are
             // discovered in that session immediately before signalling.
             if unsafe { libc::killpg(group, signal) } == -1 {
@@ -49,22 +53,23 @@ impl Owner {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        let mut members = [0 as libc::pid_t; 2];
-        // SAFETY: two slots distinguish our zombie from a group with any other
-        // member. Darwin excludes zombies from killpg's signalable members.
-        let bytes = unsafe {
-            libc::proc_listpids(
-                2,
-                self.pid as u32,
-                members.as_mut_ptr().cast(),
-                size_of_val(&members) as i32,
-            )
-        };
-        bytes == size_of::<libc::pid_t>() as i32 && members[0] == self.pid
+        only_leader_in_group(self.pid)
     }
-    fn finish(&mut self) -> Result<ExitStatus, String> {
-        let cleanup = self.signal(libc::SIGKILL);
+    fn finish(&mut self, verify: bool) -> Result<ExitStatus, String> {
+        let groups = session_groups(self.pid).unwrap_or_else(|| vec![self.pid]);
+        let cleanup = self.signal_groups(libc::SIGKILL, &groups);
         self.master_anchor.take();
+        let until = Instant::now() + Duration::from_millis(500);
+        let verified = !verify
+            || loop {
+                if session_quiescent(self.pid, &groups) {
+                    break true;
+                }
+                if Instant::now() >= until {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
         // A denied signal must not turn shutdown into an unbounded wait. If
         // the leader ended, still reap it even when descendant cleanup failed.
         if let Err(error) = &cleanup
@@ -76,53 +81,99 @@ impl Owner {
         if result.is_ok() {
             self.reaped = true;
         }
-        cleanup.and(result)
+        let status = cleanup.and(result)?;
+        if verify && (!verified || !groups.into_iter().all(group_gone)) {
+            return Err("Terminal job cleanup could not be verified".into());
+        }
+        Ok(status)
     }
 }
 impl Drop for Owner {
     fn drop(&mut self) {
         if !self.reaped
-            && let Err(error) = self.finish()
+            && let Err(error) = self.finish(false)
         {
             tracing::warn!(%error, "terminal job cleanup failed");
         }
     }
 }
 
+fn only_leader_in_group(leader: libc::pid_t) -> bool {
+    let mut members = [0 as libc::pid_t; 2];
+    // Darwin can answer EPERM to killpg(0) for a lone zombie. Two slots
+    // distinguish the reserved leader from a group with another member.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            2,
+            leader as u32,
+            members.as_mut_ptr().cast(),
+            size_of_val(&members) as i32,
+        )
+    };
+    bytes == size_of::<libc::pid_t>() as i32 && members[0] == leader
+}
+
+pub(super) fn session_quiescent(leader: libc::pid_t, known: &[libc::pid_t]) -> bool {
+    let absent = |group| group == leader || group_gone(group);
+    ended_unreaped(leader)
+        && only_leader_in_group(leader)
+        && known.iter().copied().all(absent)
+        && session_groups(leader).is_some_and(|groups| groups.into_iter().all(absent))
+}
+
+pub(super) fn group_gone(group: libc::pid_t) -> bool {
+    (unsafe { libc::killpg(group, 0) }) < 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 // A session's controlling terminal is detached when its leader exits. Querying
 // the session IDs also finds background groups after that detach.
-fn session_groups(leader: libc::pid_t) -> Vec<libc::pid_t> {
+pub(super) fn session_groups(leader: libc::pid_t) -> Option<Vec<libc::pid_t>> {
     let mut groups = vec![leader];
+    let item = size_of::<libc::pid_t>();
     // SAFETY: proc_listpids first measures and then writes only into our buffer.
     let bytes = unsafe { libc::proc_listpids(1, 0, std::ptr::null_mut(), 0) };
     if bytes <= 0 {
-        return groups;
+        return None;
     }
-    let mut pids = vec![0 as libc::pid_t; bytes as usize / size_of::<libc::pid_t>() + 128];
+    let mut pids = vec![0 as libc::pid_t; bytes as usize / item + 128];
+    let capacity = size_of_val(pids.as_slice());
     let bytes = unsafe {
         libc::proc_listpids(
             1,
             0,
             pids.as_mut_ptr().cast(),
-            size_of_val(pids.as_slice()) as i32,
+            i32::try_from(capacity).ok()?,
         )
     };
-    if bytes > 0 {
-        for pid in pids
-            .into_iter()
-            .take(bytes as usize / size_of::<libc::pid_t>())
-        {
-            if pid > 0 && unsafe { libc::getsid(pid) } == leader {
+    if bytes <= 0 || bytes as usize >= capacity || !(bytes as usize).is_multiple_of(item) {
+        return None;
+    }
+    for pid in pids
+        .into_iter()
+        .take(bytes as usize / item)
+        .filter(|pid| *pid > 0)
+    {
+        match unsafe { libc::getsid(pid) } {
+            sid if sid == leader => {
                 let group = unsafe { libc::getpgid(pid) };
                 if group > 0 {
                     groups.push(group);
+                } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    return None;
                 }
             }
+            sid if sid < 0
+                && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) =>
+            {
+                return None;
+            }
+            _ => {}
         }
     }
     groups.sort_unstable();
     groups.dedup();
-    groups
+    Some(groups)
 }
 
 impl Job {
@@ -130,6 +181,7 @@ impl Job {
         child: Box<dyn Child + Send + Sync>,
         signal: Arc<tokio::sync::Notify>,
         master_anchor: std::fs::File,
+        receipt: Option<CleanupReceipt>,
     ) -> std::io::Result<(Self, std::thread::JoinHandle<()>)> {
         let pid = child
             .process_id()
@@ -163,7 +215,11 @@ impl Job {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                 }
-                let status = owner.finish().and_then(|status| graceful.map(|()| status));
+                let status = owner.finish(receipt.is_some());
+                if let Some(receipt) = receipt {
+                    receipt.finished(status.is_ok());
+                }
+                let status = status.and_then(|status| graceful.map(|()| status));
                 if let Ok(mut slot) = completed.lock() {
                     *slot = Some(status);
                 }
@@ -228,7 +284,7 @@ mod tests {
         // A real kernel failure, without another user's process or privileges.
         let failed = owner.signal(i32::MAX);
         assert!(owner.child.try_wait().unwrap().is_none());
-        owner.finish().unwrap();
+        owner.finish(false).unwrap();
         assert!(
             failed.is_err(),
             "a rejected signal was reported as successful"

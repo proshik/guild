@@ -698,12 +698,22 @@ fn action_bar_order_store_roundtrip_preserves_unknown_ids_and_other_settings() {
 }
 
 #[test]
+fn old_action_bar_defaults_append_session_server() {
+    let old: Settings = serde_json::from_str("{}").unwrap();
+    let ids = guild_session::action_bar::visible(&old.action_bar_order, &old.action_bar_excluded)
+        .into_iter()
+        .map(|item| item.id())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["usage", "open_in", "terminal_jobs", "session_server"]);
+}
+
+#[test]
 fn action_bar_order_defaults_normalizes_and_moves_without_hiding_controls() {
     use guild_session::action_bar::{self, Item::*};
     let old: Settings = serde_json::from_str("{}").unwrap();
     assert_eq!(
         action_bar::effective(&old.action_bar_order),
-        [Usage, OpenIn, TerminalJobs]
+        [Usage, OpenIn, TerminalJobs, SessionServer]
     );
     let mut saved = vec![
         "terminal_jobs".into(),
@@ -711,14 +721,23 @@ fn action_bar_order_defaults_normalizes_and_moves_without_hiding_controls() {
         "usage".into(),
         "usage".into(),
     ];
-    assert_eq!(action_bar::effective(&saved), [TerminalJobs, Usage, OpenIn]);
+    assert_eq!(
+        action_bar::effective(&saved),
+        [TerminalJobs, Usage, OpenIn, SessionServer]
+    );
     assert!(!action_bar::move_to(&mut saved, &[], TerminalJobs, 0));
-    assert!(!action_bar::move_to(&mut saved, &[], TerminalJobs, 3));
-    assert!(action_bar::move_to(&mut saved, &[], OpenIn, 0));
-    assert_eq!(action_bar::effective(&saved), [OpenIn, TerminalJobs, Usage]);
+    assert!(!action_bar::move_to(&mut saved, &[], TerminalJobs, 4));
+    assert!(action_bar::move_to(&mut saved, &[], SessionServer, 0));
+    assert_eq!(
+        action_bar::effective(&saved),
+        [SessionServer, TerminalJobs, Usage, OpenIn]
+    );
     assert!(saved.contains(&"future".into()));
     action_bar::reset(&mut saved, &mut Vec::new());
-    assert_eq!(action_bar::effective(&saved), [Usage, OpenIn, TerminalJobs]);
+    assert_eq!(
+        action_bar::effective(&saved),
+        [Usage, OpenIn, TerminalJobs, SessionServer]
+    );
 }
 
 #[test]
@@ -727,10 +746,11 @@ fn action_bar_composition_subsets_empty_add_and_restore() {
     let old: Settings = serde_json::from_str("{}").unwrap();
     assert_eq!(
         action_bar::visible(&old.action_bar_order, &old.action_bar_excluded),
-        [Usage, OpenIn, TerminalJobs]
+        [Usage, OpenIn, TerminalJobs, SessionServer]
     );
     let mut order = vec!["future".into(), "terminal_jobs".into(), "usage".into()];
     let mut excluded = vec!["future_hidden".into()];
+    assert!(action_bar::remove(&mut excluded, SessionServer));
     assert!(action_bar::remove(&mut excluded, OpenIn));
     assert!(!action_bar::remove(&mut excluded, OpenIn));
     assert_eq!(
@@ -750,7 +770,12 @@ fn action_bar_composition_subsets_empty_add_and_restore() {
         action_bar::visible(&order, &excluded),
         [Usage, TerminalJobs, OpenIn]
     );
-    for item in [Usage, OpenIn, TerminalJobs] {
+    assert!(action_bar::add(&mut order, &mut excluded, SessionServer));
+    assert_eq!(
+        action_bar::visible(&order, &excluded),
+        [Usage, TerminalJobs, OpenIn, SessionServer]
+    );
+    for item in [Usage, OpenIn, TerminalJobs, SessionServer] {
         assert!(action_bar::remove(&mut excluded, item));
     }
     assert!(action_bar::visible(&order, &excluded).is_empty());
@@ -784,7 +809,7 @@ fn action_bar_composition_subsets_empty_add_and_restore() {
     assert!(loaded.action_bar_order.is_empty() && loaded.action_bar_excluded.is_empty());
     assert_eq!(
         action_bar::visible(&loaded.action_bar_order, &loaded.action_bar_excluded),
-        [Usage, OpenIn, TerminalJobs]
+        [Usage, OpenIn, TerminalJobs, SessionServer]
     );
 }
 

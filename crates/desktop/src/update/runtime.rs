@@ -84,6 +84,24 @@ pub enum Failure {
     Unavailable,
     Internal,
 }
+impl Failure {
+    pub(crate) fn installation_notice(&self) -> Option<crate::i18n::Text> {
+        use crate::i18n::Text;
+        match self {
+            Self::Transaction(transaction::Failure::ServerInUse) => {
+                Some(Text::UpdaterSessionServerInUse)
+            }
+            Self::Transaction(transaction::Failure::ServerRestartMac) => {
+                Some(Text::UpdaterSessionServerRestartMac)
+            }
+            Self::Transaction(transaction::Failure::ServerUnverified) => {
+                Some(Text::UpdaterSessionServerUnverified)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Final operation replies; progress is coalesced separately.
 #[derive(Debug)]
 pub enum Event {
@@ -396,10 +414,19 @@ impl Actor {
                 if journal.receipt.selection() != &identity || journal.helper.is_some() {
                     return Err(Failure::Transaction(transaction::Failure::Conflict));
                 }
-                let (helper, token) = journal
-                    .store
-                    .spawn_helper(journal.receipt.id(), cancel)
-                    .map_err(Failure::Transaction)?;
+                let (helper, token) = match journal.store.spawn_helper(journal.receipt.id(), cancel)
+                {
+                    Ok(ready) => ready,
+                    Err(
+                        failure @ (transaction::Failure::ServerInUse
+                        | transaction::Failure::ServerRestartMac
+                        | transaction::Failure::ServerUnverified),
+                    ) => {
+                        self.retire_journal();
+                        return Err(Failure::Transaction(failure));
+                    }
+                    Err(failure) => return Err(Failure::Transaction(failure)),
+                };
                 journal.helper = Some(helper);
                 check_cancel(cancel)?;
                 Ok(Event::HandoffReady {

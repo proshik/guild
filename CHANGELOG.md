@@ -10,6 +10,7 @@ would notice adds its line under `Unreleased` in its own branch.
 ### Added
 
 - Open text merge conflicts from Changes, compare and edit each conflicting block, then save and explicitly mark the file resolved.
+- Try Experimental server in Settings → Terminal. Shell tabs can reconnect to the same local terminal after Guild disconnects, and the Session Server item shows when it’s safe to restart the server.
 
 ## [nightly-2026-11-29] - 2026-11-29
 

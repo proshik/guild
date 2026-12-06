@@ -431,6 +431,60 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::TerminalCloseViewer => "Close viewer",
 
         Text::TerminalJobs => "Terminal Jobs",
+        Text::SessionServer => "Session Server",
+        Text::ServerConnecting => "Connecting to the session server…",
+        Text::ServerRunning => "Running",
+        Text::ServerUnverified => "Connection not verified",
+        Text::ServerRestartMenu => "Restart server…",
+        Text::ServerRestart => "Restart server",
+        Text::ServerRestartTitle => "Restart the session server?",
+        Text::ServerRestartHint => {
+            "The processes in these terminals will end. Guild will start a new server only after the current one stops. These processes won’t restart."
+        }
+        Text::ServerInventoryChanged => {
+            "The list of affected terminals changed. Review it before confirming again."
+        }
+        Text::ServerCheckingInventory => "Checking which terminals would be affected…",
+        Text::ServerRestarting => "Waiting for the current server to stop…",
+        Text::ServerOpenRecovery => "Open recovery",
+        Text::ServerRecoveryTitle => "Couldn’t connect to the session server",
+        Text::ServerRecoveryHint => {
+            "Guild could not verify the connection. Terminals will not be restored until it can connect safely."
+        }
+        Text::ServerStale => {
+            "Session server disconnected. Showing the last received screen. Terminal input is disabled."
+        }
+        Text::ServerPreviousInstance => {
+            "This terminal belonged to the previous server. Showing its last screen. Open a new terminal to start a shell."
+        }
+        Text::ServerTerminalUnavailable => {
+            "This server terminal is no longer available. Open a new terminal to start a new shell."
+        }
+        Text::TerminalRestoreBlocked => "Terminal restore is blocked",
+        Text::TerminalRestoreBlockedHint => {
+            "Guild couldn’t verify that the previous terminal owner has exited. No terminals will be restored until Guild can confirm it’s safe."
+        }
+        Text::TerminalRestoreCheck => "Check again",
+        Text::TerminalMode => "Terminal mode",
+        Text::TerminalModeStandalone => "Standalone",
+        Text::TerminalModeServer => "Experimental server",
+        Text::TerminalModeHint => "Changes take effect the next time you open Guild.",
+        Text::TerminalModeActive => "Active now",
+        Text::TerminalModeNext => "Next launch",
+        Text::TerminalModeUnknown => "Unavailable",
+        Text::TerminalModeLimit => {
+            "Server mode supports terminals only. Managed agent launch and resume, terminal jobs, and workflow steps that need them are unavailable."
+        }
+        Text::TerminalSwitchServer => "Switch to Experimental server?",
+        Text::TerminalSwitchStandalone => "Switch to Standalone?",
+        Text::TerminalSwitchEmbeddedHint => {
+            "These sessions will end when Guild closes. The mode changes the next time Guild opens."
+        }
+        Text::TerminalSwitchServerHint => {
+            "These terminals won’t carry over to Standalone. Switching modes won’t stop the session server or its terminals."
+        }
+        Text::TerminalSwitchNext => "Switch on next launch",
+        Text::TerminalUseStandalone => "Use Standalone on next launch",
         Text::TerminalNewest => "Newest first",
         Text::TerminalNoJobs => "No terminal jobs",
         Text::TerminalUnknownTime => "Launch time unknown",
@@ -563,6 +617,15 @@ pub(super) fn english(text: Text) -> &'static str {
         }
         Text::UpdaterStorageError => {
             "Could not prepare update files. Check free space and directory access, then retry."
+        }
+        Text::UpdaterSessionServerInUse => {
+            "Update deferred. A session server still owns this installation. Try again after it shuts down cleanly."
+        }
+        Text::UpdaterSessionServerRestartMac => {
+            "Update deferred. The session server did not confirm cleanup. Restart macOS, then try again."
+        }
+        Text::UpdaterSessionServerUnverified => {
+            "Update deferred. This installation’s session server ownership record could not be verified. Do not remove it to force the update."
         }
         Text::UpdaterRecoveryError => {
             "An unfinished update requires manual recovery. Close the affected Guild copies before continuing."

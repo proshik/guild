@@ -119,21 +119,20 @@ impl TerminalTab {
     /// by `keys::pasted`.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         self.dismiss_restore(cx);
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        #[cfg(feature = "native-preview")]
+        let text = self.probe_clipboard.as_mut().map(|(text, read)| {
+            *read = true;
+            text.clone()
+        });
+        #[cfg(not(feature = "native-preview"))]
+        let text = None;
+        let Some(text) = text.or_else(|| cx.read_from_clipboard().and_then(|item| item.text()))
+        else {
             return;
         };
 
         self.emulator.scroll_to_bottom();
-        let Some(bytes) = keys::pasted_bounded(
-            &text,
-            self.emulator.mode(),
-            crate::terminal::emulator::INPUT_BYTES,
-        ) else {
-            self.emulator.refuse_oversized_input();
-            self.report_input_refusal(cx);
-            return;
-        };
-        if !self.send_visible(&bytes, cx) {
+        if !self.send_paste(&text, cx) {
             return;
         }
         self.raw_input();
@@ -152,16 +151,7 @@ impl TerminalTab {
         if text.is_empty() {
             return;
         }
-        let Some(bytes) = keys::pasted_bounded(
-            &text,
-            self.emulator.mode(),
-            crate::terminal::emulator::INPUT_BYTES,
-        ) else {
-            self.emulator.refuse_oversized_input();
-            self.report_input_refusal(cx);
-            return;
-        };
-        if !self.send_visible(&bytes, cx) {
+        if !self.send_paste(&text, cx) {
             return;
         }
         self.emulator.scroll_to_bottom();
@@ -169,6 +159,34 @@ impl TerminalTab {
         self.prompt_input = true;
         self.draft_input = true;
         cx.notify();
+    }
+
+    fn send_paste(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(bytes) = keys::pasted_bounded(
+            text,
+            self.emulator.mode(),
+            crate::terminal::emulator::INPUT_BYTES,
+        ) else {
+            if self.emulator.remote().is_some() {
+                cx.emit(super::InputRefused(
+                    "Terminal paste exceeds the maximum input size.".into(),
+                ));
+            } else {
+                self.emulator.refuse_oversized_input();
+                self.report_input_refusal(cx);
+            }
+            return false;
+        };
+        let Some(remote) = self.emulator.remote() else {
+            return self.send_visible(&bytes, cx);
+        };
+        match remote.paste(bytes) {
+            Ok(()) => true,
+            Err(error) => {
+                cx.emit(super::InputRefused(error.into()));
+                false
+            }
+        }
     }
 
     /// Copy the selection.

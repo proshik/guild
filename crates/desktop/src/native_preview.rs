@@ -5,6 +5,8 @@ pub mod frame_meter;
 pub mod frame_navigation;
 pub mod harness_failure;
 pub mod resource_probe;
+#[cfg(feature = "native-policy-probe")]
+pub mod session_server;
 pub mod updater;
 
 /// The production no-project Settings host, with external integrations disabled.

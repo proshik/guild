@@ -17,6 +17,87 @@ use super::{Build, offered};
 /// folder it runs from.
 pub const HELPER: &str = "swap-guild.sh";
 
+/// Private helper entry: the shell inherits the exclusive lock across exec.
+pub fn legacy_entry(args: &[std::ffi::OsString]) -> Option<std::io::Result<()>> {
+    use guild_session::update::transaction::Store;
+    use std::{io, os::unix::process::CommandExt};
+    let (flag, args) = args.split_first()?;
+    if flag != "--guild-legacy-swap" {
+        return None;
+    }
+    Some((|| {
+        let [staged, app, optional @ ..] = args else {
+            return Err(io::Error::other("expected staged and destination bundles"));
+        };
+        if optional.len() > 2
+            || optional.first().is_some_and(|arg| {
+                !arg.is_empty()
+                    && !arg
+                        .to_str()
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                        .is_some_and(|pid| (1..=i32::MAX as u32).contains(&pid))
+            })
+        {
+            return Err(io::Error::other("invalid legacy replacement arguments"));
+        }
+        let staged = std::path::absolute(staged)?;
+        let app = std::path::absolute(app)?;
+        if staged
+            .extension()
+            .is_none_or(|extension| extension != "app")
+            || app.extension().is_none_or(|extension| extension != "app")
+        {
+            return Err(io::Error::other("expected .app paths"));
+        }
+        let parent = app
+            .parent()
+            .ok_or_else(|| io::Error::other("no installation parent"))?;
+        std::fs::create_dir_all(parent)?;
+        let app = parent.canonicalize()?.join(app.file_name().unwrap());
+        let fence = Store::legacy_replacement(&app).map_err(|failure| {
+            use guild_session::update::transaction::Failure;
+            let reason = match failure {
+                Failure::ServerInUse => {
+                    "session server still holds the installation; retry after a clean shutdown"
+                }
+                Failure::ServerRestartMac => {
+                    "session server cleanup was not confirmed; restart macOS and retry"
+                }
+                Failure::ServerUnverified => {
+                    "session server ownership record could not be verified"
+                }
+                _ => "the destination needs update recovery",
+            };
+            io::Error::other(format!("replacement deferred: {reason}"))
+        })?;
+        if staged == app
+            || staged
+                .canonicalize()
+                .is_ok_and(|path| app.starts_with(path))
+            || !match app.symlink_metadata() {
+                Ok(meta) => meta.is_dir(),
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            }
+            || optional
+                .get(1)
+                .filter(|folder| !folder.is_empty())
+                .is_some_and(|folder| {
+                    Path::new(folder)
+                        .canonicalize()
+                        .is_ok_and(|folder| app.starts_with(folder))
+                })
+        {
+            return Err(io::Error::other("invalid legacy replacement paths"));
+        }
+        Err(Command::new("/bin/sh")
+            .args(["-c", include_str!("legacy-swap.sh"), HELPER])
+            .args([&staged, &app])
+            .args(optional)
+            .stdin(fence.into_file())
+            .exec())
+    })())
+}
+
 /// The helper a bundle carries — written there by `just bundle`.
 pub fn helper_of(bundle: &Path) -> PathBuf {
     bundle.join("Contents").join("Resources").join(HELPER)

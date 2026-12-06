@@ -8,9 +8,13 @@ license.workspace = true
 # There is no GPUI here and there will not be: parsing the stream and
 # managing sessions must build and be tested without a window. Checked in the
 # milestone checklist.
+[features]
+test-support = []
+
 [dependencies]
+base64 = "0.22"
 object = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 # Already in the graph: parse instruction resource links without a second Markdown dialect.
@@ -25,6 +29,8 @@ uuid = { workspace = true }
 libc = { workspace = true }
 # Already in the workspace: GitLab's RFC 3339 times, for a merge request's age.
 time = { workspace = true }
+tokio = { version = "1.53", default-features = false, features = ["sync"] }
+socket2 = "0.6"
 
 [dev-dependencies]
 serde_json = { workspace = true }

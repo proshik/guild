@@ -14,7 +14,11 @@ fn scratch(name: &str) -> Scratch {
 
 /// A folder shaped enough like a bundle, carrying a word to tell it by.
 fn bundle(at: &Path, marker: &str) {
-    std::fs::create_dir_all(at.join("Contents")).unwrap();
+    std::fs::create_dir_all(at.join("Contents/MacOS")).unwrap();
+    let executable = at.join("Contents/MacOS/guild-desktop");
+    if executable.symlink_metadata().is_err() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_guild-desktop"), executable).unwrap();
+    }
     std::fs::write(at.join("Contents/marker"), marker).unwrap();
 }
 
@@ -50,11 +54,30 @@ fn the_helper_replaces_the_bundle_it_is_given() {
     );
     assert_eq!(marker(&old), "new");
     assert!(!dir.join("apps/Guild 2.app.old").exists());
-    assert_eq!(
-        std::fs::read_dir(dir.join("apps")).unwrap().count(),
-        1,
-        "nothing beside the bundle"
+    assert!(dir.join("apps/.Guild 2.app.guild-server.lock").is_file());
+    assert_eq!(std::fs::read_dir(dir.join("apps")).unwrap().count(), 2);
+}
+
+#[test]
+fn legacy_swap_defers_without_touching_either_bundle_while_a_server_holds_the_gate() {
+    let dir = scratch("held");
+    let new = dir.join("new/Guild.app");
+    let old = dir.join("apps/Guild.app");
+    bundle(&new, "new");
+    bundle(&old, "old");
+    let gate = guild_session::update::installation::launch(&old).unwrap();
+    let out = swap(&new, &old);
+    assert!(!out.status.success());
+    assert_eq!(marker(&old), "old");
+    assert_eq!(marker(&new), "new");
+    drop(gate);
+    let out = swap(&new, &old);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(marker(&old), "new");
 }
 
 /// A copy that fails leaves the Guild that was there, whole.
@@ -229,8 +252,26 @@ fn a_swap_refreshes_the_bundle_timestamp_for_launch_services() {
             .unwrap()
             .success()
     );
+    let launcher = new.join("Contents/Resources/swap-guild.sh");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    std::fs::copy(SCRIPT, &launcher).unwrap();
+    Command::new("touch")
+        .args(["-t", "200001010000"])
+        .arg(&new)
+        .status()
+        .unwrap();
     let before = std::time::SystemTime::now();
-    assert!(swap(&new, &old).status.success());
+    let out = Command::new("sh")
+        .arg(launcher)
+        .arg(&new)
+        .arg(&old)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         std::fs::metadata(&old).unwrap().modified().unwrap() >= before,
         "ditto preserves the staged timestamp; the installed bundle must announce replacement"

@@ -1,0 +1,1514 @@
+//! Local server startup and the ordered Desktop connection worker.
+
+use crate::terminal::view::TerminalTab;
+use gpui::{App, Entity, Global, WeakEntity};
+use guild_session::{
+    SessionId,
+    server::{
+        client::{Client, Command, Display, Error, Inventory, TerminalId},
+        handshake::Endpoint,
+        local::{DesktopWriter, LeaseError, Mode, RuntimeLease, StateDirectory},
+        rpc,
+        screen::{Effect, Projection, Screen},
+        socket::SocketPath,
+    },
+    transport::Stop,
+};
+use guild_terminal::terminal::emulator::CleanupReceipt;
+use std::{
+    collections::VecDeque,
+    io,
+    path::Path,
+    process::{Child, Stdio},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Notify, oneshot, watch};
+use uuid::Uuid;
+
+const TICK: Duration = Duration::from_millis(32);
+const BACKOFF: Duration = Duration::from_millis(250);
+const STARTUP: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
+const CLOSE_UNKNOWN: &str = "The session server could not confirm that the terminal closed.";
+const BUNDLE_REPLACEMENT_WAIT: Duration = Duration::from_secs(75);
+
+/// State qualification takes place before reading any writable preferences.
+pub struct DesktopStartup {
+    state: StateDirectory,
+    writer: Arc<DesktopWriter>,
+    mode: Result<Mode, io::Error>,
+    runtime: Option<Result<RuntimeLease, LeaseError>>,
+}
+
+impl DesktopStartup {
+    /// Take the Desktop writer before loading settings or layouts.
+    pub fn qualify(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let state = StateDirectory::open(path)?;
+        let writer = state.writer()?;
+        let mode = writer.mode();
+        let runtime = matches!(mode, Ok(Mode::Standalone)).then(|| state.runtime());
+        Ok(Self {
+            state,
+            writer: Arc::new(writer),
+            mode,
+            runtime,
+        })
+    }
+
+    /// Install the chosen backend before any restored body can start a process.
+    pub fn install(mut self, cx: &mut App) {
+        let (worker, error) = match &self.mode {
+            Ok(Mode::Standalone) => (None, None),
+            Ok(Mode::ExperimentalServer) => {
+                match Worker::start(self.state.clone(), self.writer.generation()) {
+                    Ok(worker) => (Some(worker), None),
+                    Err(error) => (None, Some(error.to_string())),
+                }
+            }
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let (runtime, error) = match self.runtime.take() {
+            None => (None, error),
+            Some(Ok(lease)) => (Some(lease), None),
+            Some(Err(reason)) => (None, Some(reason.to_string())),
+        };
+        if let Some(error) = &error {
+            tracing::warn!(%error, "terminal backend is unavailable");
+        }
+        crate::system::set_quit_needs_routing(runtime.is_some());
+        let next_mode = self.mode.as_ref().ok().copied();
+        cx.set_global(Backend {
+            startup: self,
+            next_mode,
+            writing_mode: false,
+            checking_runtime: false,
+            worker,
+            error,
+            runtime,
+            receipts: Vec::new(),
+            views: Vec::new(),
+            draining: false,
+        });
+    }
+}
+
+struct Backend {
+    startup: DesktopStartup,
+    next_mode: Option<Mode>,
+    writing_mode: bool,
+    checking_runtime: bool,
+    worker: Option<Worker>,
+    error: Option<String>,
+    runtime: Option<RuntimeLease>,
+    receipts: Vec<CleanupReceipt>,
+    views: Vec<WeakEntity<TerminalTab>>,
+    draining: bool,
+}
+impl Global for Backend {}
+
+pub(crate) fn embedded(cx: &App) -> bool {
+    cx.try_global::<Backend>()
+        .is_none_or(|backend| !backend.draining && backend.runtime.is_some())
+}
+
+pub(crate) fn require_embedded(cx: &App) -> Result<(), crate::terminal::emulator::TerminalError> {
+    if embedded(cx) {
+        Ok(())
+    } else {
+        let backend = cx.global::<Backend>();
+        Err(crate::terminal::emulator::TerminalError::Backend(
+            backend.error.clone().unwrap_or_else(|| UNAVAILABLE.into()),
+        ))
+    }
+}
+
+pub(crate) fn track_launch(cx: &mut App) -> Option<CleanupReceipt> {
+    if !cx.has_global::<Backend>() {
+        return None;
+    }
+    let receipts = &mut cx.global_mut::<Backend>().receipts;
+    receipts.retain(|receipt| receipt.settled() != Some(true));
+    let receipt = CleanupReceipt::default();
+    receipts.push(receipt.clone());
+    Some(receipt)
+}
+
+pub(crate) fn track_view(view: &Entity<TerminalTab>, cx: &mut App) {
+    if cx.has_global::<Backend>() {
+        let views = &mut cx.global_mut::<Backend>().views;
+        views.retain(|view| view.upgrade().is_some());
+        views.push(view.downgrade());
+    }
+}
+
+fn drain_standalone(cx: &mut App) -> Option<impl FnOnce() -> bool + Send + 'static + use<>> {
+    cx.try_global::<Backend>()?.runtime.as_ref()?;
+    let backend = cx.global_mut::<Backend>();
+    backend.draining = true;
+    let runtime = backend.runtime.take()?;
+    let receipts = std::mem::take(&mut backend.receipts);
+    let views = std::mem::take(&mut backend.views);
+    for view in views.into_iter().filter_map(|view| view.upgrade()) {
+        view.update(cx, |view, cx| view.hang_up_for_quit(cx));
+    }
+    Some(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while receipts.iter().any(|receipt| receipt.settled().is_none())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if receipts
+            .iter()
+            .all(|receipt| receipt.settled() == Some(true))
+        {
+            match runtime.retire() {
+                Ok(()) => return true,
+                Err(error) => {
+                    tracing::warn!(%error, "could not retire the standalone runtime lease")
+                }
+            }
+        } else {
+            tracing::warn!("standalone cleanup could not be verified; keeping the runtime witness");
+        }
+        false
+    })
+}
+
+pub(crate) fn needs_quit_cleanup(cx: &App) -> bool {
+    cx.try_global::<Backend>()
+        .is_some_and(|backend| backend.draining || backend.runtime.is_some())
+}
+
+pub(crate) fn quit_after_standalone_cleanup(cx: &mut App) -> bool {
+    let Some(backend) = cx.try_global::<Backend>() else {
+        return false;
+    };
+    if backend.draining {
+        return true;
+    }
+    if backend.runtime.is_none() {
+        return false;
+    }
+    cx.global_mut::<Backend>().draining = true;
+    cx.defer(|cx| {
+        let finish = drain_standalone(cx).expect("standalone runtime is still held");
+        let task = cx.background_executor().spawn(async move { finish() });
+        cx.spawn(async move |cx| {
+            task.await;
+            cx.update(|cx| {
+                crate::system::allow_termination();
+                cx.quit();
+            });
+        })
+        .detach();
+    });
+    true
+}
+
+#[cfg(feature = "native-policy-probe")]
+pub(crate) fn interrupt_preview_connection(cx: &App) {
+    let worker = cx
+        .global::<Backend>()
+        .worker
+        .as_ref()
+        .expect("server preview");
+    if let Some(stop) = worker.connection.lock().unwrap().as_ref() {
+        stop.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) const UNAVAILABLE: &str =
+    "This action is unavailable with the selected terminal backend.";
+
+pub(crate) fn shell(
+    cx: &App,
+    session: SessionId,
+    command: Option<Command>,
+) -> Result<Remote, String> {
+    let backend = cx.global::<Backend>();
+    let worker = backend
+        .worker
+        .as_ref()
+        .ok_or_else(|| backend.error.clone().unwrap_or_else(|| UNAVAILABLE.into()))?;
+    worker.open(session, command)
+}
+
+pub(crate) fn modes(cx: &App) -> (Option<Mode>, Option<Mode>) {
+    cx.try_global::<Backend>().map_or(
+        (Some(Mode::Standalone), Some(Mode::Standalone)),
+        |backend| {
+            (
+                backend.startup.mode.as_ref().ok().copied(),
+                backend.next_mode,
+            )
+        },
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Connection {
+    Connecting,
+    Running { boot: Uuid },
+    Unverified(String),
+}
+
+pub(crate) fn command_status(cx: &App) -> Option<guild_session::command::TerminalBackend> {
+    use guild_session::command::{ServerConnection, TerminalBackend};
+    match modes(cx).0? {
+        Mode::Standalone => Some(TerminalBackend::Standalone),
+        Mode::ExperimentalServer => Some(TerminalBackend::ExperimentalServer {
+            connection: match connection(cx)? {
+                Connection::Connecting => ServerConnection::Connecting,
+                Connection::Running { boot } => ServerConnection::Running { boot },
+                Connection::Unverified(_) => ServerConnection::Unverified,
+            },
+        }),
+    }
+}
+
+pub(crate) fn connection(cx: &App) -> Option<Connection> {
+    let backend = cx.try_global::<Backend>()?;
+    (modes(cx).0 == Some(Mode::ExperimentalServer)).then(|| {
+        backend.worker.as_ref().map_or_else(
+            || Connection::Unverified(backend.error.clone().unwrap_or_else(|| UNAVAILABLE.into())),
+            |worker| worker.status.borrow().clone(),
+        )
+    })
+}
+
+pub(crate) fn changing_backend(cx: &App) -> bool {
+    cx.try_global::<Backend>()
+        .is_none_or(|backend| backend.writing_mode || backend.checking_runtime || backend.draining)
+}
+
+pub(crate) fn restore_blocked(cx: &App) -> bool {
+    cx.try_global::<Backend>().is_some_and(|backend| {
+        !matches!(backend.startup.mode, Ok(Mode::ExperimentalServer)) && backend.runtime.is_none()
+    })
+}
+
+impl crate::Root {
+    pub(crate) fn close_remote_terminal(
+        &self,
+        view: &Entity<TerminalTab>,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        let Some(remote) = view.read(cx).server_view() else {
+            return false;
+        };
+        if !self.terminals().contains(view)
+            && let Some(result) = remote.close()
+        {
+            cx.spawn(async move |root, cx| {
+                let result = result.await.unwrap_or_else(|_| Err(CLOSE_UNKNOWN.into()));
+                if let Err(error) = result {
+                    let _ = root.update(cx, |root, cx| {
+                        root.warn(error);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        true
+    }
+
+    pub(crate) fn check_terminal_restore(&mut self, cx: &mut gpui::Context<Self>) {
+        if !restore_blocked(cx) || changing_backend(cx) {
+            return;
+        }
+        let backend = cx.global_mut::<Backend>();
+        if !matches!(backend.startup.mode, Ok(Mode::Standalone)) {
+            return;
+        }
+        backend.checking_runtime = true;
+        let state = backend.startup.state.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { state.runtime() });
+        cx.spawn(async move |root, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                let backend = cx.global_mut::<Backend>();
+                backend.checking_runtime = false;
+                match result {
+                    Ok(runtime) => {
+                        backend.runtime = Some(runtime);
+                        backend.error = None;
+                        crate::system::set_quit_needs_routing(true);
+                        root.finish_terminal_restore(cx);
+                    }
+                    Err(error) => {
+                        backend.error = Some(error.to_string());
+                        root.warn(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn observe_session_server(&self, cx: &mut gpui::Context<Self>) {
+        let Some(worker) = cx
+            .try_global::<Backend>()
+            .and_then(|backend| backend.worker.as_ref())
+        else {
+            return;
+        };
+        let mut status = worker.status.clone();
+        cx.spawn(async move |root, cx| {
+            while status.changed().await.is_ok() {
+                if root
+                    .update(cx, |root, cx| {
+                        if matches!(connection(cx), Some(Connection::Running { .. })) {
+                            root.session_server_recovery = false;
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_next_terminal_mode(&mut self, mode: Mode, cx: &mut gpui::Context<Self>) {
+        let Some(backend) = cx.try_global::<Backend>() else {
+            return;
+        };
+        if backend.writing_mode || backend.draining || backend.next_mode == Some(mode) {
+            return;
+        }
+        let writer = backend.startup.writer.clone();
+        cx.global_mut::<Backend>().writing_mode = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { writer.set_mode(mode) });
+        cx.spawn(async move |root, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                let backend = cx.global_mut::<Backend>();
+                backend.writing_mode = false;
+                match result {
+                    Ok(()) => backend.next_mode = Some(mode),
+                    Err(error) => root.fail(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+struct Worker {
+    status: watch::Receiver<Connection>,
+    requests: mpsc::SyncSender<Request>,
+    paste_busy: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    connection: Arc<Mutex<Option<Arc<Stop>>>>,
+}
+
+impl Worker {
+    fn start(state: StateDirectory, writer: Uuid) -> io::Result<Self> {
+        let (requests, inbox) = mpsc::sync_channel(128);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let connection = Arc::new(Mutex::new(None));
+        let (report, status) = watch::channel(Connection::Connecting);
+        let worker = Actor {
+            report,
+            restart: false,
+            state,
+            writer,
+            inbox,
+            stopping: stopping.clone(),
+            connection: connection.clone(),
+            child: None,
+            views: Vec::new(),
+        };
+        std::thread::Builder::new()
+            .name("guild-desktop-session-server".into())
+            .spawn(move || worker.run())?;
+        Ok(Self {
+            status,
+            requests,
+            paste_busy: Arc::new(AtomicBool::new(false)),
+            stopping,
+            connection,
+        })
+    }
+
+    fn open(&self, session: SessionId, command: Option<Command>) -> Result<Remote, String> {
+        let slot = Arc::new(Slot::default());
+        self.requests
+            .try_send(Request::Open(session, command, Arc::downgrade(&slot)))
+            .map_err(|_| "The session server cannot accept another request.".to_owned())?;
+        Ok(Remote {
+            slot,
+            requests: self.requests.clone(),
+            paste_busy: self.paste_busy.clone(),
+            scroll_anchor: None,
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(stop) = self.connection.lock().unwrap().as_ref() {
+            stop.store(true, Ordering::Release);
+        }
+    }
+}
+
+type ResultSender<T> = oneshot::Sender<Result<T, String>>;
+
+pub(crate) enum Restarted {
+    Replacing,
+    Changed(Inventory),
+}
+
+pub(crate) fn request_inventory(
+    cx: &App,
+) -> Result<oneshot::Receiver<Result<Inventory, String>>, String> {
+    request(cx, Request::Inventory)
+}
+
+pub(crate) fn request_restart(
+    cx: &App,
+    inventory: &Inventory,
+) -> Result<oneshot::Receiver<Result<Restarted, String>>, String> {
+    request(cx, |answer| {
+        Request::Restart(inventory.boot, inventory.inventory_revision, answer)
+    })
+}
+
+fn request<T>(
+    cx: &App,
+    make: impl FnOnce(ResultSender<T>) -> Request,
+) -> Result<oneshot::Receiver<Result<T, String>>, String> {
+    let worker = cx
+        .try_global::<Backend>()
+        .and_then(|backend| backend.worker.as_ref())
+        .ok_or(UNAVAILABLE)?;
+    let (answer, result) = oneshot::channel();
+    worker
+        .requests
+        .try_send(make(answer))
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(result)
+}
+
+enum Request {
+    Inventory(ResultSender<Inventory>),
+    Restart(Uuid, u64, ResultSender<Restarted>),
+    Open(SessionId, Option<Command>, Weak<Slot>),
+    Input(Weak<Slot>, u64, Vec<u8>, Option<PastePermit>),
+}
+
+struct PastePermit(Arc<AtomicBool>);
+
+impl Drop for PastePermit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct CloseIntent {
+    deadline: Instant,
+    answer: ResultSender<()>,
+}
+
+#[derive(Default)]
+enum CloseState {
+    #[default]
+    Open,
+    Pending(CloseIntent),
+    Finished,
+}
+
+#[derive(Default)]
+struct Slot {
+    close: Mutex<CloseState>,
+    paste_notice: Mutex<Option<String>>,
+    changed: Arc<Notify>,
+    view: Mutex<Snapshot>,
+    screen_revision: Arc<AtomicU64>,
+    desired: Mutex<Option<Fit>>,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Snapshot {
+    pub screen: Option<Arc<Screen>>,
+    pub live: bool,
+    pub problem: Option<String>,
+    pub previous_server: bool,
+    generation: u64,
+    input_suspended: bool,
+    changed: bool,
+    effects: VecDeque<Arc<Effect>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Fit {
+    size: [u16; 2],
+    display: Display,
+}
+
+pub(crate) struct Remote {
+    slot: Arc<Slot>,
+    requests: mpsc::SyncSender<Request>,
+    paste_busy: Arc<AtomicBool>,
+    scroll_anchor: Option<(u64, i64)>,
+}
+
+impl Remote {
+    pub fn scroll_for(&self, screen: &Screen) -> usize {
+        self.scroll_anchor
+            .filter(|(epoch, _)| *epoch == screen.header.epoch)
+            .map_or(0, |(_, row)| {
+                (screen.header.viewport_row
+                    - row.clamp(screen.header.first_row, screen.header.viewport_row))
+                    as usize
+            })
+    }
+
+    pub fn set_scroll(&mut self, screen: &Screen, offset: usize) {
+        let history = (screen.header.viewport_row - screen.header.first_row) as usize;
+        let offset = offset.min(history);
+        self.scroll_anchor = (offset > 0).then_some((
+            screen.header.epoch,
+            screen.header.viewport_row - offset as i64,
+        ));
+    }
+
+    pub fn scroll_offset(&self) -> usize {
+        self.snapshot()
+            .screen
+            .as_deref()
+            .map_or(0, |screen| self.scroll_for(screen))
+    }
+    pub fn history(&self) -> usize {
+        self.snapshot().screen.map_or(0, |screen| {
+            (screen.header.viewport_row - screen.header.first_row) as usize
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.slot.view.lock().unwrap().clone()
+    }
+
+    #[cfg(feature = "native-policy-probe")]
+    pub fn live_fitted_geometry(&self) -> Option<[u16; 2]> {
+        let desired = self.slot.desired.lock().unwrap().as_ref()?.size;
+        let snapshot = self.snapshot();
+        let actual = snapshot.screen?.header.geometry;
+        (snapshot.live && desired == actual).then_some(actual)
+    }
+
+    pub fn search_revision(&self) -> Arc<AtomicU64> {
+        self.slot.screen_revision.clone()
+    }
+
+    pub fn search_screen(&self) -> Option<(Arc<Screen>, u64)> {
+        let view = self.slot.view.lock().unwrap();
+        Some((
+            view.screen.clone()?,
+            self.slot.screen_revision.load(Ordering::Acquire),
+        ))
+    }
+
+    pub fn wake(&self) -> Arc<Notify> {
+        self.slot.changed.clone()
+    }
+
+    pub fn changed(&self) -> bool {
+        std::mem::take(&mut self.slot.view.lock().unwrap().changed)
+    }
+
+    pub fn effects(&self) -> VecDeque<Arc<Effect>> {
+        std::mem::take(&mut self.slot.view.lock().unwrap().effects)
+    }
+
+    pub fn fit(&mut self, size: [u16; 2], display: Display) {
+        let fit = Fit { size, display };
+        let mut desired = self.slot.desired.lock().unwrap();
+        if desired.as_ref() != Some(&fit) {
+            *desired = Some(fit);
+        }
+    }
+
+    pub fn send(&self, bytes: &[u8]) -> bool {
+        if bytes.len() > guild_session::server::handshake::Limits::V1.input_bytes {
+            return false;
+        }
+        let state = self.slot.view.lock().unwrap();
+        state.live
+            && !state.input_suspended
+            && self
+                .requests
+                .try_send(Request::Input(
+                    Arc::downgrade(&self.slot),
+                    state.generation,
+                    bytes.to_vec(),
+                    None,
+                ))
+                .is_ok()
+    }
+
+    pub fn paste(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
+        let view = self.slot.view.lock().unwrap();
+        if !view.live || view.input_suspended {
+            return Err("Terminal paste was not queued: the connection is not current.");
+        }
+        if self.paste_busy.swap(true, Ordering::AcqRel) {
+            return Err("Terminal paste was not queued: another paste is pending.");
+        }
+        self.requests
+            .try_send(Request::Input(
+                Arc::downgrade(&self.slot),
+                view.generation,
+                bytes,
+                Some(PastePermit(self.paste_busy.clone())),
+            ))
+            .map_err(|_| "Terminal paste was not queued: the request queue is unavailable.")
+    }
+
+    pub fn take_paste_notice(&self) -> Option<String> {
+        self.slot.paste_notice.lock().unwrap().take()
+    }
+
+    pub fn close(&self) -> Option<oneshot::Receiver<Result<(), String>>> {
+        let (answer, result) = oneshot::channel();
+        let mut close = self.slot.close.lock().unwrap();
+        if !matches!(*close, CloseState::Open) {
+            return None;
+        }
+        *close = CloseState::Pending(CloseIntent {
+            deadline: Instant::now() + CLOSE_TIMEOUT,
+            answer,
+        });
+        self.slot.publish(None, false, None, Vec::new());
+        Some(result)
+    }
+}
+
+impl Slot {
+    fn report_paste(&self, message: String) {
+        *self.paste_notice.lock().unwrap() = Some(message);
+        self.changed.notify_one();
+    }
+
+    fn close_deadline(&self) -> Option<Instant> {
+        match &*self.close.lock().unwrap() {
+            CloseState::Pending(intent) => Some(intent.deadline),
+            _ => None,
+        }
+    }
+
+    fn finish_close(&self, result: Result<(), String>) {
+        let mut close = self.close.lock().unwrap();
+        if let CloseState::Pending(intent) = std::mem::replace(&mut *close, CloseState::Finished) {
+            let _ = intent.answer.send(result);
+        }
+    }
+
+    fn suspend_input(&self) {
+        let mut view = self.view.lock().unwrap();
+        view.input_suspended = true;
+        view.generation = view.generation.wrapping_add(1);
+    }
+
+    fn publish(
+        &self,
+        screen: Option<Arc<Screen>>,
+        live: bool,
+        problem: Option<String>,
+        effects: Vec<Effect>,
+    ) {
+        let mut view = self.view.lock().unwrap();
+        let changed =
+            screen.is_some() || live != view.live || problem != view.problem || !effects.is_empty();
+        if !changed {
+            return;
+        }
+        if let Some(screen) = screen {
+            view.screen = Some(screen);
+            self.screen_revision.fetch_add(1, Ordering::Release);
+        }
+        if view.live != live {
+            view.generation = view.generation.wrapping_add(1);
+        }
+        view.live = live;
+        view.input_suspended = false;
+        view.problem = problem;
+        view.changed = true;
+        if !live {
+            view.effects.clear();
+        } else if view.effects.is_empty() {
+            view.effects.extend(effects.into_iter().map(Arc::new));
+        }
+        self.changed.notify_one();
+    }
+}
+
+struct Attachment {
+    session: SessionId,
+    terminal: Option<(Uuid, TerminalId)>,
+    open_boot: Option<Uuid>,
+    slot: Arc<Slot>,
+    projection: Projection,
+    fit: Option<Fit>,
+}
+
+impl Attachment {
+    fn reconcile(&mut self, inventory: &Inventory) {
+        if self.terminal.is_none()
+            && self.open_boot.is_none_or(|boot| boot == inventory.boot)
+            && let Some(entry) = inventory.sessions.iter().find(|entry| {
+                entry.terminal.session == self.session
+                    && (!entry.closing || self.slot.close_deadline().is_some())
+            })
+        {
+            self.terminal = Some((inventory.boot, entry.terminal));
+        }
+    }
+}
+
+struct Actor {
+    report: watch::Sender<Connection>,
+    restart: bool,
+    state: StateDirectory,
+    writer: Uuid,
+    inbox: mpsc::Receiver<Request>,
+    stopping: Arc<AtomicBool>,
+    connection: Arc<Mutex<Option<Arc<Stop>>>>,
+    child: Option<Child>,
+    views: Vec<Attachment>,
+}
+
+impl Actor {
+    fn run(mut self) {
+        let socket = SocketPath::new(&self.state, Path::new("/tmp"));
+        let expected = Endpoint::local(&self.state, env!("CARGO_PKG_VERSION"));
+        let mut client = None;
+        let mut next_connect = Instant::now();
+        let mut launch = true;
+        let mut launch_until = Instant::now() + BUNDLE_REPLACEMENT_WAIT;
+        let mut heartbeat = Instant::now();
+        let mut diagnostic = None;
+        while !self.stopping.load(Ordering::Acquire) {
+            if self
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().is_ok_and(|s| s.is_some()))
+            {
+                self.child = None;
+            }
+            if self.restart {
+                self.restart = false;
+                client = None;
+                diagnostic = None;
+                self.stale(None);
+                self.report.send_replace(Connection::Connecting);
+                launch = true;
+                launch_until = Instant::now() + BUNDLE_REPLACEMENT_WAIT;
+                next_connect = Instant::now();
+            }
+            if client.is_none() && Instant::now() >= next_connect {
+                match (&socket, &expected) {
+                    (Ok(socket), Ok(expected)) => {
+                        let attempted_launch = std::mem::take(&mut launch);
+                        match self.connect(socket, expected, attempted_launch) {
+                            Ok(connected) => {
+                                tracing::info!(boot = %connected.endpoint().boot, build = %connected.endpoint().build, "Desktop attached to the local session server");
+                                client = Some(connected);
+                                diagnostic = None;
+                            }
+                            Err(Error::Io(error))
+                                if attempted_launch
+                                    && error.kind() == io::ErrorKind::WouldBlock
+                                    && Instant::now() < launch_until =>
+                            {
+                                launch = true;
+                                diagnostic = None;
+                            }
+                            Err(error) => {
+                                let error = error.to_string();
+                                if diagnostic.as_ref() != Some(&error) {
+                                    tracing::warn!(%error, "session server connection not verified");
+                                }
+                                diagnostic = Some(error);
+                            }
+                        }
+                    }
+                    _ => {
+                        diagnostic =
+                            Some("The local session server endpoint could not be verified.".into())
+                    }
+                }
+                next_connect = Instant::now() + BACKOFF;
+            }
+            match self.inbox.recv_timeout(TICK) {
+                Ok(request) => {
+                    if let Err(error) = self.handle(&mut client, request) {
+                        diagnostic = Some(error.to_string());
+                        client = None;
+                    }
+                    for _ in 0..15 {
+                        if self.restart {
+                            break;
+                        }
+                        let Ok(request) = self.inbox.try_recv() else {
+                            break;
+                        };
+                        if let Err(error) = self.handle(&mut client, request) {
+                            diagnostic = Some(error.to_string());
+                            client = None;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if self.restart {
+                continue;
+            }
+            let mut inventory = None;
+            let checked = (|| {
+                if let Some(client) = client.as_mut() {
+                    let boot = client.endpoint().boot;
+                    if self.views.iter().any(|view| {
+                        view.terminal.is_none()
+                            && view.open_boot.is_none_or(|expected| expected == boot)
+                    }) {
+                        let current = client.inventory()?;
+                        for view in &mut self.views {
+                            view.reconcile(&current);
+                        }
+                        inventory = Some(current);
+                    }
+                }
+                self.refresh_closes(client.as_mut(), inventory)
+            })();
+            if let Err(error) = checked {
+                diagnostic = Some(error.to_string());
+                client = None;
+            }
+            if let Some(connected) = client.as_mut() {
+                let checked = self.refresh(connected).and_then(|()| {
+                    if Instant::now() >= heartbeat {
+                        connected.inventory()?;
+                        heartbeat = Instant::now() + Duration::from_millis(500);
+                    }
+                    Ok(())
+                });
+                if let Err(error) = checked {
+                    diagnostic = Some(error.to_string());
+                    client = None;
+                }
+            }
+            let status = match &client {
+                Some(client) => Connection::Running {
+                    boot: client.endpoint().boot,
+                },
+                None => {
+                    self.stale(diagnostic.clone());
+                    diagnostic
+                        .clone()
+                        .map_or(Connection::Connecting, Connection::Unverified)
+                }
+            };
+            self.report.send_if_modified(|previous| {
+                if *previous == status {
+                    return false;
+                }
+                *previous = status;
+                true
+            });
+        }
+    }
+
+    fn stale(&mut self, diagnostic: Option<String>) {
+        for view in &mut self.views {
+            view.projection.invalidate();
+            view.fit = None;
+            if view.slot.close_deadline().is_none() {
+                view.slot
+                    .publish(None, false, diagnostic.clone(), Vec::new());
+            }
+        }
+    }
+
+    fn connect(
+        &mut self,
+        socket: &SocketPath,
+        expected: &Endpoint,
+        may_launch: bool,
+    ) -> Result<Client, Error> {
+        let mut waiting_until = None;
+        loop {
+            let stop = Stop::new()?;
+            *self.connection.lock().unwrap() = Some(stop.clone());
+            if self.stopping.load(Ordering::Acquire) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
+            match Client::connect(socket, &expected.identity, self.writer, stop) {
+                Ok(client) => return Ok(client),
+                Err(Error::Io(error))
+                    if may_launch
+                        && waiting_until.is_none()
+                        && error.kind() == io::ErrorKind::NotFound =>
+                {
+                    self.child = Some(start_server(self.state.path(), &self.stopping)?);
+                    waiting_until = Some(Instant::now() + STARTUP);
+                }
+                Err(error) if waiting_until.is_some_and(|until| Instant::now() < until) => {
+                    if self
+                        .child
+                        .as_mut()
+                        .is_some_and(|child| child.try_wait().is_ok_and(|s| s.is_some()))
+                    {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+    }
+
+    fn handle(&mut self, client: &mut Option<Client>, request: Request) -> Result<(), Error> {
+        match request {
+            Request::Inventory(answer) => {
+                if let Some(client) = client.as_mut() {
+                    match client.inventory() {
+                        Ok(inventory) => {
+                            let _ = answer.send(Ok(inventory));
+                        }
+                        Err(error) => {
+                            let _ = answer.send(Err(error.to_string()));
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    let _ = answer.send(Err(UNAVAILABLE.into()));
+                }
+            }
+            Request::Restart(boot, revision, answer) => {
+                if let Some(client) = client.as_mut() {
+                    match self.restart_server(client, boot, revision) {
+                        Ok(outcome) => {
+                            let _ = answer.send(Ok(outcome));
+                        }
+                        Err(error) => {
+                            let _ = answer.send(Err(error.to_string()));
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    let _ = answer.send(Err(UNAVAILABLE.into()));
+                }
+            }
+            Request::Open(session, command, slot) => {
+                let Some(shared) = slot.upgrade() else {
+                    return Ok(());
+                };
+                if shared.close_deadline().is_some() {
+                    shared.finish_close(if command.is_some() {
+                        Ok(())
+                    } else {
+                        Err(CLOSE_UNKNOWN.into())
+                    });
+                    return Ok(());
+                }
+                let mut attachment = Attachment {
+                    session,
+                    terminal: None,
+                    open_boot: None,
+                    slot: shared,
+                    projection: Projection::default(),
+                    fit: None,
+                };
+                if let Some(command) = command {
+                    let Some(client) = client.as_mut() else {
+                        attachment.slot.publish(None, false, Some("The session server is not connected. Open a new shell once it is running.".into()), Vec::new());
+                        return Ok(());
+                    };
+                    let boot = client.endpoint().boot;
+                    match client.open(&command) {
+                        Ok(terminal) => attachment.terminal = Some((boot, terminal)),
+                        Err(error) => {
+                            attachment.slot.publish(
+                                None,
+                                false,
+                                Some(error.to_string()),
+                                Vec::new(),
+                            );
+                            if error.definite_refusal() {
+                                return Ok(());
+                            }
+                            attachment.open_boot = Some(boot);
+                            self.views.push(attachment);
+                            return Err(error);
+                        }
+                    }
+                }
+                self.views.push(attachment);
+            }
+            Request::Input(slot, generation, bytes, paste) => {
+                let Some(slot) = slot.upgrade() else {
+                    return Ok(());
+                };
+                let target = self
+                    .views
+                    .iter()
+                    .find(|view| Arc::ptr_eq(&view.slot, &slot))
+                    .and_then(|view| view.terminal);
+                let is_current = {
+                    let live = slot.view.lock().unwrap();
+                    live.live && !live.input_suspended && live.generation == generation
+                };
+                let (Some(client), Some((boot, terminal))) = (client.as_mut(), target) else {
+                    if paste.is_some() {
+                        slot.report_paste(
+                            "Terminal paste was not queued: the connection changed.".into(),
+                        );
+                    }
+                    return Ok(());
+                };
+                if !is_current || boot != client.endpoint().boot || slot.close_deadline().is_some()
+                {
+                    if paste.is_some() {
+                        slot.report_paste(
+                            "Terminal paste was not queued: the attachment changed.".into(),
+                        );
+                    }
+                    return Ok(());
+                }
+                if paste.is_some() {
+                    if let Err(error) = client.paste(terminal, &bytes) {
+                        if error.definite_refusal() {
+                            slot.report_paste(format!("Terminal paste was refused: {error}."));
+                        } else {
+                            slot.report_paste("The session server could not confirm the paste. It was not retried.".into());
+                            return Err(error);
+                        }
+                    }
+                } else if let Err(error) = client.input(terminal, &bytes) {
+                    if let Some(view) = self
+                        .views
+                        .iter_mut()
+                        .find(|view| Arc::ptr_eq(&view.slot, &slot))
+                    {
+                        view.projection.invalidate();
+                    }
+                    slot.publish(None, false, Some(error.to_string()), Vec::new());
+                    if !error.definite_refusal() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_closes(
+        &mut self,
+        mut client: Option<&mut Client>,
+        mut inventory: Option<Inventory>,
+    ) -> Result<(), Error> {
+        for view in &self.views {
+            let Some(deadline) = view.slot.close_deadline() else {
+                continue;
+            };
+            if Instant::now() >= deadline {
+                view.slot.finish_close(Err(CLOSE_UNKNOWN.into()));
+                continue;
+            }
+            let Some(client) = client.as_deref_mut() else {
+                continue;
+            };
+            let Some((boot, terminal)) = view.terminal else {
+                view.slot.finish_close(Err(CLOSE_UNKNOWN.into()));
+                continue;
+            };
+            if boot != client.endpoint().boot {
+                view.slot.finish_close(Err(CLOSE_UNKNOWN.into()));
+                continue;
+            }
+            if self.views.iter().any(|other| {
+                other.terminal == view.terminal
+                    && Arc::strong_count(&other.slot) > 1
+                    && matches!(*other.slot.close.lock().unwrap(), CloseState::Open)
+            }) {
+                view.slot.finish_close(Ok(()));
+                continue;
+            }
+            if inventory.is_none() {
+                inventory = Some(client.inventory()?);
+            }
+            match inventory
+                .as_ref()
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|entry| entry.terminal == terminal)
+            {
+                None => view.slot.finish_close(Ok(())),
+                Some(entry) if entry.closing => (),
+                Some(_) => match client.close(terminal) {
+                    Ok(()) => (),
+                    Err(error) if error.code(rpc::TERMINAL_NOT_FOUND) => (),
+                    Err(error) if error.definite_refusal() => {
+                        view.slot.finish_close(Err(error.to_string()));
+                    }
+                    Err(error) => return Err(error),
+                },
+            }
+        }
+        self.views
+            .retain(|view| match *view.slot.close.lock().unwrap() {
+                CloseState::Open => Arc::strong_count(&view.slot) > 1,
+                CloseState::Pending(_) => true,
+                CloseState::Finished => false,
+            });
+        Ok(())
+    }
+
+    fn restart_server(
+        &mut self,
+        client: &mut Client,
+        boot: Uuid,
+        revision: u64,
+    ) -> Result<Restarted, Error> {
+        if client.endpoint().boot != boot {
+            return client.inventory().map(Restarted::Changed);
+        }
+        let exit = ProcessExit::observe(client.peer_pid())?;
+        match client.guarded_stop(boot, revision) {
+            Ok(()) => {}
+            Err(error) if error.code(rpc::INVENTORY_CHANGED) => {
+                return client.inventory().map(Restarted::Changed);
+            }
+            Err(error) => return Err(error),
+        }
+        self.stale(None);
+        self.report.send_replace(Connection::Connecting);
+        exit.wait(&self.stopping)?;
+        if !self.state.runtime_is_clear().map_err(io::Error::other)? {
+            return Err(io::Error::other("The previous server left an unverified runtime").into());
+        }
+        self.restart = true;
+        Ok(Restarted::Replacing)
+    }
+
+    fn refresh(&mut self, client: &mut Client) -> Result<(), Error> {
+        let boot = client.endpoint().boot;
+        for view in &mut self.views {
+            if view.slot.close_deadline().is_some() || Arc::strong_count(&view.slot) == 1 {
+                continue;
+            }
+            let slot = &view.slot;
+            let Some((owned_boot, terminal)) = view.terminal else {
+                let problem = match view.open_boot {
+                    Some(expected) if expected != boot => {
+                        "The shell was opened on the previous server."
+                    }
+                    Some(_) => "The session server could not confirm that the shell opened.",
+                    None => "No running server terminal matches this tab.",
+                };
+                slot.publish(None, false, Some(problem.into()), Vec::new());
+                continue;
+            };
+            if owned_boot != boot {
+                slot.view.lock().unwrap().previous_server = true;
+                slot.publish(
+                    None,
+                    false,
+                    Some("The terminal belonged to a previous server.".into()),
+                    Vec::new(),
+                );
+                continue;
+            }
+            let fit = slot.desired.lock().unwrap().clone();
+            let update = (|| {
+                let mut changed = !view.projection.is_live();
+                if changed {
+                    client.baseline(terminal, &mut view.projection)?;
+                }
+                if let Some(fit) = fit
+                    && view.fit.as_ref() != Some(&fit)
+                {
+                    let resized = view.projection.current().unwrap().header.geometry != fit.size;
+                    if resized {
+                        slot.publish(None, false, None, Vec::new());
+                    }
+                    client.resize(terminal, fit.size, &fit.display)?;
+                    view.fit = Some(fit);
+                    if resized {
+                        client.baseline(terminal, &mut view.projection)?;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    changed =
+                        client.delta(terminal, &mut view.projection, || slot.suspend_input())?;
+                }
+                let effects = client.effects(terminal)?;
+                let screen = if changed {
+                    view.projection.retained()
+                } else {
+                    None
+                };
+                slot.publish(screen, true, None, effects);
+                Ok::<(), Error>(())
+            })();
+            if let Err(error) = update {
+                view.projection.invalidate();
+                slot.publish(None, false, Some(error.to_string()), Vec::new());
+                if error.code(rpc::TERMINAL_NOT_FOUND) || error.needs_baseline() {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ProcessExit(std::os::fd::OwnedFd);
+
+impl ProcessExit {
+    fn observe(pid: u32) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // Register before a successful stop reply can allow the peer to exit.
+        let fd = unsafe { libc::kqueue() };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let change = libc::kevent {
+            ident: pid as _,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+            || unsafe { libc::kevent(fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) }
+                < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(owned))
+    }
+
+    fn wait(&self, stop: &AtomicBool) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let deadline = Instant::now() + STARTUP;
+        let interval = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 32_000_000,
+        };
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+            let mut event = std::mem::MaybeUninit::uninit();
+            let read = unsafe {
+                libc::kevent(
+                    self.0.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    event.as_mut_ptr(),
+                    1,
+                    &interval,
+                )
+            };
+            if read == 1 {
+                let event = unsafe { event.assume_init() };
+                if event.flags & libc::EV_ERROR == 0 && event.fflags & libc::NOTE_EXIT != 0 {
+                    return Ok(());
+                }
+                return Err(io::Error::other("Could not verify the session server exit"));
+            }
+            if read < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+        Err(io::Error::other(
+            "The previous server exit could not be verified",
+        ))
+    }
+}
+
+fn start_server(state: &Path, cancel: &AtomicBool) -> io::Result<Child> {
+    use guild_session::update::{bundle, installation};
+    let desktop = std::env::current_exe()?;
+    let (path, stdin) = if let Some(app) = installation::enclosing_app(&desktop) {
+        let gate = installation::launch(app).map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "The Guild installation is being replaced",
+                )
+            } else {
+                error
+            }
+        })?;
+        let path = bundle::verified_server(app, cancel).map_err(io::Error::other)?;
+        (path, Stdio::from(gate))
+    } else {
+        let path = desktop.with_file_name("guild-server");
+        if !cfg!(debug_assertions) || !path.symlink_metadata()?.is_file() {
+            return Err(io::Error::other(
+                "No verified bundled session server is available",
+            ));
+        }
+        (path, Stdio::null())
+    };
+    std::process::Command::new(path)
+        .args([std::ffi::OsStr::new("--state-dir"), state.as_os_str()])
+        .env_remove(guild_session::SESSION_VAR)
+        .env_remove(guild_session::SOCKET_VAR)
+        .env_remove(guild_session::HOOK_SOCKET_VAR)
+        .stdin(stdin)
+        .stdout(Stdio::null())
+        .spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::view::{self, Look};
+    use portable_pty::CommandBuilder;
+
+    #[test]
+    fn an_unconfirmed_open_reconciles_only_its_own_session_on_the_original_boot() {
+        use guild_session::server::client::Entry;
+        let boot = Uuid::new_v4();
+        let session = SessionId::new();
+        let terminal = TerminalId {
+            session,
+            generation: Uuid::new_v4(),
+        };
+        let mut attachment = Attachment {
+            session,
+            open_boot: Some(boot),
+            terminal: None,
+            slot: Arc::new(Slot::default()),
+            projection: Projection::default(),
+            fit: None,
+        };
+        let inventory = |observed, id, closing| Inventory {
+            boot: observed,
+            inventory_revision: 1,
+            sessions: vec![Entry {
+                terminal: id,
+                name: "Shell".into(),
+                running: true,
+                closing,
+            }],
+        };
+        attachment.reconcile(&inventory(Uuid::new_v4(), terminal, false));
+        attachment.reconcile(&inventory(
+            boot,
+            TerminalId {
+                session: SessionId::new(),
+                ..terminal
+            },
+            false,
+        ));
+        attachment.reconcile(&inventory(boot, terminal, true));
+        assert!(attachment.terminal.is_none());
+        attachment.reconcile(&inventory(boot, terminal, false));
+        assert_eq!(attachment.terminal, Some((boot, terminal)));
+    }
+
+    #[gpui::test]
+    fn standalone_retires_after_live_and_previously_closed_ptys(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDirectory::open(dir.path()).unwrap();
+        let (live, stopped, pids, finish) = cx.update(|cx| {
+            DesktopStartup::qualify(dir.path()).unwrap().install(cx);
+            let look = || Look::of(&Default::default(), Default::default());
+            let command = || {
+                let mut command = CommandBuilder::new("/bin/sleep");
+                command.arg("30");
+                command
+            };
+            let closed = view::open_command(command(), dir.path(), look(), None, cx).unwrap();
+            let live = view::open_command(command(), dir.path(), look(), None, cx).unwrap();
+            let stopped = view::open_job(command(), dir.path(), look(), cx).unwrap();
+            let pids = [&closed, &live, &stopped].map(|view| view.read(cx).process_id().unwrap());
+            drop(closed);
+            (live, stopped, pids, drain_standalone(cx).unwrap())
+        });
+        assert!(finish(), "all three PTYs must be confirmed gone");
+        for pid in pids {
+            assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        }
+        state.runtime().unwrap().retire().unwrap();
+        cx.update(|cx| {
+            assert!(require_embedded(cx).is_err());
+            drop((live, stopped));
+        });
+    }
+
+    #[gpui::test]
+    fn dropping_runtime_without_cleanup_proof_fences_next_writer(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        drop(DesktopStartup::qualify(dir.path()).unwrap());
+        let state = StateDirectory::open(dir.path()).unwrap();
+        assert!(matches!(state.runtime(), Err(LeaseError::Unverified)));
+        cx.update(|cx| {
+            DesktopStartup::qualify(dir.path()).unwrap().install(cx);
+            assert!(require_embedded(cx).is_err());
+            let writer = &cx.global::<Backend>().startup.writer;
+            writer.set_mode(Mode::Standalone).unwrap();
+        });
+    }
+
+    #[gpui::test]
+    fn a_live_runtime_fences_standalone_shells_and_jobs(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDirectory::open(dir.path()).unwrap();
+        let runtime = state.runtime().unwrap();
+        let startup = DesktopStartup::qualify(dir.path()).unwrap();
+        assert_eq!(startup.writer.mode().unwrap(), Mode::Standalone);
+        cx.update(|cx| {
+            startup.install(cx);
+            let look = || Look::of(&Default::default(), Default::default());
+            let command = || {
+                let mut command = CommandBuilder::new("/bin/sh");
+                command.args(["-c", "exit 0"]);
+                command
+            };
+            assert!(view::open_command(command(), dir.path(), look(), None, cx).is_err());
+            assert!(view::open_job(command(), dir.path(), look(), cx).is_err());
+            let backend = cx.global::<Backend>();
+            assert!(
+                backend
+                    .startup
+                    .writer
+                    .set_mode(Mode::ExperimentalServer)
+                    .is_ok()
+            );
+            assert!(backend.startup.writer.set_mode(Mode::Standalone).is_ok());
+        });
+        runtime.retire().unwrap();
+    }
+}

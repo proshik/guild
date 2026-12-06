@@ -3,6 +3,7 @@
 use super::TerminalEvent;
 #[cfg(feature = "adaptive-terminal-refresh")]
 use super::demand::Demand;
+use guild_session::{server::screen::Effect, transport::WriteGrant};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(feature = "adaptive-terminal-refresh")]
@@ -15,10 +16,36 @@ use tokio::sync::Notify;
 const EVENTS: usize = 256;
 const BYTES: usize = 256 * 1024;
 const BATCH: usize = 128;
+const LIVE_EFFECTS: usize = 32;
+const LIVE_EFFECT_BYTES: usize = 32 * 1024; // Fits the wire frame even with JSON escaping.
+
+struct Live {
+    grant: Arc<WriteGrant>,
+    effects: Vec<Effect>,
+    bytes: usize,
+}
+
+impl Live {
+    fn offer(&mut self, text: Option<&str>) {
+        let cost = text.map_or(0, str::len);
+        if self.grant.is_active()
+            && self.effects.len() < LIVE_EFFECTS
+            && cost <= LIVE_EFFECT_BYTES - self.bytes
+        {
+            self.effects.push(match text {
+                Some(text) => Effect::ClipboardStore { text: text.into() },
+                None => Effect::Bell,
+            });
+            self.bytes += cost;
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
+    live: Option<Live>,
     events: VecDeque<TerminalEvent>,
+    title: Option<String>,
     bytes: usize,
     wakeup: bool,
     closed: bool,
@@ -41,6 +68,13 @@ struct Shared {
 #[derive(Clone)]
 pub(super) struct Sender(Arc<Shared>);
 pub(super) struct Receiver(Arc<Shared>);
+pub(super) struct Title(Arc<Shared>);
+
+impl Title {
+    pub(super) fn get(&self) -> Option<String> {
+        self.0.state.lock().unwrap().title.clone()
+    }
+}
 
 pub(super) fn channel() -> (Sender, Receiver) {
     let shared = Arc::new(Shared::default());
@@ -130,6 +164,14 @@ impl Sender {
         if state.closed {
             return Err(());
         }
+        if let TerminalEvent::Title(title) = &event {
+            state.title = Some(title.clone());
+        }
+        if let TerminalEvent::ClipboardStore(text) = &event
+            && let Some(live) = &mut state.live
+        {
+            live.offer(Some(text));
+        }
         if matches!(event, TerminalEvent::Wakeup) {
             state.wakeup = true;
         } else {
@@ -144,6 +186,15 @@ impl Sender {
             self.0.signal.notify_one();
         }
         Ok(())
+    }
+    pub(super) fn bell(&self) {
+        if let Some(live) = &mut self.0.state.lock().unwrap().live {
+            live.offer(None);
+        }
+    }
+
+    pub(super) fn clear_title(&self) {
+        self.0.state.lock().unwrap().title = None;
     }
     pub(super) fn begin_batch(&self) {
         self.0.state.lock().unwrap().batching = true;
@@ -172,6 +223,34 @@ impl Sender {
     }
 }
 impl Receiver {
+    pub(super) fn scope_effects(&self, grant: Arc<WriteGrant>) {
+        self.0.state.lock().unwrap().live = Some(Live {
+            grant,
+            effects: Vec::new(),
+            bytes: 0,
+        });
+    }
+
+    pub(super) fn take_effects(&self, grant: &Arc<WriteGrant>) -> Vec<Effect> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.batching || !grant.is_active() {
+            return Vec::new();
+        }
+        let Some(live) = state
+            .live
+            .as_mut()
+            .filter(|live| Arc::ptr_eq(&live.grant, grant))
+        else {
+            return Vec::new();
+        };
+        live.bytes = 0;
+        std::mem::take(&mut live.effects)
+    }
+
+    pub(super) fn title_source(&self) -> Title {
+        Title(self.0.clone())
+    }
+
     #[cfg(feature = "adaptive-terminal-refresh")]
     pub(super) fn demand_enabled(&self) -> bool {
         self.0.demand_enabled.load(Ordering::Acquire)

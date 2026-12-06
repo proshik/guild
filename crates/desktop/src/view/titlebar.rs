@@ -304,13 +304,18 @@ impl Root {
                             &self.settings.action_bar_excluded,
                         )
                         .into_iter()
-                        .map(|item| match item {
-                            guild_session::action_bar::Item::Usage => self.render_usage_chip(cx),
+                        .filter_map(|item| match item {
+                            guild_session::action_bar::Item::Usage => {
+                                Some(self.render_usage_chip(cx))
+                            }
                             guild_session::action_bar::Item::OpenIn => {
-                                self.render_open_in_trigger(cx)
+                                Some(self.render_open_in_trigger(cx))
                             }
                             guild_session::action_bar::Item::TerminalJobs => {
-                                self.render_terminal_job_trigger(cx)
+                                Some(self.render_terminal_job_trigger(cx))
+                            }
+                            guild_session::action_bar::Item::SessionServer => {
+                                self.render_session_server_trigger(cx)
                             }
                         }),
                     ),

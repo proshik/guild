@@ -430,6 +430,60 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::TerminalCloseViewer => "Закрыть просмотр",
 
         Text::TerminalJobs => "Задания терминала",
+        Text::SessionServer => "Сервер сессий",
+        Text::ServerConnecting => "Подключение к серверу сессий…",
+        Text::ServerRunning => "Работает",
+        Text::ServerUnverified => "Подключение не подтверждено",
+        Text::ServerRestartMenu => "Перезапустить сервер…",
+        Text::ServerRestart => "Перезапустить сервер",
+        Text::ServerRestartTitle => "Перезапустить сервер сессий?",
+        Text::ServerRestartHint => {
+            "Процессы в этих терминалах завершатся. Guild запустит новый сервер только после остановки текущего. Эти процессы не запустятся снова."
+        }
+        Text::ServerInventoryChanged => {
+            "Список затронутых терминалов изменился. Проверьте его перед повторным подтверждением."
+        }
+        Text::ServerCheckingInventory => "Проверяем, какие терминалы будут затронуты…",
+        Text::ServerRestarting => "Ожидаем остановки текущего сервера…",
+        Text::ServerOpenRecovery => "Открыть восстановление",
+        Text::ServerRecoveryTitle => "Не удалось подключиться к серверу сессий",
+        Text::ServerRecoveryHint => {
+            "Guild не удалось подтвердить подключение. Терминалы не будут восстановлены до безопасного подключения."
+        }
+        Text::ServerStale => {
+            "Связь с сервером сессий потеряна. Показан последний полученный экран. Ввод в терминал отключён."
+        }
+        Text::ServerPreviousInstance => {
+            "Этот терминал принадлежал предыдущему серверу. Показан последний экран. Чтобы запустить оболочку, откройте новый терминал."
+        }
+        Text::ServerTerminalUnavailable => {
+            "Этот серверный терминал больше недоступен. Откройте новый терминал для запуска оболочки."
+        }
+        Text::TerminalRestoreBlocked => "Восстановление терминалов заблокировано",
+        Text::TerminalRestoreBlockedHint => {
+            "Guild не удалось подтвердить завершение предыдущего владельца терминалов. Восстановление начнётся только после проверки."
+        }
+        Text::TerminalRestoreCheck => "Проверить снова",
+        Text::TerminalMode => "Режим терминала",
+        Text::TerminalModeStandalone => "Автономный",
+        Text::TerminalModeServer => "Экспериментальный сервер",
+        Text::TerminalModeHint => "Изменения вступят в силу при следующем запуске Guild.",
+        Text::TerminalModeActive => "Сейчас",
+        Text::TerminalModeNext => "При следующем запуске",
+        Text::TerminalModeUnknown => "Недоступен",
+        Text::TerminalModeLimit => {
+            "Серверный режим поддерживает только терминалы. Запуск и возобновление управляемых агентов, задания терминала и зависящие от них шаги недоступны."
+        }
+        Text::TerminalSwitchServer => "Перейти на экспериментальный сервер?",
+        Text::TerminalSwitchStandalone => "Перейти в автономный режим?",
+        Text::TerminalSwitchEmbeddedHint => {
+            "Эти сессии завершатся при закрытии Guild. Режим изменится при следующем запуске."
+        }
+        Text::TerminalSwitchServerHint => {
+            "Эти терминалы не перейдут в автономный режим. Смена режима не остановит сервер и его терминалы."
+        }
+        Text::TerminalSwitchNext => "Сменить при следующем запуске",
+        Text::TerminalUseStandalone => "Выбрать автономный режим при следующем запуске",
         Text::TerminalNewest => "Сначала новые",
         Text::TerminalNoJobs => "Нет заданий терминала",
         Text::TerminalUnknownTime => "Время запуска неизвестно",
@@ -560,6 +614,15 @@ pub(super) fn russian(text: Text) -> &'static str {
         }
         Text::UpdaterStorageError => {
             "Не удалось подготовить файлы обновления. Проверьте свободное место и доступ к каталогам."
+        }
+        Text::UpdaterSessionServerInUse => {
+            "Обновление отложено. Эту установку ещё использует сервер сессий. Повторите попытку после его штатного завершения."
+        }
+        Text::UpdaterSessionServerRestartMac => {
+            "Обновление отложено. Сервер сессий не подтвердил завершение своих процессов. Перезагрузите macOS и повторите попытку."
+        }
+        Text::UpdaterSessionServerUnverified => {
+            "Обновление отложено. Не удалось проверить запись о владении установкой. Не удаляйте её, чтобы запустить обновление принудительно."
         }
         Text::UpdaterRecoveryError => {
             "Незавершённое обновление требует ручного восстановления. Закройте затронутые копии Guild перед продолжением."

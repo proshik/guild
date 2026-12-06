@@ -75,17 +75,55 @@ pub(super) fn search<T: EventListener>(
     for (index, row) in rows.into_iter().enumerate() {
         term.grid_mut()[Line(index as i32 - history as i32)] = row;
     }
+    let matches = scan(&term, -(history as i32)..lines as i32, query, stale)?;
+    Some(Results {
+        matches,
+        revision: expected,
+    })
+}
+
+pub(super) fn search_projection(
+    screen: Arc<guild_session::server::screen::Screen>,
+    expected: u64,
+    revision: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    query: find::Query,
+) -> Option<Results> {
+    let stale = || cancel.load(Ordering::Acquire) || revision.load(Ordering::Acquire) != expected;
+    let grid = super::view::projected::grid(&screen, 0..screen.rows.len(), stale)?;
+    let offset = (screen.header.first_row - screen.header.viewport_row) as i32;
+    let matches = scan(&grid, 0..screen.rows.len() as i32, query, stale)?
+        .into_iter()
+        .map(|range| {
+            let (mut start, mut end) = range.into_inner();
+            start.line += offset;
+            end.line += offset;
+            start..=end
+        })
+        .collect();
+    Some(Results {
+        matches,
+        revision: expected,
+    })
+}
+
+fn scan<T: EventListener>(
+    term: &Term<T>,
+    rows: std::ops::Range<i32>,
+    query: find::Query,
+    stale: impl Fn() -> bool,
+) -> Option<Vec<Match>> {
+    let columns = term.columns();
     let mut regex = find::compile(&query).ok()?;
     let mut matches = Vec::new();
-    // A hard line ends the terminal regex input. Keep wrapped cells together
-    // and check cancellation between logical lines, including no-match scans.
-    let mut line = -(history as i32);
-    while line < lines as i32 {
+    // A hard line ends the terminal regex input; check cancellation between logical lines.
+    let mut line = rows.start;
+    while line < rows.end {
         if stale() {
             return None;
         }
         let start = line;
-        while line < lines as i32 - 1
+        while line < rows.end - 1
             && term.grid()[Line(line)][Column(columns - 1)]
                 .flags
                 .contains(alacritty_terminal::term::cell::Flags::WRAPLINE)
@@ -99,7 +137,7 @@ pub(super) fn search<T: EventListener>(
             Point::new(Line(start), Column(0)),
             Point::new(Line(line), Column(columns - 1)),
             Direction::Right,
-            &term,
+            term,
             &mut regex,
         ) {
             if stale() {
@@ -109,10 +147,7 @@ pub(super) fn search<T: EventListener>(
         }
         line += 1;
     }
-    (!stale()).then_some(Results {
-        matches,
-        revision: expected,
-    })
+    (!stale()).then_some(matches)
 }
 #[cfg(test)]
 mod tests {

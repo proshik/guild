@@ -383,7 +383,7 @@ fn retained_terminal_count_matrix_keeps_final_output_and_sleeps(cx: &mut TestApp
                 terminal.read_with(cx, |tab, _| {
                     use alacritty_terminal::grid::Dimensions;
                     use alacritty_terminal::index::Line;
-                    let term = tab.emulator.term().lock().unwrap();
+                    let term = tab.emulator.term().unwrap().lock().unwrap();
                     let mut text = String::new();
                     for line in -(term.history_size() as i32)..term.screen_lines() as i32 {
                         for column in 0..term.columns() {

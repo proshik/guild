@@ -392,6 +392,12 @@ impl crate::Root {
         prepared: Option<PreparedPi>,
         cx: &mut gpui::Context<Self>,
     ) -> crate::Body {
+        if let Err(error) = super::server::require_embedded(cx) {
+            return crate::Body::Broken {
+                session,
+                reason: error.to_string(),
+            };
+        }
         if prepared.is_none() {
             if let Err(reason) = self.check_managed_pi_launch(session) {
                 return crate::Body::Broken { session, reason };

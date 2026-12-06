@@ -23,6 +23,7 @@ pub(crate) enum Setting {
     CodeFont,
     ActionBarOrder,
     OpenInApps,
+    TerminalMode,
     TerminalFont,
     TerminalSize,
     Copy,
@@ -75,6 +76,7 @@ impl Setting {
         Self::CodeFont,
         Self::ActionBarOrder,
         Self::OpenInApps,
+        Self::TerminalMode,
         Self::TerminalFont,
         Self::TerminalSize,
         Self::Copy,
@@ -246,6 +248,12 @@ impl Setting {
                 Text::SettingsActionBar,
                 Text::ActionBarItemOrder,
                 "action_bar_order",
+            ),
+            Self::TerminalMode => (
+                Section::Terminal,
+                Text::TerminalMode,
+                Text::TerminalMode,
+                "terminal_mode",
             ),
             Self::TerminalFont => (
                 Section::Terminal,
@@ -674,13 +682,32 @@ mod tests {
             keys.len(),
             // 44 with Customize theme; 45 with the
             // Sessions mode's Settled threshold; 46 with GitLab merge
-            // requests, GLD-063; 47 with Pi launch command, GLD-097.
-            47 + usize::from(cfg!(all(
+            // requests, GLD-063; 47 with Pi launch command, GLD-097;
+            // 48 with Terminal mode, GLD-011.
+            48 + usize::from(cfg!(all(
                 target_os = "macos",
                 feature = "adaptive-terminal-refresh"
             )))
         );
         assert_eq!(Setting::TerminalFont.info().0, Section::Terminal);
+        assert_eq!(
+            Setting::TerminalMode.info(),
+            (
+                Section::Terminal,
+                Text::TerminalMode,
+                Text::TerminalMode,
+                "terminal_mode"
+            )
+        );
+        for (language, title) in [
+            (guild_session::Language::English, "Terminal mode"),
+            (guild_session::Language::Russian, "Режим терминала"),
+        ] {
+            let ui = Ui(language);
+            assert_eq!(ui.text(Text::TerminalMode), title);
+            assert!(Setting::TerminalMode.matches(title, "", ui));
+            assert!(Setting::TerminalMode.matches("terminal_mode", "", ui));
+        }
         assert_eq!(Setting::Log.info().0, Section::General);
         assert_eq!(Setting::SettleAfter.info().0, Section::Sessions);
         assert_eq!(keys.len(), Setting::ALL.len(), "no duplicate settings keys");

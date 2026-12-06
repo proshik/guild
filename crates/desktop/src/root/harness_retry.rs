@@ -184,6 +184,11 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
+        if let Err(error) = super::server::require_embedded(cx) {
+            self.warn(error.to_string());
+            cx.notify();
+            return;
+        }
         let Some(Body::Terminal {
             session,
             view,

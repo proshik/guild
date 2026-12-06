@@ -16,6 +16,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(result) = guild_desktop::system::pi_runtime::entry(&private_args) {
         return result.map_err(|failure| anyhow::anyhow!("Pi runtime launch stopped: {failure}"));
     }
+    if let Some(result) = guild_desktop::update::swap::legacy_entry(&private_args) {
+        return result.map_err(|failure| anyhow::anyhow!("swap-guild: {failure}"));
+    }
     if let Some(result) = guild_desktop::update::helper::entry(&private_args) {
         return result.map_err(|failure| anyhow::anyhow!("update helper stopped: {failure:?}"));
     }
@@ -40,6 +43,8 @@ fn main() -> anyhow::Result<()> {
     // Before anything opens a file it keeps: the Dock gives 256, and thirty
     // agent sessions use them up. After logging, so a refusal is written down.
     guild_desktop::system::open_files::raise();
+    let startup = guild_desktop::DesktopStartup::qualify(&paths::state_dir())
+        .map_err(|error| anyhow::anyhow!("Desktop state is unavailable: {error}"))?;
     // Cache this instance's identity before any window can initiate another update.
     let update_startup =
         match guild_session::update::transaction::Startup::capture(paths::state_dir()) {
@@ -61,6 +66,7 @@ fn main() -> anyhow::Result<()> {
     gpui_kit::application()
         .with_assets(guild_desktop::icons::Icons)
         .run(|cx: &mut App| {
+            startup.install(cx);
             // **First, before anything is measured or drawn.** A face
             // registered after the first frame is a first frame in
             // somebody else's font, and the jump is visible.

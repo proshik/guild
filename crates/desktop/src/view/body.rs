@@ -60,6 +60,13 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> gpui::AnyElement {
         let focused = area == self.focused_area();
+        if focused
+            && self.session_server_recovery
+            && self.settings_in_front().is_none()
+            && let Some(recovery) = self.render_server_recovery(cx)
+        {
+            return recovery;
+        }
         let tab = self
             .area_front(area)
             .and_then(|id| self.tabs.iter().find(|tab| tab.id == id));
@@ -83,7 +90,9 @@ impl Root {
             // page, drawn where the hints are — M5.11's decision 15.
             None => match self.settings_page {
                 Some(section) => self.render_settings(section, SettingsHost::Window, cx),
-                None => self.render_nothing_open(area, focused, window, cx),
+                None => self
+                    .render_server_recovery(cx)
+                    .unwrap_or_else(|| self.render_nothing_open(area, focused, window, cx)),
             },
         }
     }
@@ -112,6 +121,18 @@ impl Root {
             Body::Process { run } => self.render_process(*run, pane, cx),
             // The right button records the terminal and opens its menu —
             // M5.12. The terminal itself hears only the left button.
+            Body::Terminal { view, .. }
+                if view.read(cx).awaits_remote_screen()
+                    && let Some(recovery) = self.render_server_recovery(cx) =>
+            {
+                recovery
+            }
+            Body::Broken { .. }
+                if crate::root::server::restore_blocked(cx)
+                    && let Some(recovery) = self.render_server_recovery(cx) =>
+            {
+                recovery
+            }
             Body::Terminal { view, facts, .. } => {
                 let at = crate::view::menu::TerminalAt::Tab(tab);
                 let failure = facts.failure().map(|failure| {

@@ -1092,6 +1092,10 @@ pub mod tooltip {
 }
 
 /// The supplied worktree deletion reference, measured at 2× capture scale.
+pub mod session_server {
+    pub const RECOVERY_WIDTH: gpui::Rems = super::from_px(560.);
+}
+
 pub mod worktree_confirmation {
     use super::from_px;
     use gpui::Rems;

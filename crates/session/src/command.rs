@@ -285,6 +285,35 @@ pub enum Command {
     },
 }
 
+/// The terminal backend reported by the existing Desktop status command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TerminalBackend {
+    /// The Desktop owns terminals in this state directory.
+    Standalone,
+    /// The local server owns terminals in this state directory.
+    ExperimentalServer {
+        /// Current connection observed by the answering window.
+        #[serde(flatten)]
+        connection: ServerConnection,
+    },
+}
+
+/// Qualification of the selected server connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "connection", rename_all = "snake_case")]
+pub enum ServerConnection {
+    /// The window is establishing a connection.
+    Connecting,
+    /// The window qualified this instance by handshake.
+    Running {
+        /// Identity of this server instance.
+        boot: uuid::Uuid,
+    },
+    /// The window could not qualify a connection.
+    Unverified,
+}
+
 /// What the window answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
@@ -330,6 +359,9 @@ pub enum Answer {
     Status {
         /// Every root the window has open.
         projects: Vec<Project>,
+        /// Backend of the answering window, not a second CLI destination.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_backend: Option<TerminalBackend>,
     },
     /// The worktrees, as [`Command::WorktreeList`] asks for them.
     Worktrees {

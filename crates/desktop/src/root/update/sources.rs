@@ -520,6 +520,9 @@ impl Root {
                         _ => transaction::Failure::Storage,
                     });
                 }
+                if let Some(notice) = error.installation_notice() {
+                    self.warn(self.ui().text(notice).into());
+                }
                 self.update.checking = false;
                 self.update.downloading = false;
                 if self.update.caching

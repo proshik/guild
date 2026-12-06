@@ -9,11 +9,18 @@ pub enum Item {
     OpenIn,
     /// Recover terminal jobs.
     TerminalJobs,
+    /// The active local session server.
+    SessionServer,
 }
 
 impl Item {
     /// Default left-to-right order; future controls append here.
-    pub const ALL: [Self; 3] = [Self::Usage, Self::OpenIn, Self::TerminalJobs];
+    pub const ALL: [Self; 4] = [
+        Self::Usage,
+        Self::OpenIn,
+        Self::TerminalJobs,
+        Self::SessionServer,
+    ];
 
     /// Stable settings identifier, independent of translated labels.
     pub fn id(self) -> &'static str {
@@ -21,6 +28,7 @@ impl Item {
             Self::Usage => "usage",
             Self::OpenIn => "open_in",
             Self::TerminalJobs => "terminal_jobs",
+            Self::SessionServer => "session_server",
         }
     }
 }

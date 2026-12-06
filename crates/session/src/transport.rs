@@ -32,7 +32,7 @@ pub struct Stop {
     pub timeouts: std::sync::atomic::AtomicUsize,
 }
 impl Stop {
-    fn new() -> io::Result<Arc<Self>> {
+    pub fn new() -> io::Result<Arc<Self>> {
         // std UnixStream::pair creates CLOEXEC descriptors. Verify rather than
         // exposing a non-CLOEXEC fallback to concurrent child construction.
         let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
@@ -277,6 +277,37 @@ pub fn nonblocking(fd: i32) -> io::Result<()> {
     }
     Ok(())
 }
+/// Revocable authority carried by a queued input operation down to its writes.
+pub struct WriteGrant {
+    gate: Mutex<()>,
+    stop: Arc<Stop>,
+    wake: Arc<WakeDescriptor>,
+}
+
+impl WriteGrant {
+    /// Issue a write authority with a local wake for stalled writers.
+    pub fn new() -> io::Result<Self> {
+        let stop = Stop::new()?;
+        let wake = stop.descriptor()?;
+        Ok(Self {
+            gate: Mutex::new(()),
+            stop,
+            wake,
+        })
+    }
+
+    /// After this returns no syscall can write more bytes on the old grant.
+    pub fn revoke(&self) {
+        let _gate = self.gate.lock().unwrap();
+        self.stop.store(true, Ordering::Release);
+    }
+
+    /// An already revoked operation cannot be newly queued.
+    pub fn is_active(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+    }
+}
+
 pub type Deadline = Arc<Mutex<Option<std::time::Instant>>>;
 pub struct Interruptible<T> {
     inner: T,
@@ -303,7 +334,13 @@ impl<T: AsRawFd> Interruptible<T> {
         self.ready(libc::POLLIN)
     }
     fn ready(&self, events: i16) -> io::Result<()> {
+        self.ready_granted(events, None).map(|_| ())
+    }
+    fn ready_granted(&self, events: i16, grant: Option<&WriteGrant>) -> io::Result<bool> {
         loop {
+            if grant.is_some_and(|grant| !grant.is_active()) {
+                return Ok(false);
+            }
             if self.stop.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -316,7 +353,7 @@ impl<T: AsRawFd> Interruptible<T> {
                 if remaining.is_zero() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "LSP frame assembly deadline exceeded",
+                        "transport IO deadline exceeded",
                     ));
                 }
                 remaining
@@ -337,12 +374,17 @@ impl<T: AsRawFd> Interruptible<T> {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: grant.map_or(-1, |grant| grant.wake.reader.as_raw_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             #[cfg(any(test, feature = "test-support"))]
             self.stop.begin_wait();
-            // SAFETY: two live locally owned descriptors and writable pollfds.
-            // Normal idle waits indefinitely; only an active frame has a timer.
-            let n = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, timeout) };
+            // A negative descriptor is ignored when there is no individual grant.
+            let n =
+                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) };
             #[cfg(any(test, feature = "test-support"))]
             self.stop.end_wait(n == 0);
             if n > 0 {
@@ -352,7 +394,7 @@ impl<T: AsRawFd> Interruptible<T> {
                         "transport stopped",
                     ));
                 }
-                return Ok(());
+                return Ok(descriptors[2].revents == 0);
             }
             if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 return Err(io::Error::last_os_error());
@@ -375,6 +417,36 @@ impl<T: AsRawFd + Read> Read for Interruptible<T> {
         }
     }
 }
+impl<T: AsRawFd + Write> Interruptible<T> {
+    /// Write a whole operation, unless its authority is revoked. `false` can
+    /// mean a prefix was already written, and does not authorize any replay.
+    pub fn write_granted(&mut self, mut bytes: &[u8], grant: &WriteGrant) -> io::Result<bool> {
+        while !bytes.is_empty() {
+            if !self.ready_granted(libc::POLLOUT, Some(grant))? {
+                return Ok(false);
+            }
+            // Only the nonblocking syscall is serialized against revocation, not poll.
+            let gate = grant.gate.lock().unwrap();
+            if !grant.is_active() {
+                return Ok(false);
+            }
+            let written = self.inner.write(bytes);
+            drop(gate);
+            match written {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => bytes = &bytes[count..],
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl<T: AsRawFd + Write> Write for Interruptible<T> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         loop {

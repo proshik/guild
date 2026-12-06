@@ -47,6 +47,12 @@ pub enum Failure {
     Changed,
     /// Another transaction or unexpected destination prevents safe progress.
     Conflict,
+    /// The installation has a live session server.
+    ServerInUse,
+    /// A witness still identifies an unconfirmed shutdown on this OS boot.
+    ServerRestartMac,
+    /// The installation's cleanup evidence cannot be read or verified.
+    ServerUnverified,
     /// A filesystem publication or move failed.
     Storage,
     /// The current owner cancelled work.
@@ -60,6 +66,17 @@ pub enum Failure {
     /// The acknowledgement does not identify this new instance.
     InvalidAck,
 }
+impl From<super::installation::Blocked> for Failure {
+    fn from(blocked: super::installation::Blocked) -> Self {
+        use super::installation::Blocked;
+        match blocked {
+            Blocked::InUse => Self::ServerInUse,
+            Blocked::RestartMac => Self::ServerRestartMac,
+            Blocked::Unverified => Self::ServerUnverified,
+        }
+    }
+}
+
 /// Fingerprint of actual app bytes, distinct from release ordering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

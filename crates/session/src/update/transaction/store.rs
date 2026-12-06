@@ -1,5 +1,5 @@
 use super::{fs::Directory, *};
-use crate::update::{Artifact, Origin, lock::FileLock};
+use crate::update::{Artifact, Origin, installation::Replacement, lock::FileLock};
 use std::{
     fs as disk,
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -133,6 +133,15 @@ impl Store {
         }
         Ok(Some(receipt))
     }
+    /// Reserve an unjournaled replacement only when there is no journal to recover.
+    pub fn legacy_replacement(destination: &Path) -> Result<Replacement, Failure> {
+        let fence = Replacement::acquire(destination).map_err(Failure::from)?;
+        if exists(&active_path(destination))? {
+            return Err(Failure::Conflict);
+        }
+        Ok(fence)
+    }
+
     /// Replace only after authenticated helper handoff and observed parent exit.
     pub fn execute(&self, id: Uuid, cancel: &AtomicBool) -> Result<Receipt, Failure> {
         self.execute_with(id, cancel, &Native, Duration::from_secs(60), &mut |_, _| {
@@ -255,6 +264,8 @@ impl Store {
         }
         let parent = Directory::open(destination.parent().ok_or(Failure::Invalid)?)
             .map_err(|_| Failure::Changed)?;
+        let _launch =
+            crate::update::installation::launch(&destination).map_err(|_| Failure::Conflict)?;
         let _lock = lock(&parent, &destination)?;
         if exists(&active_path(&destination))? {
             return Err(Failure::Conflict);
@@ -341,11 +352,38 @@ impl Store {
         budget: Duration,
         hook: &mut impl FnMut(Boundary, &Receipt) -> Result<(), Failure>,
     ) -> Result<Receipt, Failure> {
-        let mut receipt = self.load(id)?;
+        let receipt = self.load(id)?;
+        let reservation = reserve(&receipt)?;
+        self.execute_locked(receipt, &reservation, cancel, platform, budget, hook)
+    }
+    pub(super) fn execute_reserved(
+        &self,
+        receipt: Receipt,
+        reservation: Replacement,
+        cancel: &AtomicBool,
+    ) -> Result<Receipt, Failure> {
+        self.execute_locked(
+            receipt,
+            &reservation,
+            cancel,
+            &Native,
+            Duration::from_secs(60),
+            &mut |_, _| Ok(()),
+        )
+    }
+    fn execute_locked(
+        &self,
+        mut receipt: Receipt,
+        _reservation: &Replacement,
+        cancel: &AtomicBool,
+        platform: &impl Platform,
+        budget: Duration,
+        hook: &mut impl FnMut(Boundary, &Receipt) -> Result<(), Failure>,
+    ) -> Result<Receipt, Failure> {
         let parent = Directory::open(receipt.destination.parent().ok_or(Failure::Invalid)?)
             .map_err(|_| Failure::Changed)?;
         let _lock = lock(&parent, &receipt.destination)?;
-        self.authorize(&receipt, &parent)?;
+        receipt = self.reload_here(&receipt, &parent)?;
         let mut launched = false;
         let result = (|| {
             check_cancel(cancel)?;
@@ -451,10 +489,11 @@ impl Store {
         platform: &impl Platform,
     ) -> Result<Receipt, Failure> {
         let mut receipt = self.load(id)?;
+        let _reservation = reserve(&receipt)?;
         let parent = Directory::open(receipt.destination.parent().ok_or(Failure::Invalid)?)
             .map_err(|_| Failure::Changed)?;
         let _lock = lock(&parent, &receipt.destination)?;
-        self.authorize(&receipt, &parent)?;
+        receipt = self.reload_here(&receipt, &parent)?;
         check_cancel(cancel)?;
         match choice {
             Recovery::RestorePrevious => {
@@ -603,6 +642,14 @@ impl Store {
         )
         .map_err(|_| Failure::Storage)
     }
+    fn reload_here(&self, receipt: &Receipt, parent: &Directory) -> Result<Receipt, Failure> {
+        let now = self.load(receipt.id)?;
+        if now.destination != receipt.destination || now.nonce != receipt.nonce {
+            return Err(Failure::Changed);
+        }
+        self.authorize(&now, parent)?;
+        Ok(now)
+    }
     fn authorize(&self, receipt: &Receipt, parent: &Directory) -> Result<(), Failure> {
         receipt.check_parent(parent)?;
         let active: Active = read(&active_path(&receipt.destination), 4096)?;
@@ -712,6 +759,12 @@ fn active_path(destination: &Path) -> PathBuf {
             .unwrap_or_default()
             .to_string_lossy()
     ))
+}
+pub(super) fn reserve(receipt: &Receipt) -> Result<Replacement, Failure> {
+    let parent = Directory::open(receipt.destination.parent().ok_or(Failure::Invalid)?)
+        .map_err(|_| Failure::Changed)?;
+    receipt.check_parent(&parent)?;
+    Replacement::acquire(&receipt.destination).map_err(Failure::from)
 }
 fn lock(parent: &Directory, destination: &Path) -> Result<FileLock, Failure> {
     parent.revalidate().map_err(|_| Failure::Changed)?;

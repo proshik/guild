@@ -305,7 +305,7 @@ impl Root {
                                                 .filter(|row| row.info().0 == section)
                                             {
                                                 let group = row.info().1;
-                                                if !groups.contains(&group) {
+                                                if group != Text::TerminalMode && !groups.contains(&group) {
                                                     groups.push(group);
                                                 }
                                             }

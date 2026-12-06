@@ -1,16 +1,20 @@
 //! Parser-owned shell metadata. Missing location authority never falls back to
 //! a later cwd. Structural changes may revoke locations conservatively.
-use alacritty_terminal::index::{Line, Point};
+use alacritty_terminal::{
+    index::{Column, Line, Point},
+    term::TermMode,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
+use unicode_width::UnicodeWidthChar;
 #[derive(Clone, Debug)]
-struct Span {
-    start: usize,
-    end: usize,
-    cwd: Arc<Option<PathBuf>>,
+pub(super) struct Span {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) cwd: Arc<Option<PathBuf>>,
 }
 #[derive(Clone, Debug)]
 pub struct Command {
@@ -25,18 +29,36 @@ pub struct ShellState {
     current: Arc<Option<PathBuf>>,
     locations: BTreeMap<i64, Vec<Span>>,
     // Stable row = grid row + origin; scrolling never rewrites retained rows.
-    origin: i64,
-    partial_region: bool,
+    pub(super) origin: i64,
+    pub(super) surface_epoch: u64,
+    pub(super) input_grant: Option<Arc<guild_session::transport::WriteGrant>>,
+    partial_region_end: Option<i32>,
     // Commands retain their capture origin; translate only when a caller asks.
     commands: VecDeque<(Command, i64)>,
     pub integrated: bool,
     pub navigation: Option<(Point, usize)>,
     local_hostname: String,
-    before: Option<(Point, bool, usize, usize)>,
-    alternate: bool,
+    before: Option<Before>,
+    primary: Option<ParkedScreen>,
     /// What the program says it is doing — OSC 7501.
     records: super::program_status::Records,
 }
+
+struct Before {
+    at: Point,
+    width: Option<usize>,
+    wraps: bool,
+}
+
+struct ParkedScreen {
+    current: Arc<Option<PathBuf>>,
+    locations: BTreeMap<i64, Vec<Span>>,
+    commands: VecDeque<(Command, i64)>,
+    origin: i64,
+    integrated: bool,
+    navigation: Option<(Point, usize)>,
+}
+
 impl ShellState {
     /// The program's status records — OSC 7501.
     pub fn status_records(&self) -> &super::program_status::Records {
@@ -57,12 +79,14 @@ impl ShellState {
             locations: BTreeMap::new(),
             commands: VecDeque::new(),
             origin: 0,
-            partial_region: false,
+            surface_epoch: 0,
+            input_grant: None,
+            partial_region_end: None,
             integrated: false,
             navigation: None,
             local_hostname: hostname,
             before: None,
-            alternate: false,
+            primary: None,
             records: Default::default(),
         }
     }
@@ -77,7 +101,10 @@ impl ShellState {
         match event {
             Semantic::Cwd(uri) => self.apply_cwd(&uri),
             Semantic::ProgramStatus(report) => self.records.apply(report),
-            Semantic::Reset => self.records.reset(),
+            Semantic::Reset => {
+                self.records.reset();
+                self.invalidate_surfaces();
+            }
             Semantic::PromptStarted => self.records.end_active(),
             Semantic::Command(payload) => {
                 // A prompt beginning means the program that was working or
@@ -92,65 +119,66 @@ impl ShellState {
                     self.command(&payload, grid.cursor.point);
                 }
             }
-            Semantic::BeforeInput | Semantic::BeforeLinefeed => {
-                if self.partial_region {
-                    self.invalidate();
-                }
-                self.before = Some((
-                    grid.cursor.point,
-                    grid.cursor.input_needs_wrap,
-                    term.history_size(),
-                    term.screen_lines(),
-                ));
+            Semantic::BeforeInput(ch) => {
+                self.before = ch.width().and_then(|width| {
+                    let at = grid.cursor.point;
+                    let wide_at_end = at.column.0 + width > grid.columns();
+                    let wrap_enabled = term.mode().contains(TermMode::LINE_WRAP);
+                    if wide_at_end && !wrap_enabled {
+                        return None;
+                    }
+                    Some(Before {
+                        at,
+                        width: Some(width),
+                        wraps: width != 0
+                            && wrap_enabled
+                            && (grid.cursor.input_needs_wrap || wide_at_end),
+                    })
+                });
+            }
+            Semantic::BeforeLinefeed => {
+                self.before = Some(Before {
+                    at: grid.cursor.point,
+                    width: None,
+                    wraps: true,
+                });
             }
             Semantic::AfterInput | Semantic::AfterLinefeed => {
-                let Some((before, wrapped, history, lines)) = self.before.take() else {
+                let Some(before) = self.before.take() else {
                     return;
                 };
-                let at = grid.cursor.point;
-                let linefeed = matches!(event, Semantic::AfterLinefeed);
-                let scrolled = term.history_size() > history
-                    || (before.line.0 == lines as i32 - 1
-                        && at.line == before.line
-                        && (linefeed || at.column.0 < before.column.0));
-                if scrolled {
-                    self.scroll(1, term.history_size());
-                } else if linefeed && at.line == before.line {
-                    self.invalidate();
-                }
-                if !linefeed {
-                    if at == before && (wrapped || !grid.cursor.input_needs_wrap) {
-                        self.locations.remove(&(self.origin + i64::from(at.line.0)));
-                        return;
+                let end = self
+                    .partial_region_end
+                    .unwrap_or(term.screen_lines() as i32);
+                if before.wraps && before.at.line.0 + 1 == end {
+                    if self.partial_region_end.is_some() {
+                        self.invalidate();
+                    } else {
+                        self.scroll(1, term.history_size());
                     }
-                    let start = if wrapped || at.column.0 < before.column.0 {
-                        Point::new(at.line, alacritty_terminal::index::Column(0))
+                }
+                if let Some(width) = before.width {
+                    let at = grid.cursor.point;
+                    let start = if before.wraps {
+                        Point::new(at.line, Column(0))
                     } else {
-                        before
+                        before.at
                     };
-                    let width = if grid[start]
-                        .flags
-                        .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR)
-                    {
-                        2
-                    } else {
-                        1
-                    };
-                    if term
-                        .mode()
-                        .contains(alacritty_terminal::term::TermMode::INSERT)
-                    {
-                        // Input may first wrap into another row.
+                    if width == 0 || term.mode().contains(TermMode::INSERT) {
                         self.locations
                             .remove(&(self.origin + i64::from(start.line.0)));
                     }
-                    self.write(start, width);
+                    if width > 0 {
+                        self.write(start, width);
+                    }
                 }
             }
             Semantic::Region(top, bottom) => {
-                if top < bottom.unwrap_or(term.screen_lines()) {
-                    self.partial_region =
-                        top != 1 || bottom.is_some_and(|b| b != term.screen_lines());
+                let end = bottom.unwrap_or(term.screen_lines());
+                if top < end {
+                    let end = end.min(term.screen_lines());
+                    self.partial_region_end =
+                        (top != 1 || end != term.screen_lines()).then_some(end as i32);
                     self.invalidate();
                 }
             }
@@ -185,18 +213,56 @@ impl ShellState {
                 });
             }
             Semantic::Revoke => {
-                self.invalidate();
+                self.invalidate_surfaces();
                 self.current = Arc::new(None);
+                if let Some(primary) = &mut self.primary {
+                    primary.current = self.current.clone();
+                }
             }
             Semantic::CheckScreen => {
                 let alternate = term
                     .mode()
                     .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
-                if alternate != self.alternate {
-                    self.invalidate();
-                    self.alternate = alternate;
+                if alternate != self.primary.is_some() {
+                    self.switch_screen(alternate);
                 }
             }
+        }
+    }
+
+    fn switch_screen(&mut self, alternate: bool) {
+        self.advance_epoch();
+        if alternate {
+            self.primary = Some(ParkedScreen {
+                current: self.current.clone(),
+                locations: std::mem::take(&mut self.locations),
+                commands: std::mem::take(&mut self.commands),
+                origin: std::mem::take(&mut self.origin),
+                integrated: self.integrated,
+                navigation: self.navigation.take(),
+            });
+        } else if let Some(primary) = self.primary.take() {
+            self.current = primary.current;
+            self.locations = primary.locations;
+            self.commands = primary.commands;
+            self.origin = primary.origin;
+            self.integrated = primary.integrated;
+            self.navigation = primary.navigation;
+        }
+    }
+
+    pub(super) fn resize(&mut self) {
+        self.partial_region_end = None;
+        self.invalidate_surfaces();
+    }
+
+    fn invalidate_surfaces(&mut self) {
+        self.invalidate();
+        if let Some(primary) = &mut self.primary {
+            primary.integrated = true;
+            primary.locations.clear();
+            primary.commands.clear();
+            primary.navigation = None;
         }
     }
     pub fn cwd(&self) -> Option<&Path> {
@@ -390,6 +456,10 @@ impl ShellState {
             self.commands.pop_front();
         }
     }
+    pub(super) fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+
     pub fn commands(&self) -> Vec<Command> {
         self.commands
             .iter()
@@ -410,7 +480,21 @@ impl ShellState {
             .collect()
     }
 
+    pub(super) fn locations_in(&self, line: i32) -> &[Span] {
+        self.locations
+            .get(&(self.origin + i64::from(line)))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn advance_epoch(&mut self) {
+        if let Some(grant) = self.input_grant.take() {
+            grant.revoke();
+        }
+        self.surface_epoch += 1;
+    }
+
     pub fn invalidate(&mut self) {
+        self.advance_epoch();
         self.integrated = true;
         self.locations.clear();
         self.commands.clear();

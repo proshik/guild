@@ -1,6 +1,7 @@
 //! Shared application update vocabulary and persistence, independent of the window.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+pub mod installation;
 pub mod lock;
 mod preferences;
 pub use preferences::{PreferenceState, PreferenceStore};

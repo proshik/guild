@@ -178,6 +178,7 @@ impl Render for Root {
             std::mem::take(&mut self.focusing_front) || closed || window.focused(cx).is_none();
         if focusing
             && self.worktree_removal.is_none()
+            && self.session_server_prompt.is_none()
             && !self.clone_project.as_ref().is_some_and(|open| open.visible)
         {
             match self.active_body().map(|body| body.focus_handle(cx)) {
@@ -246,6 +247,7 @@ impl Render for Root {
                 cx,
             );
         }
+        self.settle_session_server_prompt(window, cx);
         if let Some(open) = &self.worktree_removal
             && !open.focus.iter().any(|focus| focus.is_focused(window))
         {
@@ -462,6 +464,10 @@ impl Render for Root {
             // Bindings are dispatched before either phase, so this does not
             // take a shortcut away.
             .capture_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, window, cx| {
+                if root.session_server_prompt_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if root.tab_launcher_key(event, window, cx) {
                     cx.stop_propagation();
                     return;
@@ -932,6 +938,7 @@ impl Render for Root {
             .children(self.render_new_worktree(cx))
             .children(self.render_clone_project(cx))
             .children(self.render_worktree_removal(cx))
+            .children(self.render_session_server_prompt(cx))
             .children(self.render_workspace_field(cx))
             .children(self.render_workspace_icon_picker(cx))
             .children(self.render_servers(cx))

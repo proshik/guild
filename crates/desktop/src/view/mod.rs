@@ -129,6 +129,7 @@ pub mod run;
 pub mod satellite;
 pub mod search;
 pub mod servers;
+pub(crate) mod session_server;
 pub mod settings;
 pub mod start;
 pub mod status;

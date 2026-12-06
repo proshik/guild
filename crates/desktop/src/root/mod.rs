@@ -51,6 +51,7 @@ pub mod render;
 pub mod run;
 pub mod satellites;
 pub mod search;
+pub(crate) mod server;
 pub(crate) mod session_page;
 pub mod sessions;
 pub mod settings;

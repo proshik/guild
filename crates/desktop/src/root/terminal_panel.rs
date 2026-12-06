@@ -47,6 +47,11 @@ impl Root {
     }
 
     pub(crate) fn new_panel_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = super::server::require_embedded(cx) {
+            self.fail(error.to_string());
+            cx.notify();
+            return;
+        }
         let Some(project) = self.active_project else {
             return;
         };
@@ -141,6 +146,7 @@ impl Root {
             .panel_terminals
             .get_mut(&project)
             .and_then(|tabs| tabs.remove(id))
+            && !self.close_remote_terminal(&entry.value, cx)
         {
             entry.value.update(cx, |terminal, _| terminal.let_go());
         }
@@ -153,7 +159,9 @@ impl Root {
     pub(crate) fn forget_panel_terminals(&mut self, project: ProjectId, cx: &mut Context<Self>) {
         if let Some(tabs) = self.panel_terminals.remove(&project) {
             for entry in tabs.entries() {
-                entry.value.update(cx, |terminal, _| terminal.let_go());
+                if !self.close_remote_terminal(&entry.value, cx) {
+                    entry.value.update(cx, |terminal, _| terminal.let_go());
+                }
             }
         }
     }

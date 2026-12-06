@@ -1,0 +1,19 @@
+[package]
+name = "guild-server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+guild-session = { path = "../session" }
+guild-terminal = { path = "../terminal", default-features = false }
+portable-pty = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+libc = { workspace = true }
+tempfile = { workspace = true }

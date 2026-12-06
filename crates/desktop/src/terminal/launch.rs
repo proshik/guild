@@ -1,7 +1,7 @@
 //! The desktop prepares launch policy; the runtime owns the PTY and child.
 use super::emulator::{GridSize, TerminalError};
 use guild_session::network::Environment;
-use guild_terminal::terminal::emulator::{Emulator as CoreEmulator, Launch};
+use guild_terminal::terminal::emulator::{CleanupReceipt, Emulator as CoreEmulator, Launch};
 use portable_pty::CommandBuilder;
 use std::{
     ffi::OsStr,
@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(super) struct DesktopLaunch {
+    cleanup: Option<CleanupReceipt>,
     #[cfg(feature = "native-preview")]
     pub(super) frame_generation: std::sync::Arc<crate::native_preview::frame_meter::Generation>,
 }
@@ -17,15 +18,24 @@ pub(super) struct DesktopLaunch {
 impl DesktopLaunch {
     pub(super) fn new() -> Self {
         Self {
+            cleanup: None,
             #[cfg(feature = "native-preview")]
             frame_generation: Default::default(),
         }
+    }
+
+    pub(super) fn embedded(cx: &mut gpui::App) -> Result<Self, TerminalError> {
+        crate::root::server::require_embedded(cx)?;
+        let mut launch = Self::new();
+        launch.cleanup = crate::root::server::track_launch(cx);
+        Ok(launch)
     }
 
     fn options(&self) -> Launch {
         Launch {
             hostname: crate::system::local_hostname().unwrap_or_default(),
             version: env!("CARGO_PKG_VERSION").into(),
+            cleanup: self.cleanup.clone(),
             #[cfg(feature = "native-preview")]
             probe: Some({
                 let generation = self.frame_generation.clone();

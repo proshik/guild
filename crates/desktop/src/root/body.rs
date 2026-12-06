@@ -143,6 +143,37 @@ impl Body {
 }
 
 impl Body {
+    pub(super) fn server_shell(
+        session: SessionId,
+        cwd: &std::path::Path,
+        restore: bool,
+        settings: &Settings,
+        theme: theme::Theme,
+        start: &terminal::view::StartSize,
+        cx: &mut gpui::Context<crate::Root>,
+    ) -> Self {
+        let look = terminal::view::Look {
+            copy_on_select: settings.copy_on_select,
+            adaptive_terminal_refresh: settings.adaptive_terminal_refresh,
+            font_size: settings.terminal_font_size,
+            font: settings.terminal_font.clone(),
+            theme,
+            ui: Ui(settings.language),
+        };
+        match terminal::view::open_server_shell(session, cwd, restore, look, start, cx) {
+            Ok(view) => {
+                let facts = view.read(cx).facts().clone();
+                facts.listen(cx.entity_id());
+                Self::Terminal {
+                    session,
+                    view,
+                    facts,
+                }
+            }
+            Err(reason) => Self::Broken { session, reason },
+        }
+    }
+
     /// Open a tab's content.
     ///
     /// `conversation` is required by every agent harness. A plain shell
@@ -225,6 +256,18 @@ impl Body {
         prepared_pi: Option<super::pi_managed::PreparedPi>,
         cx: &mut gpui::Context<crate::Root>,
     ) -> Self {
+        if super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            return if runs == Runs::Shell {
+                Self::server_shell(session, cwd, false, settings, theme, start, cx)
+            } else {
+                Self::Broken {
+                    session,
+                    reason: super::server::UNAVAILABLE.into(),
+                }
+            };
+        }
         let root = cx.entity_id();
         let permission_mode = settings.permission_mode;
         let look = terminal::view::Look {

@@ -433,21 +433,16 @@ pub fn expanded_size(app: &Path, cancel: &AtomicBool) -> Result<u64, String> {
     }
     Ok(bytes)
 }
-/// Fingerprint the verified code seal and its resource envelope, not build time.
-/// Final-copy validation must also verify codesign and exact embedded metadata.
+/// The v1 journal hashes these three files. Bundle validation verifies the signed server separately.
 pub fn seal(app: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let mut digest = Sha256::new();
     digest.update(b"Guild bundle seal v1\0");
-    for path in [
+    for name in [
         "Contents/MacOS/guild-desktop",
         "Contents/MacOS/guild",
         "Contents/_CodeSignature/CodeResources",
-    ]
-    .map(|name| app.join(name))
-    .into_iter()
-    .chain(server_path(app)?)
-    {
-        let (bytes, hash) = hash_file(&path, cancel)?;
+    ] {
+        let (bytes, hash) = hash_file(&app.join(name), cancel)?;
         digest.update(bytes.to_le_bytes());
         digest.update(hash.as_bytes());
     }
@@ -653,6 +648,45 @@ mod tests {
         .unwrap();
         app
     }
+    #[test]
+    fn a_signed_server_bundle_keeps_the_v1_fingerprint() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fixture(root.path(), &"d".repeat(40));
+        let cancel = AtomicBool::new(false);
+        fs::copy(
+            std::env::current_exe().unwrap(),
+            app.join(SERVER_EXECUTABLE),
+        )
+        .unwrap();
+        fs::write(app.join(SERVER_MARKER), b"1\n").unwrap();
+        tool(
+            "/usr/bin/codesign",
+            &[
+                "--force".as_ref(),
+                "--deep".as_ref(),
+                "--sign".as_ref(),
+                "-".as_ref(),
+                app.as_os_str(),
+            ],
+            &cancel,
+        )
+        .unwrap();
+        validate(&app, None, &cancel).unwrap();
+
+        let mut v1 = Sha256::new();
+        v1.update(b"Guild bundle seal v1\0");
+        for file in [
+            "Contents/MacOS/guild-desktop",
+            "Contents/MacOS/guild",
+            "Contents/_CodeSignature/CodeResources",
+        ] {
+            let bytes = fs::read(app.join(file)).unwrap();
+            v1.update((bytes.len() as u64).to_le_bytes());
+            v1.update(hex(&Sha256::digest(bytes)).as_bytes());
+        }
+        assert_eq!(seal(&app, &cancel).unwrap(), hex(&v1.finalize()));
+    }
+
     #[test]
     fn declared_server_must_be_present_native_and_signed() {
         let root = tempfile::tempdir().unwrap();

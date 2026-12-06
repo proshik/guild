@@ -13,7 +13,7 @@ use alacritty_terminal::{
     },
 };
 use guild_session::server::screen::{CommandMark, Position, Row, Screen, Width};
-use std::{ops::Range, path::PathBuf};
+use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc};
 
 type Edge = (Position, Side);
 
@@ -122,7 +122,7 @@ impl LocalView {
                     let window =
                         logical.start.max(center.saturating_sub(16))..logical.end.min(center + 17);
                     let origin = screen.rows[window.start].line;
-                    let grid = grid(screen, window, || false).unwrap();
+                    let grid = grid(screen, window, false, || false).unwrap();
                     let p = relative(value, origin);
                     let range = Selection::new(SelectionType::Semantic, p, Side::Left)
                         .to_range(&grid)
@@ -295,6 +295,7 @@ fn logical_rows(screen: &Screen, center: usize) -> Range<usize> {
 pub(in crate::terminal) fn grid(
     screen: &Screen,
     rows: Range<usize>,
+    with_links: bool,
     cancel: impl Fn() -> bool,
 ) -> Option<Term<VoidListener>> {
     let cols = usize::from(screen.header.geometry[0]);
@@ -303,6 +304,7 @@ pub(in crate::terminal) fn grid(
         &GridSize::new(cols, rows.len().max(2)),
         VoidListener,
     );
+    let mut links = HashMap::new();
     for (line, row) in screen.rows[rows].iter().enumerate() {
         if cancel() {
             return None;
@@ -310,10 +312,16 @@ pub(in crate::terminal) fn grid(
         let target = &mut grid.grid_mut()[Line(line as i32)];
         let mut col = 0;
         for run in &row.runs {
-            let link = run
-                .link
-                .as_ref()
-                .map(|link| Hyperlink::new(Some(&link.id), link.uri.clone()));
+            let link = if with_links {
+                run.link.as_ref().map(|link| {
+                    links
+                        .entry(Arc::as_ptr(link))
+                        .or_insert_with(|| Hyperlink::new(Some(&link.id), link.uri.clone()))
+                        .clone()
+                })
+            } else {
+                None
+            };
             for glyph in &run.cells {
                 let mut cell = Cell {
                     c: glyph.base,
@@ -355,7 +363,7 @@ pub(super) fn link(
         ..(logical.end + 2).min(screen.rows.len()).min(center + 33);
     let origin = screen.rows[rows.start].line;
     let shift = (origin - screen.header.viewport_row) as i32;
-    let grid = grid(screen, rows, || false)?;
+    let grid = grid(screen, rows, true, || false)?;
     links::at(&grid, relative(at, origin), |found| {
         joined_exists(&found.clone().shift_lines(shift))
     })
@@ -410,7 +418,7 @@ mod tests {
     fn screen() -> Screen {
         let fixture = tempfile::tempdir().unwrap();
         let mut command = portable_pty::CommandBuilder::new("/bin/sh");
-        command.args(["-c", r#"printf '\033]133;A\007\033]133;B\007first12345needle\r\n\033]133;C\007界é\r\n\033]133;D;0\007\033]133;A\007\033]8;id=local;file:///fixture.rs\007click\033]8;;\007\r\n\033]2;projection-ready\007'; read ignored"#]);
+        command.args(["-c", r#"printf '\033]133;A\007\033]133;B\007first12345needle\r\n\033]133;C\007界é\r\n\033]133;D;0\007\033]133;A\007\033]8;id=local;file:///fixture.rs\007cl\033[1mic\033[22mk\033]8;;\007\r\n\033]2;projection-ready\007'; read ignored"#]);
         let term = Emulator::spawn_with(
             command,
             fixture.path(),
@@ -459,6 +467,13 @@ mod tests {
             .iter()
             .find(|row| row.plain_text().starts_with("click"))
             .unwrap();
+        let ordinal = (row.line - screen.header.first_row) as usize;
+        let text_only = grid(&screen, ordinal..ordinal + 1, false, || false).unwrap();
+        assert!(text_only.grid()[Line(0)][Column(2)].hyperlink().is_none());
+        let linked = grid(&screen, ordinal..ordinal + 1, true, || false).unwrap();
+        let first = linked.grid()[Line(0)][Column(0)].hyperlink().unwrap();
+        let styled = linked.grid()[Line(0)][Column(2)].hyperlink().unwrap();
+        assert!(std::ptr::eq(first.uri(), styled.uri()));
         let point = relative((row.line, 2), screen.header.viewport_row);
         let found = link(&screen, point, |_| true).unwrap();
         assert!(found.covers(point));

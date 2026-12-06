@@ -27,8 +27,15 @@ fn marker(at: &Path) -> String {
 }
 
 fn swap(new: &Path, old: &Path) -> std::process::Output {
+    let checkout = scratch("checkout");
+    let wrapper = checkout.join("scripts/swap-guild.sh");
+    let built = checkout.join("target/release/guild-desktop");
+    std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+    std::fs::copy(SCRIPT, &wrapper).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_guild-desktop"), built).unwrap();
     Command::new("sh")
-        .arg(SCRIPT)
+        .arg(wrapper)
         .arg(new)
         .arg(old)
         .output()

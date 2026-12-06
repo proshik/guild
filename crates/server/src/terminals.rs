@@ -70,11 +70,16 @@ pub(crate) struct Terminal {
 struct Closing {
     receipt: Option<Receiver<bool>>,
     deadline: Instant,
+    unverified: bool,
 }
 
 impl Terminal {
     pub(crate) fn is_closing(&self) -> bool {
         self.closing.is_some()
+    }
+
+    pub(crate) fn cleanup_unverified(&self) -> bool {
+        self.closing.as_ref().is_some_and(|close| close.unverified)
     }
 
     fn answer(&mut self, query: &reply::Reply) -> bool {
@@ -186,6 +191,7 @@ impl Terminals {
         entry.closing = Some(Closing {
             deadline: Instant::now() + CLEANUP_TIMEOUT,
             receipt: entry.emulator.let_go_verified(),
+            unverified: false,
         });
         self.revision += 1;
         Ok(())
@@ -197,19 +203,28 @@ impl Terminals {
         }
     }
 
-    pub(crate) fn tick(&mut self) -> io::Result<()> {
+    pub(crate) fn tick(&mut self) {
         let mut i = 0;
         while i < self.entries.len() {
             let terminal = &mut self.entries[i];
-            if let Some(closing) = &terminal.closing {
-                match closing.receipt.as_ref().map(Receiver::try_recv) {
+            if let Some(closing) = &mut terminal.closing {
+                let result = closing.receipt.as_ref().map(Receiver::try_recv);
+                match result {
                     Some(Ok(true)) => {
                         self.entries.remove(i);
                         self.revision += 1;
                         continue;
                     }
                     Some(Err(TryRecvError::Empty)) if Instant::now() < closing.deadline => {}
-                    _ => return Err(unverified_cleanup()),
+                    _ => {
+                        if result != Some(Err(TryRecvError::Empty)) {
+                            closing.receipt = None;
+                        }
+                        if !closing.unverified {
+                            closing.unverified = true;
+                            self.revision += 1;
+                        }
+                    }
                 }
                 i += 1;
                 continue;
@@ -233,7 +248,6 @@ impl Terminals {
             }
             i += 1;
         }
-        Ok(())
     }
 
     pub(crate) fn stop(&mut self) -> io::Result<()> {
@@ -265,4 +279,43 @@ impl Terminals {
 
 fn unverified_cleanup() -> io::Error {
     io::Error::other("terminal process cleanup is unverified")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unverified_close_does_not_invalidate_a_neighboring_terminal() {
+        let cwd = tempfile::tempdir().unwrap();
+        let command = || Command {
+            program: "/bin/sh".into(),
+            cwd: cwd.path().into(),
+            name: "Shell".into(),
+            session: None,
+            args: vec!["-c".into(), "read -r _".into()],
+            geometry: [40, 5],
+            display: Default::default(),
+            proxy: None,
+        };
+        let mut terminals = Terminals::default();
+        let closed = terminals.open(command(), "fixture").unwrap();
+        let neighbor = terminals.open(command(), "fixture").unwrap();
+        let pid = terminals.get(neighbor).unwrap().emulator.process_id();
+        terminals.close(closed).unwrap();
+        let (failed, receipt) = std::sync::mpsc::channel();
+        failed.send(false).unwrap();
+        terminals.entries[0].closing.as_mut().unwrap().receipt = Some(receipt);
+        let closing_revision = terminals.revision;
+        terminals.tick();
+        assert!(terminals.entries[0].is_closing());
+        assert!(terminals.entries[0].cleanup_unverified());
+        assert_eq!(terminals.revision, closing_revision + 1);
+        assert!(pid.is_some());
+        assert_eq!(terminals.get(neighbor).unwrap().emulator.process_id(), pid);
+        assert!(
+            terminals.stop().is_err(),
+            "shutdown must not claim verified cleanup"
+        );
+    }
 }

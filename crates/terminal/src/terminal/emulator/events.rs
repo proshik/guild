@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 const EVENTS: usize = 256;
 const BYTES: usize = 256 * 1024;
 const BATCH: usize = 128;
+const MAX_TITLE_BYTES: usize = 4 * 1024;
 const LIVE_EFFECTS: usize = 32;
 const LIVE_EFFECT_BYTES: usize = 32 * 1024; // Fits the wire frame even with JSON escaping.
 
@@ -74,6 +75,24 @@ impl Title {
     pub(super) fn get(&self) -> Option<String> {
         self.0.state.lock().unwrap().title.clone()
     }
+}
+
+#[test]
+fn terminal_titles_fit_the_retained_label_budget_without_splitting_unicode() {
+    let (send, receive) = channel();
+    let title = format!("{}{}界!", "Report \"Winter\" ".repeat(255), ".".repeat(15));
+    let keep = 4095;
+    assert!(title.is_char_boundary(keep));
+    assert!(!title.is_char_boundary(keep + 1));
+    send.send(TerminalEvent::Title(title.clone())).unwrap();
+    assert_eq!(
+        receive.title_source().get().as_deref(),
+        Some(&title[..keep])
+    );
+    assert_eq!(
+        receive.next(),
+        Some(TerminalEvent::Title(title[..keep].into()))
+    );
 }
 
 pub(super) fn channel() -> (Sender, Receiver) {
@@ -159,12 +178,19 @@ impl Sender {
     pub(super) fn signal(&self) -> Arc<Notify> {
         self.0.signal.clone()
     }
-    pub(super) fn send(&self, event: TerminalEvent) -> Result<(), ()> {
+    pub(super) fn send(&self, mut event: TerminalEvent) -> Result<(), ()> {
         let mut state = self.0.state.lock().unwrap();
         if state.closed {
             return Err(());
         }
-        if let TerminalEvent::Title(title) = &event {
+        if let TerminalEvent::Title(title) = &mut event {
+            if title.len() > MAX_TITLE_BYTES {
+                let mut end = MAX_TITLE_BYTES;
+                while !title.is_char_boundary(end) {
+                    end -= 1;
+                }
+                *title = title[..end].to_owned();
+            }
             state.title = Some(title.clone());
         }
         if let TerminalEvent::ClipboardStore(text) = &event

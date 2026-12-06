@@ -162,6 +162,7 @@ impl Body {
         };
         match terminal::view::open_server_shell(session, cwd, restore, look, start, cx) {
             Ok(view) => {
+                crate::Root::hear_terminal_input(&view, cx);
                 let facts = view.read(cx).facts().clone();
                 facts.listen(cx.entity_id());
                 Self::Terminal {

@@ -1,4 +1,4 @@
-use guild_session::server::receipts::{Admission, OperationId, ReceiptError, Receipts};
+use guild_session::server::receipts::{Admission, OperationId, Pool, ReceiptError, Receipts};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -93,7 +93,8 @@ fn receipt_without_space_cannot_be_admitted_and_cannot_evict_an_unexpired_result
 fn control_capacity_remains_after_ordinary_admission_fills_and_cannot_be_reused() {
     let now = Instant::now();
     let caller = Uuid::new_v4();
-    let mut receipts = Receipts::new(Uuid::new_v4(), 3, 24, RETRY).with_control_reserve(2, 16);
+    let mut receipts =
+        Receipts::new(Uuid::new_v4(), 3, 24, RETRY).with_reserve(Pool::Control, 2, 16);
     let epoch = receipts.issue(caller, now).unwrap();
     let input = OperationId::new(epoch);
     assert_eq!(
@@ -105,24 +106,74 @@ fn control_capacity_remains_after_ordinary_admission_fills_and_cannot_be_reused(
         Err(ReceiptError::Full)
     );
     assert_eq!(
-        receipts.admit_control(caller, input, b"close", 3, now),
+        receipts.admit_from(Pool::Control, caller, input, b"close", 3, now),
         Err(ReceiptError::ConflictingIntent)
     );
     for control in [b"close", b"stop!"].iter() {
         let op = OperationId::new(epoch);
         assert_eq!(
-            receipts.admit_control(caller, op, *control, 3, now),
+            receipts.admit_from(Pool::Control, caller, op, *control, 3, now),
             Ok(Admission::New)
         );
         receipts.finish(op, b"ok").unwrap();
         assert_eq!(
-            receipts.admit_control(caller, op, *control, 3, now),
+            receipts.admit_from(Pool::Control, caller, op, *control, 3, now),
             Ok(Admission::Replay(b"ok"))
         );
     }
     assert_eq!(
-        receipts.admit_control(caller, OperationId::new(epoch), b"stop!", 3, now),
+        receipts.admit_from(
+            Pool::Control,
+            caller,
+            OperationId::new(epoch),
+            b"stop!",
+            3,
+            now
+        ),
         Err(ReceiptError::Full)
+    );
+}
+
+#[test]
+fn settled_input_cannot_spend_resize_open_or_control_admissions() {
+    let now = Instant::now();
+    let caller = Uuid::new_v4();
+    let mut book = Receipts::new(Uuid::new_v4(), 5, 40, RETRY)
+        .with_reserve(Pool::Input, 1, 8)
+        .with_reserve(Pool::Control, 2, 16);
+    let epoch = book.issue(caller, now).unwrap();
+    let input = OperationId::new(epoch);
+    let admit = |book: &mut Receipts, pool, op, intent: &[u8]| {
+        book.admit_from(pool, caller, op, intent, 2, now)
+            .map(|status| match status {
+                Admission::New => true,
+                Admission::Pending | Admission::Replay(_) => false,
+            })
+    };
+    assert_eq!(admit(&mut book, Pool::Input, input, b"input"), Ok(true));
+    book.finish(input, b"ok").unwrap();
+    assert_eq!(
+        admit(&mut book, Pool::Input, OperationId::new(epoch), b"input"),
+        Err(ReceiptError::Full)
+    );
+    assert_eq!(
+        admit(&mut book, Pool::Ordinary, input, b"resize"),
+        Err(ReceiptError::ConflictingIntent)
+    );
+    for (pool, intent) in [
+        (Pool::Ordinary, b"resize".as_slice()),
+        (Pool::Ordinary, b"open"),
+        (Pool::Control, b"close"),
+        (Pool::Control, b"stop"),
+    ] {
+        assert_eq!(
+            admit(&mut book, pool, OperationId::new(epoch), intent),
+            Ok(true)
+        );
+    }
+    assert_eq!(
+        book.admit_from(Pool::Input, caller, input, b"input", 2, now),
+        Ok(Admission::Replay(b"ok"))
     );
 }
 

@@ -187,11 +187,16 @@ impl Root {
         }
     }
 
-    fn affected(&self, inventory: &Inventory, cx: &Context<Self>) -> Vec<String> {
+    fn affected(
+        &self,
+        inventory: &Inventory,
+        include_unverified: bool,
+        cx: &Context<Self>,
+    ) -> Vec<String> {
         inventory
             .sessions
             .iter()
-            .filter(|entry| entry.running || entry.closing)
+            .filter(|entry| include_unverified || entry.running || entry.closing)
             .map(|entry| {
                 self.terminal_work_name(entry.terminal.session, cx)
                     .unwrap_or_else(|| entry.name.clone())
@@ -291,7 +296,7 @@ impl Root {
                 match result {
                     Ok(Ok(inventory)) => {
                         let phase = if let Some(mode) = mode {
-                            let names = root.affected(&inventory, cx);
+                            let names = root.affected(&inventory, false, cx);
                             if names.is_empty() {
                                 root.close_server_prompt(window, cx);
                                 root.save_next_terminal_mode(mode, cx);
@@ -493,7 +498,7 @@ impl Root {
             Phase::Restart(inventory) => (
                 Text::ServerRestartTitle,
                 Text::ServerRestartHint,
-                self.affected(inventory, cx),
+                self.affected(inventory, true, cx),
                 matches!(server::connection(cx), Some(Connection::Running { .. }))
                     .then_some((Text::ServerRestart, palette.accent.rust)),
             ),

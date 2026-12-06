@@ -106,6 +106,8 @@ pub struct Entry {
     pub name: String,
     pub running: bool,
     pub closing: bool,
+    #[serde(default)]
+    pub cleanup_unverified: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

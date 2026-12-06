@@ -12,7 +12,7 @@ use guild_session::server::{
         negotiate,
     },
     local::StateDirectory,
-    receipts::{Admission, OperationId, ReceiptError, Receipts},
+    receipts::{Admission, OperationId, Pool, ReceiptError, Receipts},
     rpc::{self, Outcome, Reply, Request},
     socket::LocalListener,
 };
@@ -46,8 +46,9 @@ pub fn serve(
     let mut peers: Vec<Peer> = Vec::new();
     let mut owner = Owner {
         state,
-        receipts: Receipts::new(endpoint.boot, 1024, 4 * 1024 * 1024, RECEIPT_RETRY)
-            .with_control_reserve(64, 128 * 1024),
+        receipts: Receipts::new(endpoint.boot, 5120, 4 * 1024 * 1024, RECEIPT_RETRY)
+            .with_reserve(Pool::Control, 64, 128 * 1024)
+            .with_reserve(Pool::Input, 4096, 2 * 1024 * 1024),
         endpoint,
         grace,
         deadline: listener.published_at() + grace,
@@ -60,9 +61,7 @@ pub fn serve(
         if owner.paste.as_ref().is_some_and(|paste| !paste.active()) {
             owner.paste = None;
         }
-        if let Err(error) = owner.terminals.tick() {
-            break Err(error);
-        }
+        owner.terminals.tick();
         if let Some(attachment) = owner.interactive
             && !state
                 .qualifies_desktop(attachment.pid, attachment.writer)
@@ -393,6 +392,7 @@ impl Owner<'_> {
                 "sessions": self.terminals.entries.iter().map(|entry| json!({
                     "terminal": entry.id, "name": entry.name, "running": !entry.exited,
                     "closing": entry.is_closing(),
+                    "cleanup_unverified": entry.cleanup_unverified(),
                 })).collect::<Vec<_>>()
             })),
             "desktop.attach" => self.attach(peer, params),
@@ -471,7 +471,7 @@ impl Owner<'_> {
             attachment.writer,
             close.operation,
             &intent,
-            true,
+            Pool::Control,
             |owner| {
                 owner.terminals.close(close.target.terminal)?;
                 Ok(json!({"closing":true}))
@@ -559,7 +559,7 @@ impl Owner<'_> {
             attachment.writer,
             resize.operation,
             &intent,
-            false,
+            Pool::Ordinary,
             |owner| {
                 let entry = owner.terminals.get(resize.target.terminal)?;
                 if entry
@@ -679,7 +679,7 @@ impl Owner<'_> {
             attachment.writer,
             input.operation,
             &intent,
-            false,
+            Pool::Input,
             |owner| {
                 let entry = owner.terminals.get(input.target.terminal)?;
                 let epoch = entry.emulator.surface_epoch();
@@ -712,7 +712,7 @@ impl Owner<'_> {
             attachment.writer,
             stop.operation,
             &intent,
-            true,
+            Pool::Control,
             |owner| {
                 if stop.boot != owner.endpoint.boot
                     || stop.inventory_revision != owner.terminals.revision
@@ -755,7 +755,7 @@ impl Owner<'_> {
             attachment.writer,
             open.operation,
             &intent,
-            false,
+            Pool::Ordinary,
             |owner| {
                 let terminal = owner
                     .terminals
@@ -771,16 +771,17 @@ impl Owner<'_> {
         writer: Uuid,
         operation: OperationId,
         intent: &[u8],
-        control: bool,
+        pool: Pool,
         run: impl FnOnce(&mut Self) -> Result<Value, Failure>,
     ) -> Reply {
         let now = Instant::now();
-        let admission = if control {
-            self.receipts
-                .admit_control(writer, operation, intent, 1024, now)
-        } else {
-            self.receipts.admit(writer, operation, intent, 1024, now)
+        let result_budget = match pool {
+            Pool::Input => 256,
+            Pool::Ordinary | Pool::Control => 1024,
         };
+        let admission =
+            self.receipts
+                .admit_from(pool, writer, operation, intent, result_budget, now);
         match admission {
             Ok(Admission::New) => {}
             Ok(Admission::Pending) => {

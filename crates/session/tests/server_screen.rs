@@ -81,10 +81,10 @@ fn a_shared_budget_counts_live_screens_until_the_last_reader_releases_them() {
 fn a_transfer_shares_links_across_distinct_rows_and_runs() {
     let row_with_link = |line| {
         let mut row = row(line, 'a');
-        Arc::make_mut(&mut row).runs[0].link = Some(Arc::new(Link {
-            id: "documentation".into(),
-            uri: "https://example.com/guide".into(),
-        }));
+        Arc::make_mut(&mut row).runs[0].link = Some(Arc::new(Link::new(
+            "documentation".into(),
+            "https://example.com/guide".into(),
+        )));
         row
     };
     let mut view = Projection::default();
@@ -214,6 +214,55 @@ fn deltas_commit_metadata_and_rows_together_but_a_wrong_base_closes_the_view() {
     );
     assert!(!view.is_live());
     assert_eq!(view.current().unwrap().rows[1].plain_text(), "cc");
+}
+
+#[test]
+fn a_retained_screen_shares_unchanged_rows_with_a_delta_and_recovery_baseline() {
+    use guild_session::server::screen::Screen;
+    use std::mem::size_of;
+    let row_bytes = row(1, 'b').retained_bytes();
+    let overhead = size_of::<Screen>() + 2 * size_of::<Arc<Row>>();
+    let capacity = 2 * overhead + 3 * row_bytes;
+    let fill = |view: &mut Projection, revision, last| {
+        let transfer = Uuid::new_v4();
+        view.apply(Frame::Begin {
+            transfer,
+            header: Some(header(revision)),
+            rows: 2,
+        })?;
+        view.apply(Frame::Chunk {
+            transfer,
+            offset: 0,
+            rows: vec![row(0, 'a'), row(1, last)],
+        })?;
+        view.apply(Frame::End { transfer, revision })
+    };
+    for baseline in [false, true] {
+        let budget = ScreenBudget::new(capacity);
+        let mut view = Projection::with_budget(budget.clone());
+        fill(&mut view, 1, 'b').unwrap();
+        let retained = view.retained().unwrap();
+        if baseline {
+            view.invalidate();
+            fill(&mut view, 2, 'c').unwrap();
+        } else {
+            view.apply(Frame::Delta {
+                base: 1,
+                header: header(2),
+                rows: vec![row(1, 'c')],
+            })
+            .unwrap();
+        }
+        let next = view.current().unwrap();
+        assert!(Arc::ptr_eq(&retained.rows[0], &next.rows[0]));
+        assert_eq!(retained.rows[1].plain_text(), "bb");
+        assert_eq!(next.rows[1].plain_text(), "cc");
+        let first = retained.rows[0].clone();
+        drop((retained, view));
+        assert!(budget.reserve(capacity).is_err());
+        drop(first);
+        assert!(budget.reserve(capacity).is_ok());
+    }
 }
 
 fn header(revision: u64) -> Header {

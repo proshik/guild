@@ -282,7 +282,7 @@ desktop-dev dir state=(env_var("HOME") / ".config/guild-dev"):
         exit 1
     fi
     just prepare-diagrams
-    cargo build -p guild-desktop -p guild-cli
+    cargo build -p guild-desktop -p guild-cli -p guild-server
     cd "$dir"
     GUILD_DIAGRAM_RESOURCES="{{justfile_directory()}}/target/diagram-runtime" GUILD_STATE_DIR="{{state}}" exec "{{justfile_directory()}}/target/debug/guild-desktop"
 

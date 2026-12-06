@@ -129,6 +129,27 @@ fn a_custom_terminal_proxy_is_applied_to_a_disposable_pty() {
         server::client::{Client, Command, TerminalProxy},
         transport::Stop,
     };
+    const CHILD: &str = "GUILD_TEST_SERVER_INHERITED_PROXY";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_custom_terminal_proxy_is_applied_to_a_disposable_pty",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("ALL_PROXY", "http://upper.fixture.invalid:4567")
+            .env("all_proxy", "http://lower.fixture.invalid:4567")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     with_server(|state, socket, _| {
         let writer = state.writer().unwrap();
         let cwd = tempfile::tempdir().unwrap();
@@ -145,31 +166,42 @@ fn a_custom_terminal_proxy_is_applied_to_a_disposable_pty() {
             ..Network::default()
         };
         let proxy = policy.policy(Scope::Terminal).unwrap().unwrap();
-        let checks = r#"if [ "$HTTP_PROXY" = 'http://fixture.invalid:4567' ] && [ "$http_proxy" = "$HTTP_PROXY" ] && [ "$HTTPS_PROXY" = "$HTTP_PROXY" ] && [ "$https_proxy" = "$HTTP_PROXY" ] && [ "$NO_PROXY" = "$no_proxy" ] && [ -z "${ALL_PROXY+x}${all_proxy+x}" ]; then case ",$NO_PROXY," in *,local.fixture.invalid,*) printf '\033]2;proxy-applied\007';; esac; fi; read -r _"#;
-        let terminal = client
-            .open(&Command {
-                name: "Shell".into(),
-                session: None,
-                program: "/bin/sh".into(),
-                cwd: cwd.path().into(),
-                args: vec!["-c".into(), checks.into()],
-                geometry: [40, 3],
-                display: Default::default(),
-                proxy: Some(TerminalProxy::new(&proxy)),
-            })
-            .unwrap();
-        let mut view = Projection::default();
-        client.baseline(terminal, &mut view).unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(3);
-        while view.current().unwrap().header.title.as_deref() != Some("proxy-applied") {
-            assert!(
-                std::time::Instant::now() < until,
-                "shell did not receive the configured terminal proxy"
-            );
-            client.delta(terminal, &mut view, || ()).unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        client.close(terminal).unwrap();
+        let mut check = |script: &str, title: &str, proxy| {
+            let terminal = client
+                .open(&Command {
+                    name: "Shell".into(),
+                    session: None,
+                    program: "/bin/sh".into(),
+                    cwd: cwd.path().into(),
+                    args: vec!["-c".into(), script.into()],
+                    geometry: [40, 3],
+                    display: Default::default(),
+                    proxy,
+                })
+                .unwrap();
+            let mut view = Projection::default();
+            client.baseline(terminal, &mut view).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while view.current().unwrap().header.title.as_deref() != Some(title) {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "PTY did not report {title}"
+                );
+                client.delta(terminal, &mut view, || ()).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            client.close(terminal).unwrap();
+        };
+        check(
+            r#"if [ "$ALL_PROXY" = 'http://upper.fixture.invalid:4567' ] && [ "$all_proxy" = 'http://lower.fixture.invalid:4567' ]; then printf '\033]2;proxy-inherited\007'; fi; read -r _"#,
+            "proxy-inherited",
+            None,
+        );
+        check(
+            r#"if [ "$HTTP_PROXY" = 'http://fixture.invalid:4567' ] && [ "$http_proxy" = "$HTTP_PROXY" ] && [ "$HTTPS_PROXY" = "$HTTP_PROXY" ] && [ "$https_proxy" = "$HTTP_PROXY" ] && [ "$NO_PROXY" = "$no_proxy" ] && [ -z "${ALL_PROXY+x}${all_proxy+x}" ]; then case ",$NO_PROXY," in *,local.fixture.invalid,*) printf '\033]2;proxy-applied\007';; esac; fi; read -r _"#,
+            "proxy-applied",
+            Some(TerminalProxy::new(&proxy)),
+        );
     });
 }
 

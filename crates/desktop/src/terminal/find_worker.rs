@@ -90,7 +90,7 @@ pub(super) fn search_projection(
     query: find::Query,
 ) -> Option<Results> {
     let stale = || cancel.load(Ordering::Acquire) || revision.load(Ordering::Acquire) != expected;
-    let grid = super::view::projected::grid(&screen, 0..screen.rows.len(), stale)?;
+    let grid = super::view::projected::grid(&screen, 0..screen.rows.len(), false, stale)?;
     let offset = (screen.header.first_row - screen.header.viewport_row) as i32;
     let matches = scan(&grid, 0..screen.rows.len() as i32, query, stale)?
         .into_iter()

@@ -191,7 +191,7 @@ impl ScreenMemory {
         Ok(())
     }
 
-    fn release(&mut self, bytes: usize) {
+    pub fn release(&mut self, bytes: usize) {
         self.bytes -= bytes;
         self.budget.0.used.fetch_sub(bytes, Ordering::AcqRel);
     }
@@ -233,6 +233,7 @@ struct Staged {
     fragment: Vec<u8>,
     delta_revision: Option<u64>,
     memory: ScreenMemory,
+    reusable: Option<Arc<Screen>>,
     links: HashSet<Arc<Link>>,
 }
 
@@ -265,7 +266,22 @@ impl Staged {
             }
             previous = Some(row.line);
         }
-        charge_rows(&mut self.memory, &mut self.links, &mut rows)?;
+        if let Some(old) = &self.reusable
+            && old.header.epoch == header.epoch
+            && old.header.geometry[0] == header.geometry[0]
+        {
+            for row in &mut rows {
+                let matching = row
+                    .line
+                    .checked_sub(old.header.first_row)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| old.rows.get(i));
+                if let Some(existing) = matching.filter(|existing| *existing == row) {
+                    *row = existing.clone();
+                }
+            }
+        }
+        charge_rows(&self.memory.budget, &mut self.links, &mut rows)?;
         self.rows
             .try_reserve_exact(rows.len())
             .map_err(|_| Resync)?;
@@ -434,6 +450,7 @@ impl Projection {
                         header,
                         stage.rows,
                         &self.budget,
+                        Some(stage.memory),
                     )?
                 } else {
                     Screen::charged(header, stage.rows, stage.memory)
@@ -448,6 +465,7 @@ impl Projection {
                     header,
                     rows,
                     &self.budget,
+                    None,
                 )?));
             }
             Frame::Unchanged { revision } => {
@@ -475,9 +493,11 @@ impl Projection {
             return Err(Resync);
         }
         self.invalidate();
-        let memory = self
-            .budget
-            .reserve(size_of::<Screen>() + header.as_ref().map_or(0, Header::retained_bytes))?;
+        let memory = self.budget.reserve(
+            size_of::<Screen>()
+                + header.as_ref().map_or(0, Header::retained_bytes)
+                + rows * size_of::<Arc<Row>>(),
+        )?;
         let pending = Staged {
             id: transfer,
             count: rows,
@@ -486,6 +506,7 @@ impl Projection {
             fragment: Vec::new(),
             delta_revision,
             memory,
+            reusable: self.complete.clone(),
             links: HashSet::new(),
         };
         if let Some(header) = &pending.header {
@@ -499,8 +520,9 @@ impl Projection {
 fn merge_delta(
     previous: &Screen,
     header: Header,
-    rows: Vec<Arc<Row>>,
+    mut rows: Vec<Arc<Row>>,
     budget: &ScreenBudget,
+    staged: Option<ScreenMemory>,
 ) -> Result<Screen, Resync> {
     if header.revision <= previous.header.revision
         || header.epoch != previous.header.epoch
@@ -510,8 +532,16 @@ fn merge_delta(
         return Err(Resync);
     }
     let count = row_count(&header)?;
-    let mut memory = budget
-        .reserve(size_of::<Screen>() + header.retained_bytes() + count * size_of::<Arc<Row>>())?;
+    let memory = if let Some(mut staged) = staged {
+        staged.grow((count - rows.len()) * size_of::<Arc<Row>>())?;
+        staged
+    } else {
+        let memory = budget.reserve(
+            size_of::<Screen>() + header.retained_bytes() + count * size_of::<Arc<Row>>(),
+        )?;
+        charge_rows(budget, &mut HashSet::new(), &mut rows)?;
+        memory
+    };
     let mut changes = rows.into_iter().peekable();
     let mut next = Vec::with_capacity(count);
     for line in header.first_row..header.viewport_row + i64::from(header.geometry[1]) {
@@ -532,30 +562,37 @@ fn merge_delta(
     if changes.next().is_some() {
         return Err(Resync);
     }
-    charge_rows(&mut memory, &mut HashSet::new(), &mut next)?;
     Ok(Screen::charged(header, next, memory))
 }
 
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Link identity excludes its allocation charge"
+)]
 fn charge_rows(
-    memory: &mut ScreenMemory,
+    budget: &ScreenBudget,
     links: &mut HashSet<Arc<Link>>,
     rows: &mut [Arc<Row>],
 ) -> Result<(), Resync> {
     for row in rows {
-        memory.grow(row.retained_bytes())?;
-        for index in 0..row.runs.len() {
-            let Some(link) = row.runs[index].link.as_ref() else {
-                continue;
-            };
+        if row.memory.charged_to(budget) {
+            links.extend(row.runs.iter().filter_map(|run| run.link.clone()));
+            continue;
+        }
+        let memory = budget.reserve(row.retained_bytes())?;
+        let row = Arc::make_mut(row);
+        for link in row.runs.iter_mut().filter_map(|run| run.link.as_mut()) {
             if let Some(other) = links.get(link) {
-                if !Arc::ptr_eq(link, other) {
-                    Arc::make_mut(row).runs[index].link = Some(other.clone());
-                }
+                *link = other.clone();
             } else {
-                memory.grow(link.retained_bytes())?;
+                if !link.memory.charged_to(budget) {
+                    let memory = budget.reserve(link.retained_bytes())?;
+                    Arc::make_mut(link).memory = Allocation(Some(memory));
+                }
                 links.insert(link.clone());
             }
         }
+        row.memory = Allocation(Some(memory));
     }
     Ok(())
 }
@@ -725,7 +762,24 @@ pub struct Keyboard {
     pub associated_text: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Debug, Default)]
+struct Allocation(Option<ScreenMemory>);
+
+impl Clone for Allocation {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Allocation {
+    fn charged_to(&self, budget: &ScreenBudget) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|memory| Arc::ptr_eq(&memory.budget.0, &budget.0))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Row {
     pub line: i64,
     pub wrapped: bool,
@@ -733,9 +787,39 @@ pub struct Row {
     pub runs: Vec<Run>,
     pub locations: Vec<Location>,
     pub commands: Vec<CommandMark>,
+    #[serde(skip)]
+    memory: Allocation,
 }
 
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        self.line == other.line
+            && self.wrapped == other.wrapped
+            && self.runs == other.runs
+            && self.locations == other.locations
+            && self.commands == other.commands
+    }
+}
+
+impl Eq for Row {}
+
 impl Row {
+    pub fn new(
+        line: i64,
+        wrapped: bool,
+        runs: Vec<Run>,
+        locations: Vec<Location>,
+        commands: Vec<CommandMark>,
+    ) -> Self {
+        Self {
+            line,
+            wrapped,
+            runs,
+            locations,
+            commands,
+            memory: Allocation::default(),
+        }
+    }
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             + 4 * size_of::<Arc<Row>>()
@@ -933,13 +1017,36 @@ pub enum Underline {
     Dashed,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Link {
     pub id: String,
     pub uri: String,
+    #[serde(skip)]
+    memory: Allocation,
+}
+
+impl PartialEq for Link {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.uri == other.uri
+    }
+}
+
+impl Eq for Link {}
+
+impl std::hash::Hash for Link {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.id, &self.uri).hash(state);
+    }
 }
 
 impl Link {
+    pub fn new(id: String, uri: String) -> Self {
+        Self {
+            id,
+            uri,
+            memory: Allocation::default(),
+        }
+    }
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>() + self.id.capacity() + self.uri.capacity() + 4 * size_of::<Arc<Link>>()
     }

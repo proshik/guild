@@ -181,23 +181,32 @@ fn drain_standalone(cx: &mut App) -> Option<impl FnOnce() -> bool + Send + 'stat
 }
 
 pub(crate) fn needs_quit_cleanup(cx: &App) -> bool {
-    cx.try_global::<Backend>()
-        .is_some_and(|backend| backend.draining || backend.runtime.is_some())
+    cx.try_global::<Backend>().is_some_and(|backend| {
+        backend.draining || backend.checking_runtime || backend.runtime.is_some()
+    })
 }
 
 pub(crate) fn quit_after_standalone_cleanup(cx: &mut App) -> bool {
-    let Some(backend) = cx.try_global::<Backend>() else {
-        return false;
-    };
-    if backend.draining {
-        return true;
-    }
-    if backend.runtime.is_none() {
+    if !needs_quit_cleanup(cx) {
         return false;
     }
-    cx.global_mut::<Backend>().draining = true;
+    let backend = cx.global_mut::<Backend>();
+    if !backend.draining {
+        backend.draining = true;
+        if !backend.checking_runtime {
+            finish_standalone_quit(cx);
+        }
+    }
+    true
+}
+
+fn finish_standalone_quit(cx: &mut App) {
     cx.defer(|cx| {
-        let finish = drain_standalone(cx).expect("standalone runtime is still held");
+        let Some(finish) = drain_standalone(cx) else {
+            crate::system::allow_termination();
+            cx.quit();
+            return;
+        };
         let task = cx.background_executor().spawn(async move { finish() });
         cx.spawn(async move |cx| {
             task.await;
@@ -208,7 +217,6 @@ pub(crate) fn quit_after_standalone_cleanup(cx: &mut App) -> bool {
         })
         .detach();
     });
-    true
 }
 
 #[cfg(feature = "native-policy-probe")]
@@ -329,27 +337,35 @@ impl crate::Root {
         }
         backend.checking_runtime = true;
         let state = backend.startup.state.clone();
+        crate::system::set_quit_needs_routing(true);
         let task = cx
             .background_executor()
             .spawn(async move { state.runtime() });
         cx.spawn(async move |root, cx| {
             let result = task.await;
-            let _ = root.update(cx, |root, cx| {
+            cx.update(|cx| {
                 let backend = cx.global_mut::<Backend>();
                 backend.checking_runtime = false;
-                match result {
+                backend.error = match result {
                     Ok(runtime) => {
                         backend.runtime = Some(runtime);
-                        backend.error = None;
-                        crate::system::set_quit_needs_routing(true);
+                        None
+                    }
+                    Err(error) => Some(error.to_string()),
+                };
+                if backend.draining {
+                    finish_standalone_quit(cx);
+                    return;
+                }
+                let error = backend.error.clone();
+                let _ = root.update(cx, |root, cx| {
+                    if let Some(error) = error {
+                        root.warn(error);
+                    } else {
                         root.finish_terminal_restore(cx);
                     }
-                    Err(error) => {
-                        backend.error = Some(error.to_string());
-                        root.warn(error.to_string());
-                    }
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -451,7 +467,7 @@ impl Worker {
     fn open(&self, session: SessionId, command: Option<Command>) -> Result<Remote, String> {
         let slot = Arc::new(Slot::default());
         self.requests
-            .try_send(Request::Open(session, command, Arc::downgrade(&slot)))
+            .try_send(Request::Open(session, command, slot.clone()))
             .map_err(|_| "The session server cannot accept another request.".to_owned())?;
         Ok(Remote {
             slot,
@@ -512,7 +528,7 @@ fn request<T>(
 enum Request {
     Inventory(ResultSender<Inventory>),
     Restart(Uuid, u64, ResultSender<Restarted>),
-    Open(SessionId, Option<Command>, Weak<Slot>),
+    Open(SessionId, Option<Command>, Arc<Slot>),
     Input(Weak<Slot>, u64, Vec<u8>, Option<PastePermit>),
 }
 
@@ -1020,16 +1036,15 @@ impl Actor {
                     let _ = answer.send(Err(UNAVAILABLE.into()));
                 }
             }
-            Request::Open(session, command, slot) => {
-                let Some(shared) = slot.upgrade() else {
-                    return Ok(());
-                };
+            Request::Open(session, command, shared) => {
+                // A view can publish Close just before dropping its slot.
+                let abandoned = Arc::strong_count(&shared) == 1;
                 if shared.close_deadline().is_some() {
-                    shared.finish_close(if command.is_some() {
-                        Ok(())
-                    } else {
-                        Err(CLOSE_UNKNOWN.into())
-                    });
+                    if command.is_some() {
+                        shared.finish_close(Ok(()));
+                        return Ok(());
+                    }
+                } else if abandoned {
                     return Ok(());
                 }
                 let mut attachment = Attachment {
@@ -1166,6 +1181,9 @@ impl Actor {
                 .find(|entry| entry.terminal == terminal)
             {
                 None => view.slot.finish_close(Ok(())),
+                Some(entry) if entry.cleanup_unverified => {
+                    view.slot.finish_close(Err(CLOSE_UNKNOWN.into()));
+                }
                 Some(entry) if entry.closing => (),
                 Some(_) => match client.close(terminal) {
                     Ok(()) => (),
@@ -1420,6 +1438,7 @@ mod tests {
                 name: "Shell".into(),
                 running: true,
                 closing,
+                cleanup_unverified: false,
             }],
         };
         attachment.reconcile(&inventory(Uuid::new_v4(), terminal, false));

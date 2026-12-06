@@ -94,7 +94,19 @@ impl RenderSource {
     }
 
     pub fn cut(&self, previous: Option<&Screen>, cancelled: impl Fn() -> bool) -> Option<Screen> {
-        let budget = ScreenBudget::shared();
+        self.cut_with_budget(previous, cancelled, ScreenBudget::shared())
+    }
+
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Link identity excludes its allocation charge"
+    )]
+    fn cut_with_budget(
+        &self,
+        previous: Option<&Screen>,
+        cancelled: impl Fn() -> bool,
+        budget: &ScreenBudget,
+    ) -> Option<Screen> {
         let mut workspace = budget.reserve(0).ok()?;
         let (header, rows, commands) = {
             // Keep the parser's grid → shell state order. Clone raw cells here;
@@ -207,8 +219,10 @@ impl RenderSource {
                     }
                     retained
                 }
-                CapturedRow::Cells(line, cells, spans) => Arc::new(
-                    row(
+                CapturedRow::Cells(line, cells, spans) => {
+                    let captured_bytes = cells.len() * size_of::<Cell>()
+                        + spans.len() * size_of::<shell_state::Span>();
+                    let rendered = row(
                         line,
                         cells,
                         spans,
@@ -217,14 +231,20 @@ impl RenderSource {
                         &mut links,
                         &mut retained_links,
                     )
-                    .ok()?,
-                ),
+                    .ok()?;
+                    workspace.release(captured_bytes);
+                    Arc::new(rendered)
+                }
             });
         }
         Some(Screen::charged(header, rendered, memory))
     }
 }
 
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Link identity excludes its allocation charge"
+)]
 fn row(
     line: i64,
     cells: Vec<Cell>,
@@ -261,10 +281,7 @@ fn row(
                         + link.uri().len()
                         + 8 * size_of::<Arc<Link>>(),
                 )?;
-                let value = Link {
-                    id: link.id().into(),
-                    uri: link.uri().into(),
-                };
+                let value = Link::new(link.id().into(), link.uri().into());
                 let value = if let Some(shared) = retained_links.get(&value) {
                     shared.clone()
                 } else {
@@ -312,13 +329,7 @@ fn row(
             });
         }
     }
-    Ok(Row {
-        line,
-        wrapped,
-        runs,
-        locations,
-        commands,
-    })
+    Ok(Row::new(line, wrapped, runs, locations, commands))
 }
 
 fn take_wire_string(remaining: &mut usize, bytes: usize) -> bool {
@@ -536,6 +547,25 @@ mod tests {
             screen.rows[0].runs[0].cells[0].combining.len(),
             MAX_COMBINING
         );
+    }
+
+    #[test]
+    fn a_full_cut_releases_raw_rows_as_it_builds_the_replacement() {
+        let output = format!("{}\n", "x".repeat(80)).repeat(12);
+        let emulator = fixture(&output, GridSize::new(80, 4));
+        let source = emulator.render_source();
+        let capacity = 128 * 1024;
+        let ample = ScreenBudget::new(capacity);
+        let expected = source.cut_with_budget(None, || false, &ample).unwrap();
+        assert!(expected.rows.len() >= 12);
+        let remaining = (0..=capacity)
+            .rev()
+            .find(|&bytes| ample.reserve(bytes).is_ok())
+            .unwrap();
+        let workspace = expected.rows.len() * size_of::<CapturedRow>() + 3 * 80 * size_of::<Cell>();
+        let small = ScreenBudget::new(capacity - remaining + workspace);
+        let actual = source.cut_with_budget(None, || false, &small).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

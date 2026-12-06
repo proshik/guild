@@ -646,3 +646,105 @@ three used disposable state; no system clipboard or foreground changes.
 Throughput parity is still **FAIL** and native Copy remains **UNVERIFIED**.
 Clear Terminal is unchanged and outside these review corrections. No lasting
 rule beyond the existing rollout and replacement contracts was added.
+
+### Baseline diagnostics for saved code review 2
+
+Baseline `f6b75243e98a9a390258c3e909dbe56b180dfeba`. The original sources
+and the archived review remained unchanged through this stage. The exact dev
+build produced Desktop, CLI, helper and server; the scratch signed app passed
+strict signature and arm64 sibling checks. Native tests used non-key GPUI
+windows, disposable state, visibility and foreground guards, and a private
+Paste fixture. Timing and fault seams were compiled only in a scratch copy.
+The `.output` files are local harness logs; the `survey.*` directories are
+under the task-owned `guild-gld011.qPVw1ddj` scratch root. A RED assertion in a
+small-budget test is not an RSS measurement or an attack reproduction.
+
+| Finding | Baseline input, expectation and observation | Evidence |
+| --- | --- | --- |
+| `arch+quality-1` | **FAIL, reproduced.** The exact `74653f0` helper core moved a signed new app and wrote a v1 receipt. New native verification returned `InvalidAck` with the right build and path; the old helper entered `RecoveryRequired`; both new recovery choices returned `Changed`. Only the launch step used a non-activating reader instead of LaunchServices; the physical first frame is unverified. | `bbgls7pha.output` |
+| `bugs+impl-3` | **FAIL, reproduced.** Open two shells; close one project by its shortcut or remove its workspace through the real post-confirmation handler. The other shell accepted input with the same PID, but both exact terminal IDs remained after five seconds instead of one. The workspace confirmation click itself was not tested. | `b0myoi1im.output`, `survey.1x4wn1cl`, `survey.9ky1rees` |
+| `bugs+impl-4` | **FAIL, reproduced.** Restore one shell from saved state, pause reconciliation, close with Cmd+W, then release reconciliation. The tab count fell to zero but the exact old terminal ID persisted. | `b0myoi1im.output`, `survey.qfswcqkh` |
+| `adversarial-3` | **FAIL, reproduced with a barrier.** Quit after Check Again acquires the runtime and before Desktop adopts it. The witness should retire; it remained and the new Standalone window showed a blocked shell. | `bdu049sf6.output`, `survey.8ygxd7gw` |
+| `arch+quality-6` | **FAIL, reproduced with one injected local cleanup failure.** Closing the selected shell reported unverified cleanup; the independent shell PID ended instead of staying live. | `bdu049sf6.output`, `survey.2_kvy5ld` |
+| `bugs+impl-1` | **FAIL, confirmation contract.** The real Restart sheet omitted a retained entry with `running=false, closing=false` and no verified cleanup. These inventory flags were injected on an owned shell; natural surviving background work and stopping it were not tested. | `bdu049sf6.output`, `survey.2g2kxcy_/restart-unverified.png` |
+| `adversarial-1` | **UNVERIFIED.** The existing isolated shell-exits-first cleanup test passed. That is not the claimed case of a background group's own leader being gone. Source inspection distinguished PID lookup from group census; no cleanup bypass was reproduced. | `bprfgeep7.output`, `terminal/emulator.rs` |
+| `adversarial-8` | **UNVERIFIED.** The existing injected reader-setup error correctly cleaned up the lone owned process. No test created work outside its original group during partial launch; the session-wide proof claim remains unverified. | `bprfgeep7.output`, `terminal/emulator.rs` |
+| `bugs+impl-6` | **FAIL, reproduced.** An absolute `guild status` against the real Desktop receiver succeeded from outside the shell. The same binary inside the same PTY returned exit 3, `GUILD_SOCKET is not set`, before and after reconnect to the same boot. No fake receiver and no provisioned endpoint inside the PTY. | `bnxpo8nk1.output`, `survey.7qq_l8d7` |
+| `bugs+impl-7` | **FAIL, reproduced.** Native Cmd+V consumed the in-view clipboard while the Paste slot was busy; the notices list stayed empty instead of showing the refusal. No system clipboard access. | `bdu049sf6.output`, `survey.tu4gt96_/after-paste-refusal.png` |
+| `bugs+impl-5` | **FAIL, small accounting invariant.** One settled Input in a one-slot ordinary book refused both Resize and Open; both reserved control admissions passed. Current dispatch puts all three ordinary verbs in that book. No event-rate or real saturation test. | `bvpgw9tls.output` |
+| `adversarial-5` | **FAIL, small allocation invariant.** Searching an ordinary wrapped match returned the expected span but constructed one OSC 8 hyperlink object, where regex search needs none. No memory or throughput measurement. | `bvpgw9tls.output` |
+| `arch+quality-5` | **FAIL, small budget invariant.** With an old two-row screen retained, 1,864 budget bytes could fit its metadata and one new row but not another full screen; the one-row delta and the recovery baseline both returned `Resync`. | `bquwgxdq3.output` |
+| `bugs+impl-2` | **PASS, ordinary reattach:** 13 rows of 80 columns reattached unchanged to the same runtime. **FAIL, small workspace invariant:** a 35,993-byte completed screen plus 6,488 budget bytes for three raw rows and bookkeeping did not suffice for a full cut. Maximum admitted history was not run. | `bvpgw9tls.output`, `bprfgeep7.output` |
+| `adversarial-6` | **PASS, ordinary title** persisted through reattach. **FAIL, small retention/encoding invariant:** a normal quoted 180-byte label was retained in full and required 206 JSON string bytes, exceeding the test-only 192-byte allowance. Pinned VTE `std` has no fixed raw OSC buffer; production item-limit failure was not reproduced. | `bvpgw9tls.output`, `bprfgeep7.output` |
+| `docs+tests-3` | **FAIL, tooling contract.** The wrapper chose the actual pre-GLD-011 release binary and refused the disposable swap, leaving the old app; with that disposable build output moved aside it used the current binary and the replacement verified. No `just install` run. | `b5o0nc72z.output` |
+| `docs+tests-4` | **FAIL, rollout contract:** a disposable gate was `0600` and caller-owned; GLD-010 requires coordination across accounts. **UNVERIFIED:** an actual second user's launch and a non-writable app parent. No other account or permissions changed. This needs a separate decision before any dependent change. | `b5o0nc72z.output`, GLD-010 installation contract |
+| `docs+tests-5` | **FAIL, dev recipe.** Running `just desktop-dev` from an empty target produced Desktop but not its `guild-server` sibling at the guarded exec boundary. The process stopped before window activation. | `bit7rc3oo.output` |
+| `docs+tests-6` | **FAIL, coverage contract:** the original test passed with both variables absent before launch. **PASS, real PTY:** distinct synthetic `ALL_PROXY` and `all_proxy` values were inherited without an override and removed with it. No network call or real proxy was used. | `bvpgw9tls.output` |
+
+### Corrections from saved code review 2
+
+- `arch+quality-1`: the v1 seal again has its original inputs. Signed
+  sibling architecture and signature verification remain mandatory. The exact
+  old helper reached `Acknowledged`, and the corrected reader completed both
+  `Keep Current` and `Restore Previous` on separate old v1 journals
+  (`bwgvabram.output`, `b5sbsoz60.output`, `ba5425o1n.output`). This trial
+  used a non-activating reader, not a LaunchServices first frame.
+- `bugs+impl-3`, `bugs+impl-4`, `adversarial-3`, `arch+quality-6`,
+  `bugs+impl-1`: project and workspace teardown share last-view Close;
+  queued restore retains explicit close intent; Quit waits for an in-flight
+  acquisition; an unverified close retains that entry without ending other
+  shells; Restart lists every retained terminal that Stop would touch.
+  Native scenarios passed in `btvrna4sp.output`; the isolated cleanup-failure
+  test was RED then GREEN (`blo0700y4.output`, `bz7p1s315.output`).
+- `bugs+impl-7`: the existing refusal notice is delivered by the server shell
+  view (`bdu049sf6.output` to `b6wertal2.output`).
+- `bugs+impl-5`: Input has its own bounded receipt pool without changing
+  operation identity, replay or reserved Close/Stop capacity. The one-slot
+  account isolated Resize, Open and controls; real PTY input and reconnect
+  passed (`bvpgw9tls.output` to `b2609b82e.output`). No throughput claim.
+- `adversarial-5`, `arch+quality-5`, `bugs+impl-2`, `adversarial-6`: text-only
+  search skips hyperlink metadata; link lookup shares one object for an
+  interned link. Received rows and links keep their own charge, matching
+  baseline rows are reused, raw row workspace is released after conversion,
+  and queued titles are bounded at UTF-8 boundaries. The retained-screen and
+  raw-workspace tests passed (`bvt4y50yd.output`, `bprfgeep7.output` to
+  `bd8d5emvk.output`); the title test went RED to GREEN
+  (`bd8d5emvk.output`, `bpxvqs79a.output`). An entirely distinct baseline at
+  an exhausted shared budget was not tested. These are allocation invariants,
+  not whole-process memory measurements.
+- `docs+tests-3`, `docs+tests-5`, `docs+tests-6`: the swap tests use the
+  current test binary in a disposable checkout layout; `desktop-dev` builds
+  its server sibling; the proxy test installs two distinct inherited values
+  in an isolated test process. Swap and development launch checks passed
+  (`b34seynhl.output`, `bm01wzikb.output`). The original proxy test passed
+  with removal disabled in scratch; the new test failed there and passed
+  against the real behavior (`bqidmyex4.output`, `bx21cnvch.output`).
+
+`bugs+impl-6` is confirmed but unchanged: giving a normal server shell the
+existing command socket would expose more than Status, and a durable route
+across window replacement needs agreement at the existing GLD-014 boundary.
+`docs+tests-4` remains open: the second account and non-writable parent were
+not exercised, and no gate permissions or installation contract were changed.
+`adversarial-1` and `adversarial-8` remain unverified beyond the listed
+positive cleanup checks. No new lasting rule was introduced; the GLD-010
+rollout and routing contract remains in force.
+
+The final non-key preview confirmed the workspace close, restored-tab Close,
+Check Again/Quit, isolated cleanup refusal, Restart inventory, busy Paste and
+Find before and after reconnect (`bt0yay6fd.output`). The same PTY accepted
+input after reconnect, and Find showed one highlighted match in both captures.
+Close Project passed in the owner-block build (`btvrna4sp.output`); two final
+replays were **UNVERIFIED** because the foreground guard stopped them before
+completion (`bt0yay6fd.output`, `b05mq2h5a.output`). The ordinary 80-column
+scrollback and title reattached unchanged in the real socket trial
+(`bbalgf5ii.output`).
+
+Final automated verification on the task worktree: `just check`,
+`just test-headless`, and `git diff --check` all passed with Rust 1.98.0.
+The two suites used disposable home and state directories, without global
+hooks; the code diff was unchanged across the run (`bn6bsljw4.output`).
+The saved review files still match their baseline SHA-256 digests.
+
+Throughput parity remains **FAIL**, system Copy remains **UNVERIFIED** and
+Clear Terminal is out of scope. No new benchmark, review, staging or
+publication took place.

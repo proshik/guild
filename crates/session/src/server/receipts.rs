@@ -64,10 +64,21 @@ struct Window {
     replay_until: Instant,
 }
 
+/// Receipts share one operation-ID namespace but not admission capacity.
+#[derive(Clone, Copy)]
+pub enum Pool {
+    /// Creating or resizing a terminal.
+    Ordinary,
+    /// High-frequency PTY input with its own replay budget.
+    Input,
+    /// Close and Stop do not compete with terminal activity.
+    Control,
+}
+
 struct Slot {
     intent: Box<[u8]>,
     result_budget: usize,
-    control: bool,
+    pool: Pool,
     outcome: Outcome,
 }
 
@@ -107,8 +118,7 @@ pub struct Receipts {
     windows: HashMap<Epoch, Window>,
     slots: HashMap<OperationId, Slot>,
     retry: Duration,
-    ordinary: Budget,
-    control: Budget,
+    pools: [Budget; 3],
 }
 
 impl Receipts {
@@ -119,22 +129,27 @@ impl Receipts {
             windows: HashMap::new(),
             slots: HashMap::new(),
             retry,
-            ordinary: Budget {
-                items: max_items,
-                bytes: max_bytes,
-                ..Budget::default()
-            },
-            control: Budget::default(),
+            pools: [
+                Budget {
+                    items: max_items,
+                    bytes: max_bytes,
+                    ..Budget::default()
+                },
+                Budget::default(),
+                Budget::default(),
+            ],
         }
     }
 
     /// Partition the existing capacity before admitting any mutations.
-    pub fn with_control_reserve(mut self, items: usize, bytes: usize) -> Self {
-        assert!(self.slots.is_empty() && self.control.items == 0);
-        self.ordinary.items -= items;
-        self.ordinary.bytes -= bytes;
-        self.control.items = items;
-        self.control.bytes = bytes;
+    pub fn with_reserve(mut self, pool: Pool, items: usize, bytes: usize) -> Self {
+        let reserve = pool as usize;
+        assert!(self.slots.is_empty() && reserve != Pool::Ordinary as usize);
+        assert!(self.pools[reserve].items == 0);
+        self.pools[Pool::Ordinary as usize].items -= items;
+        self.pools[Pool::Ordinary as usize].bytes -= bytes;
+        self.pools[reserve].items = items;
+        self.pools[reserve].bytes = bytes;
         self
     }
 
@@ -189,29 +204,18 @@ impl Receipts {
         result_budget: usize,
         now: Instant,
     ) -> Result<Admission<'_>, ReceiptError> {
-        self.reserve(caller, id, intent, result_budget, now, false)
+        self.admit_from(Pool::Ordinary, caller, id, intent, result_budget, now)
     }
 
-    /// Admit a lifecycle control operation from its independent finite reserve.
-    pub fn admit_control(
+    /// Admit a mutation from its own pool, with replay shared across pools.
+    pub fn admit_from(
         &mut self,
+        pool: Pool,
         caller: Uuid,
         id: OperationId,
         intent: &[u8],
         result_budget: usize,
         now: Instant,
-    ) -> Result<Admission<'_>, ReceiptError> {
-        self.reserve(caller, id, intent, result_budget, now, true)
-    }
-
-    fn reserve(
-        &mut self,
-        caller: Uuid,
-        id: OperationId,
-        intent: &[u8],
-        result_budget: usize,
-        now: Instant,
-        control: bool,
     ) -> Result<Admission<'_>, ReceiptError> {
         self.expire(now);
         let window = self
@@ -239,16 +243,11 @@ impl Receipts {
                     .len()
                     .checked_add(result_budget)
                     .ok_or(ReceiptError::Full)?;
-                let budget = if control {
-                    &mut self.control
-                } else {
-                    &mut self.ordinary
-                };
-                budget.reserve(charge)?;
+                self.pools[pool as usize].reserve(charge)?;
                 slot.insert(Slot {
                     intent: intent.into(),
                     result_budget,
-                    control,
+                    pool,
                     outcome: Outcome::Pending,
                 });
                 Ok(Admission::New)
@@ -281,12 +280,7 @@ impl Receipts {
             {
                 true
             } else {
-                let budget = if slot.control {
-                    &mut self.control
-                } else {
-                    &mut self.ordinary
-                };
-                budget.release(slot.intent.len() + slot.result_budget);
+                self.pools[slot.pool as usize].release(slot.intent.len() + slot.result_budget);
                 false
             }
         });

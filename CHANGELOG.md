@@ -12,6 +12,12 @@ would notice adds its line under `Unreleased` in its own branch.
 - Open text merge conflicts from Changes, compare and edit each conflicting block, then save and explicitly mark the file resolved.
 - Try Experimental server in Settings → Terminal. Shell tabs can reconnect to the same local terminal after Guild disconnects, and the Session Server item shows when it’s safe to restart the server.
 
+### Fixed
+
+- Closing projects, workspaces, or restored tabs closes their experimental server terminals without interrupting unrelated shells.
+- Experimental server terminals recover scrollback more reliably and explain why a paste was not queued.
+- Updating to a build with the experimental session server still works with the previous updater.
+
 ## [nightly-2026-11-29] - 2026-11-29
 
 ### Added

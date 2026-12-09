@@ -11,6 +11,10 @@ would notice adds its line under `Unreleased` in its own branch.
 
 - Open text merge conflicts from Changes, compare and edit each conflicting block, then save and explicitly mark the file resolved.
 
+### Fixed
+
+- A workspace swipe no longer rebuilds the docks on every frame of the gesture, and the column builds its shared per-frame state once instead of once per page — the carousel tracks the finger smoothly with heavy workspaces.
+
 ## [nightly-2026-11-29] - 2026-11-29
 
 ### Added

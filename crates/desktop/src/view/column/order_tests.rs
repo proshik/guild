@@ -2004,6 +2004,70 @@ fn cached_column_review_modal_cancels_workspace_landing(cx: &mut TestAppContext)
 
 #[gpui::test]
 #[ignore = "run through isolated_worktree_order_regressions"]
+fn cached_column_swipe_frames_render_the_column_region(cx: &mut TestAppContext) {
+    let fixture = mount(cx);
+    let root = fixture.root.clone();
+    let cx = &mut *fixture.cx;
+    // A dock open, so the frame's regions are two: the column and the
+    // bottom dock. The swipe's frames are the column's to draw — the dock
+    // replays its cache.
+    root.update(cx, |r, cx| {
+        r.show_tool(guild_session::Tool::Output, cx);
+    });
+    cx.run_until_parked();
+    crate::view::region::forget_renders();
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        crate::view::region::rendered_parts()
+            .iter()
+            .any(|part| matches!(part, crate::view::region::Part::Dock(_))),
+        "the dock is up and rendering"
+    );
+    // A Follow frame redraws the pages: the column region is what moved,
+    // and it is the region's notify that moves them — the dock, which the
+    // root's notify would have rebuilt, replays its cache instead.
+    crate::view::region::forget_renders();
+    root.update(cx, |r, cx| {
+        r.apply_workspace_motion(crate::swipe::Motion::Follow(30.), cx);
+    });
+    cx.run_until_parked();
+    let parts = crate::view::region::rendered_parts();
+    assert!(
+        parts.contains(&crate::view::region::Part::Column),
+        "the column region redraws the swipe's pages"
+    );
+    assert!(
+        !parts
+            .iter()
+            .any(|part| matches!(part, crate::view::region::Part::Dock(_))),
+        "the dock replays its cache on a swipe frame: {parts:?}"
+    );
+    // The landing's animation frames redraw the column too, no wheel
+    // involved, and the pages come to rest where they started.
+    crate::view::region::forget_renders();
+    root.update(cx, |r, cx| {
+        r.apply_workspace_motion(
+            crate::swipe::Motion::Land {
+                to: None,
+                from: 30.,
+            },
+            cx,
+        );
+    });
+    project_ticks(cx, 16);
+    let parts = crate::view::region::rendered_parts();
+    assert!(
+        parts.contains(&crate::view::region::Part::Column),
+        "the landing's frames redraw the column region"
+    );
+    assert_eq!(root.read_with(cx, |r, _| r.workspace_swipe_offset), 0.);
+}
+
+#[gpui::test]
+#[ignore = "run through isolated_worktree_order_regressions"]
 fn cached_column_visual_enabled_unopened_row(cx: &mut TestAppContext) {
     let fixture = mount(cx);
     let root = fixture.root.clone();

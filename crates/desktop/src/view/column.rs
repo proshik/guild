@@ -319,6 +319,9 @@ impl Root {
         } else {
             None
         };
+        // A swipe draws two pages a frame; the tab counts they both read are
+        // built once, not once per page.
+        let counts = self.column_tab_counts();
         div()
             .relative()
             .flex()
@@ -356,7 +359,7 @@ impl Root {
                 .size_full()
             })
             .child(
-                self.render_workspace_page(self.active_workspace, peeking, cx)
+                self.render_workspace_page(self.active_workspace, peeking, &counts, cx)
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -364,7 +367,7 @@ impl Root {
                     .w(px(width)),
             )
             .children(neighbour.map(|(workspace, left)| {
-                self.render_workspace_page(workspace, peeking, cx)
+                self.render_workspace_page(workspace, peeking, &counts, cx)
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -377,6 +380,7 @@ impl Root {
         &self,
         workspace: guild_session::WorkspaceId,
         _peeking: bool,
+        counts: &std::collections::HashMap<guild_session::Seat, usize>,
         cx: &mut Context<Root>,
     ) -> gpui::Div {
         let sections = self.column_sections_for(workspace);
@@ -388,16 +392,27 @@ impl Root {
             .collect();
         let mut pinned = Vec::new();
         if let Some(saved) = self.desk.workspace(workspace) {
+            // One path per row, looked up per pinned path: a swipe draws two
+            // pages a frame, and `column_row_path` clones a PathBuf each call.
+            let mut spots: std::collections::HashMap<std::path::PathBuf, Vec<(usize, usize)>> =
+                Default::default();
+            for (g, group) in groups.iter().enumerate() {
+                for (r, row) in group.rows.iter().enumerate() {
+                    if let Some(path) = self.column_row_path(row) {
+                        spots.entry(path).or_default().push((g, r));
+                    }
+                }
+            }
             for path in &saved.pinned_worktrees {
-                for group in &groups {
-                    if let Some(index) = group.rows.iter().position(|row| {
+                if let Some(found) = spots.get(path) {
+                    for &(g, r) in found {
+                        let row = &groups[g].rows[r];
                         let title = match row {
                             Row::Opened { title, .. } | Row::Unopened { title, .. } => title,
                         };
-                        self.column_row_path(row).as_ref() == Some(path)
-                            && !matches!(title.name.as_str(), "main" | "master")
-                    }) {
-                        pinned.push(group.rows[index].clone());
+                        if !matches!(title.name.as_str(), "main" | "master") {
+                            pinned.push(row.clone());
+                        }
                     }
                 }
             }
@@ -420,11 +435,10 @@ impl Root {
         // `spacers`. Only the Projects page has the list.
         let scroll = self.project_drag.scroll(workspace);
         let plan = (!self.sessions_mode()).then(|| {
-            let counts = self.column_tab_counts();
             let shapes = drawn
                 .iter()
                 .zip(&last)
-                .map(|(item, last)| self.column_item_shape(workspace, item, *last, &counts))
+                .map(|(item, last)| self.column_item_shape(workspace, item, *last, counts))
                 .collect();
             self.column_spacers
                 .plan(workspace, &scroll, self.column_frame(), shapes)

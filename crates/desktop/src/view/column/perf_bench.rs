@@ -428,34 +428,84 @@ fn measure_column_frames(cx: &mut TestAppContext) {
     // A horizontal swipe between workspaces: the finger's Follow frames draw
     // two pages a frame — the active one and the neighbour — one draw per
     // wheel event. One gesture, Started through Ended, toward the next
-    // workspace, which the fixture's active (first) workspace has.
+    // workspace, which the fixture's active (first) workspace has. The
+    // landing then runs to its rest under the clock, and a second gesture
+    // measures the way back, both pages warm.
     let natural = crate::system::natural_scrolling();
     let step = if natural { 6. } else { -6. };
-    cx.simulate_event(gpui::ScrollWheelEvent {
-        position: column,
-        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
-        modifiers: gpui::Modifiers::default(),
-        touch_phase: gpui::TouchPhase::Started,
-    });
-    let mut swipe = Vec::new();
-    for _ in 0..40 {
-        let start = Instant::now();
+    let mut gesture = |direction: f32, label: &str, at: gpui::Point<gpui::Pixels>| {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Started,
+        });
+        let mut frames = Vec::new();
+        for _ in 0..40 {
+            let start = Instant::now();
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(direction), px(0.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            let at = root.read_with(cx, |r, _| r.workspace_swipe_offset);
+            frames.push((at, start.elapsed()));
+        }
+        println!(
+            "{label} frames ms: {:?}",
+            frames
+                .iter()
+                .map(|(at, d)| format!("{at:.0}:{:.1}", d.as_secs_f64() * 1000.))
+                .collect::<Vec<_>>()
+        );
+        let samples: Vec<_> = frames.into_iter().map(|(_, d)| d).collect();
+        stats(label, samples);
         cx.simulate_event(gpui::ScrollWheelEvent {
             position: column,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(step), px(0.))),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
             modifiers: gpui::Modifiers::default(),
-            touch_phase: gpui::TouchPhase::Moved,
+            touch_phase: gpui::TouchPhase::Ended,
         });
-        swipe.push(start.elapsed());
+        // The landing's frames to their rest, the way the clock runs them.
+        for _ in 0..80 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.run_until_parked();
+            if root.read_with(cx, |r, _| r.workspace_swipe_offset) == 0. {
+                break;
+            }
+        }
+        cx.run_until_parked();
+    };
+    gesture(step, "workspace swipe, forward", column);
+    gesture(-step, "workspace swipe, back", column);
+
+    // The two pages' build alone at a held offset, from either side.
+    for active in 0..2 {
+        let label = if active == 0 { "first" } else { "second" };
+        let build = root.update(cx, |root, cx| {
+            if active == 1 {
+                let next = root.desk.workspaces().get(1).map(|w| w.id);
+                if let Some(next) = next {
+                    root.select_workspace(next, cx);
+                }
+            }
+            root.workspace_swipe_offset = -120.;
+            let start = Instant::now();
+            let element = root.render_column(cx);
+            let took = start.elapsed();
+            drop(element);
+            root.workspace_swipe_offset = 0.;
+            took
+        });
+        println!(
+            "two pages build, active {label}: {:.2}ms",
+            build.as_secs_f64() * 1000.
+        );
     }
-    cx.simulate_event(gpui::ScrollWheelEvent {
-        position: column,
-        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
-        modifiers: gpui::Modifiers::default(),
-        touch_phase: gpui::TouchPhase::Ended,
-    });
-    let offset = root.read_with(cx, |r, _| r.workspace_swipe_offset);
-    println!("swipe offset after: {offset:?}");
-    stats("workspace swipe frame (two pages)", swipe);
     cx.run_until_parked();
 }

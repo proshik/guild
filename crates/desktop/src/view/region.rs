@@ -39,6 +39,46 @@ thread_local! {
     /// How many times a region rendered on this thread — a test's count of
     /// the frames a clock or a scroll asked for.
     pub(crate) static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Which parts rendered, in order — a test's check that a frame drew
+    /// this region and not that one.
+    pub(crate) static RENDERED_PARTS: std::cell::RefCell<Vec<Part>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// How many times the root rendered on this thread — a test's check that
+    /// a frame reached the window at all, for a draw that is the root's own
+    /// (the folded column drawn inline).
+    pub(crate) static ROOT_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_root_render() {
+    ROOT_RENDERS.with(|renders| renders.set(renders.get() + 1));
+}
+
+/// How many times the root rendered since the last `forget_renders`.
+#[cfg(test)]
+pub(crate) fn root_renders() -> usize {
+    ROOT_RENDERS.with(|renders| renders.get())
+}
+
+#[cfg(test)]
+pub(crate) fn record_render(part: Part) {
+    RENDERS.with(|renders| renders.set(renders.get() + 1));
+    RENDERED_PARTS.with(|parts| parts.borrow_mut().push(part));
+}
+
+/// Forget what rendered so far — a test's mark before the frame it asks
+/// about.
+#[cfg(test)]
+pub(crate) fn forget_renders() {
+    RENDERS.with(|renders| renders.set(0));
+    RENDERED_PARTS.with(|parts| parts.borrow_mut().clear());
+    ROOT_RENDERS.with(|renders| renders.set(0));
+}
+
+/// What rendered since the last `forget_renders`.
+#[cfg(test)]
+pub(crate) fn rendered_parts() -> Vec<Part> {
+    RENDERED_PARTS.with(|parts| parts.borrow().clone())
 }
 
 /// Which region a view draws.
@@ -74,7 +114,7 @@ impl Render for Region {
         crate::native_preview::adaptive_refresh_probe::REGION_RENDERS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
-        RENDERS.with(|renders| renders.set(renders.get() + 1));
+        record_render(self.part);
         let part = self.part;
         self.root
             .update(cx, |root, cx| match part {

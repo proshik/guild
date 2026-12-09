@@ -2068,6 +2068,54 @@ fn cached_column_swipe_frames_render_the_column_region(cx: &mut TestAppContext) 
 
 #[gpui::test]
 #[ignore = "run through isolated_worktree_order_regressions"]
+fn cached_column_peeked_swipe_frame_repaints_the_inline_column(cx: &mut TestAppContext) {
+    let fixture = mount(cx);
+    let root = fixture.root.clone();
+    let cx = &mut *fixture.cx;
+    cx.run_until_parked();
+    // The column was unfolded, so its region is mounted and drawn. Fold it
+    // and bring it out as the peeked panel: the root draws the column
+    // inline, not through the region, and the region entry outlives the
+    // fold.
+    root.update(cx, |r, cx| {
+        r.settings.column_folded = true;
+        r.column_peeking = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+    });
+    cx.run_until_parked();
+    crate::view::region::forget_renders();
+    // A Follow frame must schedule a repaint: the inline column belongs to
+    // the root, so the frame's notify has to reach the root — the stale
+    // region entry left from the unfolded draw is not mounted, and a notify
+    // of it invalidates nothing.
+    root.update(cx, |r, cx| {
+        r.apply_workspace_motion(crate::swipe::Motion::Follow(30.), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        crate::view::region::root_renders() > 0,
+        "a peeked swipe frame repaints the root's inline column"
+    );
+    // And the pages come to rest where they started.
+    root.update(cx, |r, cx| {
+        r.apply_workspace_motion(
+            crate::swipe::Motion::Land {
+                to: None,
+                from: 30.,
+            },
+            cx,
+        );
+    });
+    project_ticks(cx, 16);
+    assert_eq!(root.read_with(cx, |r, _| r.workspace_swipe_offset), 0.);
+}
+
+#[gpui::test]
+#[ignore = "run through isolated_worktree_order_regressions"]
 fn cached_column_visual_enabled_unopened_row(cx: &mut TestAppContext) {
     let fixture = mount(cx);
     let root = fixture.root.clone();

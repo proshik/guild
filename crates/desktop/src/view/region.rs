@@ -43,6 +43,21 @@ thread_local! {
     /// this region and not that one.
     pub(crate) static RENDERED_PARTS: std::cell::RefCell<Vec<Part>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// How many times the root rendered on this thread — a test's check that
+    /// a frame reached the window at all, for a draw that is the root's own
+    /// (the folded column drawn inline).
+    pub(crate) static ROOT_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_root_render() {
+    ROOT_RENDERS.with(|renders| renders.set(renders.get() + 1));
+}
+
+/// How many times the root rendered since the last `forget_renders`.
+#[cfg(test)]
+pub(crate) fn root_renders() -> usize {
+    ROOT_RENDERS.with(|renders| renders.get())
 }
 
 #[cfg(test)]
@@ -57,6 +72,7 @@ pub(crate) fn record_render(part: Part) {
 pub(crate) fn forget_renders() {
     RENDERS.with(|renders| renders.set(0));
     RENDERED_PARTS.with(|parts| parts.borrow_mut().clear());
+    ROOT_RENDERS.with(|renders| renders.set(0));
 }
 
 /// What rendered since the last `forget_renders`.

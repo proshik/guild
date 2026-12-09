@@ -179,6 +179,7 @@ pub(crate) fn plan(
     shapes: &[Shape],
     laid: &Laid<'_>,
     reveal: Option<usize>,
+    margin: Pixels,
 ) -> Plan {
     let all = || Plan {
         heights: vec![None; shapes.len()],
@@ -235,8 +236,8 @@ pub(crate) fn plan(
     // most it can go up (where it was asked to be).
     let down = start.max(-least_max);
     let up = start;
-    let above = laid.view.top() - height;
-    let below = laid.view.top() + tallest + height;
+    let above = laid.view.top() - margin;
+    let below = laid.view.top() + tallest + margin;
     let heights = shapes
         .iter()
         .enumerate()
@@ -282,12 +283,18 @@ impl Spacers {
     }
 
     /// This frame's spacers for one page, kept as the next frame's past.
+    /// A swipe frame passes `swipe`: the pages slide horizontally and the
+    /// list's vertical offset cannot move, so the one-viewport margin the
+    /// plan keeps for the offsets a prepaint can settle at is kept at
+    /// nothing — only the rows in view are drawn, and the gesture's frames
+    /// cost their visible rows alone.
     pub fn plan(
         &self,
         workspace: WorkspaceId,
         handle: &ScrollHandle,
         frame: Frame,
         shapes: Vec<Shape>,
+        swipe: bool,
     ) -> Plan {
         let mut pages = self.pages.borrow_mut();
         let page = pages.remove(&workspace);
@@ -298,6 +305,7 @@ impl Spacers {
             max_offset: handle.max_offset().y,
             bounds: &bounds,
         };
+        let margin = if swipe { px(0.) } else { laid.view.size.height };
         let mut plan = plan(
             page.as_ref()
                 .map(|page| (&page.frame, page.shapes.as_slice(), page.spaced.as_slice())),
@@ -305,6 +313,7 @@ impl Spacers {
             &shapes,
             &laid,
             page.as_ref().and_then(|page| page.reveal),
+            margin,
         );
         plan.discarded_rows = plan
             .discarded
@@ -558,7 +567,7 @@ mod tests {
     #[test]
     fn a_list_never_drawn_draws_everything() {
         laid(0., |laid| {
-            let plan = plan(None, &frame(), &shapes(), laid, None);
+            let plan = plan(None, &frame(), &shapes(), laid, None, px(400.));
             assert!(!plan.any());
         });
     }
@@ -573,6 +582,7 @@ mod tests {
                 &shapes,
                 laid,
                 None,
+                px(400.),
             );
             // Visible: 1000..1400; with a viewport above and below, 600..1800.
             assert_eq!(drawn(&plan), (5..=16).collect::<Vec<_>>());
@@ -582,12 +592,49 @@ mod tests {
     }
 
     #[test]
+    fn a_swipe_frame_draws_its_viewport_alone() {
+        // A swipe slides the pages horizontally: the list's vertical offset
+        // cannot move under it, so the frame keeps no margin and the rows
+        // past the viewport are spacers of their height — the gesture's
+        // frames cost their visible rows alone.
+        let shapes = shapes();
+        laid(1000., |laid| {
+            let rest = plan(
+                Some((&frame(), &shapes, &[])),
+                &frame(),
+                &shapes,
+                laid,
+                None,
+                px(400.),
+            );
+            let swipe = plan(
+                Some((&frame(), &shapes, &[])),
+                &frame(),
+                &shapes,
+                laid,
+                None,
+                px(0.),
+            );
+            assert_eq!(drawn(&rest), (5..=16).collect::<Vec<_>>());
+            // Visible: 1000..1400 alone.
+            assert_eq!(drawn(&swipe), (9..=12).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
     fn everything_from_the_first_changed_shape_is_drawn() {
         let before = shapes();
         let mut after = before.clone();
         after[20] = shape("another");
         laid(0., |laid| {
-            let plan = plan(Some((&frame(), &before, &[])), &frame(), &after, laid, None);
+            let plan = plan(
+                Some((&frame(), &before, &[])),
+                &frame(),
+                &after,
+                laid,
+                None,
+                px(400.),
+            );
             let drawn = drawn(&plan);
             // The viewport, 0..400, and its margin below to 800.
             assert_eq!(drawn[..8], (0..8).collect::<Vec<_>>()[..]);
@@ -600,7 +647,14 @@ mod tests {
         let mut fewer = before.clone();
         fewer.remove(10);
         laid(0., |laid| {
-            let plan = plan(Some((&frame(), &before, &[])), &frame(), &fewer, laid, None);
+            let plan = plan(
+                Some((&frame(), &before, &[])),
+                &frame(),
+                &fewer,
+                laid,
+                None,
+                px(400.),
+            );
             assert!(plan.heights[10..].iter().all(Option::is_none));
         });
     }
@@ -637,6 +691,7 @@ mod tests {
                     &shapes,
                     laid,
                     None,
+                    px(400.),
                 );
                 assert!(!plan.any(), "{changed:?}");
             });
@@ -656,6 +711,7 @@ mod tests {
                 &shapes,
                 laid,
                 None,
+                px(400.),
             );
             assert!(plan.heights[30].is_none());
             assert!(plan.heights[29].is_some());
@@ -672,6 +728,7 @@ mod tests {
                 &shapes,
                 laid,
                 Some(30),
+                px(400.),
             );
             // Item 30 at the top: 3360..3760, margin 2960..4160.
             let drawn = drawn(&plan);
@@ -695,8 +752,16 @@ mod tests {
                 &before,
                 laid,
                 None,
+                px(400.),
             );
-            let shorter = plan(Some((&frame(), &before, &[])), &frame(), &after, laid, None);
+            let shorter = plan(
+                Some((&frame(), &before, &[])),
+                &frame(),
+                &after,
+                laid,
+                None,
+                px(400.),
+            );
             let first = |plan: &Plan| drawn(plan)[0];
             assert!(
                 first(&shorter) < first(&kept),
@@ -719,6 +784,7 @@ mod tests {
                 &shapes,
                 laid,
                 None,
+                px(400.),
             );
             assert!(!first.discarded.is_empty(), "drawn before, spaced now");
             let spaced: Vec<bool> = first.heights.iter().map(Option::is_some).collect();
@@ -728,6 +794,7 @@ mod tests {
                 &shapes,
                 laid,
                 None,
+                px(400.),
             );
             assert!(again.discarded.is_empty(), "already a spacer");
         });
@@ -744,6 +811,7 @@ mod tests {
                 &shapes,
                 laid,
                 None,
+                px(400.),
             );
             assert_eq!(drawn(&plan)[0], 0);
         });
@@ -755,6 +823,7 @@ mod tests {
                 &shapes,
                 laid,
                 None,
+                px(400.),
             );
             assert!(drawn(&plan).contains(&39) && drawn(&plan).contains(&36));
         });
@@ -768,7 +837,14 @@ mod tests {
             ..frame()
         };
         laid(0., |laid| {
-            let plan = plan(Some((&tall, &shapes, &[])), &tall, &shapes, laid, None);
+            let plan = plan(
+                Some((&tall, &shapes, &[])),
+                &tall,
+                &shapes,
+                laid,
+                None,
+                px(400.),
+            );
             // A viewport of up to 1000, and a 400-point margin below it.
             assert_eq!(*drawn(&plan).last().unwrap(), 12);
         });
@@ -786,6 +862,7 @@ mod tests {
                 &after,
                 laid,
                 Some(36),
+                px(400.),
             );
             assert!(!plan.any());
         });

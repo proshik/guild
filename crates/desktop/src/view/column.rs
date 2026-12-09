@@ -440,8 +440,13 @@ impl Root {
                 .zip(&last)
                 .map(|(item, last)| self.column_item_shape(workspace, item, *last, counts))
                 .collect();
-            self.column_spacers
-                .plan(workspace, &scroll, self.column_frame(), shapes)
+            self.column_spacers.plan(
+                workspace,
+                &scroll,
+                self.column_frame(),
+                shapes,
+                self.workspace_swipe_offset != 0.,
+            )
         });
         // A row drawn last frame and a spacer now never hears its pointer
         // leave: what it owned goes with it — the worktree actions' shared

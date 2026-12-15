@@ -11,10 +11,12 @@
 //! repositories (12), each with `BENCH_WT` opened worktrees (3) and two
 //! unopened, `BENCH_TABS` session tabs on every opened one (3), the first
 //! `BENCH_WORKING` of them working (3); with `BENCH_EXPANDED=1` every
-//! worktree's list of tabs is open under its row. It prints the median, p90 and max of
+//! worktree's list of tabs is open under its row. A second workspace holds
+//! the same projects, so a swipe has a neighbour of the same weight. It prints the median, p90 and max of
 //! a frame after a notify of the root, a wheel step over the column, a
 //! notify of the column's region alone — what a working ring's tick is —
-//! and of building the column's elements without laying them out. With
+//! of building the column's elements without laying them out, and of a
+//! horizontal swipe's Follow frame, which draws two pages. With
 //! `BENCH_FORGE=1` every worktree but the main one has a merge request
 //! drawn, and it also prints a frame after a refresh's answer lands the
 //! way `poll_forge` lands one — the same MRs again, then a changed one.
@@ -119,6 +121,7 @@ fn measure_column_frames(cx: &mut TestAppContext) {
         let workspace = desk.active_workspace();
         let mut lists = Vec::new();
         let mut seats = Vec::new();
+        let mut opened = Vec::new();
         for r in 0..repos {
             let main = dir.path().join(format!("repository-{r}"));
             let common = main.join(".git");
@@ -147,6 +150,7 @@ fn measure_column_frames(cx: &mut TestAppContext) {
                         desk.toggle_worktree_tabs(workspace, &path);
                     }
                     seats.push(Seat { workspace, project });
+                    opened.push(path.clone());
                 }
             }
             let mut list = crate::git::worktrees::parse(porcelain.as_bytes()).unwrap();
@@ -173,6 +177,25 @@ fn measure_column_frames(cx: &mut TestAppContext) {
                     Runs::Claude(SessionMode::Terminal),
                 ));
                 sessions.push((*seat, id));
+            }
+        }
+        // A second workspace holding the same projects, so a swipe has a
+        // neighbour page of the same weight to draw beside the active one.
+        let neighbour = desk.add_workspace("Swipe neighbour", None).unwrap();
+        for path in &opened {
+            let project = desk.open_in(neighbour, path);
+            let seat = Seat {
+                workspace: neighbour,
+                project,
+            };
+            for t in 0..tabs {
+                let id = desk.add_session(SessionRecord::new(
+                    format!("Agent session {t}"),
+                    seat,
+                    dir.path().into(),
+                    Runs::Claude(SessionMode::Terminal),
+                ));
+                sessions.push((seat, id));
             }
         }
         let root = cx.new(|cx| {
@@ -401,4 +424,88 @@ fn measure_column_frames(cx: &mut TestAppContext) {
         }));
     }
     stats("render_column build only", build);
+
+    // A horizontal swipe between workspaces: the finger's Follow frames draw
+    // two pages a frame — the active one and the neighbour — one draw per
+    // wheel event. One gesture, Started through Ended, toward the next
+    // workspace, which the fixture's active (first) workspace has. The
+    // landing then runs to its rest under the clock, and a second gesture
+    // measures the way back, both pages warm.
+    let natural = crate::system::natural_scrolling();
+    let step = if natural { 6. } else { -6. };
+    let mut gesture = |direction: f32, label: &str, at: gpui::Point<gpui::Pixels>| {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Started,
+        });
+        let mut frames = Vec::new();
+        for _ in 0..40 {
+            let start = Instant::now();
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(direction), px(0.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            let at = root.read_with(cx, |r, _| r.workspace_swipe_offset);
+            frames.push((at, start.elapsed()));
+        }
+        println!(
+            "{label} frames ms: {:?}",
+            frames
+                .iter()
+                .map(|(at, d)| format!("{at:.0}:{:.1}", d.as_secs_f64() * 1000.))
+                .collect::<Vec<_>>()
+        );
+        let samples: Vec<_> = frames.into_iter().map(|(_, d)| d).collect();
+        stats(label, samples);
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: column,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Ended,
+        });
+        // The landing's frames to their rest, the way the clock runs them.
+        for _ in 0..80 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.run_until_parked();
+            if root.read_with(cx, |r, _| r.workspace_swipe_offset) == 0. {
+                break;
+            }
+        }
+        cx.run_until_parked();
+    };
+    gesture(step, "workspace swipe, forward", column);
+    gesture(-step, "workspace swipe, back", column);
+
+    // The two pages' build alone at a held offset, from either side.
+    for active in 0..2 {
+        let label = if active == 0 { "first" } else { "second" };
+        let build = root.update(cx, |root, cx| {
+            if active == 1 {
+                let next = root.desk.workspaces().get(1).map(|w| w.id);
+                if let Some(next) = next {
+                    root.select_workspace(next, cx);
+                }
+            }
+            root.workspace_swipe_offset = -120.;
+            let start = Instant::now();
+            let element = root.render_column(cx);
+            let took = start.elapsed();
+            drop(element);
+            root.workspace_swipe_offset = 0.;
+            took
+        });
+        println!(
+            "two pages build, active {label}: {:.2}ms",
+            build.as_secs_f64() * 1000.
+        );
+    }
+    cx.run_until_parked();
 }

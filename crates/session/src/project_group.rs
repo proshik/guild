@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::workspace::{Workspace, WorkspaceId};
-use crate::{Desk, Project};
+use crate::{Desk, Project, ProjectId};
 
 /// A stable project group identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -48,6 +48,14 @@ impl Default for ProjectGroupId {
 impl fmt::Display for ProjectGroupId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+impl std::str::FromStr for ProjectGroupId {
+    type Err = uuid::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
     }
 }
 
@@ -338,6 +346,146 @@ impl Desk {
         self.projects().any(|project| {
             repository_key(project) == key && self.bound_folder(&project.path).is_some()
         })
+    }
+
+    /// Resolve every supplied checkout to an eligible member before editing
+    /// any group. Multiple worktree paths of one repository count once.
+    pub fn group_membership_keys(
+        &self,
+        workspace: WorkspaceId,
+        paths: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, String> {
+        if paths.is_empty() {
+            return Err("give at least one opened repository checkout".into());
+        }
+        let mut keys = Vec::new();
+        for path in paths {
+            let project = self
+                .projects_of(workspace)
+                .find(|project| project.path == *path)
+                .ok_or_else(|| {
+                    format!(
+                        "{} is not an open checkout in this workspace",
+                        path.display()
+                    )
+                })?;
+            let key = repository_key(project);
+            if self.is_folder_repository(key) {
+                return Err(format!(
+                    "{} belongs to a group's bound folder",
+                    path.display()
+                ));
+            }
+            if !keys.iter().any(|known| known == key) {
+                keys.push(key.to_path_buf());
+            }
+        }
+        Ok(keys)
+    }
+
+    fn move_target(&self, from: WorkspaceId, to: WorkspaceId) -> Result<&Workspace, String> {
+        if from == to {
+            return Err("source and destination are the same workspace".into());
+        }
+        self.workspace(to)
+            .ok_or_else(|| format!("this window has no workspace {to}"))
+    }
+
+    fn check_repository_conflict(&self, to: &Workspace, keys: &[PathBuf]) -> Result<(), String> {
+        if let Some(project) = self
+            .projects_of(to.id)
+            .find(|project| keys.iter().any(|key| key == repository_key(project)))
+        {
+            return Err(format!(
+                "destination workspace {} already holds repository checkout {}",
+                to.name,
+                project.path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// The complete set of opened roots for a standalone repository move.
+    pub fn repository_move_roots(
+        &self,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        path: &Path,
+    ) -> Result<Vec<ProjectId>, String> {
+        let target = self.move_target(from, to)?;
+        let paths = [path.to_path_buf()];
+        let keys = self.group_membership_keys(from, &paths)?;
+        self.check_repository_conflict(target, &keys)?;
+        Ok(self
+            .projects_of(from)
+            .filter(|project| repository_key(project) == keys[0])
+            .map(|project| project.id)
+            .collect())
+    }
+
+    /// Check a group move in full before the window changes any seats.
+    pub fn project_group_move_roots(
+        &self,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        id: ProjectGroupId,
+    ) -> Result<Vec<ProjectId>, String> {
+        let target = self.move_target(from, to)?;
+        let group = self
+            .workspace(from)
+            .and_then(|workspace| workspace.project_group(id))
+            .ok_or_else(|| format!("source workspace has no group {id}"))?;
+        if target.project_group(id).is_some() {
+            return Err(format!(
+                "destination workspace {} already has group {id}",
+                target.name
+            ));
+        }
+        self.check_repository_conflict(target, &group.repositories)?;
+        if let Some(folder) = &group.folder {
+            if let Some(other) = target.project_group_of_folder(folder) {
+                return Err(format!(
+                    "destination group {} is already bound to folder {}",
+                    other.name,
+                    folder.display()
+                ));
+            }
+            if self.projects_of(to).any(|project| &project.path == folder) {
+                return Err(format!(
+                    "destination workspace {} already holds folder root {}",
+                    target.name,
+                    folder.display()
+                ));
+            }
+        }
+        let roots: Vec<_> = self
+            .projects_of(from)
+            .filter(|project| {
+                group
+                    .repositories
+                    .iter()
+                    .any(|key| key == repository_key(project))
+                    || group.folder.as_ref() == Some(&project.path)
+            })
+            .map(|project| project.id)
+            .collect();
+        if roots.is_empty() {
+            return Err(format!("group {} has no open roots to move", group.name));
+        }
+        Ok(roots)
+    }
+
+    /// Move the group's original record and all its opened roots together.
+    pub fn move_project_group(
+        &mut self,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        id: ProjectGroupId,
+    ) -> bool {
+        let Ok(roots) = self.project_group_move_roots(from, to, id) else {
+            return false;
+        };
+        self.move_projects_with_group(from, to, &roots, Some(id))
     }
 
     /// Make a group named `name` with the repository kept by `key` as its

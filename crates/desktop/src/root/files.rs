@@ -1026,11 +1026,12 @@ impl Root {
     /// drawn — at this point there is no window to make it in.
     pub(crate) fn restore_file_tab(
         &mut self,
-        project: ProjectId,
+        seat: guild_session::Seat,
         root: &Path,
         relative: PathBuf,
         cx: &mut Context<Self>,
     ) -> TabId {
+        let project = seat.project;
         // Restored project sources need import watches before Output opens,
         // just like newly opened sources. Editor setup remains deferred.
         if crate::run::source::Runner::of(&relative).is_some() {
@@ -1075,8 +1076,8 @@ impl Root {
         // at launch, and a worktree nobody switched to ran a 3.5 GB
         // rust-analyzer. M5.11's decision 11.
         self.adopt(
-            self.seat_for_project(project),
-            project,
+            seat,
+            seat.project,
             Body::File {
                 path: relative,
                 tab: view,

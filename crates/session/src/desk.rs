@@ -716,6 +716,16 @@ impl Desk {
         to: WorkspaceId,
         projects: &[ProjectId],
     ) -> bool {
+        self.move_projects_with_group(from, to, projects, None)
+    }
+
+    pub(crate) fn move_projects_with_group(
+        &mut self,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        projects: &[ProjectId],
+        group: Option<crate::project_group::ProjectGroupId>,
+    ) -> bool {
         if from == to || projects.is_empty() {
             return false;
         }
@@ -741,6 +751,21 @@ impl Desk {
                 .any(|project| self.workspaces[to_at].projects.contains(project))
         {
             return false;
+        }
+
+        if let Some(id) = group {
+            let Some(at) = self.workspaces[from_at]
+                .project_groups
+                .iter()
+                .position(|group| group.id == id)
+            else {
+                return false;
+            };
+            // Transfer the original record before the departed roots can
+            // trigger last-member cleanup and release its bound folder.
+            let group = self.workspaces[from_at].project_groups.remove(at);
+            self.workspaces[to_at].project_groups.push(group);
+            self.workspaces[to_at].groups_in_order = true;
         }
 
         let keys: Vec<PathBuf> = projects

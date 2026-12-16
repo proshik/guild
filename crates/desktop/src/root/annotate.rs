@@ -63,18 +63,18 @@ impl Root {
     /// its blame asked for once the project's git thread exists.
     pub(crate) fn restore_annotate_tab(
         &mut self,
-        project: ProjectId,
+        seat: guild_session::Seat,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) -> TabId {
-        let id = self.push_annotate_tab(project, path.clone(), cx);
-        self.ask_blame(project, &path);
+        let id = self.push_annotate_tab(seat, path.clone(), cx);
+        self.ask_blame(seat.project, &path);
         id
     }
 
     fn push_annotate_tab(
         &mut self,
-        project: ProjectId,
+        seat: guild_session::Seat,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) -> TabId {
@@ -85,12 +85,7 @@ impl Root {
             AnnotateEvent::OpenCommit(sha) => root.open_commit_in_log(sha, cx),
         })
         .detach();
-        self.adopt(
-            self.seat_for_project(project),
-            project,
-            Body::Annotate { path, tab: view },
-            cx,
-        )
+        self.adopt(seat, seat.project, Body::Annotate { path, tab: view }, cx)
     }
 
     /// Ask the project's git thread for a file's blame. A thread that is

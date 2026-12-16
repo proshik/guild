@@ -827,3 +827,75 @@ fn a_folder_bound_in_one_workspace_is_a_group_root_in_every_other_and_never_a_me
     desk.leave(first, folder);
     assert!(desk.is_project_group_root(folder));
 }
+
+#[test]
+fn a_group_move_checks_other_worktrees_and_keeps_its_binding_and_state() {
+    let (mut desk, source) = desk_with(&["/w/team/one", "/w/team/two"]);
+    let target = desk.add_workspace("Target", None).unwrap();
+    let main = desk.open_in(source, Path::new("/w/team/one"));
+    let linked = desk.open_in(target, Path::new("/w/one-linked"));
+    let key = Path::new("/w/team/one/.git");
+    for root in [main, linked] {
+        desk.set_repository(root, Some(key.into()));
+    }
+    let id = desk.create_project_group(source, "Team", key).unwrap();
+    desk.move_to_project_group(source, Path::new("/w/team/two"), Some(id));
+    let folder = desk
+        .bind_project_group_folder(source, id, Path::new("/w/team"))
+        .unwrap();
+    desk.toggle_project_group(source, id);
+    let original = desk
+        .workspace(source)
+        .unwrap()
+        .project_group(id)
+        .unwrap()
+        .clone();
+    assert!(
+        desk.project_group_move_roots(source, target, id)
+            .unwrap_err()
+            .contains("/w/one-linked")
+    );
+    assert_eq!(
+        desk.workspace(source).unwrap().project_group(id),
+        Some(&original)
+    );
+    assert_eq!(desk.holders(folder), [source]);
+
+    desk.leave(target, linked);
+    let linked = desk.open_in(source, Path::new("/w/one-linked"));
+    desk.set_repository(linked, Some(key.into()));
+    desk.open_in(target, Path::new("/w/team"));
+    assert!(
+        desk.project_group_move_roots(source, target, id)
+            .unwrap_err()
+            .contains("folder")
+    );
+    desk.leave(target, folder);
+    desk.open_in(target, Path::new("/w/other"));
+    let other = desk
+        .create_project_group(target, "Other", Path::new("/w/other"))
+        .unwrap();
+    desk.bind_project_group_folder(target, other, Path::new("/w/team"))
+        .unwrap();
+    desk.leave(target, folder);
+    assert!(
+        desk.project_group_move_roots(source, target, id)
+            .unwrap_err()
+            .contains("Other is already bound to folder /w/team")
+    );
+    assert_eq!(desk.holders(folder), [source]);
+    desk.delete_project_group(target, other);
+
+    let roots = desk.project_group_move_roots(source, target, id).unwrap();
+    assert_eq!(roots.len(), 4);
+    assert!(desk.move_project_group(source, target, id));
+    assert!(desk.workspace(source).unwrap().project_group(id).is_none());
+    assert_eq!(
+        desk.workspace(target).unwrap().project_group(id),
+        Some(&original)
+    );
+    assert_eq!(desk.holders(folder), [target]);
+    assert_eq!(desk.holders(linked), [target]);
+    assert!(desk.take_released_group_folders().is_empty());
+    assert_eq!(desk.active_workspace(), source);
+}

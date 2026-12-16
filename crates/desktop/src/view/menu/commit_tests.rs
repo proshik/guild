@@ -1895,7 +1895,7 @@ fn a_staged_diff_reads_no_working_text_when_restored_or_watched(cx: &mut TestApp
         root.update(cx, |r, cx| {
             let project = r.active_project.unwrap();
             let id = r.restore_diff_tab(
-                project,
+                r.seat_for_project(project),
                 dir.path(),
                 Some("a.txt".into()),
                 guild_session::Base::Index,

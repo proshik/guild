@@ -207,7 +207,7 @@ impl Root {
     /// window to wire it with.
     pub(crate) fn restore_diff_tab(
         &mut self,
-        project: ProjectId,
+        seat: guild_session::Seat,
         root: &Path,
         target: Option<PathBuf>,
         base: Base,
@@ -233,8 +233,8 @@ impl Root {
         };
         self.unheard_diffs.push(view.clone());
         self.adopt(
-            self.seat_for_project(project),
-            project,
+            seat,
+            seat.project,
             Body::Diff {
                 path: target,
                 base,

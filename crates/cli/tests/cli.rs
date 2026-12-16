@@ -2510,3 +2510,53 @@ fn a_name_after_the_terminator_is_never_a_flag() {
     );
     assert!(request.contains(r#""group":"--front""#), "{request}");
 }
+
+#[test]
+fn group_create_sends_literal_names_and_canonical_paths() {
+    let dir = scratch("groups");
+    let checkout = dir.path().join("репозиторий one");
+    std::fs::create_dir(&checkout).unwrap();
+    let socket = dir.path().join("s.sock");
+    let asked = window(
+        UnixListener::bind(&socket).unwrap(),
+        Answer::Refused {
+            because: "test refusal".into(),
+        },
+    );
+    let out = guild()
+        .current_dir(dir.path())
+        .args([
+            "group",
+            "create",
+            "Команда one",
+            "--workspace",
+            "source",
+            "--json",
+            "--",
+            "репозиторий one",
+        ])
+        .env("GUILD_SOCKET", socket)
+        .env_remove("GUILD_SESSION")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let request = asked.join().unwrap();
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let request: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(request["command"], "group_manage");
+    assert_eq!(request["workspace"], "source");
+    assert_eq!(request["operation"]["name"], "Команда one");
+    assert_eq!(
+        request["operation"]["paths"][0],
+        checkout.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["because"],
+        "test refusal"
+    );
+}

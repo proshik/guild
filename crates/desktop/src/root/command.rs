@@ -17,6 +17,8 @@ use guild_session::{ProjectId, WorkspaceId};
 use crate::hooks::server::Asked;
 use crate::{Root, column};
 
+mod groups;
+
 impl Root {
     /// Take one command: answer it now, or keep its way back until the
     /// thing it asked for has happened.
@@ -167,6 +169,21 @@ impl Root {
             } => {
                 self.command_group_check(group.as_deref(), workspace.as_deref(), caller.as_deref())
             }
+            Command::GroupManage {
+                operation,
+                workspace,
+                caller,
+            } => self
+                .command_group_manage(operation, workspace.as_deref(), caller.as_deref(), cx)
+                .unwrap_or_else(|because| Answer::Refused { because }),
+            Command::RepoMove {
+                path,
+                workspace,
+                to,
+                caller,
+            } => self
+                .command_repo_move(path, workspace.as_deref(), to, caller.as_deref(), cx)
+                .unwrap_or_else(|because| Answer::Refused { because }),
             Command::WorkspaceList => Answer::Workspaces {
                 workspaces: self.command_workspaces(),
             },

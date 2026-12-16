@@ -400,17 +400,18 @@ impl Root {
     ) {
         self.note_place(cx);
         self.history.suspended += 1;
-        self.move_repository_to_workspace_without_history(from, to, projects, cx);
+        self.move_workspace_roots(from, to, projects, None, cx);
         self.history.suspended -= 1;
     }
 
-    fn move_repository_to_workspace_without_history(
+    pub(super) fn move_workspace_roots(
         &mut self,
         from: guild_session::WorkspaceId,
         to: guild_session::WorkspaceId,
         projects: &[ProjectId],
+        group: Option<guild_session::project_group::ProjectGroupId>,
         cx: &mut Context<Root>,
-    ) {
+    ) -> bool {
         self.store_tabs();
         self.store_expanded();
         let paths: Vec<_> = projects
@@ -421,18 +422,24 @@ impl Root {
                     .map(|root| (*project, root.path.clone()))
             })
             .collect();
-        if !self.desk.move_projects(from, to, projects) {
-            return;
+        let moved = match group {
+            Some(id) => self.desk.move_project_group(from, to, id),
+            None => self.desk.move_projects(from, to, projects),
+        };
+        if !moved {
+            return false;
         }
 
-        for (project, path) in paths {
+        let restore_moved =
+            !self.restored_workspaces.contains(&from) && self.restored_workspaces.contains(&to);
+        for (project, path) in &paths {
             let old = guild_session::Seat {
                 workspace: from,
-                project,
+                project: *project,
             };
             let new = guild_session::Seat {
                 workspace: to,
-                project,
+                project: *project,
             };
             for tab in self.tabs.iter_mut().filter(|tab| tab.seat == old) {
                 tab.seat = new;
@@ -443,7 +450,7 @@ impl Root {
             self.closed.move_seat(old, new);
             self.stage.moved(old, new);
 
-            let mut state = guild_session::project_state::load(&path);
+            let mut state = guild_session::project_state::load(path);
             let first = self
                 .desk
                 .workspaces()
@@ -453,8 +460,20 @@ impl Root {
             let seat = state.seat(from, first);
             state.set_seat(to, first, seat);
             state.forget_seat(from);
-            if let Err(err) = guild_session::project_state::save(&path, &state) {
+            if let Err(err) = guild_session::project_state::save(path, &state) {
                 tracing::warn!(project = %path.display(), %err, "the moved workspace seat was not saved");
+            }
+        }
+        if restore_moved {
+            for (project, path) in &paths {
+                self.restore_seat_tabs(
+                    guild_session::Seat {
+                        workspace: to,
+                        project: *project,
+                    },
+                    path,
+                    cx,
+                );
             }
         }
         self.active_project = self
@@ -465,6 +484,7 @@ impl Root {
         self.save();
         self.rebuild_menu(cx);
         cx.notify();
+        true
     }
 
     /// Open the project a root is drawn under, and the project group that

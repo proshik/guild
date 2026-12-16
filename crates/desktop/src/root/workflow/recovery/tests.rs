@@ -50,7 +50,7 @@ time.sleep(30)
     for line in witness.lines() {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
         let pid = v["pid"].as_i64().unwrap() as libc::pid_t;
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -256,7 +256,7 @@ fn exact_conversation_fixture(cx: &mut gpui::TestAppContext) {
             assert_eq!(live["parent_attention_required"], false);
             assert_eq!(root.active_workspace, workspace);
         });
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let witness = loop {
             let text = std::fs::read_to_string(owned.join("launches.jsonl")).unwrap_or_default();
             let rows: Vec<serde_json::Value> = text

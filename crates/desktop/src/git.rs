@@ -1739,7 +1739,7 @@ fn git_dir(dir: &Path) -> Option<PathBuf> {
 pub(crate) fn checkout_may_be_git(dir: &Path) -> bool {
     let path = dir.canonicalize();
     path.as_deref().unwrap_or(dir).ancestors().any(|ancestor| {
-        std::fs::symlink_metadata(ancestor.join(".git")).is_ok()
+        !matches!(std::fs::symlink_metadata(ancestor.join(".git")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
             || (ancestor.join("HEAD").is_file() && ancestor.join("objects").is_dir())
     })
 }

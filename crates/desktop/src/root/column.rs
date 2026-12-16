@@ -37,6 +37,16 @@ pub(crate) struct DragWorktree {
     pub path: std::path::PathBuf,
 }
 
+pub(crate) struct PendingWorkspaceMove {
+    pub(super) from: guild_session::WorkspaceId,
+    pub(super) to: guild_session::WorkspaceId,
+    pub(super) projects: Vec<ProjectId>,
+    paths: Vec<std::path::PathBuf>,
+    pub(super) group: Option<guild_session::project_group::ProjectGroupId>,
+    answer: Option<std::sync::mpsc::Sender<guild_session::command::Answer>>,
+    pub(crate) publishing: bool,
+}
+
 impl Root {
     /// The same active checkout the column's keyboard stroke advertises.
     pub(crate) fn copy_worktree_path(&self, cx: &mut Context<Root>) {
@@ -390,6 +400,66 @@ impl Root {
         }
     }
 
+    pub(super) fn check_workspace_open(
+        &self,
+        workspace: guild_session::WorkspaceId,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let Some(pending) = &self.pending_workspace_move else {
+            return Ok(());
+        };
+        if ![pending.from, pending.to].contains(&workspace)
+            || self.desk.projects_of(workspace).any(|p| p.path == path)
+        {
+            return Ok(());
+        }
+        let same = guild_session::project_group::same_checkout;
+        let known = self
+            .worktrees
+            .iter()
+            .find(|(_, rows)| rows.iter().any(|row| same(&row.path, path)))
+            .map(|(key, _)| key.as_path());
+        let conflicts = pending
+            .projects
+            .iter()
+            .filter_map(|id| self.desk.project(*id))
+            .any(|p| {
+                same(&p.path, path)
+                    || match known {
+                        Some(key) => same(key, guild_session::project_group::repository_key(p)),
+                        None => p.repository.is_some() && crate::git::checkout_may_be_git(path),
+                    }
+            });
+        if conflicts {
+            Err("this checkout may change the roots of a workspace move in progress".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(in crate::root) fn check_workspace_group_edit(
+        &self,
+        workspace: guild_session::WorkspaceId,
+        key: Option<&std::path::Path>,
+        group: Option<guild_session::project_group::ProjectGroupId>,
+    ) -> Result<(), String> {
+        if self.pending_workspace_move.as_ref().is_some_and(|pending| {
+            workspace == pending.from
+                && (pending.group.is_some() && pending.group == group
+                    || key.is_some_and(|key| {
+                        pending
+                            .projects
+                            .iter()
+                            .filter_map(|id| self.desk.project(*id))
+                            .any(|p| guild_session::project_group::repository_key(p) == key)
+                    }))
+        }) {
+            Err("this change would alter the roots of a workspace move in progress".into())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Move one repository's open roots and workspace-local state together.
     pub(crate) fn move_repository_to_workspace(
         &mut self,
@@ -398,36 +468,272 @@ impl Root {
         projects: &[ProjectId],
         cx: &mut Context<Root>,
     ) {
-        self.note_place(cx);
-        self.history.suspended += 1;
-        if let Err(error) = self.move_workspace_roots(from, to, projects, None, cx) {
+        if let Err(error) = self.start_workspace_move(from, to, projects.to_vec(), None, None, cx) {
             self.fail(error);
+            cx.notify();
         }
-        self.history.suspended -= 1;
     }
 
-    pub(super) fn move_workspace_roots(
+    pub(crate) fn resume_workspace_receipt_recovery(&mut self, cx: &mut Context<Root>) {
+        if self.desk.recovering_workspace_receipt().is_empty() {
+            return;
+        }
+        let global = self.integrations.state_dir().join("workspace.json");
+        if self.integrations.external() {
+            crate::system::set_quit_needs_asking(true);
+        }
+        self.warn("Workspace receipt is visible, but its durability is unconfirmed.".into());
+        cx.spawn(async move |entity, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let path = global.clone();
+                if cx
+                    .background_executor()
+                    .spawn(async move { guild_session::persist::sync_workspace_receipt(&path) })
+                    .await
+                    .is_ok()
+                {
+                    let _ = entity.update(cx, |root, cx| {
+                        let paths = root.desk.finish_workspace_receipt_recovery();
+                        for (path, mut state) in
+                            guild_session::project_state::take_move_writes(&paths)
+                        {
+                            guild_session::persist::resolve_seat_move(&root.desk, &mut state);
+                            if let Err(error) = guild_session::project_state::save(&path, &state) {
+                                root.fail(error.to_string());
+                            }
+                        }
+                        root.save();
+                        cx.notify();
+                    });
+                    break;
+                }
+                if entity.upgrade().is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn start_workspace_move(
         &mut self,
         from: guild_session::WorkspaceId,
         to: guild_session::WorkspaceId,
-        projects: &[ProjectId],
+        projects: Vec<ProjectId>,
         group: Option<guild_session::project_group::ProjectGroupId>,
+        answer: Option<std::sync::mpsc::Sender<guild_session::command::Answer>>,
         cx: &mut Context<Root>,
     ) -> Result<(), String> {
+        if self.pending_workspace_move.is_some()
+            || !self.desk.recovering_workspace_receipt().is_empty()
+        {
+            return Err("a workspace move is already in progress".into());
+        }
+        let paths: Vec<_> = projects
+            .iter()
+            .filter_map(|id| self.desk.project(*id).map(|p| p.path.clone()))
+            .collect();
+        if paths.len() != projects.len() {
+            return Err("a root of the workspace move is no longer open".into());
+        }
         self.store_tabs();
         self.store_expanded();
-        guild_session::persist::move_workspace_seats(
-            &mut self.desk,
-            &self.integrations.state_dir().join("workspace.json"),
+        self.write();
+        guild_session::project_state::hold_move_writes(&paths);
+        self.pending_workspace_move = Some(PendingWorkspaceMove {
             from,
             to,
-            projects,
+            projects: projects.clone(),
+            paths,
             group,
-        )?;
+            answer,
+            publishing: false,
+        });
+        if self.integrations.external() {
+            crate::system::set_quit_needs_asking(true);
+        }
+        let mut desk = self.desk.clone();
+        let global = self.integrations.state_dir().join("workspace.json");
+        cx.spawn(async move |entity, cx| {
+            let preparing = global.clone();
+            let prepared = cx.background_executor().spawn(async move {
+                guild_session::persist::prepare_workspace_move(
+                    &mut desk, &preparing, from, to, &projects, group,
+                )
+            }).await;
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let _ = entity.update(cx, |root, cx| root.finish_workspace_move(None, Err(error), cx));
+                    return;
+                }
+            };
+            let Ok(latest) = entity.update(cx, |root, _| {
+                if let Some(pending) = &mut root.pending_workspace_move {
+                    pending.publishing = true;
+                }
+                root.desk.clone()
+            }) else { return };
+            let publishing = global.clone();
+            let (prepared, published) = cx.background_executor().spawn(async move {
+                let published = prepared.publish(latest, &publishing);
+                (prepared, published)
+            }).await;
+            match published {
+                Ok(()) => { let _ = entity.update(cx, |root, cx| root.finish_workspace_move(Some(&prepared), Ok(()), cx)); }
+                Err(error @ guild_session::StoreError::Published { .. }) => {
+                    let warning = format!("workspace placement changed, but durability is unconfirmed: {error}; check guild workspace list");
+                    let _ = entity.update(cx, |root, cx| root.workspace_move_unconfirmed(&prepared, warning, cx));
+                    loop {
+                        cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                        let path = global.clone();
+                        if cx.background_executor().spawn(async move {
+                            guild_session::persist::sync_workspace_receipt(&path)
+                        }).await.is_ok() {
+                            let _ = entity.update(cx, |root, cx| root.finish_workspace_move(None, Ok(()), cx));
+                            break;
+                        }
+                        if entity.upgrade().is_none() {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = entity.update(cx, |root, cx| root.finish_workspace_move(None, Err(error.to_string()), cx));
+                }
+            }
+        }).detach();
+        Ok(())
+    }
 
+    fn workspace_move_unconfirmed(
+        &mut self,
+        prepared: &guild_session::persist::WorkspaceMove,
+        warning: String,
+        cx: &mut Context<Root>,
+    ) {
+        if let Err(error) = self.apply_workspace_move(prepared, cx) {
+            self.fail(error);
+        }
+        self.workspace_move_warning(warning, cx);
+    }
+
+    fn workspace_move_warning(&mut self, warning: String, cx: &mut Context<Root>) {
+        if let Some(pending) = self.pending_workspace_move.as_mut()
+            && let Some(answer) = pending.answer.take()
+        {
+            let _ = answer.send(guild_session::command::Answer::WorkspaceMoveUnconfirmed {
+                from: pending.from,
+                to: pending.to,
+                roots: pending.paths.clone(),
+                because: warning.clone(),
+            });
+        }
+        self.warn(warning);
+        cx.notify();
+    }
+
+    fn finish_workspace_move(
+        &mut self,
+        prepared: Option<&guild_session::persist::WorkspaceMove>,
+        result: Result<(), String>,
+        cx: &mut Context<Root>,
+    ) {
+        let result = result.and_then(|()| match prepared {
+            Some(prepared) => self.apply_workspace_move(prepared, cx),
+            None => Ok(()),
+        });
+        let Some(pending) = self.pending_workspace_move.as_mut() else {
+            return;
+        };
+        pending.publishing = false;
+        let paths = pending.paths.clone();
+        for (path, mut state) in guild_session::project_state::take_move_writes(&paths) {
+            guild_session::persist::resolve_seat_move(&self.desk, &mut state);
+            if let Err(error) = guild_session::project_state::save(&path, &state) {
+                self.fail(error.to_string());
+            }
+        }
+        // Persist the latest desk, never the worker's older copy.
+        self.save();
+        if result.is_err() {
+            self.reply_workspace_move(result, cx);
+            return;
+        }
+        let global = self.integrations.state_dir().join("workspace.json");
+        cx.spawn(async move |entity, cx| {
+            let settled = cx.background_executor().spawn(async move {
+                guild_session::persist::settle_workspace_move(&global, &paths)
+            }).await;
+            let _ = entity.update(cx, |root, cx| {
+                if let Err(error) = settled {
+                    root.workspace_move_warning(format!("workspace placement changed, but the latest state could not be saved: {error}"), cx);
+                }
+                root.reply_workspace_move(Ok(()), cx);
+            });
+        }).detach();
+    }
+
+    fn reply_workspace_move(&mut self, result: Result<(), String>, cx: &mut Context<Root>) {
+        let Some(pending) = self.pending_workspace_move.take() else {
+            return;
+        };
+        if let Some(answer) = pending.answer {
+            let answer_value = match result {
+                Err(because) => guild_session::command::Answer::Refused { because },
+                Ok(()) => match pending.group {
+                    Some(group) => self.group_reply(pending.to, Some(group)),
+                    None => guild_session::command::Answer::RepoMoved {
+                        from: pending.from,
+                        to: pending.to,
+                        roots: pending.paths,
+                    },
+                },
+            };
+            let _ = answer.send(answer_value);
+        } else if let Err(error) = result {
+            self.fail(error);
+        }
+        cx.notify();
+    }
+
+    fn apply_workspace_move(
+        &mut self,
+        prepared: &guild_session::persist::WorkspaceMove,
+        cx: &mut Context<Root>,
+    ) -> Result<(), String> {
+        let Some(pending) = &self.pending_workspace_move else {
+            return Err("workspace move lost its reservation".into());
+        };
+        let (from, to, projects, paths) = (
+            pending.from,
+            pending.to,
+            pending.projects.clone(),
+            pending.paths.clone(),
+        );
+        self.note_place(cx);
+        prepared.apply(&mut self.desk)?;
+        self.history.suspended += 1;
+        // Edits buffered while the worker prepared used the old seat. Rebase
+        // them in memory before any further tab operation can read the strip.
+        let buffered = guild_session::project_state::take_move_writes(&paths);
+        guild_session::project_state::hold_move_writes(&paths);
+        for (path, mut state) in buffered {
+            if let Some(project) = projects
+                .iter()
+                .copied()
+                .find(|id| self.desk.project(*id).is_some_and(|p| p.path == path))
+            {
+                prepared.reconcile_project(&self.desk, project, &mut state);
+            }
+            let _ = guild_session::project_state::save(&path, &state);
+        }
         let source_restored = self.restored_workspaces.contains(&from);
         let target_restored = self.restored_workspaces.contains(&to);
-        for &project in projects {
+        for project in projects {
             let old = guild_session::Seat {
                 workspace: from,
                 project,
@@ -465,7 +771,7 @@ impl Root {
             .workspace(self.active_workspace)
             .and_then(|workspace| workspace.front);
         self.come_back();
-        self.save();
+        self.history.suspended -= 1;
         self.rebuild_menu(cx);
         cx.notify();
         Ok(())
@@ -640,6 +946,11 @@ impl Root {
         to: Option<guild_session::project_group::ProjectGroupId>,
         cx: &mut Context<Root>,
     ) {
+        if let Err(error) = self.check_workspace_group_edit(workspace, Some(key), to) {
+            self.warn(error);
+            cx.notify();
+            return;
+        }
         if self.desk.move_to_project_group(workspace, key, to) {
             self.save();
             cx.notify();
@@ -656,6 +967,11 @@ impl Root {
         window: &mut gpui::Window,
         cx: &mut Context<Root>,
     ) {
+        if let Err(error) = self.check_workspace_group_edit(workspace, None, Some(id)) {
+            self.warn(error);
+            cx.notify();
+            return;
+        }
         let folder = self
             .desk
             .workspace(workspace)
@@ -881,6 +1197,11 @@ impl Root {
             return;
         }
         self.adopt_shown_order(workspace);
+        if let Err(error) = self.check_workspace_group_edit(workspace, Some(key), None) {
+            self.warn(error);
+            cx.notify();
+            return;
+        }
         let mut changed = self.desk.move_to_project_group(workspace, key, None);
         changed |= self.place_beside_top(workspace, projects, &onto, after);
         if changed {
@@ -1029,6 +1350,11 @@ impl Root {
         after: bool,
         cx: &mut Context<Root>,
     ) {
+        if let Err(error) = self.check_workspace_group_edit(workspace, Some(key), Some(group)) {
+            self.warn(error);
+            cx.notify();
+            return;
+        }
         if member == key {
             return;
         }
@@ -1061,6 +1387,14 @@ impl Root {
         name: &str,
         cx: &mut Context<Root>,
     ) -> bool {
+        if let Err(error) = self
+            .check_workspace_group_edit(workspace, Some(target), None)
+            .and_then(|()| self.check_workspace_group_edit(workspace, Some(dragged), None))
+        {
+            self.warn(error);
+            cx.notify();
+            return false;
+        }
         let held = |root: &Self, key: &std::path::Path| {
             !root
                 .top_roots(workspace, &column::Top::Repository(key.to_path_buf()))
@@ -1701,6 +2035,11 @@ impl Root {
                     cx.notify();
                     return;
                 }
+                if let Err(error) = self.check_workspace_open(self.active_workspace, path) {
+                    self.warn(error);
+                    cx.notify();
+                    return;
+                }
                 let project = self.desk.open_in(self.active_workspace, path);
                 self.know_repository(project);
                 self.active_workspace = self.desk.active_workspace();
@@ -1855,6 +2194,11 @@ impl Root {
         window: &mut gpui::Window,
         cx: &mut Context<Root>,
     ) -> Option<ProjectId> {
+        if let Err(error) = self.check_workspace_group_edit(workspace, None, Some(id)) {
+            self.warn(error);
+            cx.notify();
+            return None;
+        }
         let ui = self.ui();
         // As given first — a folder's name may end in a space, and the
         // system panel's answer is kept whole — then without the edges a
@@ -1876,6 +2220,12 @@ impl Root {
             return None;
         }
         let path = std::fs::canonicalize(&path).unwrap_or(path);
+        if let Err(error) = self.check_workspace_open(workspace, &path) {
+            self.warn(error);
+            cx.notify();
+            return None;
+        }
+
         let group = self
             .desk
             .workspace(workspace)
@@ -2065,6 +2415,7 @@ impl Root {
         let project = match opened {
             Some(project) => project,
             None => {
+                self.check_workspace_open(workspace, folder)?;
                 let project = self.desk.open_in(workspace, folder);
                 self.know_repository(project);
                 self.adopt_project(project);

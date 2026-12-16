@@ -51,7 +51,10 @@ impl Root {
     /// text, or a session running in a tab — what `may_close_window` asks
     /// about.
     fn quit_needs_asking(&self, cx: &Context<Root>) -> bool {
-        !self.dirty_file_tabs(None, cx).is_empty() || self.running_sessions() > 0
+        self.pending_workspace_move.is_some()
+            || !self.desk.recovering_workspace_receipt().is_empty()
+            || !self.dirty_file_tabs(None, cx).is_empty()
+            || self.running_sessions() > 0
     }
 }
 

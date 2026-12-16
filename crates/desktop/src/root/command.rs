@@ -37,6 +37,17 @@ impl Root {
 
     fn take_command_without_history(&mut self, asked: Asked, cx: &mut Context<Root>) {
         let Asked { command, answer } = asked;
+        if matches!(
+            &command,
+            Command::RepoMove { .. }
+                | Command::GroupManage {
+                    operation: guild_session::command::GroupOperation::Move { .. },
+                    ..
+                }
+        ) {
+            self.command_workspace_move(command, answer, cx);
+            return;
+        }
         let now = match &command {
             Command::Workflow { request, caller } => {
                 self.command_workflow(request, caller.as_deref(), answer, cx);
@@ -176,14 +187,7 @@ impl Root {
             } => self
                 .command_group_manage(operation, workspace.as_deref(), caller.as_deref(), cx)
                 .unwrap_or_else(|because| Answer::Refused { because }),
-            Command::RepoMove {
-                path,
-                workspace,
-                to,
-                caller,
-            } => self
-                .command_repo_move(path, workspace.as_deref(), to, caller.as_deref(), cx)
-                .unwrap_or_else(|because| Answer::Refused { because }),
+            Command::RepoMove { .. } => unreachable!("workspace move dispatched above"),
             Command::WorkspaceList => Answer::Workspaces {
                 workspaces: self.command_workspaces(),
             },
@@ -893,6 +897,9 @@ impl Root {
             Ok(target) => target,
             Err(because) => return Answer::Refused { because },
         };
+        if let Err(because) = self.check_workspace_open(target, worktree) {
+            return Answer::Refused { because };
+        }
         let project = self.desk.open_in(target, worktree);
         self.know_repository(project);
         self.command_session_start(
@@ -1510,6 +1517,9 @@ impl Root {
             Ok(target) => target,
             Err(because) => return Answer::Refused { because },
         };
+        if let Err(because) = self.check_workspace_open(target, path) {
+            return Answer::Refused { because };
+        }
         let project = self.desk.open_in(target, path);
         self.know_repository(project);
         if target == self.active_workspace && self.active_project != Some(project) {

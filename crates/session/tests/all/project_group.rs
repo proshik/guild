@@ -965,17 +965,41 @@ fn workspace_move_receipt_recovers_the_strip_and_conversations() {
         project_state::save(path, &file).unwrap();
         id
     });
+    let private = dir.path().join("private");
+    std::fs::create_dir(&private).unwrap();
+    let private_root = desk.open_in(source, &private);
+    desk.add_session(SessionRecord::new(
+        "private-session-metadata".into(),
+        (source, private_root),
+        private,
+        Runs::Shell,
+    ));
+    let away = dir.path().join("away");
+    let away_root = desk.open_in(source, &away);
+    let fallback = desk.add_session(SessionRecord::new(
+        "away-session-fallback".into(),
+        (source, away_root),
+        away,
+        Runs::Shell,
+    ));
     let group = desk
         .create_project_group(source, "Team", &paths[0])
         .unwrap();
     desk.move_to_project_group(source, &paths[1], Some(group));
     guild_session::flush();
 
+    let move_seats = |desk: &mut Desk| -> Result<(), String> {
+        let prepared =
+            persist::prepare_workspace_move(desk, &global, source, target, &roots, Some(group))?;
+        prepared
+            .publish(desk.clone(), &global)
+            .map_err(|error| error.to_string())?;
+        prepared.apply(desk)
+    };
     let blocked = project_state::dir(&paths[1]);
     let permissions = std::fs::metadata(&blocked).unwrap().permissions();
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let refused =
-        persist::move_workspace_seats(&mut desk, &global, source, target, &roots, Some(group));
+    let refused = move_seats(&mut desk);
     std::fs::set_permissions(&blocked, permissions).unwrap();
     let error = refused.unwrap_err();
     assert!(error.contains("create state scratch"), "{error}");
@@ -994,7 +1018,13 @@ fn workspace_move_receipt_recovers_the_strip_and_conversations() {
         Shows::Settings
     );
 
-    persist::move_workspace_seats(&mut desk, &global, source, target, &roots, Some(group)).unwrap();
+    move_seats(&mut desk).unwrap();
+    for path in [&global, &dir.path().join("workspace.json.bak")] {
+        let json = std::fs::read_to_string(path).unwrap();
+        assert!(!json.contains("private-session-metadata"), "{path:?}");
+        assert!(json.contains("away-session-fallback"), "{path:?}");
+    }
+    assert!(persist::load(&global).session(fallback).is_some());
     // Load directly after committing the desk, with neither checkout materialized yet.
     let recovered = persist::load(&global);
     assert_eq!(recovered.project_group_roots(target, group), roots);

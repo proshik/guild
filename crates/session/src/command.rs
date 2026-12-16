@@ -439,6 +439,17 @@ pub enum Answer {
         /// Unchanged checkout paths.
         roots: Vec<PathBuf>,
     },
+    /// The destination is visible, but the latest move state lacks a durability confirmation.
+    WorkspaceMoveUnconfirmed {
+        /// Workspace from which the roots moved.
+        from: crate::WorkspaceId,
+        /// Workspace that currently holds the roots.
+        to: crate::WorkspaceId,
+        /// Checkout roots whose placement changed.
+        roots: Vec<PathBuf>,
+        /// Why the receipt is not yet durable.
+        because: String,
+    },
     /// Named workspaces in switcher order.
     Workspaces {
         /// The rows the switcher holds.

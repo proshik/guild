@@ -1158,6 +1158,51 @@ fn file(project: &Path) -> PathBuf {
     dir(&removal_key(project)).join("state.json")
 }
 
+// A move owns the durable source snapshot until its workspace receipt is
+// reconciled. Edits still see and replace the latest in-memory snapshot.
+type MoveBuffers = std::collections::HashMap<PathBuf, Option<ProjectState>>;
+
+fn move_buffers() -> &'static Mutex<MoveBuffers> {
+    static BUFFERS: std::sync::OnceLock<Mutex<MoveBuffers>> = std::sync::OnceLock::new();
+    BUFFERS.get_or_init(Default::default)
+}
+
+/// Reserve project writes while a workspace transfer prepares and publishes.
+pub fn hold_move_writes(paths: &[PathBuf]) {
+    let mut buffers = move_buffers().lock().unwrap_or_else(|e| e.into_inner());
+    for path in paths {
+        buffers.entry(file(path)).or_insert(None);
+    }
+}
+
+/// Wait for a checkout snapshot written during move reconciliation.
+pub(crate) fn flush_move(path: &Path) -> Result<(), StoreError> {
+    crate::store::flush_path(&file(path))
+}
+
+/// Release and return the latest edits made while a move was pending.
+pub fn take_move_writes(paths: &[PathBuf]) -> Vec<(PathBuf, ProjectState)> {
+    let mut buffers = move_buffers().lock().unwrap_or_else(|e| e.into_inner());
+    paths
+        .iter()
+        .filter_map(|path| {
+            buffers
+                .remove(&file(path))
+                .flatten()
+                .map(|state| (path.clone(), state))
+        })
+        .collect()
+}
+
+fn buffered_move(path: &Path) -> Option<ProjectState> {
+    move_buffers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .cloned()
+        .flatten()
+}
+
 /// Read what is known about a project.
 ///
 /// A directory that has gone — moved, deleted, on a disk nobody mounted —
@@ -1167,9 +1212,9 @@ fn file(project: &Path) -> PathBuf {
 /// then not saved over for the rest of the run: [`save`] refuses it with
 /// [`StoreError::NotRead`], so the default read here never replaces it.
 pub fn load(project: &Path) -> ProjectState {
-    Store::<ProjectState>::new(file(project))
-        .load()
-        .unwrap_or_default()
+    let path = file(project);
+    buffered_move(&path)
+        .unwrap_or_else(|| Store::<ProjectState>::new(path).load().unwrap_or_default())
 }
 
 /// Read what is known about a project for a change built on it, or `None`
@@ -1183,6 +1228,10 @@ pub fn load(project: &Path) -> ProjectState {
 /// keeps its change and writes it later. A folder that goes and comes
 /// back within the read itself is not caught.
 pub fn load_for_change(project: &Path) -> Option<ProjectState> {
+    buffered_move(&file(project)).or_else(|| load_move_source(project))
+}
+
+pub(crate) fn load_move_source(project: &Path) -> Option<ProjectState> {
     if !project.is_dir() {
         return None;
     }
@@ -1203,6 +1252,14 @@ pub fn load_for_change(project: &Path) -> Option<ProjectState> {
 /// window then took for a folder that was still there. What the global
 /// workspace file keeps of the project is untouched.
 pub fn save(project: &Path, state: &ProjectState) -> Result<(), StoreError> {
+    if let Some(buffer) = move_buffers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&file(project))
+    {
+        *buffer = Some(state.clone());
+        return Ok(());
+    }
     save_snapshot(project, state, false)
 }
 
@@ -1230,13 +1287,13 @@ fn save_snapshot(project: &Path, state: &ProjectState, durable: bool) -> Result<
     }
     ignore_itself(project);
     let store = Store::new(file(project));
-    let result = if durable {
+    if durable {
+        // The window reserves the moving roots against removal.
+        drop(removing);
         store.save(state)
     } else {
         store.save_soon(state)
-    };
-    drop(removing);
-    result
+    }
 }
 
 /// Forget only the final holder's view state, including fallback and commit draft.
@@ -1297,6 +1354,16 @@ fn ignore_itself(project: &Path) {
 pub fn prepare_removal(project: &Path) -> Result<Removal, StoreError> {
     let key = removal_key(project);
     let mut removing = removals().lock().unwrap_or_else(|e| e.into_inner());
+    if move_buffers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&file(project))
+    {
+        return Err(StoreError::Write {
+            path: file(project),
+            source: std::io::Error::other("this worktree is part of a workspace move in progress"),
+        });
+    }
     if !removing.insert(key.clone()) {
         return Err(removal_busy(project));
     }

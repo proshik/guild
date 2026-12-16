@@ -402,6 +402,9 @@ pub struct Desk {
     /// Commit receipts for prepared project seat transfers.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) seat_move_receipts: std::collections::BTreeMap<ProjectId, uuid::Uuid>,
+    /// Checkout cleanup held during startup until a visible receipt is synced.
+    #[serde(skip)]
+    pub(crate) recovering_workspace_receipt: Vec<PathBuf>,
 }
 
 /// How many directories "Open Recent" keeps.
@@ -708,6 +711,16 @@ impl Desk {
         holder.projects.splice(at..at, moving);
         holder.project_sort = crate::project_sort::Mode::Manual;
         true
+    }
+
+    /// Checkout paths that still need the workspace receipt's sync.
+    pub fn recovering_workspace_receipt(&self) -> &[PathBuf] {
+        &self.recovering_workspace_receipt
+    }
+
+    /// Take the recovery hold after directory sync has completed.
+    pub fn finish_workspace_receipt_recovery(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.recovering_workspace_receipt)
     }
 
     /// Move roots, their sessions and their place in front from one workspace

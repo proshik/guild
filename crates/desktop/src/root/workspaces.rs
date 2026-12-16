@@ -100,6 +100,15 @@ impl Root {
     }
 
     fn delete_workspace_now_without_history(&mut self, id: WorkspaceId, cx: &mut Context<Self>) {
+        if self
+            .pending_workspace_move
+            .as_ref()
+            .is_some_and(|move_| move_.from == id || move_.to == id)
+        {
+            self.warn("this workspace is part of a move in progress".into());
+            cx.notify();
+            return;
+        }
         // Covered again below by whichever of `select_workspace` and
         // `close_project_now` this deletion goes through, but a workspace
         // with no projects left in it goes through neither — M12.7 final

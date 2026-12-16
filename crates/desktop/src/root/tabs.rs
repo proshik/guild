@@ -629,9 +629,17 @@ impl Root {
     /// [`Self::store_tabs`] for one workspace, in front or not. Only a
     /// workspace this run has restored: another's tabs are on disk alone.
     fn store_tabs_of(&self, workspace: guild_session::WorkspaceId) {
+        self.store_workspace_strips(workspace, None);
+    }
+
+    fn store_workspace_strips(
+        &self,
+        workspace: guild_session::WorkspaceId,
+        only: Option<ProjectId>,
+    ) {
         let first = self.first_workspace();
         for project in self.desk.projects_of(workspace) {
-            if !project.path.is_dir() {
+            if only.is_some_and(|id| id != project.id) || !project.path.is_dir() {
                 continue;
             }
             let seat = Seat {
@@ -807,9 +815,13 @@ impl Root {
     /// restored workspace writes its seats from memory, which no longer has
     /// the tab.
     pub(crate) fn forget_behind(&self, seat: Seat, session: SessionId) {
-        if seat.workspace == self.active_workspace
-            || self.restored_workspaces.contains(&seat.workspace)
+        if seat.workspace == self.active_workspace {
+            return;
+        }
+        if self.restored_workspaces.contains(&seat.workspace)
+            || self.restored_moved_seats.contains(&seat)
         {
+            self.store_workspace_strips(seat.workspace, Some(seat.project));
             return;
         }
         let shows = Shows::Session(session);

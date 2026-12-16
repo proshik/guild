@@ -36,6 +36,11 @@ impl Root {
         if self.desk.workspace(workspace).is_none() || !path.is_dir() {
             return false;
         }
+        if let Err(error) = self.check_workspace_open(workspace, path) {
+            self.warn(error);
+            cx.notify();
+            return false;
+        }
         self.select_workspace(workspace, cx);
         let project = self.desk.open_in(workspace, path);
         self.know_repository(project);
@@ -406,6 +411,15 @@ impl Root {
         forget: bool,
         cx: &mut Context<Root>,
     ) {
+        if self
+            .pending_workspace_move
+            .as_ref()
+            .is_some_and(|move_| move_.from == workspace && move_.projects.contains(&project))
+        {
+            self.warn("this checkout is part of a workspace move in progress".into());
+            cx.notify();
+            return;
+        }
         // The project this seat is about is going away — a menu snapshot
         // of it (or of whichever project ends up active once it does)
         // must not outlive it. M12.7 final fix.

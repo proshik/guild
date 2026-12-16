@@ -921,6 +921,7 @@ fn say(answer: &Answer, json: bool) -> ExitCode {
         );
         return match answer {
             Answer::Refused { .. }
+            | Answer::WorkspaceMoveUnconfirmed { .. }
             | Answer::Workflow {
                 reply: guild_session::workflow::WorkflowReply::Gap { .. },
             } => ExitCode::FAILURE,
@@ -973,7 +974,7 @@ fn say(answer: &Answer, json: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Answer::Done => ExitCode::SUCCESS,
-        Answer::Refused { because } => {
+        Answer::Refused { because } | Answer::WorkspaceMoveUnconfirmed { because, .. } => {
             eprintln!("guild: {because}");
             ExitCode::FAILURE
         }

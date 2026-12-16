@@ -301,6 +301,11 @@ here; the comment beside the citation carries the rule it names.
     A durable workspace snapshot commits all prepared seats together. The
     source state stays readable until that snapshot commits. After commit,
     its receipt activates each transfer until the checkout state is saved.
+    Durable writes run off the window thread. The window reserves moving
+    roots and reconciles their buffered edits with the published placement
+    before draining the updated state. A visible receipt whose directory
+    sync failed reports unconfirmed durability. Cleanup waits for a verified
+    sync so a restart can still recover either complete placement.
     A seat already in memory keeps its tabs through the first destination
     visit. Restore incoming saved strips by seat when their destination has
     already been visited.

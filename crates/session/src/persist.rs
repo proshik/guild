@@ -48,6 +48,7 @@ pub fn load(global: &Path) -> Desk {
         .map(|project| (project.id, project.path.clone()))
         .collect();
 
+    let mut verify_receipt = None;
     for (id, path) in directories {
         // A folder away now answers no state, which is not the seat's
         // records: its seats stay unread until `read_unread` finds it —
@@ -58,6 +59,13 @@ pub fn load(global: &Path) -> Desk {
         let read_file = project_state::load_for_change(&path);
         let read_it = read_file.is_some();
         let mut state = read_file.unwrap_or_default();
+        if state.prepared_seat_move.as_ref().is_some_and(|prepared| {
+            desk.seat_move_receipts.get(&prepared.project) == Some(&prepared.id)
+        }) && !*verify_receipt.get_or_insert_with(|| sync_workspace_receipt(global).is_ok())
+        {
+            project_state::hold_move_writes(std::slice::from_ref(&path));
+            desk.recovering_workspace_receipt.push(path.clone());
+        }
         resolve_seat_move(&desk, &mut state);
         let holders = desk.holders(id);
         let whole: Vec<_> = holders
@@ -176,41 +184,125 @@ pub fn resolve_seat_move(desk: &Desk, state: &mut project_state::ProjectState) {
     }
 }
 
-/// Persist a workspace transfer without exposing partial placement. The
-/// checkout writes carry the current source state and a dormant transfer.
-/// Publishing the desk activates every prepared transfer with one write.
-/// The next ordinary save materializes each transfer in its project's file.
-pub fn move_workspace_seats(
+/// Placement and receipt of a prepared move. Applying it to the latest
+/// desk transfers just these roots and leaves concurrent edits in place.
+pub struct WorkspaceMove {
+    from: WorkspaceId,
+    to: WorkspaceId,
+    roots: Vec<ProjectId>,
+    group: Option<ProjectGroupId>,
+    transfer: uuid::Uuid,
+    first: WorkspaceId,
+}
+
+impl WorkspaceMove {
+    /// Apply to a desk whose moving roots have remained reserved.
+    pub fn apply(&self, desk: &mut Desk) -> Result<(), String> {
+        if !desk.move_projects_with_group(self.from, self.to, &self.roots, self.group) {
+            return Err("the source or destination changed before the move".into());
+        }
+        desk.seat_move_receipts
+            .extend(self.roots.iter().map(|id| (*id, self.transfer)));
+        Ok(())
+    }
+
+    /// Apply a committed move to a buffered project snapshot.
+    pub fn reconcile_project(
+        &self,
+        desk: &Desk,
+        project: ProjectId,
+        state: &mut project_state::ProjectState,
+    ) {
+        state.prepared_seat_move = Some(project_state::PreparedSeatMove {
+            id: self.transfer,
+            project,
+            from: self.from,
+            to: self.to,
+            first: self.first,
+        });
+        resolve_seat_move(desk, state);
+    }
+
+    /// Publish the move against the latest placement snapshot.
+    pub fn publish(&self, mut desk: Desk, global: &Path) -> Result<(), StoreError> {
+        self.apply(&mut desk).map_err(|error| StoreError::Write {
+            path: global.to_owned(),
+            source: std::io::Error::other(error),
+        })?;
+        let store = Store::<Desk>::new(global.to_path_buf());
+        let prior = store.load()?;
+        store.save(&move_snapshot(desk, &prior, &self.roots))
+    }
+}
+
+/// Keep only records that normally need global recovery. Moved checkouts
+/// have a durable prepared snapshot. Existing fallback seats keep their
+/// protection until an ordinary successful checkout save replaces it.
+fn move_snapshot(mut desk: Desk, prior: &Desk, prepared: &[ProjectId]) -> Desk {
+    let unavailable: std::collections::HashSet<_> = desk
+        .projects()
+        .filter(|project| !project.path.is_dir())
+        .map(|project| project.id)
+        .collect();
+    let open: std::collections::HashSet<_> = desk.projects().map(|p| p.id).collect();
+    let needs_global = |workspace, project| {
+        !prepared.contains(&project)
+            && (!open.contains(&project)
+                || unavailable.contains(&project)
+                || prior.read_away.contains(&(workspace, project)))
+    };
+    let sessions = desk.take_sessions();
+    desk.absorb_sessions(
+        sessions
+            .into_iter()
+            .filter(|s| needs_global(s.workspace, s.project)),
+    );
+    desk.read_away = desk
+        .loaded
+        .iter()
+        .map(|s| (s.workspace, s.project))
+        .chain(prior.read_away.iter().copied())
+        .filter(|&(workspace, project)| needs_global(workspace, project))
+        .collect();
+    desk.read_away.sort_unstable();
+    desk.read_away.dedup();
+    desk
+}
+
+/// Prepare checkout snapshots off the window thread while writes to those
+/// checkouts are reserved. No destination placement is published here.
+pub fn prepare_workspace_move(
     desk: &mut Desk,
     global: &Path,
     from: WorkspaceId,
     to: WorkspaceId,
     roots: &[ProjectId],
     group: Option<ProjectGroupId>,
-) -> Result<(), String> {
+) -> Result<WorkspaceMove, String> {
     if let Some(id) = group
         && desk.project_group_move_roots(from, to, id)? != roots
     {
         return Err("the opened roots of the group changed before the move".into());
     }
     read_unread(desk);
-    let mut moved = desk.clone();
-    if !moved.move_projects_with_group(from, to, roots, group) {
-        return Err("the source or destination changed before the move".into());
-    }
     let first = desk
         .workspaces()
         .first()
         .map(|holder| holder.id)
         .unwrap_or(from);
     let store = Store::<Desk>::new(global.to_path_buf());
-    let mut original = desk.clone();
-    original.read_away = original
-        .loaded
-        .iter()
-        .map(|seat| (seat.workspace, seat.project))
-        .collect();
+    let prior = store.load().map_err(|err| err.to_string())?;
     let transfer = uuid::Uuid::new_v4();
+    let mut validated = desk.clone();
+    let operation = WorkspaceMove {
+        from,
+        to,
+        roots: roots.to_vec(),
+        group,
+        transfer,
+        first,
+    };
+    operation.apply(&mut validated)?;
     let mut paths = std::collections::HashSet::new();
     let mut prepared = Vec::with_capacity(roots.len());
     for &id in roots {
@@ -227,7 +319,7 @@ pub fn move_workspace_seats(
                 path.display()
             ));
         }
-        let mut state = project_state::load_for_change(path)
+        let mut state = project_state::load_move_source(path)
             .ok_or_else(|| format!("cannot read workspace seat state at {}", path.display()))?;
         resolve_seat_move(desk, &mut state);
         let load = |workspace| {
@@ -256,20 +348,32 @@ pub fn move_workspace_seats(
             first,
         });
         prepared.push((physical, state));
-        moved.seat_move_receipts.insert(id, transfer);
     }
-    moved.read_away = moved
-        .loaded
-        .iter()
-        .map(|seat| (seat.workspace, seat.project))
-        .collect();
-    store.save(&original).map_err(|err| err.to_string())?;
+    if prior.workspaces().is_empty() {
+        store
+            .save(&move_snapshot(desk.clone(), &prior, &[]))
+            .map_err(|err| err.to_string())?;
+    }
     for (path, state) in prepared {
         project_state::save_durable(&path, &state).map_err(|err| err.to_string())?;
     }
-    store.save(&moved).map_err(|err| err.to_string())?;
-    *desk = moved;
-    Ok(())
+    Ok(operation)
+}
+
+/// Confirm the durability of a receipt without rewriting the visible file.
+pub fn sync_workspace_receipt(global: &Path) -> std::io::Result<()> {
+    std::fs::File::open(global.parent().unwrap_or(Path::new(".")))?.sync_all()
+}
+
+/// Wait off-thread for the reconciled checkout strips and workspace placement.
+pub fn settle_workspace_move(
+    global: &Path,
+    paths: &[std::path::PathBuf],
+) -> Result<(), StoreError> {
+    for path in paths {
+        project_state::flush_move(path)?;
+    }
+    crate::store::flush_path(global)
 }
 
 /// Write the global file and each project's own.
@@ -286,6 +390,12 @@ pub fn move_workspace_seats(
 /// kept in a root it had closed, or in a folder away at startup, left the
 /// file at the first save.
 pub fn save(desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
+    let global_state = save_checkouts(desk);
+    Store::new(global.to_path_buf()).save_soon(&global_state)
+}
+
+/// Save checkout-owned records without publishing a workspace snapshot.
+pub fn save_checkouts(desk: &mut Desk) -> Desk {
     read_unread(desk);
     let desk = &*desk;
     let mut global_state = desk.clone();
@@ -368,5 +478,5 @@ pub fn save(desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
     global_state.absorb_sessions(homeless);
     // Queued, like each project's file: this runs on every change in the
     // window, and a synced write is not something to wait for there.
-    Store::new(global.to_path_buf()).save_soon(&global_state)
+    global_state
 }

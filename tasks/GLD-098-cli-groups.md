@@ -35,6 +35,10 @@ touches:
   - crates/desktop/src/root/diff.rs
   - crates/desktop/src/root/annotate.rs
   - crates/desktop/src/root/settings.rs
+  - crates/desktop/src/git/worktrees.rs
+  - crates/desktop/src/hooks/server.rs
+  - crates/desktop/src/root/quit.rs
+  - crates/session/src/store.rs
   - docs/decisions.md
 harness: codex
 reviews: {spec: 1, code: 2}
@@ -73,7 +77,8 @@ checkout cleanup. Carry the in-memory restore status for each moved seat.
 1. [x] Pin CLI routing and model acceptance with failing tests. Add the protocol and window routing with shared membership and move behavior.
 2. [x] Verify conflict, batch, state and caller cases. Exercise the new CLI and real window using isolated state. Run affected suites and review the change.
 3. [x] Verify first destination visits, scoped selectors, checkout aliases and nested discovery. Prepare checkout state durably before publishing workspace placement and exercise recovery for both move commands.
-4. [x] Record the workspace migration rules in decisions and add usage and release notes.
+4. [x] Verify move publication with delayed I/O and injected directory sync failure, including concurrent edits and recovery. Confirm identity admission, checkout-only session ownership and focused-pane stop.
+5. [x] Record the workspace migration rules in decisions and add usage and release notes.
 
 ## Checks
 
@@ -100,8 +105,26 @@ directories set to mode 0500 and the global state directory writable. It
 restarts before restoring permissions and verifies the source strips. The
 first destination visit keeps exactly one file tab and both panes of the
 focused split. The model also reloads the committed workspace directly from
-its prepared checkout files before they are materialized. Follow-up review
-remains pending.
+its prepared checkout files before they are materialized.
+
+The bundled move checks hold a checkout directory sync while opening another
+workspace and stopping a task on a moving checkout. The command deadline
+reports how to check placement, and both concurrent changes survive the
+transfer. A separate injected failure after the workspace rename produces an
+unconfirmed outcome, leaves checkout cleanup pending, and recovers the visible
+destination on restart.
+
+Both move commands refuse a bound destination checkout of the same
+repository. A completed invalid-marker inspection permits unrelated moves.
+The focused managed task is stopped before the destination is visited, and its
+file pane survives restart. The session suite checks that the workspace file
+and its backup omit reachable-project session metadata while preserving
+unavailable-project fallback. The desktop regression also changes a moving
+strip before the worker completes and checks the reloaded state.
+
+The broad session run reported a timing failure in the existing GitLab
+child-abort test. The standalone rerun reproduced it. The workspace receipt,
+snapshot ownership and directory-sync fault tests passed.
 
 ## Limits / non-goals
 

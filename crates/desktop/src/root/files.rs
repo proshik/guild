@@ -618,6 +618,13 @@ impl Root {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut gpui::App) + 'static,
     ) -> bool {
+        if self.pending_workspace_move.is_some()
+            || !self.desk.recovering_workspace_receipt().is_empty()
+        {
+            self.warn("A workspace move is still settling. Retry after it finishes.".into());
+            cx.notify();
+            return false;
+        }
         self.autosave_files(crate::autosave::Trigger::Close, cx);
         let dirty = self.dirty_file_tabs(None, cx);
         let running = self.running_sessions();

@@ -7,6 +7,8 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+## [nightly-2026-12-16-d08fb45c] - 2026-12-16
+
 ### Added
 
 - Use the Guild CLI to manage project groups and move groups or repositories between workspaces while keeping their open checkouts, tabs and sessions.

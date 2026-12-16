@@ -16,6 +16,7 @@
 //!
 //! Agent sessions run their CLI in a pseudo-terminal.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, FocusHandle, Window};
@@ -152,6 +153,8 @@ const PROBE: Duration = Duration::from_secs(2);
 /// fast as a person looks up at the title bar.
 const BRANCH_PROBE: Duration = Duration::from_secs(2);
 
+type MoveIdentity = (std::time::Instant, Result<Option<PathBuf>, String>);
+
 /// The root of the interface.
 pub struct Root {
     diagrams: gpui::Entity<diagrams::runtime::Manager>,
@@ -184,6 +187,11 @@ pub struct Root {
     /// Workspaces whose persisted seat tabs have been materialised in this
     /// window. Hidden tabs stay live; this only prevents restoring them twice.
     restored_workspaces: std::collections::HashSet<WorkspaceId>,
+    // Seats already in memory in a workspace that has yet to be visited.
+    restored_moved_seats: std::collections::HashSet<Seat>,
+    pending_workspace_move: Option<root::column::PendingWorkspaceMove>,
+    move_identity_pending: std::collections::HashSet<PathBuf>,
+    move_identities: std::collections::HashMap<PathBuf, MoveIdentity>,
     active_project: Option<ProjectId>,
     /// The live tabs of **every** project: switching projects must not
     /// stop other projects' sessions.
@@ -1280,6 +1288,10 @@ impl Root {
             workspace_swipe_offset: 0.0,
             workspace_swipe_landing: 0,
             restored_workspaces: std::collections::HashSet::new(),
+            restored_moved_seats: std::collections::HashSet::new(),
+            pending_workspace_move: None,
+            move_identity_pending: Default::default(),
+            move_identities: Default::default(),
             active_project,
             tabs: Vec::new(),
             active_tab: None,
@@ -1598,6 +1610,8 @@ impl Root {
             })
         }));
 
+        root.resume_workspace_receipt_recovery(cx);
+
         // **The first of the double Shift's three ears** — M8.9, decision
         // 8: every key down, counted before any binding is matched. It only
         // counts; nothing here may update `Root` from inside a dispatch.
@@ -1677,6 +1691,15 @@ impl Root {
         // once rather than at the next poll (GLD-063, code review r3,
         // lenses-6).
         self.forge_reconcile();
+        if self
+            .pending_workspace_move
+            .as_ref()
+            .is_some_and(|pending| pending.publishing)
+            || !self.desk.recovering_workspace_receipt().is_empty()
+        {
+            guild_session::persist::save_checkouts(&mut self.desk);
+            return;
+        }
         if let Err(err) = guild_session::persist::save(
             &mut self.desk,
             &self.integrations.state_dir().join("workspace.json"),

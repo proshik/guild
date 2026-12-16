@@ -52,6 +52,7 @@ fn main() -> ExitCode {
     let mut base: Option<&str> = None;
     let mut title: Option<&str> = None;
     let mut group: Option<&str> = None;
+    let mut to: Option<&str> = None;
     let mut words: Vec<&str> = Vec::new();
     let mut rest = args.iter().map(String::as_str);
     while let Some(arg) = rest.next() {
@@ -91,6 +92,7 @@ fn main() -> ExitCode {
             "--workspace" => &mut workspace,
             "--named-icon" => &mut named_icon,
             "--group" => &mut group,
+            "--to" if matches!(words.as_slice(), ["group" | "repo", "move", ..]) => &mut to,
             word => {
                 words.push(word);
                 continue;
@@ -103,6 +105,28 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+
+    if matches!(words.first(), Some(&("group" | "repo"))) && !words.starts_with(&["group", "check"])
+    {
+        if front
+            || delete_ignored
+            || select
+            || [
+                from, worktree, prompt, from_file, request_id, last, timeout, named_icon, harness,
+                base, title, group,
+            ]
+            .iter()
+            .any(Option::is_some)
+        {
+            return usage("see guild instructions groups for accepted options");
+        }
+        return group_command(
+            &words,
+            workspace.map(str::to_owned),
+            to.map(str::to_owned),
+            json,
+        );
     }
 
     // What an agent reads to use this well — needs no window.
@@ -123,6 +147,10 @@ fn main() -> ExitCode {
                 }
                 "rules" => {
                     print!("{RULES}");
+                    ExitCode::SUCCESS
+                }
+                "groups" => {
+                    print!("{GROUPS}");
                     ExitCode::SUCCESS
                 }
                 "workspaces" => {
@@ -466,17 +494,105 @@ fn main() -> ExitCode {
         }
     };
 
+    send_command(&command, json)
+}
+
+fn send_command(command: &Command, json: bool) -> ExitCode {
     let Some(socket) = std::env::var_os(SOCKET).map(PathBuf::from) else {
         return no_window();
     };
-
-    match ask(&socket, &command) {
+    match ask(&socket, command) {
         Ok(answer) => say(&answer, json),
         Err(err) => {
             eprintln!("guild: {err}");
             ExitCode::from(4)
         }
     }
+}
+
+fn group_command(
+    words: &[&str],
+    workspace: Option<String>,
+    to: Option<String>,
+    json: bool,
+) -> ExitCode {
+    use guild_session::command::GroupOperation as Op;
+
+    let caller = std::env::var(guild_session::SESSION_VAR).ok();
+    if let Some(to) = to {
+        let command = match words {
+            ["group", "move", group] => Command::GroupManage {
+                operation: Op::Move {
+                    group: (*group).into(),
+                    to,
+                },
+                workspace,
+                caller,
+            },
+            ["repo", "move", path] => match here(path) {
+                Ok(path) => Command::RepoMove {
+                    path,
+                    workspace,
+                    to,
+                    caller,
+                },
+                Err(error) => return refuse_locally(&error),
+            },
+            _ => return usage("--to is required for group move GROUP or repo move PATH"),
+        };
+        return send_command(&command, json);
+    }
+    let operation = match words {
+        ["group", "list"] => Op::List,
+        ["group", "show", group] => Op::Show {
+            group: (*group).into(),
+        },
+        ["group", "rename", group, name] => Op::Rename {
+            group: (*group).into(),
+            name: (*name).into(),
+        },
+        ["group", "dissolve", group] => Op::Dissolve {
+            group: (*group).into(),
+        },
+        [
+            "group",
+            action @ ("create" | "add" | "remove"),
+            name,
+            paths @ ..,
+        ] if !paths.is_empty() => {
+            let paths = match paths
+                .iter()
+                .map(|path| here(path))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(paths) => paths,
+                Err(error) => return refuse_locally(&error),
+            };
+            match *action {
+                "create" => Op::Create {
+                    name: (*name).into(),
+                    paths,
+                },
+                "add" => Op::Add {
+                    group: (*name).into(),
+                    paths,
+                },
+                _ => Op::Remove {
+                    group: (*name).into(),
+                    paths,
+                },
+            }
+        }
+        _ => return usage("invalid group or repository command; see guild instructions groups"),
+    };
+    send_command(
+        &Command::GroupManage {
+            operation,
+            workspace,
+            caller,
+        },
+        json,
+    )
 }
 
 /// A path as the window must hear it: absolute, and with every link
@@ -805,6 +921,7 @@ fn say(answer: &Answer, json: bool) -> ExitCode {
         );
         return match answer {
             Answer::Refused { .. }
+            | Answer::WorkspaceMoveUnconfirmed { .. }
             | Answer::Workflow {
                 reply: guild_session::workflow::WorkflowReply::Gap { .. },
             } => ExitCode::FAILURE,
@@ -857,7 +974,7 @@ fn say(answer: &Answer, json: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Answer::Done => ExitCode::SUCCESS,
-        Answer::Refused { because } => {
+        Answer::Refused { because } | Answer::WorkspaceMoveUnconfirmed { because, .. } => {
             eprintln!("guild: {because}");
             ExitCode::FAILURE
         }
@@ -953,6 +1070,30 @@ fn say(answer: &Answer, json: bool) -> ExitCode {
         }
         Answer::SessionStarted { session, worktree } => {
             println!("started {session} in {}", worktree.display());
+            ExitCode::SUCCESS
+        }
+        Answer::ProjectGroups { workspace, groups } => {
+            println!("Workspace {workspace}");
+            for row in groups {
+                println!("{}  {}", row.group.id, row.group.name);
+                if let Some(folder) = &row.group.folder {
+                    println!("  Folder: {}", folder.display());
+                }
+                for path in &row.roots {
+                    println!("  {}", path.display());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Answer::ProjectGroupRemoved { workspace, id } => {
+            println!("Removed group {id} from workspace {workspace}");
+            ExitCode::SUCCESS
+        }
+        Answer::RepoMoved { from, to, roots } => {
+            println!("Moved {} checkout(s) from {from} to {to}", roots.len());
+            for path in roots {
+                println!("  {}", path.display());
+            }
             ExitCode::SUCCESS
         }
         Answer::Groups { groups } => {
@@ -1057,6 +1198,7 @@ Topics:
   guild instructions parallel    start a task in another worktree and collect it
   guild instructions rules       caller restrictions enforced by the window
   guild instructions workspaces  list, create and select named workspaces
+  guild instructions groups      manage project groups and move repositories
 
 Terminal programs: probe `guild terminal capabilities --json`, then pass a literal
 version-1 JSON descriptor to `guild terminal start --from-file PATH|- --json`.
@@ -1067,6 +1209,36 @@ interruption, including after restart, without original review environment overr
 Emit only archive_viewer; never send both archive metadata spellings. Retry a lost
 start response with the same caller/request_id and unchanged descriptor. After a
 Guild restart, inspect the existing job by ID; do not start a replacement review.
+";
+
+const GROUPS: &str = "\
+Manage the project groups in the owning window:
+
+  guild group list --workspace WORKSPACE_ID --json
+  guild group create 'Team tools' './frontend app' ./backend
+  guild group show 'Team tools'
+  guild group add GROUP ./tools
+  guild group remove GROUP ./backend
+  guild group rename GROUP 'Developer tools'
+  guild group dissolve GROUP
+  guild group move GROUP --to DESTINATION_WORKSPACE_ID
+  guild repo move './frontend app' --to DESTINATION_WORKSPACE_ID
+
+GROUP is a stable ID from group list or an unambiguous exact name.
+With --workspace, both are looked up in that workspace. An ID takes
+precedence over another group's matching name. Use the intended group's
+own ID in that case. Use guild workspace list for workspace IDs.
+List and create default to the caller's workspace or the one in front.
+Supply paths to checkouts already open in the source workspace. All open
+worktrees of a repository share its membership. A group disappears when
+its last repository leaves. Dissolving a group leaves its repositories open.
+
+Moves keep checkout paths and workspace seat state. Group moves carry any
+bound folder and its open root. A destination that already holds another
+worktree of a moving repository is a conflict. Repo move leaves the repository
+ungrouped in the destination. Both moves leave the current workspace selected.
+
+All commands support --json. Put -- before positional values beginning with --.
 ";
 
 const WORKSPACES: &str = "\
@@ -1254,6 +1426,9 @@ Usage:
   guild session new --group NAME [--workspace WORKSPACE_ID] [--prompt TEXT | --from-file PATH] [--front] [--harness claude|opencode|codex|pi] [--json]
                                       the same, in the folder a project group is
                                       bound to; refused when it has none
+  guild group list|show|create|add|remove|rename|dissolve|move ...
+  guild repo move PATH --to WORKSPACE_ID [--workspace WORKSPACE_ID] [--json]
+                                      see guild instructions groups
   guild group check [--workspace WORKSPACE_ID] [--json] [--] [NAME]
                                       whether each group's projects sit directly
                                       in its folder, and which do not
@@ -1277,7 +1452,7 @@ Usage:
                                       and send it; answered once its turn begins
   guild agent stop SESSION [--json]   end a session the command line started
 
-  guild instructions [worktrees|parallel|rules|workspaces]
+  guild instructions [worktrees|parallel|rules|workspaces|groups]
                                       how to use this, for an agent
 
 --from-file - reads the text from standard input.

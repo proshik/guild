@@ -711,7 +711,7 @@ fn real_add_menu_ends_with_its_settings_source(cx: &mut TestAppContext) {
     settle(cx);
     root.update(cx, |root, cx| {
         let project = root.active_project.unwrap();
-        let other = root.restore_settings_tab(project, cx);
+        let other = root.restore_settings_tab(root.seat_for_project(project), cx);
         root.active_tab = Some(other);
         cx.notify();
     });

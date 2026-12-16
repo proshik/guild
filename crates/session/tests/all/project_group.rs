@@ -827,3 +827,216 @@ fn a_folder_bound_in_one_workspace_is_a_group_root_in_every_other_and_never_a_me
     desk.leave(first, folder);
     assert!(desk.is_project_group_root(folder));
 }
+
+#[test]
+fn a_group_move_checks_other_worktrees_and_keeps_its_binding_and_state() {
+    let (mut desk, source) = desk_with(&["/w/team/one", "/w/team/two"]);
+    let target = desk.add_workspace("Target", None).unwrap();
+    let main = desk.open_in(source, Path::new("/w/team/one"));
+    let linked = desk.open_in(target, Path::new("/w/one-linked"));
+    let key = Path::new("/w/team/one/.git");
+    for root in [main, linked] {
+        desk.set_repository(root, Some(key.into()));
+    }
+    let id = desk.create_project_group(source, "Team", key).unwrap();
+    desk.move_to_project_group(source, Path::new("/w/team/two"), Some(id));
+    let folder = desk
+        .bind_project_group_folder(source, id, Path::new("/w/team"))
+        .unwrap();
+    desk.toggle_project_group(source, id);
+    let original = desk
+        .workspace(source)
+        .unwrap()
+        .project_group(id)
+        .unwrap()
+        .clone();
+    assert!(
+        desk.project_group_move_roots(source, target, id)
+            .unwrap_err()
+            .contains("/w/one-linked")
+    );
+    assert_eq!(
+        desk.workspace(source).unwrap().project_group(id),
+        Some(&original)
+    );
+    assert_eq!(desk.holders(folder), [source]);
+
+    desk.leave(target, linked);
+    let linked = desk.open_in(source, Path::new("/w/one-linked"));
+    desk.set_repository(linked, Some(key.into()));
+    desk.open_in(target, Path::new("/w/team"));
+    assert!(
+        desk.project_group_move_roots(source, target, id)
+            .unwrap_err()
+            .contains("folder")
+    );
+    desk.leave(target, folder);
+    desk.open_in(target, Path::new("/w/other"));
+    let other = desk
+        .create_project_group(target, "Other", Path::new("/w/other"))
+        .unwrap();
+    desk.bind_project_group_folder(target, other, Path::new("/w/team"))
+        .unwrap();
+    desk.leave(target, folder);
+    assert!(
+        desk.project_group_move_roots(source, target, id)
+            .unwrap_err()
+            .contains("Other is already bound to folder /w/team")
+    );
+    assert_eq!(desk.holders(folder), [source]);
+    desk.delete_project_group(target, other);
+
+    let roots = desk.project_group_move_roots(source, target, id).unwrap();
+    assert_eq!(roots.len(), 4);
+    assert!(desk.move_project_group(source, target, id));
+    assert!(desk.workspace(source).unwrap().project_group(id).is_none());
+    assert_eq!(
+        desk.workspace(target).unwrap().project_group(id),
+        Some(&original)
+    );
+    assert_eq!(desk.holders(folder), [target]);
+    assert_eq!(desk.holders(linked), [target]);
+    assert!(desk.take_released_group_folders().is_empty());
+    assert_eq!(desk.active_workspace(), source);
+}
+
+#[test]
+fn an_open_checkout_can_be_selected_by_its_canonical_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("checkout");
+    std::fs::create_dir(&real).unwrap();
+    let real = real.canonicalize().unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let (mut desk, source) = desk_with(&[]);
+    let target = desk.add_workspace("Target", None).unwrap();
+    let project = desk.open_in(source, &alias);
+    assert_eq!(
+        desk.group_membership_keys(source, std::slice::from_ref(&real))
+            .unwrap(),
+        std::slice::from_ref(&alias)
+    );
+    assert_eq!(
+        desk.repository_move_roots(source, target, &real).unwrap(),
+        [project]
+    );
+    assert_eq!(desk.project(project).unwrap().path, alias);
+}
+
+#[test]
+#[cfg(unix)]
+fn workspace_move_receipt_recovers_the_strip_and_conversations() {
+    use guild_session::project_state::{self, OpenTab, ProjectState, SeatState, Shows};
+    use guild_session::{Runs, SessionRecord, persist};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("workspace.json");
+    let (mut desk, source) = desk_with(&[]);
+    let target = desk.add_workspace("Target", None).unwrap();
+    let paths = [dir.path().join("one"), dir.path().join("two")];
+    let tab = OpenTab::showing(Shows::File("note.txt".into()));
+    let roots = paths.each_ref().map(|path| {
+        std::fs::create_dir(path).unwrap();
+        let id = desk.open_in(source, path);
+        let mut file = ProjectState::default();
+        file.set_seat(
+            source,
+            source,
+            SeatState {
+                tabs: vec![tab.clone()],
+                ..Default::default()
+            },
+        );
+        file.set_seat(
+            target,
+            source,
+            SeatState {
+                tabs: vec![OpenTab::showing(Shows::Settings)],
+                ..Default::default()
+            },
+        );
+        file.sessions.push(SessionRecord::new(
+            "shell".into(),
+            (source, id),
+            path.clone(),
+            Runs::Shell,
+        ));
+        project_state::save(path, &file).unwrap();
+        id
+    });
+    let private = dir.path().join("private");
+    std::fs::create_dir(&private).unwrap();
+    let private_root = desk.open_in(source, &private);
+    desk.add_session(SessionRecord::new(
+        "private-session-metadata".into(),
+        (source, private_root),
+        private,
+        Runs::Shell,
+    ));
+    let away = dir.path().join("away");
+    let away_root = desk.open_in(source, &away);
+    let fallback = desk.add_session(SessionRecord::new(
+        "away-session-fallback".into(),
+        (source, away_root),
+        away,
+        Runs::Shell,
+    ));
+    let group = desk
+        .create_project_group(source, "Team", &paths[0])
+        .unwrap();
+    desk.move_to_project_group(source, &paths[1], Some(group));
+    guild_session::flush();
+
+    let move_seats = |desk: &mut Desk| -> Result<(), String> {
+        let prepared =
+            persist::prepare_workspace_move(desk, &global, source, target, &roots, Some(group))?;
+        prepared
+            .publish(desk.clone(), &global)
+            .map_err(|error| error.to_string())?;
+        prepared.apply(desk)
+    };
+    let blocked = project_state::dir(&paths[1]);
+    let permissions = std::fs::metadata(&blocked).unwrap().permissions();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = move_seats(&mut desk);
+    std::fs::set_permissions(&blocked, permissions).unwrap();
+    let error = refused.unwrap_err();
+    assert!(error.contains("create state scratch"), "{error}");
+    let recovered = persist::load(&global);
+    assert_eq!(recovered.project_group_roots(source, group), roots);
+    assert!(recovered.project_group_roots(target, group).is_empty());
+    let mut partially_prepared = project_state::load(&paths[0]);
+    assert!(partially_prepared.prepared_seat_move.is_some());
+    persist::resolve_seat_move(&recovered, &mut partially_prepared);
+    assert_eq!(
+        partially_prepared.seat(source, source).tabs,
+        std::slice::from_ref(&tab)
+    );
+    assert_eq!(
+        partially_prepared.seat(target, source).tabs[0].shows,
+        Shows::Settings
+    );
+
+    move_seats(&mut desk).unwrap();
+    for path in [&global, &dir.path().join("workspace.json.bak")] {
+        let json = std::fs::read_to_string(path).unwrap();
+        assert!(!json.contains("private-session-metadata"), "{path:?}");
+        assert!(json.contains("away-session-fallback"), "{path:?}");
+    }
+    assert!(persist::load(&global).session(fallback).is_some());
+    // Load directly after committing the desk, with neither checkout materialized yet.
+    let recovered = persist::load(&global);
+    assert_eq!(recovered.project_group_roots(target, group), roots);
+    for (path, root) in paths.iter().zip(roots) {
+        let mut staged = project_state::load(path);
+        assert!(staged.prepared_seat_move.is_some());
+        persist::resolve_seat_move(&recovered, &mut staged);
+        assert_eq!(staged.seat(target, source).tabs, std::slice::from_ref(&tab));
+        assert!(staged.seat(source, source).tabs.is_empty());
+        assert_eq!(
+            recovered.sessions_of(root).next().unwrap().workspace,
+            target
+        );
+    }
+}

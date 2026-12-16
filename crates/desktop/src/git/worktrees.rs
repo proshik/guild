@@ -174,6 +174,37 @@ pub fn common_dir(root: &Path) -> Result<PathBuf, GitError> {
     Ok(PathBuf::from(OsStr::from_bytes(line)))
 }
 
+/// Bounded, read-only identity check for move admission.
+pub(crate) fn inspect_for_move(root: &Path) -> Result<Option<PathBuf>, String> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let result = super::run_before(
+        root,
+        &args,
+        None,
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+    );
+    match result {
+        Ok(out) => {
+            let path = PathBuf::from(OsStr::from_bytes(out.strip_suffix(b"\n").unwrap_or(&out)));
+            path.canonicalize()
+                .map(Some)
+                .map_err(|error| error.to_string())
+        }
+        Err(GitError::NoRepository) => Ok(None),
+        Err(GitError::Failed(message))
+            if message.contains("invalid gitfile format")
+                || message.contains("no path in gitfile")
+                || message.contains("not a git repository") =>
+        {
+            Ok(None)
+        }
+        Err(GitError::Failed(message)) if message.contains("timed out") => {
+            Err("Git identity inspection timed out".into())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// When each of these commits was made, in seconds since the epoch.
 ///
 /// **One call for every worktree, not one per row.** `git show -s` takes

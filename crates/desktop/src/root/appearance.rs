@@ -377,7 +377,7 @@ pub(crate) mod tab_looks {
                 let project = root.active_project.expect("a project");
                 root.open_file(&path, window, cx);
                 root.open_diff(Some(path.clone()), guild_session::Base::Head, window, cx);
-                root.restore_annotate_tab(project, path.clone(), cx);
+                root.restore_annotate_tab(root.seat_for_project(project), path.clone(), cx);
             })
         });
         cx.run_until_parked();

@@ -17,7 +17,7 @@ use crate::transcript::Usage;
 use crate::workspace::{DEFAULT_NAME, ICONS, Refused, Released, Seat, Workspace, WorkspaceId};
 
 /// A project identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(transparent)]
 pub struct ProjectId(Uuid);
 
@@ -399,6 +399,12 @@ pub struct Desk {
     /// for every root whose folder was there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) read_away: Vec<(WorkspaceId, ProjectId)>,
+    /// Commit receipts for prepared project seat transfers.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) seat_move_receipts: std::collections::BTreeMap<ProjectId, uuid::Uuid>,
+    /// Checkout cleanup held during startup until a visible receipt is synced.
+    #[serde(skip)]
+    pub(crate) recovering_workspace_receipt: Vec<PathBuf>,
 }
 
 /// How many directories "Open Recent" keeps.
@@ -707,6 +713,16 @@ impl Desk {
         true
     }
 
+    /// Checkout paths that still need the workspace receipt's sync.
+    pub fn recovering_workspace_receipt(&self) -> &[PathBuf] {
+        &self.recovering_workspace_receipt
+    }
+
+    /// Take the recovery hold after directory sync has completed.
+    pub fn finish_workspace_receipt_recovery(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.recovering_workspace_receipt)
+    }
+
     /// Move roots, their sessions and their place in front from one workspace
     /// to another. The destination must not already hold any of the roots: a
     /// move is not an implicit merge of two independently arranged seats.
@@ -715,6 +731,16 @@ impl Desk {
         from: WorkspaceId,
         to: WorkspaceId,
         projects: &[ProjectId],
+    ) -> bool {
+        self.move_projects_with_group(from, to, projects, None)
+    }
+
+    pub(crate) fn move_projects_with_group(
+        &mut self,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        projects: &[ProjectId],
+        group: Option<crate::project_group::ProjectGroupId>,
     ) -> bool {
         if from == to || projects.is_empty() {
             return false;
@@ -741,6 +767,21 @@ impl Desk {
                 .any(|project| self.workspaces[to_at].projects.contains(project))
         {
             return false;
+        }
+
+        if let Some(id) = group {
+            let Some(at) = self.workspaces[from_at]
+                .project_groups
+                .iter()
+                .position(|group| group.id == id)
+            else {
+                return false;
+            };
+            // Transfer the original record before the departed roots can
+            // trigger last-member cleanup and release its bound folder.
+            let group = self.workspaces[from_at].project_groups.remove(at);
+            self.workspaces[to_at].project_groups.push(group);
+            self.workspaces[to_at].groups_in_order = true;
         }
 
         let keys: Vec<PathBuf> = projects

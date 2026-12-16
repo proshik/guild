@@ -142,7 +142,11 @@ pub fn root(
                 root.hide_dock(guild_session::Dock::Left, cx);
             }
             "restored-annotate" => {
-                let id = root.restore_annotate_tab(project, "example.rs".into(), cx);
+                let id = root.restore_annotate_tab(
+                    root.seat_for_project(project),
+                    "example.rs".into(),
+                    cx,
+                );
                 root.active_tab = Some(id);
                 if let Some(crate::Body::Annotate { tab, .. }) = root.active_body() {
                     tab.update(cx, |tab, cx| tab.set_runs(Ok(blame.clone()), cx));

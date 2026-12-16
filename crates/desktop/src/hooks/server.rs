@@ -160,6 +160,14 @@ fn answer_command(stream: &mut UnixStream, body: &[u8], commands: &mpsc::Sender<
         }
     };
 
+    let workspace_move = matches!(
+        &command,
+        Command::RepoMove { .. }
+            | Command::GroupManage {
+                operation: guild_session::command::GroupOperation::Move { .. },
+                ..
+            }
+    );
     let expires = Instant::now() + ANSWER_PATIENCE;
     if let Command::SessionResumeTask { deadline, .. } = &mut command {
         *deadline = Some(expires);
@@ -192,9 +200,11 @@ fn answer_command(stream: &mut UnixStream, body: &[u8], commands: &mpsc::Sender<
             stream,
             504,
             &Answer::Refused {
-                because: "the window did not answer in time — what was asked may still be \
-                          happening; `guild worktree list` will show it"
-                    .to_owned(),
+                because: if workspace_move {
+                    "the workspace move may still be settling; check `guild workspace list --json` before retrying"
+                } else {
+                    "the window did not answer in time — what was asked may still be happening; `guild worktree list` will show it"
+                }.to_owned(),
             },
         ),
     }

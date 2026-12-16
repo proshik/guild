@@ -233,7 +233,7 @@ fn navigation_window(cx: &mut TestAppContext) {
         root.update(cx, |r, cx| {
             // A restored editor lands before it can be sampled at 0:0.
             let path = "b.txt".into();
-            r.restore_file_tab(project, dirs[0].path(), path, cx);
+            r.restore_file_tab(r.seat_for_project(project), dirs[0].path(), path, cx);
             r.note_place(cx);
             r.land_at(
                 project,
@@ -262,7 +262,7 @@ fn navigation_window(cx: &mut TestAppContext) {
             assert_eq!(r.active_tab, Some(head));
             r.go_forward(window, cx);
             assert_eq!(r.active_tab, Some(index));
-            let annotate = r.restore_annotate_tab(project, "a.txt".into(), cx);
+            let annotate = r.restore_annotate_tab(r.seat_for_project(project), "a.txt".into(), cx);
             r.show_tab(annotate, cx);
             r.go_back(window, cx);
             assert_eq!(r.active_tab, Some(index));
@@ -556,7 +556,12 @@ fn failed_lsp_landing_does_not_disable_all_future_navigation(cx: &mut TestAppCon
         visual.update(|window, cx| {
             root.update(cx, |r, cx| {
                 std::fs::write(directory.join("later.txt"), "one\ntwo").unwrap();
-                r.restore_file_tab(project, directory, "later.txt".into(), cx);
+                r.restore_file_tab(
+                    r.seat_for_project(project),
+                    directory,
+                    "later.txt".into(),
+                    cx,
+                );
                 r.land_at(
                     project,
                     "later.txt".into(),

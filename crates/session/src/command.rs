@@ -197,6 +197,26 @@ pub enum Command {
         #[serde(default)]
         caller: Option<String>,
     },
+    /// Inspect or edit the window's project groups.
+    GroupManage {
+        /// The group operation.
+        operation: GroupOperation,
+        /// Explicit source workspace, if requested.
+        workspace: Option<String>,
+        /// Calling session from `GUILD_SESSION`.
+        caller: Option<String>,
+    },
+    /// Move every opened root of a repository to another workspace.
+    RepoMove {
+        /// The opened checkout that identifies the repository.
+        path: PathBuf,
+        /// Explicit source workspace, if requested.
+        workspace: Option<String>,
+        /// Destination workspace ID.
+        to: String,
+        /// Calling session from `GUILD_SESSION`.
+        caller: Option<String>,
+    },
     /// Bring a closed session back into its tab — M13.3.
     ///
     /// **A door to the Sessions panel's Reopen**, `reopen_with`: the
@@ -396,6 +416,40 @@ pub enum Answer {
         /// order they were made, not the column's, which a sort mode moves.
         groups: Vec<GroupCheck>,
     },
+    /// Project groups and the workspace where the operation took effect.
+    ProjectGroups {
+        /// The workspace that holds the groups.
+        workspace: crate::WorkspaceId,
+        /// Groups in the workspace's stored order.
+        groups: Vec<ProjectGroupRow>,
+    },
+    /// A group was dissolved by explicit request or by losing its last member.
+    ProjectGroupRemoved {
+        /// The workspace that held the group.
+        workspace: crate::WorkspaceId,
+        /// The stable ID of the removed group.
+        id: crate::project_group::ProjectGroupId,
+    },
+    /// The repository roots moved between these workspaces.
+    RepoMoved {
+        /// The workspace that held the roots.
+        from: crate::WorkspaceId,
+        /// The workspace now holding the roots.
+        to: crate::WorkspaceId,
+        /// Unchanged checkout paths.
+        roots: Vec<PathBuf>,
+    },
+    /// The destination is visible, but the latest move state lacks a durability confirmation.
+    WorkspaceMoveUnconfirmed {
+        /// Workspace from which the roots moved.
+        from: crate::WorkspaceId,
+        /// Workspace that currently holds the roots.
+        to: crate::WorkspaceId,
+        /// Checkout roots whose placement changed.
+        roots: Vec<PathBuf>,
+        /// Why the receipt is not yet durable.
+        because: String,
+    },
     /// Named workspaces in switcher order.
     Workspaces {
         /// The rows the switcher holds.
@@ -413,6 +467,69 @@ pub enum Answer {
         /// Its stable identifier.
         id: String,
     },
+}
+
+/// A project group request. Paths are absolute, canonical checkout roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum GroupOperation {
+    /// List groups.
+    List,
+    /// Inspect one group.
+    Show {
+        /// Stable ID or exact name.
+        group: String,
+    },
+    /// Create a group with opened repositories.
+    Create {
+        /// Person-visible group name.
+        name: String,
+        /// Open checkout paths.
+        paths: Vec<PathBuf>,
+    },
+    /// Add repositories to a group.
+    Add {
+        /// Stable ID or exact name.
+        group: String,
+        /// Open checkout paths.
+        paths: Vec<PathBuf>,
+    },
+    /// Take repositories out of a group.
+    Remove {
+        /// Stable ID or exact name.
+        group: String,
+        /// Open checkout paths.
+        paths: Vec<PathBuf>,
+    },
+    /// Change the group's name.
+    Rename {
+        /// Stable ID or exact name.
+        group: String,
+        /// New person-visible name.
+        name: String,
+    },
+    /// Remove the group and keep its repositories open.
+    Dissolve {
+        /// Stable ID or exact name.
+        group: String,
+    },
+    /// Transfer the whole group to another workspace.
+    Move {
+        /// Stable ID or exact name.
+        group: String,
+        /// Destination workspace ID.
+        to: String,
+    },
+}
+
+/// A group and its currently opened member checkouts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectGroupRow {
+    /// The group's identity, membership and arrangement.
+    #[serde(flatten)]
+    pub group: crate::project_group::ProjectGroup,
+    /// The opened checkout paths in the workspace.
+    pub roots: Vec<PathBuf>,
 }
 
 /// One project group against the filesystem.

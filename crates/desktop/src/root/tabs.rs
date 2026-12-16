@@ -629,9 +629,17 @@ impl Root {
     /// [`Self::store_tabs`] for one workspace, in front or not. Only a
     /// workspace this run has restored: another's tabs are on disk alone.
     fn store_tabs_of(&self, workspace: guild_session::WorkspaceId) {
+        self.store_workspace_strips(workspace, None);
+    }
+
+    fn store_workspace_strips(
+        &self,
+        workspace: guild_session::WorkspaceId,
+        only: Option<ProjectId>,
+    ) {
         let first = self.first_workspace();
         for project in self.desk.projects_of(workspace) {
-            if !project.path.is_dir() {
+            if only.is_some_and(|id| id != project.id) || !project.path.is_dir() {
                 continue;
             }
             let seat = Seat {
@@ -708,6 +716,7 @@ impl Root {
             }
 
             let mut state = guild_session::project_state::load(&project.path);
+            guild_session::persist::resolve_seat_move(&self.desk, &mut state);
             let mut origins = state.process_origins.clone();
             for (run, snapshot) in &self.processes.runs {
                 if !self
@@ -806,9 +815,13 @@ impl Root {
     /// restored workspace writes its seats from memory, which no longer has
     /// the tab.
     pub(crate) fn forget_behind(&self, seat: Seat, session: SessionId) {
-        if seat.workspace == self.active_workspace
-            || self.restored_workspaces.contains(&seat.workspace)
+        if seat.workspace == self.active_workspace {
+            return;
+        }
+        if self.restored_workspaces.contains(&seat.workspace)
+            || self.restored_moved_seats.contains(&seat)
         {
+            self.store_workspace_strips(seat.workspace, Some(seat.project));
             return;
         }
         let shows = Shows::Session(session);
@@ -846,6 +859,7 @@ impl Root {
             return;
         };
         let first = self.first_workspace();
+        guild_session::persist::resolve_seat_move(&self.desk, &mut state);
         let old = state.seat(seat.workspace, first);
         let mut saved = old.areas_or_one();
         if !change(&mut saved, &old) {
@@ -918,12 +932,6 @@ impl Root {
         // a folder away when the desk was read — has its records read now,
         // so that its strip finds them (GLD-060).
         guild_session::persist::read_unread(&mut self.desk);
-        let first = self
-            .desk
-            .workspaces()
-            .first()
-            .map(|workspace| workspace.id)
-            .unwrap_or(self.active_workspace);
         let workspace = self.active_workspace;
         let projects: Vec<(ProjectId, PathBuf)> = self
             .desk
@@ -934,64 +942,19 @@ impl Root {
 
         for (project, path) in projects {
             let seat = Seat { workspace, project };
-            let file = guild_session::project_state::load(&path);
-            let state = file.seat(workspace, first);
-            // **The areas are read before this fallback**: a divided
-            // seat whose areas are all empty writes `tabs: []`, and those
-            // areas come back (invariant 2). Only a seat with neither is
-            // one written before M8.1.
-            if state.tabs.is_empty() && state.areas.is_none() {
-                let open: Vec<SessionId> = Self::open_before_tab_lists(&self.desk, seat).collect();
-                for id in open {
-                    self.restore_tab(id, cx);
-                }
-                continue;
-            }
-
-            let saved = state.areas_or_one();
-            // Legacy maps may contain closed views. Seed only bodies actually
-            // restored in this seat, before adoption or asynchronous inspection.
-            for strip in saved.strips.values() {
-                for tab in &strip.tabs {
-                    for (_, body) in tab.panes_or_one().bodies() {
-                        if let Shows::Process { run } = body {
-                            self.processes.runs.entry(*run).or_default().origin_hint =
-                                file.process_origins.get(run).copied();
-                        }
-                    }
-                }
-            }
-
-            let focused = saved.areas.focused();
-            self.stage.set_areas(seat, saved.areas.clone());
-            // A tab already in the seat keeps a place on the screen, even
-            // though the areas it was put in are replaced.
-            for tab in self
-                .tabs
-                .iter_mut()
-                .filter(|tab| tab.seat == seat && !saved.areas.contains(tab.area))
-            {
-                tab.area = focused;
-            }
-            let mut seat_front = None;
-            for area in saved.areas.ids() {
-                let Some(strip) = saved.strip(area) else {
-                    continue;
-                };
-                self.stage.focus(seat, area);
-                let remembered = self.restore_strip(seat, &path, area, strip, cx);
-                // Every area's front is remembered, not only the focused
-                // one's, and every project's, not only the one in front:
-                // the others are where the person goes next.
-                if let Some(tab) = remembered {
-                    self.stage.bring_forward(seat, area, tab);
-                }
-                if area == focused {
-                    seat_front = remembered;
-                }
-            }
-            // The keys go back to the area that had them.
-            self.stage.focus(seat, focused);
+            let seat_front = if self.restored_moved_seats.remove(&seat) {
+                self.stage.focused(seat).and_then(|area| {
+                    let tabs: Vec<_> = self
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.seat == seat && tab.area == area)
+                        .map(|tab| tab.id)
+                        .collect();
+                    self.stage.front(area, &tabs)
+                })
+            } else {
+                self.restore_seat_tabs(seat, &path, cx)
+            };
             if Some(project) == self.active_project {
                 front = seat_front;
             }
@@ -1035,6 +998,75 @@ impl Root {
         // included.
 
         self.save();
+    }
+
+    /// Restore one seat without switching workspaces or saving a partial strip.
+    pub(super) fn restore_seat_tabs(
+        &mut self,
+        seat: Seat,
+        path: &Path,
+        cx: &mut Context<Root>,
+    ) -> Option<TabId> {
+        let mut file = guild_session::project_state::load(path);
+        guild_session::persist::resolve_seat_move(&self.desk, &mut file);
+        let state = file.seat(seat.workspace, self.first_workspace());
+        // **The areas are read before this fallback**: a divided
+        // seat whose areas are all empty writes `tabs: []`, and those
+        // areas come back (invariant 2). Only a seat with neither is
+        // one written before M8.1.
+        if state.tabs.is_empty() && state.areas.is_none() {
+            let open: Vec<SessionId> = Self::open_before_tab_lists(&self.desk, seat).collect();
+            for id in open {
+                self.restore_tab(id, cx);
+            }
+            return None;
+        }
+
+        let saved = state.areas_or_one();
+        // Legacy maps may contain closed views. Seed only bodies actually
+        // restored in this seat, before adoption or asynchronous inspection.
+        for strip in saved.strips.values() {
+            for tab in &strip.tabs {
+                for (_, body) in tab.panes_or_one().bodies() {
+                    if let Shows::Process { run } = body {
+                        self.processes.runs.entry(*run).or_default().origin_hint =
+                            file.process_origins.get(run).copied();
+                    }
+                }
+            }
+        }
+
+        let focused = saved.areas.focused();
+        self.stage.set_areas(seat, saved.areas.clone());
+        // A tab already in the seat keeps a place on the screen, even
+        // though the areas it was put in are replaced.
+        for tab in self
+            .tabs
+            .iter_mut()
+            .filter(|tab| tab.seat == seat && !saved.areas.contains(tab.area))
+        {
+            tab.area = focused;
+        }
+        let mut seat_front = None;
+        for area in saved.areas.ids() {
+            let Some(strip) = saved.strip(area) else {
+                continue;
+            };
+            self.stage.focus(seat, area);
+            let remembered = self.restore_strip(seat, path, area, strip, cx);
+            // Every area's front is remembered, not only the focused
+            // one's, and every project's, not only the one in front:
+            // the others are where the person goes next.
+            if let Some(tab) = remembered {
+                self.stage.bring_forward(seat, area, tab);
+            }
+            if area == focused {
+                seat_front = remembered;
+            }
+        }
+        // The keys go back to the area that had them.
+        self.stage.focus(seat, focused);
+        seat_front
     }
 
     /// Bring back one area's strip, each tab into `area`, answering the
@@ -1123,7 +1155,6 @@ impl Root {
         shows: Shows,
         cx: &mut Context<Root>,
     ) -> Option<TabId> {
-        let project = seat.project;
         let before = self.tabs.len();
         match shows {
             Shows::Session(id) => {
@@ -1140,20 +1171,20 @@ impl Root {
             Shows::Process { run } => {
                 // Legacy records lack association metadata until their first reply.
                 self.processes.runs.entry(run).or_default();
-                self.adopt(seat, project, Body::Process { run }, cx);
+                self.adopt(seat, seat.project, Body::Process { run }, cx);
             }
             Shows::LegacyReview => return None,
             Shows::Settings => {
-                self.restore_settings_tab(project, cx);
+                self.restore_settings_tab(seat, cx);
             }
             Shows::File(relative) => {
-                self.restore_file_tab(project, path, relative, cx);
+                self.restore_file_tab(seat, path, relative, cx);
             }
             Shows::Diff { path: target, base } => {
-                self.restore_diff_tab(project, path, target, base, cx);
+                self.restore_diff_tab(seat, path, target, base, cx);
             }
             Shows::Annotate(relative) => {
-                self.restore_annotate_tab(project, relative, cx);
+                self.restore_annotate_tab(seat, relative, cx);
             }
         }
         // Every `restore_*` adopts, and `adopt` pushes at the end.
@@ -2525,11 +2556,11 @@ mod tests {
                 let other_path = dir.path().join("other-project");
                 std::fs::create_dir(&other_path).unwrap();
                 let other = root.desk.open_in(root.active_workspace, &other_path);
-                root.restore_settings_tab(other, cx);
+                root.restore_settings_tab(root.seat_for_project(other), cx);
                 let seat = root.seat_for_project(project);
                 let area = root.stage.landing(seat);
                 root.stage.split(seat, area, Axis::Horizontal).unwrap();
-                root.restore_settings_tab(project, cx);
+                root.restore_settings_tab(root.seat_for_project(project), cx);
                 root.stage.focus(seat, area);
                 for name in ["a.rs", "b.rs", "c.rs"] {
                     root.open_file(Path::new(name), window, cx);

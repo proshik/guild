@@ -1428,7 +1428,12 @@ fn pending_file_searches_keep_disk_matches_and_empty_buffers_override_them(
                         root.close_tab(id, cx);
                     }
                     if restored {
-                        let id = root.restore_file_tab(project, dir.path(), "a.txt".into(), cx);
+                        let id = root.restore_file_tab(
+                            root.seat_for_project(project),
+                            dir.path(),
+                            "a.txt".into(),
+                            cx,
+                        );
                         root.active_tab = Some(id);
                     } else {
                         root.open_file(Path::new("a.txt"), window, cx);

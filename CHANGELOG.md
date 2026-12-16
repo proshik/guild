@@ -7,6 +7,8 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+## [nightly-2026-12-16] - 2026-12-16
+
 ### Added
 
 - Open text merge conflicts from Changes, compare and edit each conflicting block, then save and explicitly mark the file resolved.

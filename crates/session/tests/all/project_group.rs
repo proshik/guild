@@ -899,3 +899,114 @@ fn a_group_move_checks_other_worktrees_and_keeps_its_binding_and_state() {
     assert!(desk.take_released_group_folders().is_empty());
     assert_eq!(desk.active_workspace(), source);
 }
+
+#[test]
+fn an_open_checkout_can_be_selected_by_its_canonical_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("checkout");
+    std::fs::create_dir(&real).unwrap();
+    let real = real.canonicalize().unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let (mut desk, source) = desk_with(&[]);
+    let target = desk.add_workspace("Target", None).unwrap();
+    let project = desk.open_in(source, &alias);
+    assert_eq!(
+        desk.group_membership_keys(source, std::slice::from_ref(&real))
+            .unwrap(),
+        std::slice::from_ref(&alias)
+    );
+    assert_eq!(
+        desk.repository_move_roots(source, target, &real).unwrap(),
+        [project]
+    );
+    assert_eq!(desk.project(project).unwrap().path, alias);
+}
+
+#[test]
+#[cfg(unix)]
+fn workspace_move_receipt_recovers_the_strip_and_conversations() {
+    use guild_session::project_state::{self, OpenTab, ProjectState, SeatState, Shows};
+    use guild_session::{Runs, SessionRecord, persist};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("workspace.json");
+    let (mut desk, source) = desk_with(&[]);
+    let target = desk.add_workspace("Target", None).unwrap();
+    let paths = [dir.path().join("one"), dir.path().join("two")];
+    let tab = OpenTab::showing(Shows::File("note.txt".into()));
+    let roots = paths.each_ref().map(|path| {
+        std::fs::create_dir(path).unwrap();
+        let id = desk.open_in(source, path);
+        let mut file = ProjectState::default();
+        file.set_seat(
+            source,
+            source,
+            SeatState {
+                tabs: vec![tab.clone()],
+                ..Default::default()
+            },
+        );
+        file.set_seat(
+            target,
+            source,
+            SeatState {
+                tabs: vec![OpenTab::showing(Shows::Settings)],
+                ..Default::default()
+            },
+        );
+        file.sessions.push(SessionRecord::new(
+            "shell".into(),
+            (source, id),
+            path.clone(),
+            Runs::Shell,
+        ));
+        project_state::save(path, &file).unwrap();
+        id
+    });
+    let group = desk
+        .create_project_group(source, "Team", &paths[0])
+        .unwrap();
+    desk.move_to_project_group(source, &paths[1], Some(group));
+    guild_session::flush();
+
+    let blocked = project_state::dir(&paths[1]);
+    let permissions = std::fs::metadata(&blocked).unwrap().permissions();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused =
+        persist::move_workspace_seats(&mut desk, &global, source, target, &roots, Some(group));
+    std::fs::set_permissions(&blocked, permissions).unwrap();
+    let error = refused.unwrap_err();
+    assert!(error.contains("create state scratch"), "{error}");
+    let recovered = persist::load(&global);
+    assert_eq!(recovered.project_group_roots(source, group), roots);
+    assert!(recovered.project_group_roots(target, group).is_empty());
+    let mut partially_prepared = project_state::load(&paths[0]);
+    assert!(partially_prepared.prepared_seat_move.is_some());
+    persist::resolve_seat_move(&recovered, &mut partially_prepared);
+    assert_eq!(
+        partially_prepared.seat(source, source).tabs,
+        std::slice::from_ref(&tab)
+    );
+    assert_eq!(
+        partially_prepared.seat(target, source).tabs[0].shows,
+        Shows::Settings
+    );
+
+    persist::move_workspace_seats(&mut desk, &global, source, target, &roots, Some(group)).unwrap();
+    // Load directly after committing the desk, with neither checkout materialized yet.
+    let recovered = persist::load(&global);
+    assert_eq!(recovered.project_group_roots(target, group), roots);
+    for (path, root) in paths.iter().zip(roots) {
+        let mut staged = project_state::load(path);
+        assert!(staged.prepared_seat_move.is_some());
+        persist::resolve_seat_move(&recovered, &mut staged);
+        assert_eq!(staged.seat(target, source).tabs, std::slice::from_ref(&tab));
+        assert!(staged.seat(source, source).tabs.is_empty());
+        assert_eq!(
+            recovered.sessions_of(root).next().unwrap().workspace,
+            target
+        );
+    }
+}

@@ -708,6 +708,7 @@ impl Root {
             }
 
             let mut state = guild_session::project_state::load(&project.path);
+            guild_session::persist::resolve_seat_move(&self.desk, &mut state);
             let mut origins = state.process_origins.clone();
             for (run, snapshot) in &self.processes.runs {
                 if !self
@@ -846,6 +847,7 @@ impl Root {
             return;
         };
         let first = self.first_workspace();
+        guild_session::persist::resolve_seat_move(&self.desk, &mut state);
         let old = state.seat(seat.workspace, first);
         let mut saved = old.areas_or_one();
         if !change(&mut saved, &old) {
@@ -928,7 +930,19 @@ impl Root {
 
         for (project, path) in projects {
             let seat = Seat { workspace, project };
-            let seat_front = self.restore_seat_tabs(seat, &path, cx);
+            let seat_front = if self.restored_moved_seats.remove(&seat) {
+                self.stage.focused(seat).and_then(|area| {
+                    let tabs: Vec<_> = self
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.seat == seat && tab.area == area)
+                        .map(|tab| tab.id)
+                        .collect();
+                    self.stage.front(area, &tabs)
+                })
+            } else {
+                self.restore_seat_tabs(seat, &path, cx)
+            };
             if Some(project) == self.active_project {
                 front = seat_front;
             }
@@ -981,7 +995,8 @@ impl Root {
         path: &Path,
         cx: &mut Context<Root>,
     ) -> Option<TabId> {
-        let file = guild_session::project_state::load(path);
+        let mut file = guild_session::project_state::load(path);
+        guild_session::persist::resolve_seat_move(&self.desk, &mut file);
         let state = file.seat(seat.workspace, self.first_workspace());
         // **The areas are read before this fallback**: a divided
         // seat whose areas are all empty writes `tabs: []`, and those

@@ -2560,3 +2560,28 @@ fn group_create_sends_literal_names_and_canonical_paths() {
         "test refusal"
     );
 }
+
+#[test]
+fn group_check_accepts_to_as_a_literal_name_without_a_separator() {
+    let dir = scratch("literal-to");
+    let socket = dir.path().join("s.sock");
+    let asked = window(
+        UnixListener::bind(&socket).unwrap(),
+        Answer::Groups { groups: Vec::new() },
+    );
+    let out = guild()
+        .args(["group", "check", "--to", "--json"])
+        .env("GUILD_SOCKET", socket)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let request = asked.join().unwrap();
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let request: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(request["command"], "group_check");
+    assert_eq!(request["group"], "--to");
+}

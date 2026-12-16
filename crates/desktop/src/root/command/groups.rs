@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::Context;
 use guild_session::command::{Answer, GroupOperation as Op, ProjectGroupRow};
-use guild_session::project_group::{ProjectGroup, ProjectGroupId};
+use guild_session::project_group::{ProjectGroup, ProjectGroupId, same_checkout};
 use guild_session::{ProjectId, WorkspaceId};
 
 use super::{Root, resolved_caller};
@@ -115,11 +115,15 @@ impl Root {
     ) -> Result<(WorkspaceId, ProjectGroup), String> {
         // IDs take precedence over a name that happens to look like one.
         let selector = selector.trim();
+        let explicit = workspace
+            .map(|value| self.parse_workspace(value))
+            .transpose()?;
         if let Ok(id) = selector.parse::<ProjectGroupId>() {
             let holders: Vec<_> = self
                 .desk
                 .workspaces()
                 .iter()
+                .filter(|holder| explicit.is_none_or(|workspace| workspace == holder.id))
                 .filter(|holder| holder.project_group(id).is_some())
                 .map(|holder| holder.id)
                 .collect();
@@ -176,7 +180,18 @@ impl Root {
         let caller = resolved_caller(caller, &self.started_as)?;
         let caller = caller.as_deref();
         self.check_move_caller(caller)?;
-        let from = self.command_workspace_for(path, workspace, caller)?;
+        let holders: Vec<_> = self
+            .desk
+            .workspaces()
+            .iter()
+            .filter(|holder| {
+                self.desk
+                    .projects_of(holder.id)
+                    .any(|p| same_checkout(&p.path, path))
+            })
+            .map(|holder| holder.id)
+            .collect();
+        let from = self.command_workspace_among(&holders, path, workspace, caller)?;
         let to = self.parse_workspace(to)?;
         self.check_move_repositories(from, to)?;
         let roots = self.desk.repository_move_roots(from, to, path)?;
@@ -206,7 +221,7 @@ impl Root {
         self.check_repository_discovery(
             self.desk
                 .projects_of(workspace)
-                .filter(|project| paths.contains(&project.path)),
+                .filter(|project| paths.iter().any(|path| same_checkout(&project.path, path))),
         )?;
         Ok(keys)
     }
@@ -227,7 +242,7 @@ impl Root {
             .filter(|project| {
                 project.repository.is_none() && !self.desk.is_project_group_root(project.id)
             })
-            .find(|project| project.path.join(".git").exists())
+            .find(|project| crate::git::checkout_may_be_git(&project.path))
         {
             return Err(format!(
                 "Git discovery is pending for {}; retry when it is ready",
@@ -252,20 +267,7 @@ impl Root {
         group: Option<ProjectGroupId>,
         cx: &mut Context<Root>,
     ) -> Result<(), String> {
-        for path in self.paths_of(roots) {
-            if guild_session::project_state::load_for_change(&path).is_none() {
-                return Err(format!(
-                    "cannot read workspace seat state at {}",
-                    path.display()
-                ));
-            }
-        }
-        guild_session::persist::read_unread(&mut self.desk);
-        if self.move_workspace_roots(from, to, roots, group, cx) {
-            Ok(())
-        } else {
-            Err("the source or destination changed before the move".into())
-        }
+        self.move_workspace_roots(from, to, roots, group, cx)
     }
 }
 
@@ -400,5 +402,145 @@ mod tests {
                 .workspace,
             target
         );
+    }
+
+    #[gpui::test]
+    fn selectors_are_scoped_and_moves_wait_for_nested_git_discovery(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        let linked = dir.path().join("linked");
+        let nested = linked.join("nested");
+        let other_path = dir.path().join("other");
+        for path in [&original, &nested, &other_path] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let common = original.join(".git");
+        std::fs::create_dir(&common).unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", common.display()),
+        )
+        .unwrap();
+        let mut desk = Desk::default();
+        desk.normalise();
+        let source = desk.active_workspace();
+        let target = desk.add_workspace("Target", None).unwrap();
+        let project = desk.open_in(source, &original);
+        desk.set_repository(project, Some(common.clone()));
+        let group = desk.create_project_group(source, "Team", &common).unwrap();
+        let target_root = desk.open_in(target, &nested);
+        desk.open_in(target, &other_path);
+        let selector = group.to_string();
+        let named = desk
+            .create_project_group(target, &selector, &other_path)
+            .unwrap();
+        let same_workspace = dir.path().join("third");
+        std::fs::create_dir(&same_workspace).unwrap();
+        desk.open_in(source, &same_workspace);
+        desk.create_project_group(source, &selector, &same_workspace)
+            .unwrap();
+
+        let root = cx.new(|cx| Root::diagnostic(desk, dir.path().join("state"), cx));
+        root.update(cx, |root, cx| {
+            assert_eq!(
+                root.command_group_selected(&selector, Some(&target.to_string()), None)
+                    .unwrap()
+                    .1
+                    .id,
+                named
+            );
+            assert_eq!(
+                root.command_group_selected(&selector, Some(&source.to_string()), None)
+                    .unwrap()
+                    .1
+                    .id,
+                group
+            );
+
+            let destination = target.to_string();
+            let operation = Op::Move {
+                group: selector,
+                to: destination.clone(),
+            };
+            for error in [
+                root.command_group_manage(&operation, None, None, cx)
+                    .unwrap_err(),
+                root.command_repo_move(&original, None, &destination, None, cx)
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    error.contains("Git discovery is pending")
+                        && error.contains(&nested.display().to_string()),
+                    "{error}"
+                );
+            }
+            root.desk.set_repository(target_root, Some(common));
+            let refused = root
+                .command_group_manage(&operation, None, None, cx)
+                .unwrap_err();
+            assert!(
+                refused.contains("already holds repository checkout"),
+                "{refused}"
+            );
+            assert_eq!(root.desk.holders(project), [source]);
+        });
+    }
+
+    #[gpui::test]
+    fn first_visit_keeps_the_moved_strip_and_focused_split(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        std::fs::create_dir(&path).unwrap();
+        for file in ["note.txt", "split.txt"] {
+            std::fs::write(path.join(file), "fixture").unwrap();
+        }
+        let mut desk = Desk::default();
+        desk.normalise();
+        let from = desk.active_workspace();
+        let to = desk.add_workspace("Destination", None).unwrap();
+        let project = desk.open_in(from, &path);
+        desk.look_at(Some(project), None);
+        let old = Seat {
+            workspace: from,
+            project,
+        };
+        let session = desk.add_session(SessionRecord::new(
+            "retained".into(),
+            old,
+            path.clone(),
+            guild_session::Runs::Shell,
+        ));
+        let root = cx.new(|cx| Root::diagnostic(desk, dir.path().join("state"), cx));
+        root.update(cx, |root, cx| {
+            root.restored_workspaces.insert(from);
+            let standalone = root.restore_file_tab(old, &path, "note.txt".into(), cx);
+            let file = root.restore_file_tab(old, &path, "split.txt".into(), cx);
+            let mut file = root
+                .tabs
+                .remove(root.tabs.iter().position(|tab| tab.id == file).unwrap());
+            let file_body = file.panes.take(file.panes.focused()).unwrap();
+            let mut panes = guild_session::Panes::one(crate::Body::Broken {
+                session,
+                reason: "fixture session".into(),
+            });
+            let file_pane = panes
+                .split(panes.focused(), guild_session::layout::Axis::Horizontal)
+                .unwrap();
+            assert!(panes.fill(file_pane, file_body).is_ok());
+            panes.focus(file_pane);
+            let split = root.adopt_panes(old, project, panes, cx);
+            root.active_tab = Some(split);
+            root.move_repository_to_workspace(from, to, &[project], cx);
+            assert_eq!(root.active_workspace, from);
+            assert!(root.select_workspace(to, cx));
+            assert_eq!(
+                root.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+                [standalone, split]
+            );
+            let split = root.tabs.iter().find(|tab| tab.id == split).unwrap();
+            assert_eq!(split.panes.focused(), file_pane);
+            assert_eq!(split.sessions().collect::<Vec<_>>(), [session]);
+        });
+        guild_session::flush();
     }
 }

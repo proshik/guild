@@ -92,7 +92,7 @@ fn main() -> ExitCode {
             "--workspace" => &mut workspace,
             "--named-icon" => &mut named_icon,
             "--group" => &mut group,
-            "--to" => &mut to,
+            "--to" if matches!(words.as_slice(), ["group" | "repo", "move", ..]) => &mut to,
             word => {
                 words.push(word);
                 continue;
@@ -127,9 +127,6 @@ fn main() -> ExitCode {
             to.map(str::to_owned),
             json,
         );
-    }
-    if to.is_some() {
-        return usage("--to is only valid for group move or repo move");
     }
 
     // What an agent reads to use this well — needs no window.
@@ -1226,8 +1223,10 @@ Manage the project groups in the owning window:
   guild group move GROUP --to DESTINATION_WORKSPACE_ID
   guild repo move './frontend app' --to DESTINATION_WORKSPACE_ID
 
-GROUP is a stable ID from group list or an unambiguous exact name. Use
-guild workspace list for workspace IDs and --workspace to select a source.
+GROUP is a stable ID from group list or an unambiguous exact name.
+With --workspace, both are looked up in that workspace. An ID takes
+precedence over another group's matching name. Use the intended group's
+own ID in that case. Use guild workspace list for workspace IDs.
 List and create default to the caller's workspace or the one in front.
 Supply paths to checkouts already open in the source workspace. All open
 worktrees of a repository share its membership. A group disappears when

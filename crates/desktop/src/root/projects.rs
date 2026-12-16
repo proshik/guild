@@ -144,7 +144,8 @@ impl Root {
             return;
         };
 
-        let state = guild_session::project_state::load(&path);
+        let mut state = guild_session::project_state::load(&path);
+        guild_session::persist::resolve_seat_move(&self.desk, &mut state);
         // What it was last asked to run comes back with it, so the Run
         // button means something the moment the project is open.
         self.commands.insert(project, state.commands);
@@ -410,6 +411,7 @@ impl Root {
         // must not outlive it. M12.7 final fix.
         self.close_menu_for_switch();
         let seat = Seat { workspace, project };
+        self.restored_moved_seats.remove(&seat);
         let holders = self.desk.holders(project);
         let released = holders.len() <= 1;
         let path = self
@@ -433,6 +435,7 @@ impl Root {
                 }
             } else {
                 let mut state = guild_session::project_state::load(path);
+                guild_session::persist::resolve_seat_move(&self.desk, &mut state);
                 state.forget_seat(workspace);
                 state
                     .sessions

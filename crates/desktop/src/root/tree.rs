@@ -487,7 +487,8 @@ impl Root {
         let Some(path) = self.desk.project(project).map(|p| p.path.clone()) else {
             return;
         };
-        let stored = guild_session::project_state::load(&path);
+        let mut stored = guild_session::project_state::load(&path);
+        guild_session::persist::resolve_seat_move(&self.desk, &mut stored);
         let first = self
             .desk
             .workspaces()
@@ -1630,6 +1631,7 @@ impl Root {
             return;
         };
         let mut stored = guild_session::project_state::load(&path);
+        guild_session::persist::resolve_seat_move(&self.desk, &mut stored);
         let first = self
             .desk
             .workspaces()

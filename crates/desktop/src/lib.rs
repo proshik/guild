@@ -184,6 +184,8 @@ pub struct Root {
     /// Workspaces whose persisted seat tabs have been materialised in this
     /// window. Hidden tabs stay live; this only prevents restoring them twice.
     restored_workspaces: std::collections::HashSet<WorkspaceId>,
+    // Seats already in memory in a workspace that has yet to be visited.
+    restored_moved_seats: std::collections::HashSet<Seat>,
     active_project: Option<ProjectId>,
     /// The live tabs of **every** project: switching projects must not
     /// stop other projects' sessions.
@@ -1280,6 +1282,7 @@ impl Root {
             workspace_swipe_offset: 0.0,
             workspace_swipe_landing: 0,
             restored_workspaces: std::collections::HashSet::new(),
+            restored_moved_seats: std::collections::HashSet::new(),
             active_project,
             tabs: Vec::new(),
             active_tab: None,

@@ -298,8 +298,12 @@ here; the comment beside the citation carries the rule it names.
     worktrees and its opened bound folder as one operation. Check repository
     identities and folder conflicts before moving seats. The same seat
     migration carries a standalone repository, which arrives ungrouped.
-    When the destination has already been restored, restore incoming saved
-    strips by seat before saving it, without selecting another workspace.
+    A durable workspace snapshot commits all prepared seats together. The
+    source state stays readable until that snapshot commits. After commit,
+    its receipt activates each transfer until the checkout state is saved.
+    A seat already in memory keeps its tabs through the first destination
+    visit. Restore incoming saved strips by seat when their destination has
+    already been visited.
 
 44. **An update is a bundle already built, swapped in by a button.** The ready
     bundle lives in Guild's state folder, never in a checkout, and is copied

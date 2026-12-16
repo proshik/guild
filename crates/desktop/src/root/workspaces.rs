@@ -127,6 +127,7 @@ impl Root {
         // or a deleted workspace can spring back when this root is adopted.
         for (_, path) in &projects {
             let mut state = guild_session::project_state::load(path);
+            guild_session::persist::resolve_seat_move(&self.desk, &mut state);
             state.forget_seat(id);
             state.sessions.retain(|session| session.workspace != id);
             if let Err(err) = guild_session::project_state::save(path, &state) {
@@ -134,6 +135,8 @@ impl Root {
             }
         }
         self.restored_workspaces.remove(&id);
+        self.restored_moved_seats
+            .retain(|seat| seat.workspace != id);
         self.active_workspace = self.desk.active_workspace();
         self.active_project = self.desk.active_project();
         self.come_back();

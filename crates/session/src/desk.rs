@@ -17,7 +17,7 @@ use crate::transcript::Usage;
 use crate::workspace::{DEFAULT_NAME, ICONS, Refused, Released, Seat, Workspace, WorkspaceId};
 
 /// A project identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(transparent)]
 pub struct ProjectId(Uuid);
 
@@ -399,6 +399,9 @@ pub struct Desk {
     /// for every root whose folder was there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) read_away: Vec<(WorkspaceId, ProjectId)>,
+    /// Commit receipts for prepared project seat transfers.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) seat_move_receipts: std::collections::BTreeMap<ProjectId, uuid::Uuid>,
 }
 
 /// How many directories "Open Recent" keeps.

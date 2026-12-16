@@ -986,9 +986,22 @@ impl Default for Panels {
     }
 }
 
+/// A prepared seat transfer becomes visible when its workspace snapshot is committed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedSeatMove {
+    pub(crate) id: uuid::Uuid,
+    pub(crate) project: crate::ProjectId,
+    pub(crate) from: crate::WorkspaceId,
+    pub(crate) to: crate::WorkspaceId,
+    pub(crate) first: crate::WorkspaceId,
+}
+
 /// Everything Guild knows about one project.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProjectState {
+    /// Prepared workspace transfer, interpreted by the owning desk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_seat_move: Option<PreparedSeatMove>,
     /// View ownership retained independently of asynchronously loaded run snapshots.
     /// This is placement metadata, never runtime or mutation authority.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -1190,6 +1203,14 @@ pub fn load_for_change(project: &Path) -> Option<ProjectState> {
 /// window then took for a folder that was still there. What the global
 /// workspace file keeps of the project is untouched.
 pub fn save(project: &Path, state: &ProjectState) -> Result<(), StoreError> {
+    save_snapshot(project, state, false)
+}
+
+pub(crate) fn save_durable(project: &Path, state: &ProjectState) -> Result<(), StoreError> {
+    save_snapshot(project, state, true)
+}
+
+fn save_snapshot(project: &Path, state: &ProjectState, durable: bool) -> Result<(), StoreError> {
     // Admission covers both the synchronous .gitignore and the queued JSON.
     // A removal marks this path before draining the writer, so neither can
     // recreate .guild while git is walking the directory.
@@ -1198,11 +1219,22 @@ pub fn save(project: &Path, state: &ProjectState) -> Result<(), StoreError> {
         return Err(removal_busy(project));
     }
     if !project.is_dir() {
+        if durable {
+            return Err(StoreError::Write {
+                path: project.to_path_buf(),
+                source: std::io::Error::other("the project folder is unavailable"),
+            });
+        }
         tracing::debug!(path = %project.display(), "the project's folder is gone; its state is not written");
         return Ok(());
     }
     ignore_itself(project);
-    let result = Store::new(file(project)).save_soon(state);
+    let store = Store::new(file(project));
+    let result = if durable {
+        store.save(state)
+    } else {
+        store.save_soon(state)
+    };
     drop(removing);
     result
 }

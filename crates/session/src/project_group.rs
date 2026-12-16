@@ -161,6 +161,16 @@ pub fn repository_key(project: &Project) -> &Path {
     project.repository.as_deref().unwrap_or(&project.path)
 }
 
+/// Compare checkout spellings without changing the opened root's stored path.
+pub fn same_checkout(left: &Path, right: &Path) -> bool {
+    left == right
+        || left
+            .canonicalize()
+            .ok()
+            .zip(right.canonicalize().ok())
+            .is_some_and(|(left, right)| left == right)
+}
+
 impl Workspace {
     /// The group bound to a folder.
     pub fn project_group_of_folder(&self, folder: &Path) -> Option<&ProjectGroup> {
@@ -362,7 +372,7 @@ impl Desk {
         for path in paths {
             let project = self
                 .projects_of(workspace)
-                .find(|project| project.path == *path)
+                .find(|project| same_checkout(&project.path, path))
                 .ok_or_else(|| {
                     format!(
                         "{} is not an open checkout in this workspace",
@@ -392,10 +402,10 @@ impl Desk {
     }
 
     fn check_repository_conflict(&self, to: &Workspace, keys: &[PathBuf]) -> Result<(), String> {
-        if let Some(project) = self
-            .projects_of(to.id)
-            .find(|project| keys.iter().any(|key| key == repository_key(project)))
-        {
+        if let Some(project) = self.projects_of(to.id).find(|project| {
+            keys.iter()
+                .any(|key| same_checkout(key, repository_key(project)))
+        }) {
             return Err(format!(
                 "destination workspace {} already holds repository checkout {}",
                 to.name,
@@ -443,14 +453,22 @@ impl Desk {
         }
         self.check_repository_conflict(target, &group.repositories)?;
         if let Some(folder) = &group.folder {
-            if let Some(other) = target.project_group_of_folder(folder) {
+            if let Some(other) = target.project_groups.iter().find(|other| {
+                other
+                    .folder
+                    .as_ref()
+                    .is_some_and(|bound| same_checkout(bound, folder))
+            }) {
                 return Err(format!(
                     "destination group {} is already bound to folder {}",
                     other.name,
                     folder.display()
                 ));
             }
-            if self.projects_of(to).any(|project| &project.path == folder) {
+            if self
+                .projects_of(to)
+                .any(|project| same_checkout(&project.path, folder))
+            {
                 return Err(format!(
                     "destination workspace {} already holds folder root {}",
                     target.name,

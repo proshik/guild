@@ -11,7 +11,11 @@ touches:
   - crates/session/src/command.rs
   - crates/session/src/desk.rs
   - crates/session/src/project_group.rs
+  - crates/session/src/project_state.rs
+  - crates/session/src/persist.rs
   - crates/session/tests/all/project_group.rs
+  - crates/desktop/src/git.rs
+  - crates/desktop/src/lib.rs
   - crates/desktop/src/root/command.rs
   - crates/desktop/src/native_preview/tree_occurrences.rs
   - crates/desktop/src/root/appearance.rs
@@ -24,6 +28,9 @@ touches:
   - crates/desktop/src/root/command
   - crates/desktop/src/root/column.rs
   - crates/desktop/src/root/tabs.rs
+  - crates/desktop/src/root/projects.rs
+  - crates/desktop/src/root/tree.rs
+  - crates/desktop/src/root/workspaces.rs
   - crates/desktop/src/root/files.rs
   - crates/desktop/src/root/diff.rs
   - crates/desktop/src/root/annotate.rs
@@ -47,15 +54,26 @@ Manage the window's existing project groups and change workspace placement from 
 - [x] A standalone repository move transfers its opened roots and seat state, leaves it ungrouped in the destination and rejects conflicts. Managed task placement observes existing scoped caller rules.
 - [x] Exercise the built CLI against isolated running Guild state using disposable repositories, including real argv with spaces and Unicode, JSON, rejected batches, conflicting worktrees, an open bound folder, retained tab or session and restart.
 
+- [x] Select a previously unvisited destination after a move. Its file tabs appear once and an existing split retains its focused file pane and live terminal.
+- [x] A checkout state write refusal leaves all moved roots and their saved state in the source, including after restart. A committed move can recover even if checkout state cleanup is interrupted.
+- [x] Alias and canonical checkout paths address the same open root without changing its stored spelling. Pending Git identity for nested checkouts prevents a move from bypassing a destination conflict.
+- [x] The destination option belongs to move commands. Group lookup scopes IDs and exact names to an explicit workspace, with IDs taking precedence within that workspace.
+
 ## Design
 
 Route typed requests through the owning window. Resolve paths to opened repository identities there. Use the existing Desk for membership and the column's workspace migration for seat state. Check destinations at repository identity and folder level before entering the migration path. Keep UI commands on their existing behavior.
 
+The durable workspace snapshot is the commit point for a move. Its receipt
+activates the prepared checkout state. An interrupted preparation keeps the
+source seat and a committed move can recover the destination seat before
+checkout cleanup. Carry the in-memory restore status for each moved seat.
+
 ## Plan
 
 1. [x] Pin CLI routing and model acceptance with failing tests. Add the protocol and window routing with shared membership and move behavior.
-2. [ ] Verify conflict, batch, state and caller cases. Exercise the new CLI and real window using isolated state. Run affected suites and review the change.
-3. [x] Record the workspace migration rule in decisions and add usage and release notes.
+2. [x] Verify conflict, batch, state and caller cases. Exercise the new CLI and real window using isolated state. Run affected suites and review the change.
+3. [x] Verify first destination visits, scoped selectors, checkout aliases and nested discovery. Prepare checkout state durably before publishing workspace placement and exercise recovery for both move commands.
+4. [x] Record the workspace migration rules in decisions and add usage and release notes.
 
 ## Checks
 
@@ -75,7 +93,14 @@ and checkout inodes before and after the move.
 
 The isolated bundled scenario, the CLI and session suites, and the desktop
 workspace-seat regression passed. The broader desktop runs reported failures
-in the existing shell integration and branch update tests. Independent review
+in the existing shell integration and branch update tests.
+
+The follow-up fixture verifies both CLI entry points with checkout state
+directories set to mode 0500 and the global state directory writable. It
+restarts before restoring permissions and verifies the source strips. The
+first destination visit keeps exactly one file tab and both panes of the
+focused split. The model also reloads the committed workspace directly from
+its prepared checkout files before they are materialized. Follow-up review
 remains pending.
 
 ## Limits / non-goals

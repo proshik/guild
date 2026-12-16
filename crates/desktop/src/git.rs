@@ -1734,6 +1734,16 @@ fn git_dir(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find_map(git_dir_here)
 }
 
+/// A checkout marker on this root or an ancestor warrants waiting for the
+/// Git worker. Use the physical ancestry, including for a symlinked root.
+pub(crate) fn checkout_may_be_git(dir: &Path) -> bool {
+    let path = dir.canonicalize();
+    path.as_deref().unwrap_or(dir).ancestors().any(|ancestor| {
+        std::fs::symlink_metadata(ancestor.join(".git")).is_ok()
+            || (ancestor.join("HEAD").is_file() && ancestor.join("objects").is_dir())
+    })
+}
+
 /// Whether `dir`'s own `.git` is a regular file — a linked worktree's or a
 /// submodule's checkout, whose repository lives elsewhere. Asked of the
 /// file's kind only, never its contents, so nothing waits on what is there.

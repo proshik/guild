@@ -294,6 +294,13 @@ here; the comment beside the citation carries the rule it names.
     workspaces stops no hidden work; a root's workers are released only when no
     workspace holds it.
 
+    A CLI group move transfers the group record, its opened repository
+    worktrees and its opened bound folder as one operation. Check repository
+    identities and folder conflicts before moving seats. The same seat
+    migration carries a standalone repository, which arrives ungrouped.
+    When the destination has already been restored, restore incoming saved
+    strips by seat before saving it, without selecting another workspace.
+
 44. **An update is a bundle already built, swapped in by a button.** The ready
     bundle lives in Guild's state folder, never in a checkout, and is copied
     beside and renamed in. The click asks the quit's questions first, then a

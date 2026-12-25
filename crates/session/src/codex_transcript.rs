@@ -487,6 +487,16 @@ impl Probe {
     /// on disk. Same-turn starts are delivered once; Stop remains tentative. Old turns
     /// cannot reopen a settled wait. Only a prompt can introduce a hook turn.
     pub fn hook_signal(&mut self, payload: &Value, signal: Signal) -> Option<Signal> {
+        self.observe_hook(payload, signal, true)
+    }
+
+    /// Reconcile a hook without reading permission policy from disk when called on an owner loop.
+    pub fn observe_hook(
+        &mut self,
+        payload: &Value,
+        signal: Signal,
+        inspect_permission_policy: bool,
+    ) -> Option<Signal> {
         if let Some(id) = payload.get("codex_session").and_then(Value::as_str) {
             self.select(id);
         }
@@ -525,7 +535,8 @@ impl Probe {
         // PermissionRequest precedes both automatic and user review. It does
         // not prove that a person is being asked. MCP may override the turn's
         // reviewer, so only the built-in command/patch routes qualify here.
-        if signal == Signal::PermissionAsked
+        if inspect_permission_policy
+            && signal == Signal::PermissionAsked
             && matches!(payload["tool_name"].as_str(), Some("Bash" | "apply_patch"))
             && self.auto_reviews_permissions(turn)
         {

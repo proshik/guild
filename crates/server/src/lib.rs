@@ -163,13 +163,17 @@ pub fn serve(
                     _ if owner.stopping.is_some() => Decision::Hook(503),
                     Incoming::Hook(hook) => hook_reply(owner.terminals.admit_hook(hook, peer.pid)),
                     Incoming::CodexStart(witness) => {
+                        let binding = witness.binding;
                         if owner.state.revalidate().is_ok()
-                            && owner.terminals.reserve_codex(&witness)
+                            && owner.terminals.reserve_codex(witness)
                         {
-                            Decision::PersistCodex(witness.binding, owner.state.clone())
+                            Decision::PersistCodex(binding, owner.state.clone())
                         } else {
                             Decision::Hook(403)
                         }
+                    }
+                    Incoming::CodexEvent(witness, payload, signal) => {
+                        hook_reply(owner.terminals.admit_codex_event(witness, payload, signal))
                     }
                     Incoming::CodexPersisted(binding) => {
                         hook_reply(owner.terminals.bind_codex(binding))

@@ -403,21 +403,40 @@ impl InputClock {
 
     fn observe(&self) -> InputObservation {
         self.progress.lock().unwrap().pending += 1;
-        InputObservation(self.clone())
+        InputObservation {
+            clock: self.clone(),
+            managed: None,
+        }
     }
 }
 
-struct InputObservation(InputClock);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputDelivery {
+    Written,
+    Refused,
+    Uncertain,
+}
+
+struct InputObservation {
+    clock: InputClock,
+    managed: Option<(u64, std::sync::mpsc::Sender<InputDelivery>)>,
+}
 
 impl InputObservation {
+    fn is_current(&self) -> bool {
+        self.managed
+            .as_ref()
+            .is_none_or(|(epoch, _)| self.clock.progress().epoch == *epoch)
+    }
+
     fn started(&self) {
-        self.0.progress.lock().unwrap().epoch += 1;
+        self.clock.progress.lock().unwrap().epoch += 1;
     }
 }
 
 impl Drop for InputObservation {
     fn drop(&mut self) {
-        self.0.progress.lock().unwrap().pending -= 1;
+        self.clock.progress.lock().unwrap().pending -= 1;
     }
 }
 
@@ -753,11 +772,32 @@ impl Emulator {
             while let Some(mut permit) = input.pop(true, &write_stop) {
                 let operation = permit.value.take().unwrap();
                 let written = match operation.grant {
-                    Some(grant) => pty_writer.write_granted_observed(&operation.bytes, &grant, || {
-                        if let Some(observation) = &operation.observation {
-                            observation.started();
+                    Some(grant) => {
+                        let mut observation = operation.observation;
+                        let mut started = false;
+                        let written = pty_writer.write_granted_checked(
+                            &operation.bytes,
+                            &grant,
+                            || observation.as_ref().is_none_or(InputObservation::is_current),
+                            || {
+                                started = true;
+                                if let Some(observation) = &observation {
+                                    observation.started();
+                                }
+                            },
+                        );
+                        let managed = observation.as_mut().and_then(|o| o.managed.take());
+                        drop(observation);
+                        if let Some((_, reply)) = managed {
+                            let outcome = match written {
+                                Ok(true) => InputDelivery::Written,
+                                Ok(false) if !started => InputDelivery::Refused,
+                                _ => InputDelivery::Uncertain,
+                            };
+                            let _ = reply.send(outcome);
                         }
-                    }).map(|_| ()),
+                        written.map(|_| ())
+                    }
                     None => pty_writer.write_all(&operation.bytes),
                 };
                 if let Err(err) = written {
@@ -1795,6 +1835,23 @@ impl Emulator {
         self.queue_input(bytes, Some(grant), clock.map(InputClock::observe), || {})
     }
 
+    pub fn send_managed_input(
+        &mut self,
+        bytes: &[u8],
+        grant: Arc<crate::transport::WriteGrant>,
+        clock: &InputClock,
+        expected_epoch: u64,
+    ) -> Option<std::sync::mpsc::Receiver<InputDelivery>> {
+        if bytes.is_empty() || !grant.is_active() {
+            return None;
+        }
+        let (reply, delivery) = std::sync::mpsc::channel();
+        let mut observation = clock.observe();
+        observation.managed = Some((expected_epoch, reply));
+        self.queue_input(bytes, Some(grant), Some(observation), || {})
+            .then_some(delivery)
+    }
+
     fn queue_input(
         &mut self,
         bytes: &[u8],
@@ -2765,6 +2822,86 @@ os._exit(0)
         std::fs::write(reads, []).unwrap();
         assert!(wait_for(|| text_of(&terminal).contains("result:fresh")));
         assert!(!text_of(&terminal).contains("stale"));
+    }
+
+    #[test]
+    fn terminal_writer_refuses_managed_input_after_an_earlier_write_changes_its_epoch() {
+        let temp = tempfile::tempdir().unwrap();
+        let reads = temp.path().join("reads");
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"stty raw -echo; printf ready; while [ ! -f "$1" ]; do sleep 0.01; done; IFS= read -r row; printf 'result:%s' "${row##*x}""#,
+            "fixture",
+        ]);
+        command.arg(&reads);
+        let mut terminal =
+            Emulator::spawn_fixture(command, temp.path(), GridSize::new(80, 24)).unwrap();
+        assert!(wait_for(|| text_of(&terminal).contains("ready")));
+        let grant = Arc::new(crate::transport::WriteGrant::new().unwrap());
+        let clock = InputClock::default();
+        assert!(terminal.send(&vec![b'x'; 64 * 1024]));
+        assert!(terminal.send_client_input(b"prior", grant.clone(), Some(&clock)));
+        let expected_epoch = clock.progress().epoch;
+        assert_eq!(expected_epoch, 0);
+        let stale = terminal
+            .send_managed_input(b"stale", grant.clone(), &clock, expected_epoch)
+            .unwrap();
+        let fresh = terminal
+            .send_managed_input(b"fresh\n", grant, &clock, expected_epoch + 1)
+            .unwrap();
+        std::fs::write(reads, []).unwrap();
+        let deadline = std::time::Duration::from_secs(2);
+        assert_eq!(
+            stale.recv_timeout(deadline).unwrap(),
+            InputDelivery::Refused
+        );
+        assert_eq!(
+            fresh.recv_timeout(deadline).unwrap(),
+            InputDelivery::Written
+        );
+        assert!(wait_for(|| text_of(&terminal).contains("result:")));
+        assert!(wait_for(|| clock.progress().pending == 0));
+        let output = text_of(&terminal);
+        assert!(output.contains("result:priorfresh"), "{output}");
+        assert_eq!(clock.progress().epoch, expected_epoch + 2);
+    }
+
+    #[test]
+    fn revoking_managed_input_after_a_prefix_leaves_delivery_uncertain() {
+        let temp = tempfile::tempdir().unwrap();
+        let reads = temp.path().join("reads");
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"stty raw -echo; printf ready; while [ ! -f "$1" ]; do sleep 0.01; done; IFS= read -r row; printf 'result:%s:%s' "${row%%x*}" "${row##*x}""#,
+            "fixture",
+        ]);
+        command.arg(&reads);
+        let mut terminal =
+            Emulator::spawn_fixture(command, temp.path(), GridSize::new(80, 24)).unwrap();
+        assert!(wait_for(|| text_of(&terminal).contains("ready")));
+        let grant = Arc::new(crate::transport::WriteGrant::new().unwrap());
+        let clock = InputClock::default();
+        let mut bytes = vec![b'x'; 64 * 1024];
+        bytes[0] = b'a';
+        let delivery = terminal
+            .send_managed_input(&bytes, grant.clone(), &clock, 0)
+            .unwrap();
+        assert!(wait_for(|| clock.progress().epoch == 1));
+        assert_eq!(clock.progress().pending, 1);
+        grant.revoke();
+        assert_eq!(
+            delivery
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            InputDelivery::Uncertain
+        );
+        assert_eq!(clock.progress().epoch, 1);
+        assert_eq!(clock.progress().pending, 0);
+        assert!(terminal.send(b"fresh\n"));
+        std::fs::write(reads, []).unwrap();
+        assert!(wait_for(|| text_of(&terminal).contains("result:a:fresh")));
     }
 
     /// **Closing a tab hangs up its shell and its jobs** — M5.14. The

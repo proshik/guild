@@ -135,7 +135,7 @@ pub(crate) struct Agent {
     pub bound: bool,
     hook_nonce: Uuid,
     cwd: PathBuf,
-    codex_candidate: Option<Uuid>,
+    codex: Option<CodexRuntime>,
     turns: u64,
     completion: u64,
     seen: u64,
@@ -144,6 +144,13 @@ pub(crate) struct Agent {
     input: InputClock,
     published_input: AgentInput,
     pi: Option<PiRuntime>,
+}
+
+struct CodexRuntime {
+    conversation: Uuid,
+    rollout: crate::hooks::Rollout,
+    probe: guild_session::codex_transcript::Probe,
+    latch: guild_session::status::Latch,
 }
 
 impl Agent {
@@ -475,7 +482,7 @@ impl Terminals {
                 bound: false,
                 hook_nonce,
                 cwd: managed_cwd.expect("managed launch has a checkout"),
-                codex_candidate: None,
+                codex: None,
                 turns: 0,
                 completion: 0,
                 seen: 0,
@@ -602,7 +609,7 @@ impl Terminals {
         }
     }
 
-    pub(crate) fn reserve_codex(&mut self, witness: &crate::hooks::CodexWitness) -> bool {
+    pub(crate) fn reserve_codex(&mut self, witness: crate::hooks::CodexWitness) -> bool {
         let binding = witness.binding;
         let conversation = binding.conversation.to_string();
         if self
@@ -612,7 +619,10 @@ impl Terminals {
             .any(|entry| {
                 entry.agent.as_ref().is_some_and(|agent| {
                     agent.identity.harness == guild_session::HarnessKind::Codex
-                        && (agent.codex_candidate == Some(binding.conversation)
+                        && (agent
+                            .codex
+                            .as_ref()
+                            .is_some_and(|runtime| runtime.conversation == binding.conversation)
                             || agent.identity.conversation.as_deref()
                                 == Some(conversation.as_str()))
                 })
@@ -624,9 +634,9 @@ impl Terminals {
             return false;
         };
         if agent.cwd != witness.cwd
-            || agent
-                .codex_candidate
-                .is_some_and(|id| id != binding.conversation)
+            || agent.codex.as_ref().is_some_and(|runtime| {
+                runtime.conversation != binding.conversation || runtime.rollout != witness.rollout
+            })
             || agent
                 .identity
                 .conversation
@@ -635,7 +645,45 @@ impl Terminals {
         {
             return false;
         }
-        agent.codex_candidate = Some(binding.conversation);
+        agent.codex.get_or_insert_with(|| {
+            let mut probe = guild_session::codex_transcript::Probe::new(
+                guild_session::harness::CodexHarness::home(),
+                None,
+            );
+            probe.select(&conversation);
+            CodexRuntime {
+                conversation: binding.conversation,
+                rollout: witness.rollout,
+                probe,
+                latch: Default::default(),
+            }
+        });
+        true
+    }
+
+    pub(crate) fn admit_codex_event(
+        &mut self,
+        witness: crate::hooks::CodexWitness,
+        payload: serde_json::Value,
+        signal: guild_session::status::Signal,
+    ) -> bool {
+        let binding = witness.binding;
+        let Some(agent) = self.codex_binding(binding) else {
+            return false;
+        };
+        let Some(runtime) = agent.codex.as_mut().filter(|runtime| {
+            agent.bound
+                && agent.cwd == witness.cwd
+                && runtime.conversation == binding.conversation
+                && runtime.rollout == witness.rollout
+        }) else {
+            return false;
+        };
+        if let Some(signal) = runtime.probe.observe_hook(&payload, signal, false) {
+            runtime
+                .latch
+                .apply_payload(binding.session, signal, &payload);
+        }
         true
     }
 
@@ -643,7 +691,11 @@ impl Terminals {
         let Some(agent) = self.codex_binding(binding) else {
             return false;
         };
-        if agent.codex_candidate != Some(binding.conversation) {
+        if !agent
+            .codex
+            .as_ref()
+            .is_some_and(|runtime| runtime.conversation == binding.conversation)
+        {
             return false;
         }
         if !agent.bound {

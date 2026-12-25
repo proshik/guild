@@ -935,7 +935,38 @@ fn codex_identity_is_committed_only_for_a_qualified_root_rollout() {
         assert_eq!(post_hook(hook_socket, &hook), 403);
         assert!(!identities.exists());
         hook["guild_runtime"] = json!(runtime);
+        let mut turn = hook.clone();
+        turn["hook_event_name"] = json!("PermissionRequest");
+        turn["turn_id"] = json!(Uuid::new_v4());
+        turn["tool_name"] = json!("Bash");
+        turn["request_id"] = json!("approval-1");
+        assert_eq!(post_hook(hook_socket, &turn), 403, "not yet bound");
         assert_eq!(post_hook(hook_socket, &hook), 204);
+        let mut stale = turn.clone();
+        stale["guild_runtime"] = json!(Uuid::new_v4());
+        assert_eq!(post_hook(hook_socket, &stale), 403);
+        let mut other = turn.clone();
+        let other_conversation = Uuid::new_v4();
+        other["codex_session"] = json!(other_conversation);
+        other["transcript_path"] = json!(write_rollout(other_conversation, json!("cli")));
+        assert_eq!(post_hook(hook_socket, &other), 403);
+        let mut wrong_rollout = turn.clone();
+        wrong_rollout["transcript_path"] = other["transcript_path"].clone();
+        assert_eq!(post_hook(hook_socket, &wrong_rollout), 403);
+        assert_eq!(post_hook(hook_socket, &turn), 204);
+        let rollout = std::path::Path::new(hook["transcript_path"].as_str().unwrap());
+        std::fs::rename(rollout, rollout.with_extension("old")).unwrap();
+        write_rollout(conversation, json!("cli"));
+        assert_eq!(
+            post_hook(hook_socket, &turn),
+            403,
+            "rollout replaced in place"
+        );
+        assert_eq!(
+            post_hook(hook_socket, &hook),
+            403,
+            "duplicate start cannot rebind rollout"
+        );
         let persisted: Value = serde_json::from_slice(
             &std::fs::read(identities.join(format!("{conversation}.json"))).unwrap(),
         )

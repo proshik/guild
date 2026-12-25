@@ -38,6 +38,11 @@ pub(crate) enum Incoming {
     ResumeChecked(Box<crate::Resume>, Result<(), crate::Failure>),
     Hook(crate::hooks::Hook),
     CodexStart(crate::hooks::CodexWitness),
+    CodexEvent(
+        crate::hooks::CodexWitness,
+        serde_json::Value,
+        guild_session::status::Signal,
+    ),
     CodexPersisted(crate::hooks::CodexBinding),
 }
 
@@ -247,7 +252,7 @@ fn hook_status(
     peer: Uuid,
     expires: Instant,
 ) -> u16 {
-    let hook = match crate::hooks::read(input) {
+    let (hook, mut payload) = match crate::hooks::read(input) {
         Ok(hook) => hook,
         Err(status) => return status,
     };
@@ -255,7 +260,33 @@ fn hook_status(
         let Some(witness) = hook.codex_witness() else {
             return 403;
         };
-        Incoming::CodexStart(witness)
+        if hook.hook_event_name.as_deref() == Some("SessionStart") {
+            Incoming::CodexStart(witness)
+        } else {
+            let Some((_, signal)) =
+                guild_session::harness::CodexHarness.status_from_payload(&payload)
+            else {
+                return 403;
+            };
+            if let Some(fields) = payload.as_object_mut() {
+                fields.retain(|name, _| {
+                    matches!(
+                        name.as_str(),
+                        "codex_session"
+                            | "turn_id"
+                            | "hook_event_name"
+                            | "tool_name"
+                            | "tool_input"
+                            | "tool_use_id"
+                            | "request_id"
+                            | "requestID"
+                            | "id"
+                            | "is_interrupt"
+                    )
+                });
+            }
+            Incoming::CodexEvent(witness, payload, signal)
+        }
     } else {
         Incoming::Hook(hook)
     };

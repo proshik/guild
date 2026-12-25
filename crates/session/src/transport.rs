@@ -428,8 +428,18 @@ impl<T: AsRawFd + Write> Interruptible<T> {
     /// queued operation revoked before any bytes reach the descriptor never notifies.
     pub fn write_granted_observed(
         &mut self,
+        bytes: &[u8],
+        grant: &WriteGrant,
+        first_byte: impl FnOnce(),
+    ) -> io::Result<bool> {
+        self.write_granted_checked(bytes, grant, || true, first_byte)
+    }
+
+    pub fn write_granted_checked(
+        &mut self,
         mut bytes: &[u8],
         grant: &WriteGrant,
+        is_current: impl Fn() -> bool,
         first_byte: impl FnOnce(),
     ) -> io::Result<bool> {
         let mut first_byte = Some(first_byte);
@@ -439,7 +449,7 @@ impl<T: AsRawFd + Write> Interruptible<T> {
             }
             // Only the nonblocking syscall is serialized against revocation, not poll.
             let gate = grant.gate.lock().unwrap();
-            if !grant.is_active() {
+            if !grant.is_active() || (first_byte.is_some() && !is_current()) {
                 return Ok(false);
             }
             let written = self.inner.write(bytes);

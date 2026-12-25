@@ -45,12 +45,24 @@ pub(crate) struct CodexBinding {
 pub(crate) struct CodexWitness {
     pub binding: CodexBinding,
     pub cwd: PathBuf,
+    pub rollout: Rollout,
+}
+
+pub(crate) struct Rollout {
+    path: PathBuf,
+    key: (u64, u64),
+    _file: File,
+}
+
+impl PartialEq for Rollout {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.path == other.path
+    }
 }
 
 impl Hook {
     pub(crate) fn codex_witness(&self) -> Option<CodexWitness> {
-        if self.hook_event_name.as_deref() != Some("SessionStart")
-            || self.session_id.as_ref()?.parse::<SessionId>().ok()? != self.guild_session
+        if self.session_id.as_ref()?.parse::<SessionId>().ok()? != self.guild_session
             || self.agent_id.is_some()
             || self.oc_session.is_some()
             || self.opencode_event.is_some()
@@ -78,7 +90,8 @@ impl Hook {
             return None;
         }
         let file = open_regular(&path).ok()?;
-        let mut input = BufReader::new(file.take(64 * 1024));
+        let metadata = file.metadata().ok()?;
+        let mut input = BufReader::new((&file).take(64 * 1024));
         let mut line = String::new();
         input.read_line(&mut line).ok()?;
         if !line.ends_with('\n') {
@@ -106,6 +119,11 @@ impl Hook {
                 conversation,
             },
             cwd: cwd.canonicalize().ok()?,
+            rollout: Rollout {
+                path,
+                key: (metadata.dev(), metadata.ino()),
+                _file: file,
+            },
         })
     }
 }
@@ -168,7 +186,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub(crate) fn read(input: &mut impl BufRead) -> Result<Hook, u16> {
+pub(crate) fn read(input: &mut impl BufRead) -> Result<(Hook, serde_json::Value), u16> {
     let mut headers = input.take(MAX_HEADER);
     let mut line = String::new();
     read_header(&mut headers, &mut line).map_err(|_| 400u16)?;
@@ -196,12 +214,23 @@ pub(crate) fn read(input: &mut impl BufRead) -> Result<Hook, u16> {
     if length > MAX_BODY {
         return Err(413);
     }
-    let mut body = input.take(length as u64);
-    let hook = serde_json::from_reader(&mut body).map_err(|_| 403u16)?;
-    if body.limit() != 0 {
+    let mut bytes = Vec::new();
+    input
+        .take(length as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| 400u16)?;
+    if bytes.len() != length {
         return Err(400);
     }
-    Ok(hook)
+    let hook: Hook = serde_json::from_slice(&bytes).map_err(|_| 403u16)?;
+    let payload = if hook.codex_session.is_some()
+        && hook.hook_event_name.as_deref() != Some("SessionStart")
+    {
+        serde_json::from_slice(&bytes).map_err(|_| 403u16)?
+    } else {
+        serde_json::Value::Null
+    };
+    Ok((hook, payload))
 }
 
 fn read_header(input: &mut io::Take<&mut impl BufRead>, line: &mut String) -> io::Result<()> {

@@ -80,7 +80,70 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
       owns and what the
       window still owns.
 
+## Design
+
+Extend the local runtime from GLD-011 rather than launching a second,
+window-owned agent in server mode. The server owns process admission,
+identity, input authorization, jobs and overlay state. Desktop projects
+that state and keeps the existing launch gestures, workflow queue, Git
+operations and CLI entry point. Keep Standalone independent and unchanged.
+
+Reuse the present managed launch, continuation and recovery contracts.
+Associate each admission receipt with the exact request and server boot;
+reconcile lost replies rather than replaying. Publish a bounded snapshot and
+ordered changes so a reconnect restores both current state and notification
+position. Accept hooks only for a proven session, and check managed input
+against the server's current owner and epoch at the point of writing bytes.
+Do not infer permission or quiescence from terminal text.
+
+Keep the Claude IDE loopback endpoint in a bundled local adapter whose
+lifetime is tied to the server boot, not a window. It routes to a qualified
+local Desktop only, invalidates parked requests when that Desktop detaches,
+and does not give the server a TCP listener or write user files. Keep overlay
+visibility shared, presentation local, and terminal output on its job stream.
+
+## Plan
+
+- [ ] **Managed launch and resume.** In `crates/server`, its typed protocol in
+      `crates/session/src/server`, and `root/body.rs`, `root/command.rs` and
+      `root/resume_handoff.rs`, pin exact fresh/resumed identity, refusal when
+      quiescence is unproven, and one process after a lost reply with real
+      disposable sockets and PTYs. Run the new cases red before implementing;
+      rerun GLD-011 terminal and existing managed-launch tests, then commit.
+- [ ] **Hooks, status and managed input.** Move admission from `hooks/` and
+      status ownership from `root/status.rs` to the server; Desktop consumes
+      the projection. First pin stale/misbound hook rejection, status/turn and
+      unread restoration, no lost or duplicate chime, and an input epoch
+      changing before a queued write. Run red, implement, run the existing
+      status and guarded-input fixtures against the server, then commit.
+- [ ] **IDE adapter.** Use `ide/`, the bundle tooling and a headless adapter to
+      preserve the Claude port across Desktop reload. First demonstrate a
+      parked diff refusing after detach and unqualified clients failing; then
+      implement and verify with a real loopback connection, the same port and
+      a replacement Desktop. Check that Guild does not write the file; commit.
+- [ ] **Terminal jobs and overlays.** Route the existing Desktop entry points
+      in `root/terminal_jobs.rs` and `root/overlay.rs` to server-owned records.
+      First pin receipt recovery, hide without cancel, shared visibility,
+      per-client presentation and both overlay limits. Implement, rerun these
+      cases and the job/workflow fixtures, then commit.
+- [ ] **Integration and lasting decisions.** Update `docs/runtime-ownership.md`,
+      `docs/overlays.md` and the Unreleased changelog. Follow the Penpot approval
+      requirement before changing any visible presentation. Run `just check`
+      with a private `GUILD_STATE_DIR` and verify reattach with stand-ins in an
+      isolated dev window. Record any change to decision 61 in
+      `docs/decisions.md`, or record that none arose. Commit the verified result.
+
 ### Implementation checkpoint
+
+- The PTY writer can refuse a managed operation whose expected epoch is stale
+  at the first syscall. Real PTY fixtures distinguish zero-byte refusal from
+  revocation after a prefix, which leaves delivery uncertain and does not undo
+  the first-byte epoch. Codex lifecycle hooks reach the server's private latch
+  only after the live launch and exact root rollout file have been bound;
+  another conversation, a stale nonce, and an in-place file replacement are
+  refused. A hook does not change the OSC activity board or prove a completed
+  turn. This does not enable automatic submission: the server-side startup,
+  correlated rollout/foreground evidence and delivery routing are still open.
 
 - The private `agent.runtime.v1` capability has a fresh-launch reservation and
   an exact, read-only receipt lookup under the admitting Desktop writer and

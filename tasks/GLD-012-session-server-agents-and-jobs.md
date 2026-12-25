@@ -145,8 +145,16 @@ visibility shared, presentation local, and terminal output on its job stream.
   turn. The rollout reader now has a bounded descriptor-pinned read that
   refuses a renamed or replaced source before applying evidence; its
   regression also confirms a genuine start and completion on the same file.
-  This does not enable automatic submission: the server-side startup,
-  correlated rollout/foreground evidence and delivery routing are still open.
+  This does not enable automatic submission: correlated rollout/foreground
+  evidence and the Desktop delivery routes are still open.
+- The private stopped-startup route passes a literal argv prompt only after
+  the exact stopped Claude or Codex source is qualified. Receipt lookup
+  remains read-only and its intent includes the prompt fingerprint. The
+  retained rollout descriptor is released at exit, so it does not make the
+  server itself a foreign holder during stopped recovery. Socket/PTY tests
+  distinguish it from an unrelated holder, exercise leading hyphens and
+  Unicode in the prompt, and recover the original launch after a lost reply.
+  No Desktop workflow or live-input gate is enabled by this route.
 
 - The private `agent.runtime.v1` capability has a fresh-launch reservation and
   an exact, read-only receipt lookup under the admitting Desktop writer and

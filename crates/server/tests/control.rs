@@ -103,6 +103,20 @@ fn managed_launch_recovers_the_same_runtime_after_a_lost_reply() {
 
 #[test]
 fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying() {
+    stopped_managed_agent(false, false);
+}
+
+#[test]
+fn stopped_managed_startup_prompt_is_literal_and_has_an_exact_receipt() {
+    stopped_managed_agent(false, true);
+}
+
+#[test]
+fn stopped_managed_codex_startup_uses_the_same_exact_admission() {
+    stopped_managed_agent(true, true);
+}
+
+fn stopped_managed_agent(codex: bool, startup: bool) {
     struct Server(std::process::Child);
     impl Drop for Server {
         fn drop(&mut self) {
@@ -119,7 +133,11 @@ fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying
     let cwd = fixture.path().canonicalize().unwrap();
     let state = StateDirectory::open(&cwd.join("state")).unwrap();
     let home = cwd.join("home");
-    let history = home.join(".claude/projects/fixture");
+    let history = if codex {
+        home.join(".codex/sessions/2026/12/25")
+    } else {
+        home.join(".claude/projects/fixture")
+    };
     std::fs::create_dir_all(&history).unwrap();
     let socket = SocketPath::new(&state, std::path::Path::new("/tmp")).unwrap();
     let writer = state.writer().unwrap();
@@ -128,6 +146,7 @@ fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying
             .args(["--state-dir", state.path().to_str().unwrap()])
             .env("HOME", &home)
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", home.join(".codex"))
             .spawn()
             .unwrap(),
     );
@@ -137,16 +156,22 @@ fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying
     let attachment = desktop_attachment(&mut desktop, writer.generation());
     let session = guild_session::SessionId::new();
     let workspace = Uuid::new_v4();
+    let harness = if codex { "codex" } else { "claude" };
+    let conversation = if codex {
+        Uuid::new_v4().to_string()
+    } else {
+        session.to_string()
+    };
     let launch = |resume| {
         json!({
             "attachment": attachment["attachment"], "operation": operation(&attachment),
-            "command": {"name": "Claude", "program": "/bin/sh", "session": session,
+            "command": {"name": harness, "program": "/bin/sh", "session": session,
                         "cwd": cwd, "geometry": [40, 10],
                         "args": ["-c", if resume { "printf 'resumed\\n' >> restarts; read -r line" } else {
                             "printf '%s\\n' \"$GUILD_RUNTIME\" \"$GUILD_HOOK_SOCKET\" > nonce.pending; mv nonce.pending nonce; while [ ! -f end ]; do sleep .02; done"
                         }]},
-            "agent": {"harness": "claude", "workspace": workspace,
-                      "conversation": session.to_string(), "resume": resume}
+            "agent": {"harness": harness, "workspace": workspace,
+                      "conversation": (!codex || resume).then_some(&conversation), "resume": resume}
         })
     };
     let original = result(call(&mut desktop, 3, "agent.open", launch(false)))["terminal"].clone();
@@ -155,25 +180,42 @@ fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying
     let mut lease = lease.lines();
     let runtime = lease.next().unwrap();
     let hook = std::path::Path::new(lease.next().unwrap());
-    assert_eq!(
-        post_hook(
-            hook,
-            &json!({"guild_session":session,"guild_runtime":runtime,
-        "session_id":session,"hook_event_name":"SessionStart"})
-        ),
-        204
-    );
+    let mut start = json!({"guild_session":session,"guild_runtime":runtime,
+        "session_id":session,"hook_event_name":"SessionStart"});
+    let rollout = history.join(format!("rollout-2026-12-25T00-00-00-{conversation}.jsonl"));
+    if codex {
+        std::fs::write(&rollout, format!("{}\n", json!({
+            "type": "session_meta", "payload": {"id": conversation, "cwd": cwd, "source": "cli"}
+        }))).unwrap();
+        start["codex_session"] = json!(conversation);
+        start["transcript_path"] = json!(rollout);
+    }
+    assert_eq!(post_hook(hook, &start), 204);
     let listed = result(call(&mut desktop, 4, "session.list", json!({})));
     let previous = json!({"boot":listed["boot"],"terminal":original,"workspace":workspace,
-                         "harness":"claude","conversation": session.to_string()});
+                         "harness":harness,"conversation": conversation});
+    let prompt = "--literal Review: λ $HOME";
+    let method = if startup {
+        "agent.startup"
+    } else {
+        "agent.open"
+    };
     let request = || {
         let mut params = launch(true);
         params["previous"] = previous.clone();
+        if startup {
+            params["prompt"] = json!(prompt);
+            params["command"]["args"] = json!([
+                "-c",
+                "[ \"$1\" = -- ] || exit 23; printf '%s\\n' \"$2\" >> restarts; read -r line",
+                "fixture"
+            ]);
+        }
         params
     };
     let refused = guild_session::server::rpc::ADMISSION_REFUSED;
     assert_eq!(
-        call(&mut desktop, 5, "agent.open", request())["error"]["code"],
+        call(&mut desktop, 5, method, request())["error"]["code"],
         refused
     );
     std::fs::write(cwd.join("end"), []).unwrap();
@@ -189,32 +231,58 @@ fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    let hidden = rollout.with_extension("missing");
+    if codex {
+        std::fs::rename(&rollout, &hidden).unwrap();
+    }
     assert_eq!(
-        call(&mut desktop, 7, "agent.open", request())["error"]["code"],
+        call(&mut desktop, 7, method, request())["error"]["code"],
         refused
     );
-    std::fs::write(history.join(format!("{session}.jsonl")), format!("{}\n", json!({
-        "type":"user", "cwd":cwd, "sessionId":session, "message":{"role":"user","content":"saved"}
-    }))).unwrap();
+    if codex {
+        std::fs::rename(hidden, &rollout).unwrap();
+        let unrelated = std::fs::File::open(&rollout).unwrap();
+        assert_eq!(
+            call(&mut desktop, 7, method, request())["error"]["code"],
+            refused
+        );
+        drop(unrelated);
+    } else {
+        std::fs::write(history.join(format!("{session}.jsonl")), format!("{}\n", json!({
+            "type":"user", "cwd":cwd, "sessionId":session, "message":{"role":"user","content":"saved"}
+        }))).unwrap();
+    }
     let mut changed = request();
     changed["previous"]["terminal"]["generation"] = json!(Uuid::new_v4());
     assert_eq!(
-        call(&mut desktop, 8, "agent.open", changed)["error"]["code"],
+        call(&mut desktop, 8, method, changed)["error"]["code"],
         refused
     );
     let mut wrong_checkout = request();
     wrong_checkout["command"]["cwd"] = json!(home);
     assert_eq!(
-        call(&mut desktop, 8, "agent.open", wrong_checkout)["error"]["code"],
+        call(&mut desktop, 8, method, wrong_checkout)["error"]["code"],
         refused
     );
+    if startup {
+        let mut invalid = request();
+        invalid["prompt"] = json!("   ");
+        assert_eq!(
+            call(&mut desktop, 8, method, invalid)["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            call(&mut desktop, 8, "agent.open", request())["error"]["code"],
+            -32602
+        );
+    }
     assert!(!cwd.join("restarts").exists());
 
     let mut params = request();
     write_frame(
         desktop.get_mut(),
         &serde_json::to_vec(&json!({
-            "jsonrpc":"2.0","id": 9,"method":"agent.open","params":params
+            "jsonrpc":"2.0","id": 9,"method":method,"params":params
         }))
         .unwrap(),
     )
@@ -225,6 +293,11 @@ fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying
     managed_hello(&mut desktop);
     let attachment = desktop_attachment(&mut desktop, writer.generation());
     params["attachment"] = attachment["attachment"].clone();
+    if startup {
+        let mut changed = params.clone();
+        changed["prompt"] = json!("Different text");
+        assert!(call(&mut desktop, 3, "agent.receipt", changed)["error"].is_object());
+    }
     let resumed = result(call(&mut desktop, 3, "agent.receipt", params));
     assert_ne!(resumed["terminal"], original);
     let listed = result(call(&mut desktop, 4, "session.list", json!({})));
@@ -232,7 +305,11 @@ fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying
     assert_eq!(listed["sessions"][0]["terminal"], resumed["terminal"]);
     assert_eq!(
         std::fs::read_to_string(cwd.join("restarts")).unwrap(),
-        "resumed\n"
+        if startup {
+            format!("{prompt}\n")
+        } else {
+            "resumed\n".into()
+        }
     );
     result(call(
         &mut desktop,

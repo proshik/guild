@@ -881,6 +881,9 @@ impl Terminals {
                     }
                     Some(TerminalEvent::Exited) => {
                         terminal.exited = true;
+                        if let Some(agent) = &mut terminal.agent {
+                            agent.codex = None;
+                        }
                         self.revision += 1;
                     }
                     Some(_) => {}

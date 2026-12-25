@@ -264,6 +264,7 @@ struct Open {
     command: Command,
     agent: Option<ManagedAgent>,
     previous: Option<AgentReconnect>,
+    prompt: Option<String>,
 }
 
 pub(crate) struct Resume {
@@ -405,6 +406,7 @@ impl Owner<'_> {
                         &[
                             "session.list",
                             "agent.open",
+                            "agent.startup",
                             "agent.receipt",
                             "agent.reconnect",
                             "agent.status",
@@ -458,7 +460,7 @@ impl Owner<'_> {
                 let reply = self.stop(peer, id, params);
                 return Decision::Reply(reply, self.stopping.is_some());
             }
-            "terminal.open" | "agent.open" | "agent.receipt" => {
+            "terminal.open" | "agent.open" | "agent.startup" | "agent.receipt" => {
                 return self.open(peer, id, params, method);
             }
             "terminal.resize" => return Decision::Reply(self.resize(peer, id, params), false),
@@ -885,6 +887,20 @@ impl Owner<'_> {
                 return reply(id, Err((-32602, "invalid managed launch identity")));
             }
         }
+        let startup =
+            method == "agent.startup" || method == "agent.receipt" && open.prompt.is_some();
+        if startup != open.prompt.is_some()
+            || open.prompt.as_deref().is_some_and(|prompt| {
+                use guild_session::HarnessKind;
+                !open.agent.as_ref().is_some_and(|agent| {
+                    agent.resume
+                        && matches!(agent.harness, HarnessKind::Claude | HarnessKind::Codex)
+                }) || open.command.args.len() > 62
+                    || guild_session::resume_handoff::validate("startup", prompt).is_err()
+            })
+        {
+            return reply(id, Err((-32602, "invalid managed startup prompt")));
+        }
         if open.command.proxy.is_some() && !peer.terminal_proxy {
             return reply(
                 id,
@@ -897,13 +913,26 @@ impl Owner<'_> {
         if let Err(error) = terminals::validate(&open.command) {
             return reply(id, Err(error));
         }
-        let verb = if managed {
+        let verb = if startup {
+            "agent.startup"
+        } else if managed {
             "agent.open"
         } else {
             "terminal.open"
         };
-        let intent =
-            serde_json::to_vec(&(verb, &open.command, &open.agent, &open.previous)).unwrap();
+        let intent = if let Some(prompt) = &open.prompt {
+            let fingerprint = guild_session::resume_handoff::fingerprint(prompt).unwrap();
+            serde_json::to_vec(&(
+                verb,
+                &open.command,
+                &open.agent,
+                &open.previous,
+                fingerprint,
+            ))
+            .unwrap()
+        } else {
+            serde_json::to_vec(&(verb, &open.command, &open.agent, &open.previous)).unwrap()
+        };
         if method == "agent.receipt" {
             return Decision::Reply(
                 recorded(
@@ -993,9 +1022,12 @@ impl Owner<'_> {
 
     fn launch(
         &mut self,
-        open: Open,
+        mut open: Open,
         stopped: Option<&recovery::Stopped>,
     ) -> Result<Value, Failure> {
+        if let Some(prompt) = open.prompt.take() {
+            open.command.args.extend(["--".into(), prompt]);
+        }
         let terminal = self.terminals.open(
             open.command,
             open.agent,

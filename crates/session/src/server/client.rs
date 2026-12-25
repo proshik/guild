@@ -98,6 +98,7 @@ pub struct AgentReceipt {
     command: Command,
     agent: ManagedAgent,
     previous: Option<AgentReconnect>,
+    prompt: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -236,6 +237,7 @@ pub struct Client {
     paste_parts: bool,
     terminal_proxy: bool,
     agent_open: bool,
+    agent_startup: bool,
     agent_reconnect: bool,
     agent_projection: bool,
     refresh_at: Instant,
@@ -327,6 +329,10 @@ impl Client {
                 .capabilities
                 .contains(&Capability::TerminalPastePartsV1),
             terminal_proxy: welcome.capabilities.contains(&Capability::TerminalProxyV1),
+            agent_startup: welcome
+                .methods
+                .iter()
+                .any(|method| method == "agent.startup"),
             agent_open: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && ["agent.open", "agent.receipt"]
                     .iter()
@@ -456,7 +462,7 @@ impl Client {
         command: Command,
         agent: ManagedAgent,
     ) -> Result<AgentOpen, Error> {
-        self.open_managed_agent(command, agent, None)
+        self.open_managed_agent(command, agent, None, None)
     }
 
     pub fn resume_agent(
@@ -468,7 +474,20 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous))
+        self.open_managed_agent(command, agent, Some(previous), None)
+    }
+
+    pub fn resume_agent_with_prompt(
+        &mut self,
+        command: Command,
+        agent: ManagedAgent,
+        previous: AgentReconnect,
+        prompt: String,
+    ) -> Result<AgentOpen, Error> {
+        if previous.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.open_managed_agent(command, agent, Some(previous), Some(prompt))
     }
 
     fn open_managed_agent(
@@ -476,8 +495,9 @@ impl Client {
         command: Command,
         agent: ManagedAgent,
         previous: Option<AgentReconnect>,
+        prompt: Option<String>,
     ) -> Result<AgentOpen, Error> {
-        if !self.agent_open {
+        if !self.agent_open || prompt.is_some() && !self.agent_startup {
             return Err(Error::AgentOpenUnsupported);
         }
         if command.proxy.is_some() && !self.terminal_proxy {
@@ -489,13 +509,19 @@ impl Client {
             command,
             agent,
             previous,
+            prompt,
         };
-        let outcome = self.agent_admission("agent.open", &receipt);
+        let method = if receipt.prompt.is_some() {
+            "agent.startup"
+        } else {
+            "agent.open"
+        };
+        let outcome = self.agent_admission(method, &receipt);
         Ok(AgentOpen { receipt, outcome })
     }
 
     pub fn agent_receipt(&mut self, receipt: &AgentReceipt) -> Result<TerminalId, Error> {
-        if !self.agent_open {
+        if !self.agent_open || receipt.prompt.is_some() && !self.agent_startup {
             return Err(Error::AgentOpenUnsupported);
         }
         if receipt.boot != self.endpoint.boot {
@@ -516,7 +542,8 @@ impl Client {
         let opened: Opened = self.wire.call(
             method,
             json!({"attachment": self.attached.attachment, "operation": receipt.operation,
-                "command": receipt.command, "agent": receipt.agent, "previous": receipt.previous}),
+                "command": receipt.command, "agent": receipt.agent, "previous": receipt.previous,
+                "prompt": receipt.prompt}),
             None,
         )?;
         if receipt.command.session != Some(opened.terminal.session)
@@ -864,6 +891,7 @@ mod tests {
                 paste_parts: false,
                 terminal_proxy: false,
                 agent_open: false,
+                agent_startup: false,
                 agent_reconnect: false,
                 agent_projection: false,
                 refresh_at: Instant::now() + REFRESH_EPOCH,

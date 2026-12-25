@@ -6,8 +6,8 @@ use guild_session::{
     HarnessKind, SessionId, SessionRecord, Settings, WorkspaceId,
     server::{
         client::{
-            AgentReceipt, AgentReconnect, Client, Command, Display, Error, Inventory, ManagedAgent,
-            TerminalId,
+            AgentReceipt, AgentReconnect, AgentSnapshot, AgentStatus, Client, Command, Display,
+            Error, Inventory, ManagedAgent, TerminalId,
         },
         handshake::Endpoint,
         local::{DesktopWriter, LeaseError, Mode, RuntimeLease, StateDirectory},
@@ -743,6 +743,9 @@ enum CloseState {
 
 #[derive(Default)]
 struct Slot {
+    agent_status: Mutex<Option<AgentStatus>>,
+    agent_ack: Mutex<Option<AgentAck>>,
+    chime: AtomicBool,
     binding: Mutex<Option<AgentReconnect>>,
     close: Mutex<CloseState>,
     paste_notice: Mutex<Option<String>>,
@@ -750,6 +753,13 @@ struct Slot {
     view: Mutex<Snapshot>,
     screen_revision: Arc<AtomicU64>,
     desired: Mutex<Option<Fit>>,
+}
+
+#[derive(Clone, Copy)]
+struct AgentAck {
+    terminal: TerminalId,
+    completion: u64,
+    seen: bool,
 }
 
 #[derive(Default, Clone)]
@@ -778,6 +788,29 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    pub(crate) fn agent_status(&self) -> Option<AgentStatus> {
+        self.slot.agent_status.lock().unwrap().clone()
+    }
+
+    pub(crate) fn acknowledge_agent(&self, status: &AgentStatus, seen: bool) {
+        use guild_session::status::Status;
+        if !self.slot.view.lock().unwrap().live
+            || status.status != Status::Done
+            || status.completion <= if seen { status.seen } else { status.notified }
+        {
+            return;
+        }
+        *self.slot.agent_ack.lock().unwrap() = Some(AgentAck {
+            terminal: status.terminal,
+            completion: status.completion,
+            seen,
+        });
+    }
+
+    pub(crate) fn take_agent_chime(&self) -> bool {
+        self.slot.chime.swap(false, Ordering::AcqRel)
+    }
+
     pub(crate) fn binding(&self) -> Option<AgentReconnect> {
         self.slot.binding.lock().unwrap().clone()
     }
@@ -1002,6 +1035,69 @@ impl Attachment {
         }
     }
 
+    fn project_agent(&self, snapshot: &AgentSnapshot) {
+        let Some((harness, workspace)) = self.agent else {
+            return;
+        };
+        let Some((boot, terminal)) = self.terminal else {
+            return;
+        };
+        if boot != snapshot.boot {
+            return;
+        }
+        *self.slot.agent_status.lock().unwrap() = snapshot
+            .agents
+            .iter()
+            .find(|agent| {
+                agent.terminal == terminal
+                    && agent.identity.harness == harness
+                    && agent.identity.workspace == workspace
+            })
+            .cloned();
+    }
+
+    fn acknowledge_agent(&self, client: &mut Client) -> Result<(), Error> {
+        use guild_session::status::Status;
+        let Some(ack) = self.slot.agent_ack.lock().unwrap().take() else {
+            return Ok(());
+        };
+        if self.terminal != Some((client.endpoint().boot, ack.terminal))
+            || self.slot.close_deadline().is_some()
+            || Arc::strong_count(&self.slot) == 1
+            || !self.slot.view.lock().unwrap().live
+            || !self
+                .slot
+                .agent_status
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|status| {
+                    status.terminal == ack.terminal
+                        && status.completion == ack.completion
+                        && status.status == Status::Done
+                })
+        {
+            return Ok(());
+        }
+        match client.acknowledge_agent(ack.terminal, ack.completion, ack.seen) {
+            Ok(true) => {
+                if let Some(status) = self.slot.agent_status.lock().unwrap().as_mut() {
+                    if ack.seen {
+                        status.seen = ack.completion;
+                        status.status = Status::Idle;
+                    } else {
+                        status.notified = ack.completion;
+                        self.slot.chime.store(true, Ordering::Release);
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(error) if error.definite_refusal() => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     fn record_binding(&self, inventory: &Inventory) {
         let Some((harness, workspace)) = self.agent else {
             return;
@@ -1187,7 +1283,17 @@ impl Actor {
                         for view in &self.views {
                             view.record_binding(&inventory);
                         }
+                        if self.views.iter().any(|view| view.agent.is_some())
+                            && let Some(snapshot) = connected.agent_snapshot()?
+                        {
+                            for view in &self.views {
+                                view.project_agent(&snapshot);
+                            }
+                        }
                         heartbeat = Instant::now() + Duration::from_millis(500);
+                    }
+                    for view in &self.views {
+                        view.acknowledge_agent(connected)?;
                     }
                     Ok(())
                 });
@@ -1888,7 +1994,15 @@ mod tests {
     #[ignore = "run by isolated_managed_server_tabs_reattach_all_four_harnesses"]
     fn managed_server_tabs_fixture(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
-        use guild_session::{Desk, Runs, SessionMode};
+        use guild_session::{Desk, Runs, SessionMode, status::Status};
+        use std::sync::atomic::AtomicUsize;
+
+        static CHIMES: AtomicUsize = AtomicUsize::new(0);
+        fn sound(name: &str) {
+            assert_eq!(name, "Glass");
+            CHIMES.fetch_add(1, Ordering::Relaxed);
+        }
+
         struct Server(Child);
         impl Drop for Server {
             fn drop(&mut self) {
@@ -1995,6 +2109,49 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = markers(&saved);
+        let reporting = saved
+            .iter()
+            .find(|target| target.harness == HarnessKind::Claude)
+            .unwrap()
+            .terminal
+            .session;
+        first.update(cx, |root, cx| {
+            root.window_focused = false;
+            let terminal = root
+                .tabs
+                .iter()
+                .flat_map(crate::Tab::bodies)
+                .find_map(|body| match body {
+                    crate::Body::Terminal { session, view, .. } if *session == reporting => {
+                        view.read(cx).server_view()
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(terminal.send(b"fixture-status\n"));
+        });
+        until(
+            || {
+                checkout
+                    .join(".fixture-status-blocked")
+                    .exists()
+                    .then_some(())
+            },
+            "fixture did not report a question through its PTY",
+        );
+        until(
+            || {
+                first.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    (root.status_of(reporting)
+                        == guild_session::status::Status::Waiting(
+                            guild_session::status::Why::Question,
+                        ))
+                    .then_some(())
+                })
+            },
+            "Desktop did not project the server-owned question",
+        );
         first.update(cx, |root, cx| {
             for target in &saved {
                 let (answer, result) = mpsc::channel();
@@ -2012,15 +2169,63 @@ mod tests {
         );
         drop(first);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
-        let second = cx.update(|cx| {
-            DesktopStartup::qualify(state.path()).unwrap().install(cx);
-            cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
-        });
-        second.update(cx, |root, cx| {
-            for target in &saved {
-                root.restore_tab(target.terminal.session, cx);
-            }
-        });
+        let expected = Endpoint::local(&state, "fixture").unwrap();
+        let connect = |writer: &DesktopWriter| {
+            until(
+                || {
+                    Client::connect(
+                        &socket,
+                        &expected.identity,
+                        writer.generation(),
+                        Stop::new().unwrap(),
+                    )
+                    .ok()
+                },
+                "could not attach the fixture client",
+            )
+        };
+        let reporting_status = |client: &mut Client| {
+            client
+                .agent_snapshot()
+                .unwrap()
+                .unwrap()
+                .agents
+                .into_iter()
+                .find(|status| status.terminal.session == reporting)
+                .unwrap()
+        };
+        std::fs::write(checkout.join(".fixture-status-finish"), []).unwrap();
+        {
+            let writer = state.writer().unwrap();
+            let mut client = connect(&writer);
+            let done = until(
+                || {
+                    let status = reporting_status(&mut client);
+                    (status.status == Status::Done).then_some(status)
+                },
+                "server did not retain the completion without Desktop",
+            );
+            assert_eq!(
+                (done.turns, done.completion, done.seen, done.notified),
+                (1, 1, 0, 0)
+            );
+            client.detach().unwrap();
+        }
+        let restore = |desk, cx: &mut gpui::TestAppContext| {
+            let desktop = cx.update(|cx| {
+                DesktopStartup::qualify(state.path()).unwrap().install(cx);
+                cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
+            });
+            desktop.update(cx, |root, cx| {
+                root.window_focused = false;
+                root.set_sound_player(sound);
+                for target in &saved {
+                    root.restore_tab(target.terminal.session, cx);
+                }
+            });
+            desktop
+        };
+        let second = restore(desk, cx);
         until(
             || {
                 second.read_with(cx, |root, cx| {
@@ -2045,25 +2250,153 @@ mod tests {
             },
             "replacement Desktop did not project the four original runtimes",
         );
+        until(
+            || {
+                second.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    (root.status_of(reporting) == Status::Done
+                        && root.desk.session(reporting).unwrap().had_turn
+                        && CHIMES.load(Ordering::Relaxed) == 1)
+                        .then_some(())
+                })
+            },
+            "replacement Desktop did not project and notify the detached completion",
+        );
         assert_eq!(markers(&saved), before);
         assert!(server.0.try_wait().unwrap().is_none());
+        second.update(cx, |root, cx| root.stop_every_process(cx));
         drop(second);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        {
+            let writer = state.writer().unwrap();
+            let mut client = connect(&writer);
+            let status = reporting_status(&mut client);
+            assert_eq!(status.status, Status::Done);
+            assert_eq!((status.seen, status.notified), (0, 1));
+            client.detach().unwrap();
+        }
+
+        let desk = guild_session::persist::load(&state.path().join("workspace.json"));
+        assert!(desk.session(reporting).unwrap().had_turn);
+        let third = restore(desk, cx);
+        let project_status = |desktop: &gpui::Entity<crate::Root>,
+                              cx: &mut gpui::TestAppContext,
+                              status| {
+            until(
+                || {
+                    desktop.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        assert_eq!(CHIMES.load(Ordering::Relaxed), 1, "completion chimed twice");
+                        (root.status_of(reporting) == status).then_some(())
+                    })
+                },
+                "Desktop did not project the expected completion state",
+            );
+        };
+        project_status(&third, cx, Status::Done);
+        third.update(cx, |root, cx| {
+            let tab = root
+                .tabs
+                .iter()
+                .find(|tab| tab.sessions().any(|id| id == reporting))
+                .unwrap()
+                .id;
+            root.show_tab(tab, cx);
+            assert!(root.fronts_on_screen().contains(&tab));
+            root.poll_status(cx);
+            assert_eq!(
+                root.status_of(reporting),
+                Status::Done,
+                "an unfocused front is unread"
+            );
+            root.window_focused = true;
+        });
+        project_status(&third, cx, Status::Idle);
+        third.update(cx, |root, cx| root.stop_every_process(cx));
+        drop(third);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
         let writer = state.writer().unwrap();
-        let expected = Endpoint::local(&state, "fixture").unwrap();
-        let mut client = until(
-            || {
-                Client::connect(
-                    &socket,
-                    &expected.identity,
-                    writer.generation(),
-                    Stop::new().unwrap(),
-                )
-                .ok()
-            },
-            "could not reattach to stop the fixture server",
+        let mut client = connect(&writer);
+        let status = reporting_status(&mut client);
+        assert_eq!(status.status, Status::Idle);
+        assert_eq!(
+            (
+                status.turns,
+                status.completion,
+                status.seen,
+                status.notified
+            ),
+            (1, 1, 1, 1)
         );
         assert_eq!(client.peer_pid(), server.0.id());
+        client.detach().unwrap();
+        drop(writer);
+
+        let desk = guild_session::persist::load(&state.path().join("workspace.json"));
+        let quitting = restore(desk, cx);
+        let view = quitting.read_with(cx, |root, _| {
+            root.tabs
+                .iter()
+                .flat_map(crate::Tab::bodies)
+                .find_map(|body| match body {
+                    crate::Body::Terminal { session, view, .. } if *session == reporting => {
+                        Some(view.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        });
+        until(
+            || {
+                view.read_with(cx, |view, _| {
+                    view.server_view().unwrap().snapshot().live.then_some(())
+                })
+            },
+            "Desktop did not reattach before quit test",
+        );
+        assert!(view.read_with(cx, |view, _| {
+            view.server_view().unwrap().send(b"fixture-status\n")
+        }));
+        let completion = until(
+            || {
+                view.read_with(cx, |view, _| {
+                    view.server_view()
+                        .unwrap()
+                        .agent_status()
+                        .filter(|status| status.status == Status::Done && status.completion == 2)
+                })
+            },
+            "second completion did not reach Desktop",
+        );
+        view.read_with(cx, |view, _| {
+            view.server_view()
+                .unwrap()
+                .acknowledge_agent(&completion, false)
+        });
+        until(
+            || {
+                view.read_with(cx, |view, _| {
+                    view.server_view()
+                        .unwrap()
+                        .slot
+                        .chime
+                        .load(Ordering::Acquire)
+                        .then_some(())
+                })
+            },
+            "server did not confirm the second notification",
+        );
+        quitting.update(cx, |root, cx| root.stop_every_process(cx));
+        assert_eq!(
+            CHIMES.load(Ordering::Relaxed),
+            2,
+            "quit dropped a server-confirmed notification"
+        );
+        drop(view);
+        drop(quitting);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        let writer = state.writer().unwrap();
+        let mut client = connect(&writer);
         let inventory = client.inventory().unwrap();
         assert_eq!(inventory.sessions.len(), 4);
         client

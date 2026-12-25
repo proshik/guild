@@ -5,6 +5,7 @@ import pathlib
 import re
 import socket
 import sys
+import time
 import uuid
 
 kind = pathlib.Path(sys.argv[0]).name
@@ -79,4 +80,10 @@ with marker.open("x") as output:
     json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime), output)
 print(f"GLD-012 {kind}: pid={os.getpid()} conversation={conversation}", flush=True)
 for line in sys.stdin:
+    if line.strip() == "fixture-status":
+        print("\033]7501;state=working\007\033]7501;state=blocked:kind=question\007", end="", flush=True)
+        (cwd / ".fixture-status-blocked").touch()
+        while not (cwd / ".fixture-status-finish").exists():
+            time.sleep(.01)
+        print("\033]7501;state=done\007", end="", flush=True)
     print(f"GLD-012 {kind}: {line.strip()}", flush=True)

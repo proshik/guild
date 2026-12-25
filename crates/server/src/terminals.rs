@@ -604,6 +604,7 @@ impl Terminals {
             terminal,
             identity: agent.identity.clone(),
             status: self.board.status(terminal.session),
+            observed: self.board.reported(terminal.session).is_some(),
             turns: agent.turns,
             completion: agent.completion,
             seen: agent.seen,

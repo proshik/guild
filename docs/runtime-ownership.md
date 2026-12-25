@@ -92,8 +92,14 @@ terminal generation, workspace, harness and exact bound conversation. That
 lookup does not grant input or start a harness; the screen subscription still
 names the exact terminal.
 The managed runtime keeps its status board independently of Desktop and exposes
-its unread and notification positions separately. Terminal output remains on
-the existing server terminal stream.
+its unread and notification positions separately. Desktop mirrors the exact
+attached terminal's status and turn count, not its input-readiness evidence.
+A focused front acknowledges the current unread completion. A background
+completion sounds only after the server advances its notification cursor;
+Desktop drains confirmations it already received before orderly quit. Losing
+an acknowledgement or the Desktop after the server advances that cursor but
+before playback can still lose the sound, not the unread state. Terminal
+output remains on the existing server terminal stream.
 
 A separate private Unix socket receives legacy hook posts. Session and current
 launch nonce are checked before accepting an exact Claude conversation or binding

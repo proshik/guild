@@ -63,6 +63,8 @@ pub struct AgentStatus {
     pub terminal: TerminalId,
     pub identity: ManagedAgent,
     pub status: crate::status::Status,
+    #[serde(default)]
+    pub observed: bool,
     pub turns: u64,
     pub completion: u64,
     pub seen: u64,
@@ -234,6 +236,7 @@ pub struct Client {
     terminal_proxy: bool,
     agent_open: bool,
     agent_reconnect: bool,
+    agent_projection: bool,
     refresh_at: Instant,
     accept_until: Option<Instant>,
 }
@@ -329,6 +332,10 @@ impl Client {
                     .all(|method| welcome.methods.iter().any(|m| m == method)),
             agent_reconnect: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && welcome.methods.iter().any(|m| m == "agent.reconnect"),
+            agent_projection: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
+                && ["agent.status", "agent.seen", "agent.notified"]
+                    .iter()
+                    .all(|method| welcome.methods.iter().any(|m| m == method)),
             refresh_at: renewal_time(sent_at, accept_until),
             accept_until,
         })
@@ -349,6 +356,33 @@ impl Client {
             return Err(Error::Protocol);
         }
         Ok(inventory)
+    }
+
+    pub fn agent_snapshot(&mut self) -> Result<Option<AgentSnapshot>, Error> {
+        if !self.agent_projection {
+            return Ok(None);
+        }
+        let snapshot: AgentSnapshot = self.wire.call("agent.status", json!({}), None)?;
+        if snapshot.boot != self.endpoint.boot {
+            return Err(Error::Protocol);
+        }
+        Ok(Some(snapshot))
+    }
+
+    pub fn acknowledge_agent(
+        &mut self,
+        terminal: TerminalId,
+        completion: u64,
+        seen: bool,
+    ) -> Result<bool, Error> {
+        if !self.agent_projection {
+            return Err(Error::AgentReconnectUnsupported);
+        }
+        self.wire.call(
+            if seen { "agent.seen" } else { "agent.notified" },
+            json!({"attachment": self.attached.attachment, "terminal": terminal, "completion": completion}),
+            None,
+        )
     }
 
     pub fn reconnect_agent(&mut self, target: &AgentReconnect) -> Result<AgentStatus, Error> {
@@ -808,6 +842,7 @@ mod tests {
                 terminal_proxy: false,
                 agent_open: false,
                 agent_reconnect: false,
+                agent_projection: false,
                 refresh_at: Instant::now() + REFRESH_EPOCH,
                 accept_until: None,
             };

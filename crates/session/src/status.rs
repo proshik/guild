@@ -247,6 +247,7 @@ fn why(kind: Option<Kind>) -> Why {
 pub struct Board {
     /// Only sessions that are not idle: an idle one is simply absent.
     entries: std::collections::HashMap<SessionId, Entry>,
+    projected: std::collections::HashMap<SessionId, bool>,
     /// Bumped on every change. *Longest waiting* is the smallest `since`
     /// — a counter rather than a clock, so that two changes in one tick
     /// still have an order and a test can say what it means.
@@ -296,6 +297,9 @@ impl Board {
     /// A change of a session's root OSC 7501 record, in the order the
     /// program reported it; `None` when the record is gone.
     pub fn report(&mut self, session: SessionId, record: Option<Reported>) -> ReportOutcome {
+        if self.projected.contains_key(&session) {
+            return ReportOutcome::default();
+        }
         let before = match record {
             Some(record) => self.reported.insert(session, record),
             None => self.reported.remove(&session),
@@ -383,6 +387,33 @@ impl Board {
         );
     }
 
+    /// Mirror authoritative presentation state without creating local reports,
+    /// completions or input-readiness witnesses.
+    pub fn project(&mut self, session: SessionId, status: Status, observed: bool) -> bool {
+        let previous = self.projected.insert(session, observed);
+        if previous.is_none() {
+            self.reported.remove(&session);
+            self.completed.remove(&session);
+            self.in_turn.remove(&session);
+        }
+        if self.status(session) == status {
+            return previous != Some(observed);
+        }
+        if status == Status::Idle {
+            self.entries.remove(&session);
+        } else {
+            self.clock += 1;
+            self.entries.insert(
+                session,
+                Entry {
+                    status,
+                    since: self.clock,
+                },
+            );
+        }
+        true
+    }
+
     /// A session's root OSC 7501 record, if it has one.
     pub fn reported(&self, session: SessionId) -> Option<Reported> {
         self.reported.get(&session).copied()
@@ -402,6 +433,9 @@ impl Board {
     /// The session's tab is in front of a focused window: a finished turn
     /// is read and shows as rest; a question or an error stays.
     pub fn seen(&mut self, session: SessionId) -> bool {
+        if self.projected.contains_key(&session) {
+            return false;
+        }
         let before = self.status(session);
         let after = before.next(Signal::Seen);
         if after == before {
@@ -450,7 +484,12 @@ impl Board {
 
     /// A CLI status distinguishes silence from an observed idle process.
     pub fn observed_status(&self, session: SessionId) -> &'static str {
-        if self.reported.contains_key(&session) {
+        if self
+            .projected
+            .get(&session)
+            .copied()
+            .unwrap_or_else(|| self.reported.contains_key(&session))
+        {
             crate::command::status_word(self.status(session))
         } else {
             "unknown"
@@ -488,6 +527,7 @@ impl Board {
     /// Drop a session that is gone.
     pub fn forget(&mut self, session: SessionId) {
         self.entries.remove(&session);
+        self.projected.remove(&session);
         self.transitioned.remove(&session);
         self.completed.remove(&session);
         self.reported.remove(&session);
@@ -498,6 +538,7 @@ impl Board {
     /// went. A terminal session's process is its tab's, so a session
     /// whose tab has closed is nobody's to wait for.
     pub fn retain(&mut self, keep: impl Fn(SessionId) -> bool) -> bool {
+        self.projected.retain(|session, _| keep(*session));
         self.transitioned.retain(|session, _| keep(*session));
         self.completed.retain(|session, _| keep(*session));
         self.reported.retain(|session, _| keep(*session));

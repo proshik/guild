@@ -587,6 +587,9 @@ impl Root {
     /// to that conversation, and it starts a new process anyway.
     pub(crate) fn stop_every_process(&mut self, cx: &mut Context<Self>) {
         self.scoped_settings.stopped = true;
+        if self.take_confirmed_agent_chimes(cx) {
+            self.sound_player.play("Glass");
+        }
         for tabs in self.runs.values_mut() {
             for entry in tabs.entries_mut() {
                 entry.value.restart.take();

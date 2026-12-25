@@ -135,11 +135,9 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
   the server must learn it from the respective harness authority. The socket
   regression reproduced an accepted unverified Codex ID before the guard and
   now verifies the refusal for all three harnesses without opening a terminal.
-- Menu launch and reconnect after Cmd+Q remain unverified for Claude Code,
-  Codex, OpenCode and Pi, both with stand-ins and with real CLIs. Desktop still
-  blocks managed launches in this mode; the native probe also reported no
-  Accessibility, screen capture or event posting permission in this session.
-  No provider was contacted for this check.
+- At the writer-progress checkpoint, native menu launch and reconnect after
+  Cmd+Q were still unverified. Desktop did not yet admit managed launches and
+  the isolated native driver lacked event posting and capture permissions.
 - The next isolated `just check` passed formatting, Clippy and dependency
   boundaries, then stopped in the Desktop library suite (1,119 passed, 8
   failed, 352 ignored). The fixture deadline or observation timed out in
@@ -179,6 +177,48 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
   start marker). All three passed when rerun individually from the same
   Desktop test binary with fresh private state. The reason for the failures
   in the full run is unclassified; no unrelated repair was made.
+- Native acceptance at `8bdfc9c`: the isolated `+` menu, input, Cmd+Q and
+  relaunch passed for Claude Code, Codex, OpenCode and Pi (4/4 stand-ins and
+  4/4 real CLIs). The original server and agent PIDs survived, the saved
+  server boot, PTY generation, session and conversation matched, and the old
+  output and a new reply were present. The real checks used Claude Code
+  2.1.347 with the configured CCSwitch route, Codex 0.180.0, OpenCode 2.4.5
+  and Pi 1.8.0. Evidence includes `witness-before.json`, screenshots before
+  and after, `identities-before.json`, `identities-after.json`, process lists
+  and the separate Claude round-two witnesses. This proves retained process
+  attachment, not the remaining acceptance criteria.
+- Before the next edits, the full isolated `just check` at `8bdfc9c` passed
+  format, Clippy, dependency boundaries, Desktop (1,128 library and 1,562
+  integration tests) and server (38 control tests). It exited 101 in the
+  session integration suite (668 passed, 2 failed, 6 ignored):
+  `an_opencode_without_its_data_directory_is_not_run` saw zero instead of one
+  fallback result, and `an_abort_ends_the_child_in_flight` crossed its abort
+  timing assertion. Both failures predate the next changes.
+- Desktop now reads exact server status and projects it without feeding its
+  standalone submission latch. The socket/PTY test covers the question kind,
+  completion while detached, the saved turn, an unread notification emitted once,
+  and explicit Seen on a focused front after another writer takes over. The
+  same fixture reproduced a confirmed chime lost at orderly quit and verifies
+  that Desktop drains it before leaving. It uses a sound callback, not AppKit.
+  Notification acknowledgement and playback are separate effects: a lost RPC
+  reply or an exit before an in-flight confirmation reaches Desktop can still
+  lose the sound. The first Acceptance item remains open. Decision 61 is unchanged.
+- The isolated status-slice `just check` (base `8bdfc9c`, with the status diff)
+  passed formatting, Clippy, dependency boundaries and all 1,128 Desktop
+  library tests, including the socket/PTY regression. It exited 101 at
+  `corrections_fetch_timeout_stops_children_and_never_merges_stale_tip`
+  (1,561 integration tests passed, 9 ignored). The Git test passed on an
+  isolated repeat of the exact binary. Its full-suite failure is unclassified;
+  no Git code or tests were changed. Separate server and terminal suites passed.
+- The full isolated rerun after the quit fix passed formatting, Clippy,
+  dependency boundaries and the expanded socket/PTY regression. It exited 101
+  in the Desktop library suite (1,126 passed, 2 failed, 353 ignored):
+  `isolated_live_harness_limitations_name_the_actual_adapter` did not qualify
+  the fixture's OpenCode version and
+  `authenticated_restart_uses_original_deadline_and_cancellation` missed its
+  start marker. Both were observed before the status changes and passed on
+  isolated repeats of the exact binary. Integration and later workspace suites
+  did not run in this rerun.
 
 ## Checks
 

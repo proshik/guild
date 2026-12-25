@@ -265,6 +265,39 @@ impl Root {
     pub(crate) fn poll_status(&mut self, cx: &mut Context<Root>) {
         let mut changed = false;
         let mut records_changed = self.capture_server_bindings(cx);
+        let fronts = if self.window_focused {
+            self.fronts_on_screen()
+        } else {
+            Vec::new()
+        };
+        for tab in &self.tabs {
+            let seen = fronts.contains(&tab.id);
+            for body in tab.bodies() {
+                let Body::Terminal { session, view, .. } = body else {
+                    continue;
+                };
+                let Some(remote) = view.read(cx).server_view() else {
+                    continue;
+                };
+                let Some(status) = remote
+                    .agent_status()
+                    .filter(|status| status.terminal.session == *session)
+                else {
+                    continue;
+                };
+                changed |= self.board.project(*session, status.status, status.observed);
+                if status.turns > 0
+                    && self
+                        .desk
+                        .session(*session)
+                        .is_some_and(|record| !record.had_turn)
+                {
+                    self.desk.mark_turn(*session);
+                    records_changed = true;
+                }
+                remote.acknowledge_agent(&status, seen);
+            }
+        }
 
         // A terminal tab whose program resumed a known conversation —
         // M13.3. Asked of shells only: a harness tab's resume is heard by
@@ -754,8 +787,7 @@ impl Root {
         // area's front is on the screen as much as a pane beside the
         // focused one. Looking at a waiting agent does not answer it; the
         // board knows that.
-        if self.window_focused {
-            let fronts = self.fronts_on_screen();
+        if !fronts.is_empty() {
             let seen: Vec<SessionId> = self
                 .tabs
                 .iter()
@@ -774,7 +806,9 @@ impl Root {
         // Only unread first completions survive retain and the Seen pass.
         // Compare with the previous pass too: stream views can signal between polls.
         let done = self.board.done_completions();
-        if guild_session::status::should_chime(&self.done_heard, &done) {
+        if self.take_confirmed_agent_chimes(cx)
+            || guild_session::status::should_chime(&self.done_heard, &done)
+        {
             self.sound_player.play("Glass");
         }
         self.done_heard = done;
@@ -842,7 +876,7 @@ pub(crate) struct SoundPlayer {
 }
 
 impl SoundPlayer {
-    fn play(&mut self, name: &str) {
+    pub(super) fn play(&mut self, name: &str) {
         if let Some(player) = self.player {
             player(name);
         } else {
@@ -852,6 +886,17 @@ impl SoundPlayer {
 }
 
 impl Root {
+    pub(super) fn take_confirmed_agent_chimes(&self, cx: &gpui::App) -> bool {
+        self.tabs
+            .iter()
+            .flat_map(Tab::bodies)
+            .filter_map(|body| match body {
+                Body::Terminal { view, .. } => view.read(cx).server_view(),
+                _ => None,
+            })
+            .fold(false, |chime, remote| chime | remote.take_agent_chime())
+    }
+
     /// Install the real window's sound backend. Other roots remain silent.
     pub fn set_sound_player(&mut self, player: fn(&str)) {
         self.sound_player.player = Some(player);

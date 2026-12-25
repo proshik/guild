@@ -17,6 +17,8 @@ const STRIP_WAITS: u8 = 6;
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::view::region::record_root_render();
         // What has the keys before this render hands them anywhere.
         let focused_before = window.focused(cx);
         // A column-owned disclosure must not leave an orphan menu when the

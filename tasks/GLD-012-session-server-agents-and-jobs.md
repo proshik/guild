@@ -91,7 +91,7 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 
 - **Not here:** remote connection — GLD-065 (the ssh bridge) and GLD-066
   (the remote-machine window). Out of scope altogether: files, git, search
-  and buffers on the server (language servers: GLD-098); a TUI editor;
+  and buffers on the server (language servers: GLD-100); a TUI editor;
   surviving a server crash; launch at login.
 - The `guild` CLI keeps talking to the window in this task; the common API
   is GLD-014.

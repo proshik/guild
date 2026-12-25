@@ -24,26 +24,35 @@ created: "2026-11-07"
 
 ## Goal
 
-In experimental server mode the server owns sessions. A separate setting
-decides whether it outlives the last window, leaving agents and terminals
-running. A macOS
-menu bar item shows that the local `guild-server` is running, with or without
-an open window. From it, the person can open Guild on that same server or
-stop the server after confirming which work would end.
+In experimental server mode the server owns sessions. A setting controls how
+long it keeps agents and terminals running after the last interactive client
+detaches, including an option to never stop automatically. A macOS menu bar
+item shows that the local `guild-server` is running, with or without an open
+window. From it, the person can open Guild on that same server or stop the
+server after confirming which work would end.
 
-For remote access (GLD-065, GLD-066) this is what lets another machine reach
-this Mac's sessions with no window open here: without it the Mac needs Guild's
-window open, with it the Mac needs only to be awake — so while any agent is
-working, the server also keeps the Mac from idle sleep.
+For remote access (GLD-065, GLD-066), another machine can reach this Mac's
+sessions with no window open here while the server is still running and the
+Mac is awake. While any agent is working, the server also keeps the Mac from
+idle sleep.
 
 ## Acceptance
 
-- [ ] WHEN the setting is off (the default) and the last interactive client
-      detaches THEN GLD-011's 60-second grace applies. `cmd-q` retains its
-      confirmation for interrupted work; a one-shot CLI, hook or job cannot
-      keep the server alive. Standalone starts no server or helper.
-- [ ] WHEN the setting is on and the window quits THEN the server and its
-      sessions keep running.
+- [ ] WHEN no shutdown policy has been saved THEN GLD-011's 60-second grace
+      remains the default. The person can choose 1 minute, 1 hour, 1 day, a
+      positive custom duration (including hours or days), or **Never**. The
+      choice is saved across Guild launches. Standalone starts no server or
+      helper; `cmd-q` retains its confirmation for interrupted work.
+- [ ] WHEN the last interactive client detaches and a finite timeout is
+      selected THEN the server keeps its sessions running until the timeout
+      expires, then shuts down through the existing guarded drain. A qualifying
+      interactive reattach before expiry cancels the timer; the next last
+      detach starts a full interval. A one-shot CLI, hook or job does not
+      cancel or extend the timer.
+- [ ] WHEN **Never** is selected and the last interactive client detaches THEN
+      there is no idle shutdown deadline. The server and its sessions keep
+      running with no window open, and the person can still stop the server
+      explicitly.
 - [ ] WHEN the local `guild-server` is running THEN the macOS menu bar item
       shows that it is running, whether or not a desktop window is open and
       regardless of the keep-running setting. WHEN the server stops THEN
@@ -75,17 +84,18 @@ working, the server also keeps the Mac from idle sleep.
 
 ## Checks
 
-- Tests first for lifetime (setting × interactive attachments, including
-  keeping and then disabling an empty server) and the power assertion. In
-  the Stop test, admit a job after capturing the inventory: the stale
-  confirmation must leave both old and new work running until reconfirmed.
-  Run `just check`.
+- Tests first for the default, a saved custom duration, expiry after the last
+  interactive detach, reattach cancelling and resetting the timeout, one-shot
+  traffic not extending it, and **Never** keeping even an empty server alive
+  until explicitly stopped. Test the power assertion too. In the Stop test,
+  admit a job after capturing the inventory: the stale confirmation must leave
+  both old and new work running until reconfirmed. Run `just check`.
 - The assertion seen held by the server's PID (`pmset -g assertions`) while
   a stand-in agent works, and gone once it rests.
-- A dev-window check: with the setting off and the server running, verify
-  the macOS menu bar item is visible. Choose **Open Guild** while the
-  connected window exists and verify it comes to the front. Turn the
-  setting on, quit the desktop with a stand-in agent still reporting, and
+- A dev-window check: with the default timeout and the server running, verify
+  the macOS menu bar item is visible. Choose **Open Guild** while the connected
+  window exists and verify it comes to the front. Choose **Never**, quit the
+  desktop with a stand-in agent still reporting, and
   verify the item remains visible with no desktop window. Choose **Open
   Guild** again and verify that the desktop reconnects and every tab's exact
   screen and status are restored. For both opens, compare the server and
@@ -98,7 +108,7 @@ working, the server also keeps the Mac from idle sleep.
 - **Launch at login is not part of this task** — an optional later item.
 - **Not here:** remote connection — GLD-065 and GLD-066. Out of scope
   altogether: surviving a server crash (a crash ends the sessions); files
-  and git on the server (language servers: GLD-098); a TUI editor.
+  and git on the server (language servers: GLD-100); a TUI editor.
 - Keeping a Mac awake with its lid closed on battery, and any change to the
   person's energy settings.
 

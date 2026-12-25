@@ -343,9 +343,9 @@ requested. Use a dedicated target directory and disposable state, with
 - **Not here:** remote connection — the ssh bridge is GLD-065 and the
   remote-machine window GLD-066; this task's protocol carries the generation
   and capabilities they rely on. Out of scope altogether: files, git, search
-  and buffers on the server (language servers: GLD-098); a TUI editor;
+  and buffers on the server (language servers: GLD-100); a TUI editor;
   surviving a server crash; launch at login. Language servers stay with the
-  Desktop window in both modes until GLD-098 moves them.
+  Desktop window in both modes until GLD-100 moves them.
 - Existing standalone harness behavior is unchanged. Managed server-mode
   features stay explicitly unavailable until their capability slice. GLD-015
   owns more than one observer and the handover UI.

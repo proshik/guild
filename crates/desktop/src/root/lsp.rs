@@ -1981,7 +1981,7 @@ mod lifetime_tests {
                 r.scoped_settings
                     .drafts
                     .insert("Window:removed".into(), "unsaved".into());
-                let tab = r.restore_settings_tab(r.active_project.unwrap(), cx);
+                let tab = r.restore_settings_tab(r.seat_for_project(r.active_project.unwrap()), cx);
                 r.choose_scoped_settings(SettingsHost::Tab(tab), Target::GlobalLsp, cx);
                 r.scoped_settings.drafts.insert(
                     format!("{:?}:closed", SettingsHost::Tab(tab)),

@@ -93,7 +93,7 @@ the caller — becomes the server's.
 - **Not here:** remote connection — the ssh bridge is GLD-065, the
   remote-machine window GLD-066; this task only makes the API fit for them.
   Out of scope altogether: files and git on the server (language servers:
-  GLD-098); a TUI editor; surviving a server crash.
+  GLD-100); a TUI editor; surviving a server crash.
 
 ## Context
 

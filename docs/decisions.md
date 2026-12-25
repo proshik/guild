@@ -294,6 +294,22 @@ here; the comment beside the citation carries the rule it names.
     workspaces stops no hidden work; a root's workers are released only when no
     workspace holds it.
 
+    A CLI group move transfers the group record, its opened repository
+    worktrees and its opened bound folder as one operation. Check repository
+    identities and folder conflicts before moving seats. The same seat
+    migration carries a standalone repository, which arrives ungrouped.
+    A durable workspace snapshot commits all prepared seats together. The
+    source state stays readable until that snapshot commits. After commit,
+    its receipt activates each transfer until the checkout state is saved.
+    Durable writes run off the window thread. The window reserves moving
+    roots and reconciles their buffered edits with the published placement
+    before draining the updated state. A visible receipt whose directory
+    sync failed reports unconfirmed durability. Cleanup waits for a verified
+    sync so a restart can still recover either complete placement.
+    A seat already in memory keeps its tabs through the first destination
+    visit. Restore incoming saved strips by seat when their destination has
+    already been visited.
+
 44. **An update is a bundle already built, swapped in by a button.** The ready
     bundle lives in Guild's state folder, never in a checkout, and is copied
     beside and renamed in. The click asks the quit's questions first, then a

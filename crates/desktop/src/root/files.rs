@@ -618,6 +618,13 @@ impl Root {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut gpui::App) + 'static,
     ) -> bool {
+        if self.pending_workspace_move.is_some()
+            || !self.desk.recovering_workspace_receipt().is_empty()
+        {
+            self.warn("A workspace move is still settling. Retry after it finishes.".into());
+            cx.notify();
+            return false;
+        }
         self.autosave_files(crate::autosave::Trigger::Close, cx);
         let dirty = self.dirty_file_tabs(None, cx);
         let running = self.running_sessions();
@@ -1026,11 +1033,12 @@ impl Root {
     /// drawn — at this point there is no window to make it in.
     pub(crate) fn restore_file_tab(
         &mut self,
-        project: ProjectId,
+        seat: guild_session::Seat,
         root: &Path,
         relative: PathBuf,
         cx: &mut Context<Self>,
     ) -> TabId {
+        let project = seat.project;
         // Restored project sources need import watches before Output opens,
         // just like newly opened sources. Editor setup remains deferred.
         if crate::run::source::Runner::of(&relative).is_some() {
@@ -1075,8 +1083,8 @@ impl Root {
         // at launch, and a worktree nobody switched to ran a 3.5 GB
         // rust-analyzer. M5.11's decision 11.
         self.adopt(
-            self.seat_for_project(project),
-            project,
+            seat,
+            seat.project,
             Body::File {
                 path: relative,
                 tab: view,

@@ -1524,7 +1524,7 @@ fn moving_and_renaming_keep_dirty_editors_and_panes(cx: &mut TestAppContext) {
             );
             // Historical persisted Annotate bodies remain restorable and movable;
             // the new gesture decorates FileTab instead of constructing this body.
-            r.restore_annotate_tab(project, "source/file.rs".into(), cx);
+            r.restore_annotate_tab(r.seat_for_project(project), "source/file.rs".into(), cx);
             r.note_library(project, library.path());
             r.open_file_from(
                 crate::Origin::External(0),

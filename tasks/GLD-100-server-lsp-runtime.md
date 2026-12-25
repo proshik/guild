@@ -1,5 +1,5 @@
 ---
-id: GLD-098
+id: GLD-100
 title: Host and share local language-server processes in session-server mode
 kind: feature
 status: backlog

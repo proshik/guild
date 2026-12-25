@@ -46,12 +46,12 @@ impl Root {
     /// was, not brought to the front.
     pub(crate) fn restore_settings_tab(
         &mut self,
-        project: guild_session::ProjectId,
+        seat: guild_session::Seat,
         cx: &gpui::App,
     ) -> TabId {
         self.adopt(
-            self.seat_for_project(project),
-            project,
+            seat,
+            seat.project,
             Body::Settings {
                 section: Section::General,
             },

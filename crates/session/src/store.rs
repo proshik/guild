@@ -39,6 +39,16 @@ pub enum StoreError {
         source: std::io::Error,
     },
 
+    /// The new file is visible, but the rename has not been synced.
+    #[error("published {path}, but could not sync its directory: {source}")]
+    Published {
+        /// The visible state file.
+        path: PathBuf,
+        /// Why the directory sync failed.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// Could not build the JSON.
     #[error("could not serialise state: {0}")]
     Encode(#[source] serde_json::Error),
@@ -338,16 +348,10 @@ impl<T: Default + Serialize + DeserializeOwned + Normalise> Store<T> {
         let writer = writer();
         let (send, receive) = std::sync::mpsc::channel();
         writer.queue(self.path.clone(), text, Some(send))?;
-        receive
-            .recv()
-            .map_err(|_| StoreError::Write {
-                path: self.path.clone(),
-                source: std::io::Error::other("state writer stopped"),
-            })?
-            .map_err(|reason| StoreError::Write {
-                path: self.path.clone(),
-                source: std::io::Error::other(reason),
-            })
+        receive.recv().map_err(|_| StoreError::Write {
+            path: self.path.clone(),
+            source: std::io::Error::other("state writer stopped"),
+        })?
     }
 
     /// Write the state without waiting for the disk.
@@ -492,6 +496,15 @@ fn write_atomically_with_directory(
     text: &str,
     open_directory: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
 ) -> Result<(), StoreError> {
+    write_atomically_with_sync(path, text, open_directory, std::fs::File::sync_all)
+}
+
+fn write_atomically_with_sync(
+    path: &Path,
+    text: &str,
+    open_directory: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+    sync_directory: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), StoreError> {
     if sibling(path, BACKUP).exists()
         && std::fs::read(path).is_ok_and(|held| held == text.as_bytes())
     {
@@ -542,9 +555,10 @@ fn write_atomically_with_directory(
 
     // The rename is a change to the directory, and it is durable only
     // once the directory itself is flushed.
-    directory
-        .sync_all()
-        .map_err(|source| write_error(parent, "sync state directory", source))?;
+    sync_directory(&directory).map_err(|source| StoreError::Published {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     Ok(())
 }
@@ -559,7 +573,7 @@ struct Writer {
     changed: Condvar,
 }
 
-type Completion = std::sync::mpsc::Sender<Result<(), String>>;
+type Completion = std::sync::mpsc::Sender<Result<(), StoreError>>;
 struct Pending {
     path: PathBuf,
     text: String,
@@ -662,7 +676,7 @@ fn run() {
         let result = write_atomically(&path, &text);
         let mut queue = writer.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.notices.retain(|(pending, _)| *pending != path);
-        let outcome = if let Err(err) = result {
+        if let Err(err) = &result {
             tracing::warn!(path = %path.display(), %err, "state was not saved");
             // The reason alone: whoever shows it names the path already.
             let reason = match &err {
@@ -671,11 +685,9 @@ fn run() {
             };
             queue.failures.insert(path.clone(), reason.clone());
             queue.notices.push_back((path.clone(), reason.clone()));
-            Err(reason)
         } else {
             queue.failures.remove(&path);
-            Ok(())
-        };
+        }
         // Gone only if nothing newer arrived for it meanwhile.
         if queue
             .pending
@@ -691,7 +703,17 @@ fn run() {
             );
         }
         for completion in completions {
-            let _ = completion.send(outcome.clone());
+            let outcome = result.as_ref().map(|_| ()).map_err(|err| match err {
+                StoreError::Published { path, source } => StoreError::Published {
+                    path: path.clone(),
+                    source: std::io::Error::other(source.to_string()),
+                },
+                _ => StoreError::Write {
+                    path: path.clone(),
+                    source: std::io::Error::other(err.to_string()),
+                },
+            });
+            let _ = completion.send(outcome);
         }
         writer.changed.notify_all();
     }
@@ -827,5 +849,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "previous");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod move_publication_tests {
+    use super::*;
+
+    #[test]
+    fn directory_sync_error_reports_a_visible_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        std::fs::write(&path, "source").unwrap();
+        let error = write_atomically_with_sync(
+            &path,
+            "destination",
+            |parent| std::fs::File::open(parent),
+            |_| {
+                Err(std::io::Error::other(
+                    "injected final directory sync failure",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, StoreError::Published { .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "destination");
+        assert_eq!(
+            std::fs::read_to_string(sibling(&path, BACKUP)).unwrap(),
+            "source"
+        );
     }
 }

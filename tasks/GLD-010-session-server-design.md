@@ -18,7 +18,7 @@ touches:
   - tasks/GLD-066-remote-machine-window.md
   - tasks/GLD-067-shared-waiting-list.md
   - tasks/GLD-018-acp-agent-chat-scope.md
-  - tasks/GLD-098-server-lsp-runtime.md
+  - tasks/GLD-100-server-lsp-runtime.md
   - tasks/GLD-099-server-acp-runtime.md
   - docs/decisions.md
 harness: any
@@ -186,7 +186,7 @@ remain in force. This is the contract for the slices, not an implementation.
 | Last client | 60 seconds after the last interactive client detaches, unless keep-running is on. |
 | LSP | One mediated LSP connection per project root and language. Buffers and providers belong to the window; a URI has one authoritative document stream. |
 | Last project window | Keep its LSP process for 60 seconds, independent of terminal keep-running. |
-| Language servers before GLD-098 | With the Desktop window in both modes, as today (2026-11-30). |
+| Language servers before GLD-100 | With the Desktop window in both modes, as today (2026-11-30). |
 | ACP `fs/*` | Not advertised; the agent uses its normal filesystem access. |
 | ACP client events | Translate supported ACP events to Guild's own session types. |
 | Overlays | Show/hide is shared session state; focus and scrolling are local. |
@@ -636,7 +636,7 @@ fallback. The fallback for a missing baseline is a new rendered snapshot.
   seconds after the last project window leaves (earlier on server shutdown).
   Reattachment before expiry keeps the index, re-registers current documents
   and never replays expired outstanding requests. Until
-  [GLD-098](GLD-098-server-lsp-runtime.md) lands, language servers stay with
+  [GLD-100](GLD-100-server-lsp-runtime.md) lands, language servers stay with
   the Desktop window in both modes, as today: they do not depend on which
   backend owns the terminal, so nothing about them is reported unavailable.
 - **LSP documents.** Only local Desktop sends typed open/change/save/close
@@ -653,7 +653,7 @@ fallback. The fallback for a missing baseline is a new rendered snapshot.
   and request generation. Qualify pushed diagnostics only with a matching
   source version; [LSP permits omitting it](https://raw.githubusercontent.com/microsoft/language-server-protocol/gh-pages/_specifications/lsp/3.17/language/publishDiagnostics.md)
   *(ext)* and the receiver cannot substitute its current version. Clear
-  previously shown diagnostics when their text is superseded. GLD-098
+  previously shown diagnostics when their text is superseded. GLD-100
   qualifies each shipped language server for versioned push or a supported
   pull path tied to the document lease and version; otherwise report
   diagnostics unavailable, not guessed. Missing coverage where standalone
@@ -664,7 +664,7 @@ fallback. The fallback for a missing baseline is a new rendered snapshot.
   from multiplexing. This leaves room for a later trusted language registry
   without a public extension API, arbitrary project commands, an extension
   host, or native Rust plugin ABI in scope.
-  [GLD-098](GLD-098-server-lsp-runtime.md) implements LSP hosting and tests
+  [GLD-100](GLD-100-server-lsp-runtime.md) implements LSP hosting and tests
   the shared-document contract.
 - **SSH.** `guild server bridge` connects to the selected remote local 0600
   socket, does bounded bidirectional byte copies over stdio, ends with the
@@ -783,7 +783,7 @@ than coding around the contract.
       stream without auto-relaunch or input transfer. Check aliases and
       repeated snapshots do not double-count a wait. Never route remote paths
       or commands into the local editor, IDE or Git.
-- [ ] **GLD-013 → GLD-098, and GLD-018 → GLD-099: runtime slices beside the
+- [ ] **GLD-013 → GLD-100, and GLD-018 → GLD-099: runtime slices beside the
       client line.** After GLD-013, prove local LSP keeps the same process
       across a reattach, sends one initialize, is reaped 60 seconds after the
       last project window leaves even with keep-running on, and isolates

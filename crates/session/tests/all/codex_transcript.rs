@@ -1145,6 +1145,57 @@ fn managed_start_observed_in_an_old_generation_cannot_be_relabelled() {
 }
 
 #[test]
+fn a_replaced_rollout_cannot_acknowledge_an_input_for_the_bound_file() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(home.path(), ID, "");
+    let mut probe = codex_transcript::Probe::new(home.path().into(), Some(ID));
+    let mut pinned = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&file)
+        .unwrap();
+    let payload = serde_json::json!({"turn_id": "owned", "codex_session": ID});
+    probe.hook_signal(&payload, Signal::PromptSubmitted);
+    probe.pin_runtime_turn("owned");
+    let original = file.with_extension("old");
+    std::fs::rename(&file, &original).unwrap();
+    rollout(
+        home.path(),
+        ID,
+        &format!(
+            "{}{}",
+            turn_event("task_started", "owned"),
+            turn_event("task_complete", "owned"),
+        ),
+    );
+    for _ in 0..2 {
+        let read = probe
+            .request_for_input(ID, 5, true)
+            .read_pinned(file.clone(), &pinned);
+        assert!(read.is_none());
+    }
+    assert_eq!(probe.runtime_completion_for(5), None);
+    assert_eq!(probe.take_runtime_starts_for(5).count(), 0);
+
+    std::fs::rename(original, &file).unwrap();
+    write!(
+        pinned,
+        "{}{}",
+        turn_event("task_started", "owned"),
+        turn_event("task_complete", "owned")
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let read = probe
+            .request_for_input(ID, 5, true)
+            .read_pinned(file.clone(), &pinned)
+            .unwrap();
+        probe.apply(read, false);
+    }
+    assert_eq!(probe.runtime_completion_for(5), Some("owned"));
+}
+
+#[test]
 fn switch_replay_keeps_limits_on_the_correct_side_of_the_observed_prefix() {
     let home = tempfile::tempdir().unwrap();
     let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";

@@ -142,7 +142,10 @@ visibility shared, presentation local, and terminal output on its job stream.
   only after the live launch and exact root rollout file have been bound;
   another conversation, a stale nonce, and an in-place file replacement are
   refused. A hook does not change the OSC activity board or prove a completed
-  turn. This does not enable automatic submission: the server-side startup,
+  turn. The rollout reader now has a bounded descriptor-pinned read that
+  refuses a renamed or replaced source before applying evidence; its
+  regression also confirms a genuine start and completion on the same file.
+  This does not enable automatic submission: the server-side startup,
   correlated rollout/foreground evidence and delivery routing are still open.
 
 - The private `agent.runtime.v1` capability has a fresh-launch reservation and

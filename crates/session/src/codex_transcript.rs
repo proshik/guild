@@ -815,11 +815,32 @@ pub struct ReadResult {
 impl ReadRequest {
     /// Resolve, open and parse the exact rollout off the window thread.
     pub fn read(self) -> ReadResult {
-        self.read_impl(true)
+        self.read_impl(true, None)
+    }
+
+    /// Read through an already qualified rollout descriptor, not a new pathname lookup.
+    /// A replacement or removal before or during this read invalidates the result.
+    #[cfg(unix)]
+    pub fn read_pinned(self, path: PathBuf, file: &std::fs::File) -> Option<ReadResult> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = file.metadata().ok()?;
+        let same_file = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|current| {
+                current.is_file()
+                    && current.dev() == metadata.dev()
+                    && current.ino() == metadata.ino()
+            })
+        };
+        if !same_file(&path) {
+            return None;
+        }
+        let read = self.read_impl(true, Some((path.clone(), file.try_clone().ok()?)));
+        same_file(&path).then_some(read)
     }
 
     fn read_sync(self) -> ReadResult {
-        self.read_impl(false)
+        self.read_impl(false, None)
     }
 
     /// Reservation key. The configured home and exact conversation identify
@@ -828,7 +849,7 @@ impl ReadRequest {
         (&self.home, &self.id)
     }
 
-    fn read_impl(self, periodic: bool) -> ReadResult {
+    fn read_impl(self, periodic: bool, pinned: Option<(PathBuf, std::fs::File)>) -> ReadResult {
         // Leave one byte to check whether the observed boundary splits a line.
         let mut budget = periodic::PASS_BYTES
             - u64::from(
@@ -837,7 +858,9 @@ impl ReadRequest {
                         .switch_boundary
                         .is_some_and(|boundary| boundary.len > 0),
             );
-        let (path, file) = if periodic && (self.path.is_none() || self.switch_boundary.is_some()) {
+        let (path, file) = if let Some((path, file)) = pinned {
+            (Some(path), Some(file))
+        } else if periodic && (self.path.is_none() || self.switch_boundary.is_some()) {
             periodic::open_exact(&self.home, &self.id, &mut budget)
                 .map_or((None, None), |(path, file)| (Some(path), Some(file)))
         } else {

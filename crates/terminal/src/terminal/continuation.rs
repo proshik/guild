@@ -24,6 +24,7 @@ pub fn inspect_with_owner(
         conversation,
         rollout,
         live_leader,
+        None,
         observed_holder,
         std::time::Instant::now() + std::time::Duration::from_secs(2),
     )
@@ -34,18 +35,37 @@ pub fn inspect_until(
     rollout: &std::path::Path,
     until: std::time::Instant,
 ) -> Result<(), String> {
-    inspect_before(conversation, rollout, None, || {}, until)
+    inspect_before(conversation, rollout, None, None, || {}, until)
+}
+
+/// The retained rollout descriptor is not a foreign writer; any other descriptor still is.
+pub fn inspect_pinned_until(
+    conversation: &str,
+    rollout: &std::path::Path,
+    pinned: &std::fs::File,
+    live_leader: Option<u32>,
+    until: std::time::Instant,
+) -> Result<(), String> {
+    inspect_before(
+        conversation,
+        rollout,
+        live_leader,
+        Some(pinned),
+        || {},
+        until,
+    )
 }
 
 fn inspect_before(
     conversation: &str,
     rollout: &std::path::Path,
     live_leader: Option<u32>,
+    pinned: Option<&std::fs::File>,
     observed_holder: impl Fn(),
     until: std::time::Instant,
 ) -> Result<(), String> {
     use std::{
-        os::unix::fs::MetadataExt,
+        os::{fd::AsRawFd, unix::fs::MetadataExt},
         process::Command,
         time::{Duration, Instant},
     };
@@ -53,6 +73,17 @@ fn inspect_before(
         .metadata()
         .map_err(|_| "Saved rollout is unavailable")?;
     let identity = (metadata.dev(), metadata.ino());
+    let own_descriptor = pinned
+        .map(|file| {
+            let meta = file
+                .metadata()
+                .map_err(|_| "Pinned rollout is unavailable")?;
+            if !meta.is_file() || (meta.dev(), meta.ino()) != identity {
+                return Err("Pinned rollout changed before inspection");
+            }
+            Ok((std::process::id(), file.as_raw_fd() as u32))
+        })
+        .transpose()?;
     let until = until.min(Instant::now() + Duration::from_secs(2));
     loop {
         if Instant::now() >= until {
@@ -63,7 +94,13 @@ fn inspect_before(
         files.args(["-nP", "+w", "-Fpf", "--"]).arg(rollout);
         let output = inspect_command(files, until)?;
         let file_holders =
-            checked_file_holders(output.status.code(), &output.stdout, &output.stderr)?;
+            checked_descriptors(output.status.code(), &output.stdout, &output.stderr)?;
+        let file_holders = file_holders.into_iter().filter_map(|(pid, descriptors)| {
+            descriptors
+                .into_iter()
+                .any(|fd| Some((pid, fd)) != own_descriptor)
+                .then_some(pid)
+        });
         let mut ps = Command::new("/bin/ps");
         ps.args(["-axww", "-o", "pid=,ppid=,args="]);
         let output = inspect_command(ps, until)?;
@@ -136,6 +173,17 @@ pub fn checked_file_holders(
     stdout: &[u8],
     stderr: &[u8],
 ) -> Result<Vec<u32>, String> {
+    Ok(checked_descriptors(code, stdout, stderr)?
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect())
+}
+
+fn checked_descriptors(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Vec<(u32, Vec<u32>)>, String> {
     if !stderr.is_empty() {
         return Err("Rollout holder inspection failed".into());
     }
@@ -147,33 +195,37 @@ pub fn checked_file_holders(
     }
     let text =
         std::str::from_utf8(stdout).map_err(|_| "Rollout holder inspection output is invalid")?;
-    let mut pids = Vec::new();
-    let mut has_file = true;
+    let mut holders: Vec<(u32, Vec<u32>)> = Vec::new();
     for line in text.lines() {
         if let Some(pid) = line.strip_prefix('p') {
-            if !has_file {
+            if holders.last().is_some_and(|(_, fds)| fds.is_empty()) {
                 return Err("Rollout holder inspection output is incomplete".into());
             }
-            pids.push(
-                pid.parse::<u32>()
-                    .ok()
-                    .filter(|pid| *pid > 0)
-                    .ok_or("Rollout holder inspection PID is invalid")?,
-            );
-            has_file = false;
+            let pid = pid
+                .parse::<u32>()
+                .ok()
+                .filter(|pid| *pid > 0)
+                .ok_or("Rollout holder inspection PID is invalid")?;
+            holders.push((pid, Vec::new()));
         } else if let Some(fd) = line.strip_prefix('f') {
-            if pids.is_empty() || fd.is_empty() || !fd.bytes().all(|b| b.is_ascii_digit()) {
+            let (_, fds) = holders
+                .last_mut()
+                .ok_or("Rollout holder inspection output is incomplete")?;
+            if fd.is_empty() || !fd.bytes().all(|b| b.is_ascii_digit()) {
                 return Err("Rollout holder inspection descriptor is invalid".into());
             }
-            has_file = true;
+            fds.push(
+                fd.parse()
+                    .map_err(|_| "Rollout holder inspection descriptor is invalid")?,
+            );
         } else {
             return Err("Rollout holder inspection output is invalid".into());
         }
     }
-    if pids.is_empty() || !has_file {
+    if holders.last().is_none_or(|(_, fds)| fds.is_empty()) {
         return Err("Rollout holder inspection output is incomplete".into());
     }
-    Ok(pids)
+    Ok(holders)
 }
 
 pub fn inspect_command(
@@ -285,4 +337,35 @@ pub fn checked_holders(ps: &str, conversation: &str) -> Result<Vec<(u32, u32, St
         ps,
         conversation,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn live_probe_excludes_only_the_exact_pinned_rollout_descriptor() {
+        let rollout = tempfile::NamedTempFile::new().unwrap();
+        let inspect = || {
+            super::inspect_pinned_until(
+                "pinned-rollout-holder-fixture",
+                rollout.path(),
+                rollout.as_file(),
+                None,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+            )
+        };
+        inspect().unwrap();
+        let unrelated = std::fs::File::open(rollout.path()).unwrap();
+        assert_eq!(
+            inspect().unwrap_err(),
+            "Task conversation still has a process holder; inspect its tab before retrying"
+        );
+        drop(unrelated);
+        inspect().unwrap();
+        let renamed = tempfile::NamedTempFile::new_in(rollout.path().parent().unwrap()).unwrap();
+        renamed.persist(rollout.path()).unwrap();
+        assert_eq!(
+            inspect().unwrap_err(),
+            "Pinned rollout changed before inspection"
+        );
+    }
 }

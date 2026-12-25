@@ -96,7 +96,7 @@ fn inspect_history(target: &AgentReconnect, cwd: &Path, until: Instant) -> Resul
             use std::io::{BufRead, Read};
             let input = std::fs::File::open(&file).map_err(|_| ())?;
             let mut line = String::new();
-            let size = std::io::BufReader::new(input)
+            let size = std::io::BufReader::new(&input)
                 .take(64 * 1024)
                 .read_line(&mut line)
                 .map_err(|_| ())?;
@@ -108,7 +108,8 @@ fn inspect_history(target: &AgentReconnect, cwd: &Path, until: Instant) -> Resul
             {
                 return Err(());
             }
-            continuation::inspect_until(conversation, &file, until).map_err(|_| ())
+            continuation::inspect_pinned_until(conversation, &file, &input, None, until)
+                .map_err(|_| ())
         }
         HarnessKind::OpenCode | HarnessKind::Pi => Err(()),
     }

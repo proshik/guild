@@ -11,7 +11,7 @@ use guild_session::{Conversation, Runs, SessionId, Settings};
 
 /// The UI owns Codex's two policies. Filter conflicting options only in the
 /// launch copy, leaving the saved Arguments text and other harnesses untouched.
-pub(super) fn launch_arguments(
+pub(crate) fn launch_arguments(
     settings: &Settings,
     harness: guild_session::HarnessKind,
 ) -> std::borrow::Cow<'_, str> {

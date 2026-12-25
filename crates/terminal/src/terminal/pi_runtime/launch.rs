@@ -218,21 +218,5 @@ fn parse<T: std::str::FromStr>(value: &OsStr) -> Result<T, String> {
 }
 
 pub(crate) fn peer_pid(stream: &UnixStream) -> Result<u32, String> {
-    let mut pid: libc::pid_t = 0;
-    let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
-    // SAFETY: pid and len are initialized writable storage for LOCAL_PEERPID.
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            (&mut pid as *mut libc::pid_t).cast(),
-            &mut len,
-        )
-    };
-    if result == 0 && len as usize == std::mem::size_of_val(&pid) && pid > 0 {
-        Ok(pid as u32)
-    } else {
-        Err("Pi launch peer identity is unavailable.".into())
-    }
+    guild_session::server::socket::qualify_peer(stream).map_err(|error| error.to_string())
 }

@@ -18,7 +18,7 @@ default = ["adaptive-terminal-refresh"]
 # adaptive-refresh eligibility fields and methods live on the emulator type
 # and stay compiled (or not) exactly as the desktop's default build had them.
 adaptive-terminal-refresh = []
-native-preview = ["dep:serde_json"]
+native-preview = []
 # Test instrumentation the desktop's own tests call cross-crate.
 # A crate's cfg(test) does not reach dependent builds, so the move exposes
 # these helpers as a feature the desktop turns on in its dev-dependency.
@@ -40,7 +40,9 @@ tracing = { workspace = true }
 percent-encoding = "2.3.2"
 guild-session = { path = "../session" }
 tempfile = { workspace = true }
-serde_json = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }

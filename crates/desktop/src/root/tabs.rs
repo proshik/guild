@@ -513,7 +513,20 @@ impl Root {
         // directory came from current_dir, everything ran in the same
         // place regardless of what was being worked on.
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
-        let body = if matches!(runs, Runs::Pi(_)) {
+        let body = if runs.is_agent()
+            && matches!(
+                super::server::modes(cx).0,
+                Some(guild_session::server::local::Mode::ExperimentalServer)
+            ) {
+            if first.is_some() {
+                Body::Broken {
+                    session: id,
+                    reason: super::server::UNAVAILABLE.into(),
+                }
+            } else {
+                self.open_managed_server_agent(id, conversation, false, cx)
+            }
+        } else if matches!(runs, Runs::Pi(_)) {
             self.pending_pi_body(id, cwd, first, super::pi_managed::PiSource::Fresh, None, cx)
         } else {
             Body::open(
@@ -599,10 +612,7 @@ impl Root {
                     cx,
                 )
             } else {
-                Body::Broken {
-                    session: id,
-                    reason: super::server::UNAVAILABLE.into(),
-                }
+                self.open_managed_server_agent(id, None, true, cx)
             };
             self.adopt(Seat { workspace, project }, project, body, cx);
             return;
@@ -1524,23 +1534,47 @@ impl Root {
             }
         }
 
+        let managed = runs.is_agent()
+            && super::server::modes(cx).0
+                == Some(guild_session::server::local::Mode::ExperimentalServer);
         // The same check as when restoring, unless the caller knows.
-        let conversation = match conversation {
-            None if matches!(runs, Runs::Pi(_)) => None,
-            Some(known) => Some(known),
-            None => match self.continue_or_forget(id) {
-                Some(conversation) => conversation,
-                None => {
-                    if !front {
-                        self.put_back(before, cx);
+        let conversation = if managed {
+            conversation
+        } else {
+            match conversation {
+                None if matches!(runs, Runs::Pi(_)) => None,
+                Some(known) => Some(known),
+                None => match self.continue_or_forget(id) {
+                    Some(conversation) => conversation,
+                    None => {
+                        if !front {
+                            self.put_back(before, cx);
+                        }
+                        cx.notify();
+                        return None;
                     }
-                    cx.notify();
-                    return None;
-                }
-            },
+                },
+            }
         };
         let (ide, hooks) = (self.ide_port(), self.hook_launch());
-        let body = if matches!(runs, Runs::Pi(_)) {
+        let body = if managed {
+            if first.is_some() || prepared.is_some() {
+                Body::Broken {
+                    session: id,
+                    reason: super::server::UNAVAILABLE.into(),
+                }
+            } else if matches!(runs, Runs::Pi(_)) {
+                let exact = self.desk.session(id).and_then(|record| record.server_runtime.as_ref()).filter(|target| {
+                    target.terminal.session == id && target.harness == guild_session::HarnessKind::Pi
+                        && target.workspace == workspace && conversation.as_ref().is_none_or(|requested| {
+                            matches!(requested, Conversation::Resume(native) if native == &target.conversation)
+                        })
+                }).map(|target| Conversation::Resume(target.conversation.clone()));
+                self.open_managed_server_agent(id, exact, false, cx)
+            } else {
+                self.open_managed_server_agent(id, None, true, cx)
+            }
+        } else if matches!(runs, Runs::Pi(_)) {
             if prepared
                 .as_ref()
                 .is_some_and(|prepared| prepared.require_guarded)

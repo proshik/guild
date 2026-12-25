@@ -6,7 +6,12 @@ use guild_session::{
 use std::{error::Error, path::Path};
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    let private_args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = match guild_terminal::terminal::pi_runtime::entry(&private_args) {
+        Some(result) => result.map_err(Into::into),
+        None => run(),
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("guild-server: {error}");

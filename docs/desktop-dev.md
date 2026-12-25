@@ -137,6 +137,52 @@ Guild pins its session and socket variables in the launched Codex process’s `s
 
 ## Isolated native trials
 
+### Experimental server: agent menu and restart
+
+Build the adjacent debug binaries in the task checkout. Use a new fixture home
+and project; none of the four launcher names below invokes a provider.
+
+```sh
+cargo build --locked -p guild-desktop -p guild-server -p guild-cli
+repo="$PWD"
+trial=$(mktemp -d /tmp/gld-012-menu.XXXXXXXX)
+mkdir -m 700 "$trial/bin" "$trial/home" "$trial/project" "$trial/state"
+touch "$trial/project/.owned-gld-012-fixture"
+printf 'experimental-server\n' > "$trial/state/experimental-server"
+for harness in claude codex opencode pi; do
+  install -m 700 "$repo/crates/desktop/tests/fixtures/server-harness.py" "$trial/bin/$harness"
+done
+run_gld012() (
+  cd "$trial/project" || exit
+  exec env -i HOME="$trial/home" ZDOTDIR="$trial/home" USER="$USER" SHELL=/bin/sh \
+    PATH="$trial/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    CODEX_HOME="$trial/home/.codex" GUILD_STATE_DIR="$trial/state" \
+    GUILD_NO_GLOBAL_HOOKS=1 "$repo/target/debug/guild-desktop"
+)
+run_gld012 &
+```
+
+If the fixture project is not already open, open `$trial/project` with Open
+Folder. Open **Claude Code, Codex, OpenCode and Pi** individually from the tab
+launcher's `+` menu. Each must display a `GLD-012` line with its own PID and
+conversation. Send a marker from each terminal and confirm that terminal
+replies. Save the four witnesses and record the server PID before quitting:
+
+```sh
+for witness in "$trial/project"/.gld012-*.json; do
+  printf '%s\n' "$witness"; python3 -I -m json.tool "$witness"
+done
+ps -axo pid=,command= | grep '[g]uild-server --state-dir' | grep -F "$trial/state"
+```
+
+Use **Cmd+Q**, not Close Tab. Relaunch with `run_gld012 &` within 60 seconds.
+Without opening new agent tabs, find all four original tabs and send a second
+marker in each. Require the same server PID, the same four agent PIDs and
+conversation IDs, retained first output and new replies. A socket/PTY test is
+not evidence that the native menu or Cmd+Q delivered these gestures. This
+fixture does not qualify any real CLI. At the end, close the fixture tabs and
+quit its Desktop; leave the user's other windows and processes alone.
+
 ### Compact controls
 
 The `tooltip-preview` example (feature `native-preview`) uses the production

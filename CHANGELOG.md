@@ -7,6 +7,9 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Added
+- In Experimental server mode, open agent tabs from the tab menu and reconnect to their running conversations after restarting Guild.
+
 ## [nightly-2026-12-16-d08fb45c] - 2026-12-16
 
 ### Added

@@ -45,7 +45,7 @@ impl Root {
     /// From the constructor, **before the tabs are restored**: a flag is
     /// read once, when a process begins, and a restored `claude` launched
     /// without `--settings` would stay silent for the rest of its life.
-    pub(crate) fn start_hooks(&mut self) {
+    pub(crate) fn start_hooks(&mut self, install_agent_doors: bool) {
         if !self.integrations.external() {
             return;
         }
@@ -60,7 +60,7 @@ impl Root {
 
         // An isolated dev window may use the real harnesses without rewriting
         // their global integration files. Per-session hooks below stay local.
-        if hooks::global_hooks_allowed() {
+        if install_agent_doors && hooks::global_hooks_allowed() {
             // Each agent's status door is written at the start only for an
             // agent already known here — its own directory exists (GLD-078,
             // "only the agents already known"). One never run on this machine
@@ -240,11 +240,31 @@ impl Root {
         view.update(cx, |view, _| view.hear_input_refusals(subscription));
     }
 
+    pub(crate) fn capture_server_bindings(&mut self, cx: &gpui::App) -> bool {
+        let mut records_changed = false;
+        for binding in self
+            .tabs
+            .iter()
+            .flat_map(Tab::bodies)
+            .filter_map(|body| match body {
+                Body::Terminal { session, view, .. } => view
+                    .read(cx)
+                    .server_agent_binding()
+                    .filter(|target| target.terminal.session == *session),
+                _ => None,
+            })
+        {
+            records_changed |= self.desk.record_server_runtime(binding);
+        }
+
+        records_changed
+    }
+
     /// Everything the witnesses have said since the last look, on the
     /// watch loop's clock.
     pub(crate) fn poll_status(&mut self, cx: &mut Context<Root>) {
         let mut changed = false;
-        let mut records_changed = false;
+        let mut records_changed = self.capture_server_bindings(cx);
 
         // A terminal tab whose program resumed a known conversation —
         // M13.3. Asked of shells only: a harness tab's resume is heard by

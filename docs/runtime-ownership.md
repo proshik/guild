@@ -108,9 +108,24 @@ remain pending until the writer releases them. Revocation before the first
 write drops the pending operation without advancing the epoch; revocation
 later keeps the epoch already observed. The snapshot is a report, not a grant:
 future managed submission must check the live writer state as well as the
-harness latch. This path does not yet qualify managed input or continuation.
-Until the remaining GLD-012 guards and adapters are in place, Desktop does not
-enable these managed launches in experimental server mode; Standalone is unchanged.
+harness latch. This path does not qualify managed input or task continuation.
+
+The agent menu can open interactive Claude Code, Codex, OpenCode and Pi tabs
+on the server. An unconfirmed launch can inspect its receipt but cannot run
+again on reconnect. Desktop saves a reconnect target only after the server
+reports the harness's bound identity; in particular, Claude's reserved ID is
+not confirmation until its root `SessionStart` arrives. Restoration checks that
+exact target and never silently launches a replacement. Cmd+Q detaches, whereas
+closing a tab requests cleanup of its verified terminal generation.
+
+Pi's server-owned binding door uses the existing gate and sealed journal. The
+exec grant and native binding must come from the owned PTY PID. An explicit
+stopped Pi reopen verifies the old owner is gone and stages only the exact
+sealed conversation. The other adapters do not yet admit a stopped process
+replacement. The server-mode launch does not install hooks in the person's
+harness configuration: Claude uses scoped settings, and native Codex and
+OpenCode need their existing Guild hook or plugin. Unsupported custom launch
+settings fail closed. Standalone retains its existing behavior.
 
 ### Editor task runs
 

@@ -3,7 +3,7 @@ import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { managedSession } from "../crates/desktop/assets/hooks/pi-managed-session.mjs";
+import { managedSession } from "../crates/terminal/assets/pi/pi-managed-session.mjs";
 
 test("a managed bind needs an exact receipt and a tree selection reports the appended marker", async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "guild-pi-test-")));

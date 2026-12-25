@@ -772,6 +772,12 @@ impl TerminalTab {
         self.pi.as_ref().map(pi::Tracker::status)
     }
 
+    pub(crate) fn server_agent_binding(
+        &self,
+    ) -> Option<guild_session::server::client::AgentReconnect> {
+        self.emulator.remote()?.binding()
+    }
+
     pub(crate) fn managed_completion(&self) -> Option<&str> {
         self.managed_codex_completed.as_deref()
     }
@@ -2250,6 +2256,80 @@ fn apply_selection(
     Ok(())
 }
 
+pub(crate) fn server_agent_args(
+    harness: HarnessKind,
+    record: &guild_session::SessionRecord,
+    conversation: &Conversation,
+    settings: &guild_session::Settings,
+) -> Result<Vec<String>, String> {
+    let mut command = harness_command(
+        harness,
+        &record.id.to_string(),
+        conversation,
+        record.launch_permission.unwrap_or(settings.permission_mode),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let extra = crate::root::body::launch_arguments(settings, harness);
+    let extra = shell_words::split(&extra).map_err(|err| err.to_string())?;
+    command
+        .get_argv_mut()
+        .splice(1..1, extra.into_iter().map(std::ffi::OsString::from));
+    if let Some(selection) = &record.launch_selection {
+        apply_selection(&mut command, harness, selection, None)?;
+        if command.get_env("OPENCODE_CONFIG_CONTENT").is_some() {
+            return Err(
+                "Experimental server cannot preserve the OpenCode launch selection.".into(),
+            );
+        }
+    }
+    command
+        .get_argv()
+        .iter()
+        .skip(1)
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "Managed launch argument is not UTF-8.".into())
+        })
+        .collect()
+}
+
+pub(crate) fn open_server_agent(
+    managed: crate::root::server::ManagedOpen,
+    cwd: &Path,
+    look: Look,
+    start: &StartSize,
+    cx: &mut gpui::App,
+) -> Result<gpui::Entity<TerminalTab>, String> {
+    let remote = crate::root::server::agent(cx, managed)?;
+    Ok(server_view(remote, cwd, look, start, cx))
+}
+
+fn server_view(
+    remote: crate::root::server::Remote,
+    cwd: &Path,
+    look: Look,
+    start: &StartSize,
+    cx: &mut gpui::App,
+) -> gpui::Entity<TerminalTab> {
+    let source = source::Source::Server(remote, Default::default());
+    let launch = DesktopLaunch::new();
+    cx.new(|cx| {
+        TerminalTab::new(
+            source,
+            look,
+            cwd.to_owned(),
+            Some(start.clone()),
+            launch,
+            cx,
+        )
+    })
+}
+
 pub(crate) fn open_server_shell(
     session: guild_session::SessionId,
     cwd: &Path,
@@ -2269,6 +2349,7 @@ pub(crate) fn open_server_shell(
             name: "Shell".into(),
             session: Some(session),
             program: super::shell::program(shell.as_deref()).into(),
+            path: None,
             args: vec!["-l".into()],
             cwd: cwd.into(),
             geometry: [
@@ -2281,21 +2362,8 @@ pub(crate) fn open_server_shell(
                 .map(guild_session::server::client::TerminalProxy::new),
         })
     };
-    let source = source::Source::Server(
-        crate::root::server::shell(cx, session, command)?,
-        Default::default(),
-    );
-    let launch = DesktopLaunch::new();
-    Ok(cx.new(|cx| {
-        TerminalTab::new(
-            source,
-            look,
-            cwd.to_owned(),
-            Some(start.clone()),
-            launch,
-            cx,
-        )
-    }))
+    let remote = crate::root::server::shell(cx, session, command)?;
+    Ok(server_view(remote, cwd, look, start, cx))
 }
 
 /// Open a tab with an ordinary shell in the project directory.

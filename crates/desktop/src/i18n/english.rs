@@ -473,7 +473,7 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::TerminalModeNext => "Next launch",
         Text::TerminalModeUnknown => "Unavailable",
         Text::TerminalModeLimit => {
-            "Server mode supports terminals only. Managed agent launch and resume, terminal jobs, and workflow steps that need them are unavailable."
+            "Server mode keeps agent tabs running across a window restart. Automated agent input, terminal jobs, and workflows that need them are unavailable."
         }
         Text::TerminalSwitchServer => "Switch to Experimental server?",
         Text::TerminalSwitchStandalone => "Switch to Standalone?",

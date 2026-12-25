@@ -1,4 +1,4 @@
-//! The private request/reply door for one window-owned Pi child.
+//! The private request/reply door for one owned Pi child.
 
 use super::{AcceptedIdentity, BindingAuthority, ManagedPi};
 use guild_session::{SessionId, history::pi::managed::ObservedBinding};
@@ -130,7 +130,7 @@ fn handle(
     pid: u32,
     owner: &Weak<BindingAuthority>,
 ) -> Result<(), String> {
-    if crate::system::pi_runtime::peer_pid(stream)? != pid {
+    if super::super::pi_runtime::peer_pid(stream)? != pid {
         return Err("The request came from outside the owned Pi process.".into());
     }
     stream

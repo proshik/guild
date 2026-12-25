@@ -148,6 +148,10 @@ impl Root {
         let refuse = |because: String| {
             let _ = answer.send(Answer::Refused { because });
         };
+        if let Err(error) = super::server::require_embedded(cx) {
+            refuse(error.to_string());
+            return;
+        }
         let Some(record) = self.desk.session(id) else {
             refuse("Session is no longer open".into());
             return;

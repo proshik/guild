@@ -15,7 +15,7 @@ import termios
 import threading
 import time
 
-HOOK = Path(__file__).resolve().parents[1] / "crates/desktop/assets/hooks/pi-managed-session.mjs"
+HOOK = Path(__file__).resolve().parents[1] / "crates/terminal/assets/pi/pi-managed-session.mjs"
 
 
 class Model(BaseHTTPRequestHandler):

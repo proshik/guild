@@ -17,9 +17,6 @@ use socket2::{Domain, SockAddr, Socket, Type};
 const MAX_FRAME: usize = 8 * 1024;
 const DEADLINE: Duration = Duration::from_secs(4);
 
-pub(crate) const EXTENSION: &str = include_str!("../../../../assets/hooks/pi-delivery.mjs");
-pub(crate) const SOCKET: &str = "r.sock";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Binding {

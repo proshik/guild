@@ -238,6 +238,9 @@ pub struct SessionRecord {
     /// `None` until the first turn reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Exact attachment to the running server generation, not a resume request.
+    pub server_runtime: Option<crate::server::client::AgentReconnect>,
     /// The absolute session file reported by the owned Pi runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_session_file: Option<PathBuf>,
@@ -302,6 +305,7 @@ impl SessionRecord {
             launch_permission: None,
             workflow_run: None,
             last_activity: None,
+            server_runtime: None,
         }
     }
 
@@ -1181,6 +1185,22 @@ impl Desk {
     }
 
     /// Record the harness's own conversation identity.
+    pub fn record_server_runtime(&mut self, target: crate::server::client::AgentReconnect) -> bool {
+        let Some(record) = self.session_mut(target.terminal.session) else {
+            return false;
+        };
+        if record.workspace != target.workspace
+            || record.runs.harness() != Some(target.harness)
+            || record.server_runtime.as_ref() == Some(&target)
+        {
+            return false;
+        }
+        record.harness_session = Some(target.conversation.clone());
+        record.server_runtime = Some(target);
+        true
+    }
+
+    /// Record the harness conversation reported by the current adapter.
     pub fn record_harness_session(&mut self, id: SessionId, harness_session: String) {
         self.with_session(id, |session| {
             session.harness_session = Some(harness_session)

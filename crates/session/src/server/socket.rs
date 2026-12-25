@@ -213,7 +213,8 @@ fn unqualified(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
-pub(super) fn qualify_peer(stream: &UnixStream) -> io::Result<u32> {
+/// Report the kernel PID only for a local peer with the current UID.
+pub fn qualify_peer(stream: &UnixStream) -> io::Result<u32> {
     let (peer_uid, peer_pid) = peer_credentials(stream)?;
     if peer_uid != uid() || peer_pid <= 0 {
         return Err(unqualified("unqualified local session server peer"));

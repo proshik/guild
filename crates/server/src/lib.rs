@@ -157,7 +157,7 @@ pub fn serve(
                 let decision = match call.request {
                     Incoming::Rpc(request) => owner.dispatch(peer, request),
                     _ if owner.stopping.is_some() => Decision::Hook(503),
-                    Incoming::Hook(hook) => hook_reply(owner.terminals.admit_hook(hook)),
+                    Incoming::Hook(hook) => hook_reply(owner.terminals.admit_hook(hook, peer.pid)),
                     Incoming::CodexStart(witness) => {
                         if owner.state.revalidate().is_ok()
                             && owner.terminals.reserve_codex(&witness)
@@ -474,6 +474,7 @@ impl Owner<'_> {
                     "closing": entry.is_closing(),
                     "cleanup_unverified": entry.cleanup_unverified(),
                     "agent": entry.agent.as_ref().map(|agent| &agent.identity),
+                    "agent_bound": entry.agent.as_ref().is_some_and(|agent| agent.bound),
                 })).collect::<Vec<_>>()
             })),
             "desktop.attach" => self.attach(peer, params),
@@ -834,7 +835,7 @@ impl Owner<'_> {
             Err(error) => return answer(id, Err(error)),
         };
         let managed = method != "terminal.open";
-        if managed != open.agent.is_some() {
+        if managed != open.agent.is_some() || !managed && open.command.path.is_some() {
             return answer(id, Err((-32602, "invalid managed launch parameters")));
         }
         if let Some(agent) = &open.agent {
@@ -895,6 +896,7 @@ impl Owner<'_> {
                     open.agent,
                     &owner.endpoint.machine_label,
                     owner.hook_socket.as_deref(),
+                    owner.state.path(),
                 )?;
                 Ok(json!({"terminal": terminal}))
             },

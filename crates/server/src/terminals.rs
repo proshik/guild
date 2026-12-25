@@ -12,6 +12,7 @@ use guild_session::{
 };
 use guild_terminal::terminal::{
     emulator::{CleanupReceipt, Emulator, GridSize, InputClock, Launch, TerminalEvent},
+    pi_managed::{BindingAuthority, ManagedPi, PiLaunch, PiSource, prepare_extension},
     reply,
 };
 use portable_pty::CommandBuilder;
@@ -28,6 +29,49 @@ use uuid::Uuid;
 
 const MAX_TERMINALS: usize = 32;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(4);
+const PI_GRANT_TIMEOUT: Duration = Duration::from_secs(4);
+
+struct PiRuntime {
+    authority: Option<Arc<BindingAuthority>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PiRuntime {
+    fn start(
+        emulator: &Emulator,
+        managed: ManagedPi,
+        launch: PiLaunch,
+        session: guild_session::SessionId,
+    ) -> Result<Self, Failure> {
+        let unavailable = (rpc::ADMISSION_REFUSED, "Pi ownership could not start");
+        let pid = emulator.process_id().ok_or(unavailable)?;
+        let (authority, stop) = BindingAuthority::new().map_err(|_| unavailable)?;
+        let owner = Arc::downgrade(&authority);
+        let worker = std::thread::Builder::new()
+            .name("guild-server-pi-binding".into())
+            .spawn(move || {
+                let _ = launch.run(managed, session, pid, owner, stop, PI_GRANT_TIMEOUT, |_| {});
+            })
+            .map_err(|_| unavailable)?;
+        Ok(Self {
+            authority: Some(authority),
+            worker: Some(worker),
+        })
+    }
+
+    fn conversation(&self) -> Option<String> {
+        Some(self.authority.as_ref()?.native_id()?.to_string())
+    }
+}
+
+impl Drop for PiRuntime {
+    fn drop(&mut self) {
+        drop(self.authority.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 pub(crate) fn valid_display(display: &Display) -> bool {
     (display.colours.is_empty() || display.colours.len() == 259)
@@ -42,6 +86,11 @@ pub(crate) fn validate(command: &Command) -> Result<(), Failure> {
         || command.name.chars().any(char::is_control)
         || !absolute_path(&command.cwd)
         || !absolute_path(&command.program)
+        || command.path.as_ref().is_some_and(|path| {
+            path.len() > 8192
+                || path.chars().any(char::is_control)
+                || std::env::split_paths(path).any(|part| !part.is_absolute())
+        })
         || command.args.len() > 64
         || command
             .args
@@ -80,6 +129,7 @@ pub(crate) struct Terminal {
 
 pub(crate) struct Agent {
     pub identity: ManagedAgent,
+    pub bound: bool,
     hook_nonce: Uuid,
     codex_cwd: Option<PathBuf>,
     codex_candidate: Option<Uuid>,
@@ -90,6 +140,7 @@ pub(crate) struct Agent {
     lost_reports: u64,
     input: InputClock,
     published_input: AgentInput,
+    pi: Option<PiRuntime>,
 }
 
 impl Agent {
@@ -171,16 +222,20 @@ impl Terminals {
     pub(crate) fn open(
         &mut self,
         command: Command,
-        agent: Option<ManagedAgent>,
+        mut agent: Option<ManagedAgent>,
         hostname: &str,
         hook_socket: Option<&Path>,
+        state: &Path,
     ) -> Result<TerminalId, Failure> {
         if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
             return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
         }
         let session = command.session.unwrap_or_default();
+        let pi = agent
+            .as_ref()
+            .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Pi);
         if let Some(agent) = &agent {
-            if self.unverified_start || !self.failed_starts.is_empty() || agent.resume {
+            if self.unverified_start || !self.failed_starts.is_empty() || agent.resume && !pi {
                 return Err((
                     rpc::ADMISSION_REFUSED,
                     "managed launch quiescence is unverified",
@@ -212,6 +267,9 @@ impl Terminals {
         };
         let mut builder = CommandBuilder::new(command.program);
         builder.args(command.args);
+        if let Some(path) = command.path {
+            builder.env("PATH", path);
+        }
         let codex_cwd = agent
             .as_ref()
             .filter(|agent| agent.harness == guild_session::HarnessKind::Codex)
@@ -223,7 +281,50 @@ impl Terminals {
                     "managed Codex working directory is unavailable",
                 )
             })?;
-        let hook_nonce = agent.as_ref().map(|_| Uuid::new_v4());
+        let pi = if pi {
+            let refused = (
+                rpc::ADMISSION_REFUSED,
+                "Pi launch ownership could not be proven",
+            );
+            let hook = hook_socket.ok_or(refused)?;
+            let agent = agent.as_mut().unwrap();
+            let source = if agent.resume {
+                let id = agent
+                    .conversation
+                    .take()
+                    .and_then(|id| Uuid::parse_str(&id).ok())
+                    .ok_or(refused)?;
+                PiSource::Restore(Some(id))
+            } else {
+                PiSource::Fresh
+            };
+            let managed = ManagedPi::open(state).map_err(|_| refused)?;
+            let launch = managed
+                .prepare(session, &command.cwd, source)
+                .map_err(|_| refused)?;
+            builder.args(launch.session_args());
+            let (material, _, _) = prepare_extension(
+                &mut builder,
+                &session.to_string(),
+                &launch.gate.runtime().to_string(),
+                &launch.cwd,
+                hook,
+                None,
+                Some(&launch),
+            )
+            .map_err(|_| refused)?;
+            let executable = std::env::current_exe().map_err(|_| refused)?;
+            let mut wrapper = vec![executable.into_os_string()];
+            wrapper.extend(launch.gate.wrapper_args(&launch.lease, PI_GRANT_TIMEOUT));
+            builder.get_argv_mut().splice(..0, wrapper);
+            Some((managed, launch, material))
+        } else {
+            None
+        };
+        let hook_nonce = agent.as_ref().map(|_| {
+            pi.as_ref()
+                .map_or_else(Uuid::new_v4, |(_, launch, _)| launch.gate.runtime())
+        });
         if let Some(nonce) = hook_nonce {
             builder.env(guild_session::SESSION_VAR, session.to_string());
             let hook_socket = hook_socket.ok_or((
@@ -267,6 +368,12 @@ impl Terminals {
             },
         )
         .map_err(|_| (rpc::ADMISSION_REFUSED, "terminal could not start"))?;
+        let pi = pi
+            .map(|(managed, launch, material)| {
+                emulator.hold_launch_material(material);
+                PiRuntime::start(&emulator, managed, launch, session)
+            })
+            .transpose()?;
         // A successful open now owes its cleanup through the inventory entry.
         self.failed_starts.pop();
         emulator.hold_shell_material(material);
@@ -274,6 +381,7 @@ impl Terminals {
             self.agent_revision += 1;
             Agent {
                 identity,
+                bound: false,
                 hook_nonce,
                 codex_cwd,
                 codex_candidate: None,
@@ -284,6 +392,7 @@ impl Terminals {
                 lost_reports: 0,
                 input: Default::default(),
                 published_input: Default::default(),
+                pi,
             }
         });
         self.entries.push(Terminal {
@@ -301,7 +410,7 @@ impl Terminals {
         Ok(id)
     }
 
-    pub(crate) fn admit_hook(&mut self, hook: crate::hooks::Hook) -> bool {
+    pub(crate) fn admit_hook(&mut self, hook: crate::hooks::Hook, peer_pid: u32) -> bool {
         use guild_session::HarnessKind;
 
         let Some(index) = self.entries.iter().position(|entry| {
@@ -318,15 +427,43 @@ impl Terminals {
         {
             return false;
         }
+        if let Some(report) = hook.pi_event {
+            if hook.session_id.is_some()
+                || hook.hook_event_name.is_some()
+                || hook.oc_session.is_some()
+                || hook.opencode_event.is_some()
+                || report.pid != peer_pid
+                || self.entries[index].emulator.process_id() != Some(peer_pid)
+            {
+                return false;
+            }
+            return agent.pi.as_ref().is_some_and(|runtime| {
+                runtime.authority.as_ref().is_some_and(|owner| {
+                    matches!(
+                        report.event.as_str(),
+                        "bind" | "begin" | "settle" | "unbind" | "input_failed"
+                    ) && report
+                        .id
+                        .zip(report.file.as_ref())
+                        .is_some_and(|(id, path)| {
+                            owner.permits(peer_pid, report.generation, id, path, &report.cwd)
+                        })
+                })
+            });
+        }
         match agent.identity.harness {
             HarnessKind::Claude => {
-                hook.oc_session.is_none()
+                let event = hook.hook_event_name.as_deref();
+                let accepted = hook.oc_session.is_none()
                     && hook.opencode_event.is_none()
-                    && hook
-                        .hook_event_name
-                        .is_some_and(|event| !event.is_empty() && event.len() <= 64)
+                    && event.is_some_and(|event| !event.is_empty() && event.len() <= 64)
                     && hook.session_id.is_some()
-                    && hook.session_id == agent.identity.conversation
+                    && hook.session_id == agent.identity.conversation;
+                if accepted && event == Some("SessionStart") && !agent.bound {
+                    self.entries[index].agent.as_mut().unwrap().bound = true;
+                    self.agent_revision += 1;
+                }
+                accepted
             }
             HarnessKind::OpenCode => {
                 if hook.hook_event_name.is_some()
@@ -357,12 +494,9 @@ impl Terminals {
                 }) {
                     return false;
                 }
-                self.entries[index]
-                    .agent
-                    .as_mut()
-                    .unwrap()
-                    .identity
-                    .conversation = Some(conversation);
+                let agent = self.entries[index].agent.as_mut().unwrap();
+                agent.identity.conversation = Some(conversation);
+                agent.bound = true;
                 self.agent_revision += 1;
                 true
             }
@@ -416,6 +550,7 @@ impl Terminals {
         }
         if agent.identity.conversation.is_none() {
             agent.identity.conversation = Some(binding.conversation.to_string());
+            agent.bound = true;
             self.agent_revision += 1;
         }
         true
@@ -455,7 +590,8 @@ impl Terminals {
             .and_then(|entry| entry.agent.as_ref())
             .filter(|agent| {
                 let identity = &agent.identity;
-                identity.workspace == target.workspace
+                agent.bound
+                    && identity.workspace == target.workspace
                     && identity.harness == target.harness
                     && identity.conversation.as_deref() == Some(target.conversation.as_str())
             })
@@ -589,6 +725,13 @@ impl Terminals {
                 }
             }
             if let Some(agent) = &mut terminal.agent {
+                if let Some(conversation) = agent.pi.as_ref().and_then(PiRuntime::conversation)
+                    && agent.identity.conversation.as_deref() != Some(&conversation)
+                {
+                    agent.identity.conversation = Some(conversation);
+                    agent.bound = true;
+                    self.agent_revision += 1;
+                }
                 let progress = agent.input.progress();
                 let input = AgentInput {
                     epoch: progress.epoch,
@@ -662,6 +805,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let command = || Command {
             program: "/bin/sh".into(),
+            path: None,
             cwd: cwd.path().into(),
             name: "Shell".into(),
             session: None,
@@ -671,8 +815,12 @@ mod tests {
             proxy: None,
         };
         let mut terminals = Terminals::default();
-        let closed = terminals.open(command(), None, "fixture", None).unwrap();
-        let neighbor = terminals.open(command(), None, "fixture", None).unwrap();
+        let closed = terminals
+            .open(command(), None, "fixture", None, cwd.path())
+            .unwrap();
+        let neighbor = terminals
+            .open(command(), None, "fixture", None, cwd.path())
+            .unwrap();
         let pid = terminals.get(neighbor).unwrap().emulator.process_id();
         terminals.close(closed).unwrap();
         let (failed, receipt) = std::sync::mpsc::channel();

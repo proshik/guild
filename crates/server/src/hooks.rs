@@ -21,7 +21,18 @@ pub(crate) struct Hook {
     pub hook_event_name: Option<String>,
     pub opencode_event: Option<String>,
     pub agent_id: Option<String>,
+    pub pi_event: Option<PiEvent>,
     transcript_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PiEvent {
+    pub event: String,
+    pub generation: u64,
+    pub pid: u32,
+    pub cwd: PathBuf,
+    pub id: Option<Uuid>,
+    pub file: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -43,6 +54,7 @@ impl Hook {
             || self.agent_id.is_some()
             || self.oc_session.is_some()
             || self.opencode_event.is_some()
+            || self.pi_event.is_some()
         {
             return None;
         }

@@ -241,7 +241,7 @@ mod tests {
         let root = cx.new(|cx| Root::diagnostic(Default::default(), state.path().into(), cx));
         root.update(cx, |root, cx| {
             root.start_ide();
-            root.start_hooks();
+            root.start_hooks(false);
             root.poll_usage(cx);
             assert!(root.ide.is_none());
             assert!(root.hooks.is_none());

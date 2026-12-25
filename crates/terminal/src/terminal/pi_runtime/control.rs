@@ -493,14 +493,14 @@ fn write_record(directory: &Path, record: &Record) -> Result<(), String> {
 impl Process {
     fn capture(pid: u32) -> Result<Self, String> {
         let boot = boot()?;
-        let birth = crate::terminal::ownership::monotonic_birth(pid as i32)
+        let birth = super::super::ownership::monotonic_birth(pid as i32)
             .ok_or("The Pi process generation could not be identified.")?;
         Ok(Self { pid, boot, birth })
     }
 
     fn matches_live(&self) -> Result<bool, String> {
         Ok(boot()? == self.boot
-            && crate::terminal::ownership::monotonic_birth(self.pid as i32) == Some(self.birth))
+            && super::super::ownership::monotonic_birth(self.pid as i32) == Some(self.birth))
     }
 
     fn gone(&self) -> Result<bool, String> {
@@ -510,7 +510,7 @@ impl Process {
         if boot()? != self.boot {
             return Ok(true);
         }
-        if let Some(birth) = crate::terminal::ownership::monotonic_birth(self.pid as i32) {
+        if let Some(birth) = super::super::ownership::monotonic_birth(self.pid as i32) {
             return Ok(birth != self.birth);
         }
         // SAFETY: signal zero only observes the process table. No signal is sent.
@@ -523,6 +523,14 @@ impl Process {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn boot() -> Result<Uuid, String> {
+    let value =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|error| error.to_string())?;
+    Uuid::parse_str(value.trim()).map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
 fn boot() -> Result<Uuid, String> {
     let mut bytes = [0u8; 64];
     let mut length = bytes.len();

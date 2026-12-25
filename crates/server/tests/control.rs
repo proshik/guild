@@ -163,12 +163,38 @@ fn a_new_desktop_writer_recovers_only_the_exact_managed_runtime() {
                 "command": {
                     "name": "Claude", "session": session, "program": "/bin/sh",
                     "cwd": fixture.path(), "geometry": [40, 10],
-                    "args": ["-c", "IFS= read -r line"]
+                    "args": ["-c", "printf '%s\\n' \"$GUILD_RUNTIME\" \"$GUILD_HOOK_SOCKET\" > nonce; IFS= read -r line"]
                 },
                 "agent": identity
             }),
         ))["terminal"]
             .clone();
+        let before = result(call(&mut first, 4, "session.list", json!({})));
+        let target = json!({"attachment": attached["attachment"], "boot": before["boot"],
+            "terminal": terminal, "workspace": identity["workspace"], "harness": "claude",
+            "conversation": identity["conversation"]});
+        let unconfirmed = call(&mut first, 5, "agent.reconnect", target);
+        assert_eq!(
+            unconfirmed["error"]["code"],
+            guild_session::server::rpc::TERMINAL_NOT_FOUND
+        );
+        let nonce = fixture.path().join("nonce");
+        wait_for_file(&nonce);
+        let launch = std::fs::read_to_string(nonce).unwrap();
+        let mut launch = launch.lines();
+        let nonce = launch.next().unwrap();
+        let hook = std::path::Path::new(launch.next().unwrap());
+        assert_eq!(
+            post_hook(
+                hook,
+                &json!({
+                    "guild_session": session,
+                    "guild_runtime": nonce,
+                    "session_id": identity["conversation"], "hook_event_name": "SessionStart"
+                })
+            ),
+            204
+        );
         let before = result(call(&mut first, 4, "session.list", json!({})));
         result(call(&mut first, 5, "desktop.detach", json!({})));
         drop(first);
@@ -239,6 +265,7 @@ fn a_new_desktop_writer_recovers_only_the_exact_managed_runtime() {
                     name: "Claude".into(),
                     session: Some(launched),
                     program: "/bin/sh".into(),
+                    path: None,
                     cwd: fixture.path().into(),
                     geometry: [40, 10],
                     args: vec!["-c".into(), "IFS= read -r line".into()],
@@ -257,6 +284,204 @@ fn a_new_desktop_writer_recovers_only_the_exact_managed_runtime() {
         assert_eq!(client.agent_receipt(&open.receipt).unwrap(), admitted);
         assert_eq!(client.inventory().unwrap().sessions.len(), 2);
     });
+}
+
+#[test]
+fn managed_pi_publishes_only_the_binding_accepted_from_its_pty_process() {
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = StateDirectory::open(&fixture.path().join("state")).unwrap();
+    let socket = SocketPath::new(&state, std::path::Path::new("/tmp")).unwrap();
+    let writer = state.writer().unwrap();
+    let mut server = Server(
+        std::process::Command::new(env!("CARGO_BIN_EXE_guild-server"))
+            .arg("--state-dir")
+            .arg(state.path())
+            .spawn()
+            .unwrap(),
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while !socket.path().exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "server did not publish its socket"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut desktop = connect(&socket);
+    managed_hello(&mut desktop);
+    let attached = desktop_attachment(&mut desktop, writer.generation());
+    let session = guild_session::SessionId::new();
+    let workspace = Uuid::new_v4();
+    let script = r#"
+import json, os, pathlib, socket, sys, time, uuid
+args = sys.argv[1:]
+option = lambda name: args[args.index(name) + 1]
+extension = pathlib.Path(option('--extension')).read_text()
+config = json.loads(next(line for line in extension.splitlines() if line.startswith('const launch = '))[15:-1])
+restoring = '--session' in args
+if restoring:
+    file = pathlib.Path(option('--session'))
+    lines = file.read_text().splitlines()
+    id = json.loads(lines[0])['id']
+    leaf = json.loads(lines[-1])['id']
+else:
+    id = option('--session-id')
+    file = pathlib.Path(option('--session-dir')) / (id + '.jsonl')
+    leaf = ''
+report = dict(event='bind', generation=1, id=id, file=str(file), cwd=os.getcwd(), leaf=leaf, receipt=str(uuid.uuid4()))
+base = pathlib.Path.cwd()
+if not restoring:
+    (base / 'report').write_text(json.dumps([config['bindingSocket'], report]))
+    while not (base / 'bind').exists(): time.sleep(.01)
+def bind(report):
+    with socket.socket(socket.AF_UNIX) as link:
+        link.connect(config['bindingSocket'])
+        link.sendall((json.dumps(report) + '\n').encode())
+        assert link.makefile().readline().strip() == report['receipt']
+bind(report)
+if not restoring:
+    entries = [dict(type='session', version=3, id=id, cwd=os.getcwd()),
+               dict(type='custom', customType='fixture', id='leaf', parentId=None)]
+    file.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+    bind(dict(report, event='checkpoint', leaf='leaf', receipt=str(uuid.uuid4())))
+body = json.dumps(dict(guild_session=config['session'], guild_runtime=config['runtime'],
+                      pi_event=dict(event='bind', generation=1, id=id, file=str(file),
+                                    cwd=os.getcwd(), pid=os.getpid()))).encode()
+with socket.socket(socket.AF_UNIX) as link:
+    link.connect(config['socket'])
+    link.sendall(b'POST /hook HTTP/1.1\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
+    assert b' 204 ' in link.makefile('rb').readline()
+(base / ('resumed' if restoring else 'bound')).write_text(str(os.getpid()))
+sys.stdin.readline()
+"#;
+    let terminal = result(call(
+        &mut desktop,
+        3,
+        "agent.open",
+        json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "command": {"name": "Pi", "session": session, "program": "/usr/bin/python3",
+                        "cwd": fixture.path(), "geometry": [40, 10], "args": ["-c", script]},
+            "agent": {"harness": "pi", "workspace": workspace, "resume": false}
+        }),
+    ))["terminal"]
+        .clone();
+    let report = fixture.path().join("report");
+    wait_for_file(&report);
+    let (binding_socket, report): (String, Value) =
+        serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    if let Ok(mut impostor) = UnixStream::connect(binding_socket) {
+        let _ = writeln!(impostor, "{report}");
+        let mut answer = String::new();
+        let _ = std::io::BufRead::read_line(&mut BufReader::new(impostor), &mut answer);
+        assert!(
+            answer.is_empty(),
+            "a different PID received a binding receipt"
+        );
+    }
+    let snapshot = result(call(&mut desktop, 4, "agent.status", json!({})));
+    assert!(snapshot["agents"][0]["identity"]["conversation"].is_null());
+    std::fs::write(fixture.path().join("bind"), []).unwrap();
+    wait_for_file(&fixture.path().join("bound"));
+    result(call(&mut desktop, 5, "desktop.detach", json!({})));
+    drop(desktop);
+    drop(writer);
+
+    let writer = state.writer().unwrap();
+    let mut desktop = connect(&socket);
+    managed_hello(&mut desktop);
+    let attached = desktop_attachment(&mut desktop, writer.generation());
+    let recovered = result(call(
+        &mut desktop,
+        3,
+        "agent.reconnect",
+        json!({"attachment": attached["attachment"], "boot": snapshot["boot"],
+               "terminal": terminal, "workspace": workspace, "harness": "pi", "conversation": report["id"]}),
+    ));
+    assert_eq!(recovered["identity"]["conversation"], report["id"]);
+    assert_eq!(recovered["terminal"], terminal);
+    assert!(server.0.try_wait().unwrap().is_none());
+    let resume = |conversation: &Value| {
+        json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "command": {"name": "Pi", "session": session, "program": "/usr/bin/python3",
+                        "cwd": fixture.path(), "geometry": [40, 10], "args": ["-c", script]},
+            "agent": {"harness": "pi", "workspace": workspace, "resume": true, "conversation": conversation}
+        })
+    };
+    let early = call(&mut desktop, 4, "agent.open", resume(&report["id"]));
+    assert_eq!(
+        early["error"]["code"],
+        guild_session::server::rpc::ADMISSION_REFUSED
+    );
+    result(call(
+        &mut desktop,
+        5,
+        "terminal.close",
+        json!({
+            "attachment": attached["attachment"], "terminal": terminal, "operation": operation(&attached)
+        }),
+    ));
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while result(call(&mut desktop, 6, "session.list", json!({})))["sessions"] != json!([]) {
+        assert!(
+            std::time::Instant::now() < until,
+            "previous Pi PTY was not reaped"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let wrong = call(
+        &mut desktop,
+        7,
+        "agent.open",
+        resume(&json!(Uuid::new_v4())),
+    );
+    assert_eq!(
+        wrong["error"]["code"],
+        guild_session::server::rpc::ADMISSION_REFUSED
+    );
+    let resumed = result(call(&mut desktop, 8, "agent.open", resume(&report["id"])));
+    assert_ne!(resumed["terminal"], terminal);
+    wait_for_file(&fixture.path().join("resumed"));
+    assert_ne!(
+        std::fs::read_to_string(fixture.path().join("bound")).unwrap(),
+        std::fs::read_to_string(fixture.path().join("resumed")).unwrap()
+    );
+    let inventory = result(call(&mut desktop, 9, "session.list", json!({})));
+    assert_eq!(
+        inventory["sessions"][0]["agent"]["conversation"],
+        report["id"]
+    );
+    result(call(
+        &mut desktop,
+        5,
+        "server.stop",
+        json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "boot": inventory["boot"], "inventory_revision": inventory["inventory_revision"]
+        }),
+    ));
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "server did not reap its Pi fixture"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -646,6 +871,7 @@ fn desktop_connection_opens_reads_and_reattaches_a_shell() {
         let terminal = client
             .open(&Command {
                 program: "/bin/sh".into(),
+                path: None,
                 cwd: fixture.path().into(),
                 name: "Shell".into(),
                 session: None,
@@ -757,6 +983,7 @@ fn a_custom_terminal_proxy_is_applied_to_a_disposable_pty() {
                     name: "Shell".into(),
                     session: None,
                     program: "/bin/sh".into(),
+                    path: None,
                     cwd: cwd.path().into(),
                     args: vec!["-c".into(), script.into()],
                     geometry: [40, 3],
@@ -810,6 +1037,7 @@ fn ordinary_login_shell_reports_its_working_directory_and_command_boundaries() {
         let terminal = client
             .open(&Command {
                 program: "/bin/zsh".into(),
+                path: None,
                 cwd: start.path().into(),
                 name: "Shell".into(),
                 session: None,
@@ -2681,6 +2909,7 @@ fn release_cat_and_build_log_throughput() {
         .open(&Request {
             name: "bench".into(),
             program: "/bin/sh".into(),
+            path: None,
             cwd: cwd.into(),
             session: None,
             args: vec!["-c".into(), instructions.into()],

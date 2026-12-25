@@ -80,7 +80,7 @@ test-live:
 # Bare cargo regression commands must first run cargo build -p guild-cli --bin guild
 # with the same target/profile (or explicitly supply GUILD_TEST_CLI for isolated tests).
 test-crate crate *ARGS:
-    if [ "{{crate}}" = guild-desktop ]; then cargo build -p guild-cli --bin guild; fi
+    if [ "{{crate}}" = guild-desktop ]; then cargo build -p guild-cli -p guild-server; fi
     cargo test -p {{crate}} {{ARGS}}
 
 # A quick compilation check.

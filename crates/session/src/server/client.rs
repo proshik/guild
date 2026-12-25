@@ -104,6 +104,8 @@ pub struct Command {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
     pub program: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     pub cwd: PathBuf,
@@ -159,6 +161,10 @@ pub struct Inventory {
 
 #[derive(Debug, Deserialize)]
 pub struct Entry {
+    #[serde(default)]
+    pub agent: Option<ManagedAgent>,
+    #[serde(default)]
+    pub agent_bound: bool,
     pub terminal: TerminalId,
     pub name: String,
     pub running: bool,

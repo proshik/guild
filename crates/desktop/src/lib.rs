@@ -1184,7 +1184,9 @@ impl Root {
             .unwrap_or_default();
         let mut root = Self::from_state(settings, load_desk(), cx);
         root.start_ide();
-        root.start_hooks();
+        root.start_hooks(
+            root::server::modes(cx).0 == Some(guild_session::server::local::Mode::Standalone),
+        );
         root.restore_tabs(cx);
         root
     }
@@ -1581,6 +1583,9 @@ impl Root {
             let conflict_resolution = cx.background_executor().spawn(async {
                 crate::git::finish_resolution_shutdown();
             });
+            if root.capture_server_bindings(cx) {
+                root.write();
+            }
             root.stop_every_process(cx);
             // The merge requests' refreshes are aborted — their glab
             // children asked to end with SIGTERM — and their threads waited

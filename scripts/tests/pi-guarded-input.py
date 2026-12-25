@@ -126,7 +126,7 @@ def check(cli: Path, transport=False):
         socket_path = root / "r.sock"
         if transport:
             env.update(PROBE_SOCKET=str(socket_path),
-                       PROBE_DELIVERY=(HOOKS / "pi-delivery.mjs").as_uri())
+                       PROBE_DELIVERY=(HOOKS.parents[2] / "terminal/assets/pi/pi-delivery.mjs").as_uri())
         argv = ["node", str(BRIDGE)]
         try:
             verified = subprocess.run([*argv, "--check", str(cli)], check=True,

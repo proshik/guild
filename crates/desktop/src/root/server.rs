@@ -3,9 +3,12 @@
 use crate::terminal::view::TerminalTab;
 use gpui::{App, Entity, Global, WeakEntity};
 use guild_session::{
-    SessionId,
+    HarnessKind, SessionId, SessionRecord, Settings, WorkspaceId,
     server::{
-        client::{Client, Command, Display, Error, Inventory, TerminalId},
+        client::{
+            AgentReceipt, AgentReconnect, Client, Command, Display, Error, Inventory, ManagedAgent,
+            TerminalId,
+        },
         handshake::Endpoint,
         local::{DesktopWriter, LeaseError, Mode, RuntimeLease, StateDirectory},
         rpc,
@@ -233,6 +236,186 @@ pub(crate) fn interrupt_preview_connection(cx: &App) {
 
 pub(crate) const UNAVAILABLE: &str =
     "This action is unavailable with the selected terminal backend.";
+
+pub(crate) struct ManagedLaunch {
+    pub record: SessionRecord,
+    pub settings: Settings,
+    pub conversation: guild_session::Conversation,
+    pub geometry: [u16; 2],
+    pub network: guild_session::network::Network,
+}
+
+impl ManagedLaunch {
+    fn command(&self, state: &Path) -> Result<(Command, ManagedAgent), String> {
+        use guild_session::{Conversation, network::Scope, server::client::TerminalProxy};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let harness = self
+            .record
+            .runs
+            .harness()
+            .expect("managed launch has a harness");
+        let resume = matches!(self.conversation, Conversation::Resume(_));
+        if !self.settings.launch_prefixes.get(harness).trim().is_empty()
+            || !self
+                .settings
+                .launch_arguments
+                .get(harness)
+                .trim()
+                .is_empty()
+        {
+            return Err("Experimental server cannot verify this custom harness launch.".into());
+        }
+        let path = guild_session::login_path::path_or_inherited();
+        let program = std::env::split_paths(&path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(harness.program()))
+            .find(|file| {
+                file.metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+            .ok_or_else(|| format!("{} is not on the login PATH.", harness.program()))?;
+        let environment = self
+            .network
+            .agent_environment(harness)
+            .map_err(str::to_owned)?;
+        let proxy = if environment.is_empty() {
+            None
+        } else {
+            let proxy = self
+                .network
+                .policy(Scope::Agent)
+                .map_err(str::to_owned)?
+                .or_else(|| self.network.custom().ok())
+                .filter(|proxy| proxy.environment() == environment)
+                .ok_or("Experimental server cannot preserve this harness's proxy policy.")?;
+            Some(TerminalProxy::new(&proxy))
+        };
+        let identity = ManagedAgent {
+            harness,
+            workspace: self.record.workspace,
+            resume,
+            conversation: (resume || harness == HarnessKind::Claude)
+                .then(|| self.conversation.id().to_owned()),
+        };
+        let mut args = crate::terminal::view::server_agent_args(
+            harness,
+            &self.record,
+            &self.conversation,
+            &self.settings,
+        )?;
+        if harness == HarnessKind::Claude {
+            let installed = crate::hooks::install(&state.join("server-agent-hooks"))
+                .map_err(|err| err.to_string())?;
+            args.push("--settings".into());
+            args.push(
+                installed
+                    .settings
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "Invalid Claude settings path.")?,
+            );
+        }
+        Ok((
+            Command {
+                name: harness.program().into(),
+                session: Some(self.record.id),
+                program,
+                path: Some(path),
+                args,
+                cwd: self.record.cwd.clone(),
+                geometry: self.geometry,
+                display: Display::default(),
+                proxy,
+            },
+            identity,
+        ))
+    }
+}
+
+pub(crate) enum ManagedOpen {
+    Launch(Box<ManagedLaunch>),
+    Reconnect(AgentReconnect),
+}
+
+pub(crate) fn agent(cx: &App, managed: ManagedOpen) -> Result<Remote, String> {
+    let backend = cx.global::<Backend>();
+    let worker = backend
+        .worker
+        .as_ref()
+        .ok_or_else(|| backend.error.clone().unwrap_or_else(|| UNAVAILABLE.into()))?;
+    worker.open_view(|slot| Request::Managed(managed, slot))
+}
+
+impl crate::Root {
+    pub(super) fn open_managed_server_agent(
+        &self,
+        id: SessionId,
+        conversation: Option<guild_session::Conversation>,
+        restore: bool,
+        cx: &mut gpui::Context<Self>,
+    ) -> crate::Body {
+        let open = self.desk.session(id).and_then(|record| {
+            let harness = record.runs.harness()?;
+            if restore {
+                let target = record.server_runtime.as_ref()?;
+                if target.terminal.session != id
+                    || target.workspace != record.workspace
+                    || target.harness != harness
+                {
+                    return None;
+                }
+                Some(ManagedOpen::Reconnect(target.clone()))
+            } else {
+                let conversation = conversation?;
+                let fresh = matches!(conversation, guild_session::Conversation::New(_));
+                if !fresh && harness != HarnessKind::Pi {
+                    return None;
+                }
+                let size = self.start_size.get();
+                Some(ManagedOpen::Launch(Box::new(ManagedLaunch {
+                    record: record.clone(),
+                    settings: self.session_launch_settings(id),
+                    conversation,
+                    geometry: [
+                        size.cols.clamp(2, 512) as u16,
+                        size.rows.clamp(1, 256) as u16,
+                    ],
+                    network: crate::network::snapshot(),
+                })))
+            }
+        });
+        let Some(open) = open else {
+            return crate::Body::Broken {
+                session: id,
+                reason: "No qualified managed runtime matches this tab.".into(),
+            };
+        };
+        let record = self.desk.session(id).expect("managed session has a record");
+        let look = crate::terminal::view::Look::of(&self.settings, self.theme);
+        match crate::terminal::view::open_server_agent(
+            open,
+            &record.cwd,
+            look,
+            &self.start_size,
+            cx,
+        ) {
+            Ok(view) => {
+                let facts = view.read(cx).facts().clone();
+                facts.listen(cx.entity_id());
+                crate::Body::Terminal {
+                    session: id,
+                    view,
+                    facts,
+                }
+            }
+            Err(reason) => crate::Body::Broken {
+                session: id,
+                reason,
+            },
+        }
+    }
+}
 
 pub(crate) fn shell(
     cx: &App,
@@ -465,9 +648,13 @@ impl Worker {
     }
 
     fn open(&self, session: SessionId, command: Option<Command>) -> Result<Remote, String> {
+        self.open_view(|slot| Request::Open(session, command, slot))
+    }
+
+    fn open_view(&self, build: impl FnOnce(Arc<Slot>) -> Request) -> Result<Remote, String> {
         let slot = Arc::new(Slot::default());
         self.requests
-            .try_send(Request::Open(session, command, slot.clone()))
+            .try_send(build(slot.clone()))
             .map_err(|_| "The session server cannot accept another request.".to_owned())?;
         Ok(Remote {
             slot,
@@ -529,6 +716,7 @@ enum Request {
     Inventory(ResultSender<Inventory>),
     Restart(Uuid, u64, ResultSender<Restarted>),
     Open(SessionId, Option<Command>, Arc<Slot>),
+    Managed(ManagedOpen, Arc<Slot>),
     Input(Weak<Slot>, u64, Vec<u8>, Option<PastePermit>),
 }
 
@@ -555,6 +743,7 @@ enum CloseState {
 
 #[derive(Default)]
 struct Slot {
+    binding: Mutex<Option<AgentReconnect>>,
     close: Mutex<CloseState>,
     paste_notice: Mutex<Option<String>>,
     changed: Arc<Notify>,
@@ -589,6 +778,10 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    pub(crate) fn binding(&self) -> Option<AgentReconnect> {
+        self.slot.binding.lock().unwrap().clone()
+    }
+
     pub fn scroll_for(&self, screen: &Screen) -> usize {
         self.scroll_anchor
             .filter(|(epoch, _)| *epoch == screen.header.epoch)
@@ -782,22 +975,84 @@ struct Attachment {
     session: SessionId,
     terminal: Option<(Uuid, TerminalId)>,
     open_boot: Option<Uuid>,
+    agent: Option<(HarnessKind, WorkspaceId)>,
+    lookup: Option<AgentLookup>,
     slot: Arc<Slot>,
     projection: Projection,
     fit: Option<Fit>,
 }
 
+enum AgentLookup {
+    Receipt(Box<AgentReceipt>),
+    Reconnect(AgentReconnect),
+}
+
 impl Attachment {
     fn reconcile(&mut self, inventory: &Inventory) {
-        if self.terminal.is_none()
+        if self.agent.is_none()
+            && self.terminal.is_none()
             && self.open_boot.is_none_or(|boot| boot == inventory.boot)
             && let Some(entry) = inventory.sessions.iter().find(|entry| {
-                entry.terminal.session == self.session
+                entry.agent.is_none()
+                    && entry.terminal.session == self.session
                     && (!entry.closing || self.slot.close_deadline().is_some())
             })
         {
             self.terminal = Some((inventory.boot, entry.terminal));
         }
+    }
+
+    fn record_binding(&self, inventory: &Inventory) {
+        let Some((harness, workspace)) = self.agent else {
+            return;
+        };
+        let Some((boot, terminal)) = self.terminal else {
+            return;
+        };
+        if boot != inventory.boot {
+            return;
+        }
+        let identity = inventory.sessions.iter().find_map(|entry| {
+            if entry.terminal != terminal || !entry.running || entry.closing || !entry.agent_bound {
+                return None;
+            }
+            entry
+                .agent
+                .as_ref()
+                .filter(|identity| identity.harness == harness && identity.workspace == workspace)
+        });
+        if let Some(conversation) = identity.and_then(|identity| identity.conversation.as_ref()) {
+            *self.slot.binding.lock().unwrap() = Some(AgentReconnect {
+                boot,
+                terminal,
+                workspace,
+                harness,
+                conversation: conversation.clone(),
+            });
+        }
+    }
+
+    fn resolve_agent(&mut self, client: &mut Client) -> Result<(), Error> {
+        let Some(lookup) = &self.lookup else {
+            return Ok(());
+        };
+        let result = match lookup {
+            AgentLookup::Receipt(receipt) => client.agent_receipt(receipt),
+            AgentLookup::Reconnect(target) => {
+                client.reconnect_agent(target).map(|agent| agent.terminal)
+            }
+        };
+        match result {
+            Ok(terminal) => self.terminal = Some((client.endpoint().boot, terminal)),
+            Err(error) if !error.definite_refusal() && !error.code(rpc::UNKNOWN_OUTCOME) => {
+                return Err(error);
+            }
+            Err(error) => self
+                .slot
+                .publish(None, false, Some(error.to_string()), Vec::new()),
+        }
+        self.lookup = None;
+        Ok(())
     }
 }
 
@@ -903,9 +1158,13 @@ impl Actor {
             let mut inventory = None;
             let checked = (|| {
                 if let Some(client) = client.as_mut() {
+                    for view in &mut self.views {
+                        view.resolve_agent(client)?;
+                    }
                     let boot = client.endpoint().boot;
                     if self.views.iter().any(|view| {
-                        view.terminal.is_none()
+                        view.agent.is_none()
+                            && view.terminal.is_none()
                             && view.open_boot.is_none_or(|expected| expected == boot)
                     }) {
                         let current = client.inventory()?;
@@ -924,7 +1183,10 @@ impl Actor {
             if let Some(connected) = client.as_mut() {
                 let checked = self.refresh(connected).and_then(|()| {
                     if Instant::now() >= heartbeat {
-                        connected.inventory()?;
+                        let inventory = connected.inventory()?;
+                        for view in &self.views {
+                            view.record_binding(&inventory);
+                        }
                         heartbeat = Instant::now() + Duration::from_millis(500);
                     }
                     Ok(())
@@ -1051,6 +1313,8 @@ impl Actor {
                     session,
                     terminal: None,
                     open_boot: None,
+                    agent: None,
+                    lookup: None,
                     slot: shared,
                     projection: Projection::default(),
                     fit: None,
@@ -1076,6 +1340,94 @@ impl Actor {
                             attachment.open_boot = Some(boot);
                             self.views.push(attachment);
                             return Err(error);
+                        }
+                    }
+                }
+                self.views.push(attachment);
+            }
+            Request::Managed(open, slot) => {
+                if Arc::strong_count(&slot) == 1 || slot.close_deadline().is_some() {
+                    if slot.close_deadline().is_some() {
+                        slot.finish_close(Ok(()));
+                    }
+                    return Ok(());
+                }
+                let (session, harness, workspace) = match &open {
+                    ManagedOpen::Launch(plan) => (
+                        plan.record.id,
+                        plan.record
+                            .runs
+                            .harness()
+                            .expect("managed launch has a harness"),
+                        plan.record.workspace,
+                    ),
+                    ManagedOpen::Reconnect(target) => {
+                        (target.terminal.session, target.harness, target.workspace)
+                    }
+                };
+                let mut attachment = Attachment {
+                    session,
+                    agent: Some((harness, workspace)),
+                    terminal: None,
+                    open_boot: None,
+                    lookup: None,
+                    slot,
+                    projection: Projection::default(),
+                    fit: None,
+                };
+                match open {
+                    ManagedOpen::Reconnect(target) => {
+                        attachment.lookup = Some(AgentLookup::Reconnect(target));
+                    }
+                    ManagedOpen::Launch(plan) => {
+                        let Some(client) = client.as_mut() else {
+                            attachment.slot.publish(
+                                None,
+                                false,
+                                Some(UNAVAILABLE.into()),
+                                Vec::new(),
+                            );
+                            return Ok(());
+                        };
+                        let (command, identity) = match plan.command(self.state.path()) {
+                            Ok(launch) => launch,
+                            Err(reason) => {
+                                attachment
+                                    .slot
+                                    .publish(None, false, Some(reason), Vec::new());
+                                return Ok(());
+                            }
+                        };
+                        match client.open_agent(command, identity) {
+                            Ok(open) => match open.outcome {
+                                Ok(terminal) => {
+                                    attachment.terminal = Some((client.endpoint().boot, terminal))
+                                }
+                                Err(error) if !error.definite_refusal() => {
+                                    attachment.lookup =
+                                        Some(AgentLookup::Receipt(Box::new(open.receipt)));
+                                    self.views.push(attachment);
+                                    return Err(error);
+                                }
+                                Err(error) => {
+                                    attachment.slot.publish(
+                                        None,
+                                        false,
+                                        Some(error.to_string()),
+                                        Vec::new(),
+                                    );
+                                    return Ok(());
+                                }
+                            },
+                            Err(error) => {
+                                attachment.slot.publish(
+                                    None,
+                                    false,
+                                    Some(error.to_string()),
+                                    Vec::new(),
+                                );
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -1239,6 +1591,9 @@ impl Actor {
             }
             let slot = &view.slot;
             let Some((owned_boot, terminal)) = view.terminal else {
+                if view.agent.is_some() {
+                    continue;
+                }
                 let problem = match view.open_boot {
                     Some(expected) if expected != boot => {
                         "The shell was opened on the previous server."
@@ -1425,6 +1780,8 @@ mod tests {
         let mut attachment = Attachment {
             session,
             open_boot: Some(boot),
+            agent: None,
+            lookup: None,
             terminal: None,
             slot: Arc::new(Slot::default()),
             projection: Projection::default(),
@@ -1434,6 +1791,8 @@ mod tests {
             boot: observed,
             inventory_revision: 1,
             sessions: vec![Entry {
+                agent: None,
+                agent_bound: false,
                 terminal: id,
                 name: "Shell".into(),
                 running: true,
@@ -1451,9 +1810,266 @@ mod tests {
             false,
         ));
         attachment.reconcile(&inventory(boot, terminal, true));
-        assert!(attachment.terminal.is_none());
+        let managed: Inventory = serde_json::from_value(serde_json::json!({
+            "boot": boot, "inventory_revision": 1,
+            "sessions": [{"terminal": terminal, "name": "Claude", "running": true,
+                "closing": false, "cleanup_unverified": false, "agent": {
+                    "harness": "claude", "workspace": Uuid::new_v4(),
+                    "conversation": Uuid::new_v4().to_string(), "resume": false
+                }}]
+        }))
+        .unwrap();
+        attachment.reconcile(&managed);
+        assert!(
+            attachment.terminal.is_none(),
+            "shell restore cannot recover a managed process"
+        );
         attachment.reconcile(&inventory(boot, terminal, false));
         assert_eq!(attachment.terminal, Some((boot, terminal)));
+    }
+
+    #[test]
+    fn isolated_managed_server_tabs_reattach_all_four_harnesses() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = tempfile::Builder::new()
+            .prefix("gld-ms-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let dir = fixture.path();
+        for child in ["bin", "home", "state", "project"] {
+            std::fs::create_dir(dir.join(child)).unwrap();
+        }
+        std::fs::write(dir.join("project/.owned-gld-012-fixture"), []).unwrap();
+        for name in ["claude", "codex", "opencode", "pi"] {
+            let script = dir.join("bin").join(name);
+            std::fs::write(
+                &script,
+                include_bytes!("../../tests/fixtures/server-harness.py"),
+            )
+            .unwrap();
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "root::server::tests::managed_server_tabs_fixture",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("HOME", dir.join("home"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                    dir.join("bin").display()
+                ),
+            )
+            .env("SHELL", "/bin/sh")
+            .env("ZDOTDIR", dir.join("home"))
+            .env("CODEX_HOME", dir.join("home/.codex"))
+            .env("GUILD_STATE_DIR", dir.join("state"))
+            .env("GUILD_NO_GLOBAL_HOOKS", "1")
+            .env_remove("GUILD_SOCKET")
+            .env_remove("GUILD_SESSION")
+            .env_remove("GUILD_HOOK_SOCKET")
+            .env("GUILD_MANAGED_SERVER_FIXTURE", dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "run by isolated_managed_server_tabs_reattach_all_four_harnesses"]
+    fn managed_server_tabs_fixture(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use guild_session::{Desk, Runs, SessionMode};
+        struct Server(Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        fn until<T>(mut take: impl FnMut() -> Option<T>, why: &str) -> T {
+            let end = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Some(value) = take() {
+                    return value;
+                }
+                assert!(Instant::now() < end, "{why}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let dir =
+            std::path::PathBuf::from(std::env::var_os("GUILD_MANAGED_SERVER_FIXTURE").unwrap());
+        let checkout = dir.join("project").canonicalize().unwrap();
+        let state = StateDirectory::open(&dir.join("state")).unwrap();
+        state
+            .writer()
+            .unwrap()
+            .set_mode(Mode::ExperimentalServer)
+            .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("guild-server");
+        assert!(
+            binary.is_file(),
+            "build guild-server before running the Desktop fixture"
+        );
+        let mut server = Server(
+            std::process::Command::new(binary)
+                .arg("--state-dir")
+                .arg(state.path())
+                .spawn()
+                .unwrap(),
+        );
+        let socket = SocketPath::new(&state, Path::new("/tmp")).unwrap();
+        until(
+            || socket.path().exists().then_some(()),
+            "server did not publish the fixture socket",
+        );
+        let mut desk = Desk::default();
+        let project = desk.open_in(desk.active_workspace(), &checkout);
+        desk.look_at(Some(project), None);
+        let first = cx.update(|cx| {
+            DesktopStartup::qualify(state.path()).unwrap().install(cx);
+            cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
+        });
+        let boot = until(
+            || {
+                cx.update(|cx| match connection(cx) {
+                    Some(Connection::Running { boot }) => Some(boot),
+                    _ => None,
+                })
+            },
+            "Desktop did not attach to the fixture server",
+        );
+        let runs = [
+            Runs::Claude(SessionMode::Terminal),
+            Runs::Codex(SessionMode::Terminal),
+            Runs::OpenCode(SessionMode::Terminal),
+            Runs::Pi(SessionMode::Terminal),
+        ];
+        first.update(cx, |root, cx| {
+            for runs in runs {
+                root.open_tab(project, runs, cx);
+            }
+        });
+        let saved = until(
+            || {
+                first.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    let saved: Vec<_> = root
+                        .desk
+                        .sessions()
+                        .filter_map(|session| session.server_runtime.clone())
+                        .collect();
+                    (saved.len() == 4).then_some(saved)
+                })
+            },
+            "some managed tabs never recorded their bound conversation",
+        );
+        let markers = |targets: &[AgentReconnect]| {
+            targets
+                .iter()
+                .map(|target| {
+                    let path = checkout.join(format!(".gld012-{}.json", target.harness.program()));
+                    let witness: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    assert_eq!(witness["conversation"], target.conversation);
+                    assert_eq!(target.boot, boot);
+                    witness
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = markers(&saved);
+        first.update(cx, |root, cx| {
+            for target in &saved {
+                let (answer, result) = mpsc::channel();
+                root.submit_agent_prompt(target.terminal.session, "must not reach the PTY", super::super::agent_submit::Origin::Command, answer, cx);
+                assert!(matches!(result.try_recv(), Ok(guild_session::command::Answer::Refused { because }) if because == UNAVAILABLE));
+            }
+            root.stop_every_process(cx);
+        });
+        let desk = guild_session::persist::load(&state.path().join("workspace.json"));
+        assert_eq!(
+            desk.sessions()
+                .filter(|record| record.server_runtime.is_some())
+                .count(),
+            4
+        );
+        drop(first);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        let second = cx.update(|cx| {
+            DesktopStartup::qualify(state.path()).unwrap().install(cx);
+            cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
+        });
+        second.update(cx, |root, cx| {
+            for target in &saved {
+                root.restore_tab(target.terminal.session, cx);
+            }
+        });
+        until(
+            || {
+                second.read_with(cx, |root, cx| {
+                    let attached = root
+                        .tabs
+                        .iter()
+                        .flat_map(crate::Tab::bodies)
+                        .filter_map(|body| {
+                            let crate::Body::Terminal { view, .. } = body else {
+                                return None;
+                            };
+                            let terminal = view.read(cx);
+                            let remote = terminal.server_view()?;
+                            remote.snapshot().live.then(|| remote.binding()).flatten()
+                        })
+                        .collect::<Vec<_>>();
+                    saved
+                        .iter()
+                        .all(|target| attached.contains(target))
+                        .then_some(())
+                })
+            },
+            "replacement Desktop did not project the four original runtimes",
+        );
+        assert_eq!(markers(&saved), before);
+        assert!(server.0.try_wait().unwrap().is_none());
+        drop(second);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        let writer = state.writer().unwrap();
+        let expected = Endpoint::local(&state, "fixture").unwrap();
+        let mut client = until(
+            || {
+                Client::connect(
+                    &socket,
+                    &expected.identity,
+                    writer.generation(),
+                    Stop::new().unwrap(),
+                )
+                .ok()
+            },
+            "could not reattach to stop the fixture server",
+        );
+        assert_eq!(client.peer_pid(), server.0.id());
+        let inventory = client.inventory().unwrap();
+        assert_eq!(inventory.sessions.len(), 4);
+        client
+            .guarded_stop(inventory.boot, inventory.inventory_revision)
+            .unwrap();
+        assert!(until(|| server.0.try_wait().unwrap(), "server did not stop").success());
     }
 
     #[gpui::test]

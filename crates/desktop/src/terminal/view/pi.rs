@@ -1,6 +1,5 @@
 //! Per-launch material and identity for the native Pi terminal.
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use guild_session::status::Reported;
@@ -18,40 +17,9 @@ pub(super) fn prepare(
     prompt: Option<&str>,
     managed: Option<&crate::root::pi_managed::PiLaunch>,
 ) -> io::Result<(tempfile::TempDir, Tracker)> {
-    let cwd = cwd.canonicalize()?;
-    let dir = tempfile::Builder::new()
-        .prefix("guild-pi-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()?;
-    let launch_path = dir.path().canonicalize()?;
-    let input = launch_path.join("input");
-    let delivery_socket = launch_path.join(delivery::SOCKET);
-    std::fs::write(launch_path.join("delivery.mjs"), delivery::EXTENSION)?;
-    if let Some(prompt) = prompt {
-        std::fs::write(&input, prompt)?;
-    }
-    std::fs::write(
-        launch_path.join("managed-session.mjs"),
-        include_str!("../../../assets/hooks/pi-managed-session.mjs"),
+    let (dir, cwd, delivery_socket) = guild_terminal::terminal::pi_managed::prepare_extension(
+        command, session, runtime, cwd, socket, prompt, managed,
     )?;
-    let config = serde_json::to_string(&serde_json::json!({
-        "cwd": cwd,
-        "socket": socket,
-        "session": session,
-        "runtime": runtime,
-        "prompt": prompt.map(|_| input),
-        "delivery": delivery_socket,
-        "directory": managed.map(|launch| &launch.directory),
-        "bindingSocket": managed.map(|launch| launch.binding_path()),
-        "instructions": guild_session::command::SESSION_PROMPT,
-    }))?;
-    let extension = launch_path.join("guild.mjs");
-    std::fs::write(
-        &extension,
-        include_str!("../../../assets/hooks/pi.mjs").replace("__GUILD_PI_LAUNCH__", &config),
-    )?;
-    command.arg("--extension");
-    command.arg(extension);
     Ok((
         dir,
         Tracker {

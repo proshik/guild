@@ -153,6 +153,32 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
   recovery fixture passed when rerun alone with fresh private state; the
   failures are unclassified. The separate server control suite passed (37
   tests, 1 opt-in ignored), as did all 4 server transport tests.
+- Interactive Desktop launch and restoration now use the same server worker as
+  the shell path without sharing shell reconciliation. The worker inspects an
+  uncertain managed admission without resubmitting it, and Desktop persists an
+  exact target only after the harness confirms the conversation. Restoration is
+  attachment, not a new launch. Managed command input remains refused.
+- Pi shares the existing exec gate, native binding socket and ownership journal
+  between Standalone and the server. A real server-process fixture takes a Pi
+  stand-in through binding, Desktop reattachment, refusal to replace the live
+  owner, refusal of a different conversation, cleanup and sealed stopped
+  recovery. The server accepts the binding only from the exact owned PTY PID.
+- The Desktop socket/PTY fixture calls the production tab launch path for four
+  stand-ins and replaces the Desktop writer. Native menu and Cmd+Q remain
+  unverified; use the isolated manual procedure in `docs/desktop-dev.md`.
+  Stopped recovery for Claude Code, Codex and OpenCode, automatic managed
+  submission, Desktop status/chime parity, the IDE adapter, jobs and overlays
+  are still open. This checkpoint introduces no change to decision 61.
+- The full isolated `just check` passed format, Clippy, dependency boundaries
+  and the new four-harness Desktop fixture. It stopped in the Desktop library
+  suite (1,125 passed, 3 failed, 353 ignored) on
+  `a_header_s_indicator_change_notifies_the_root` (still checking),
+  `isolated_live_harness_limitations_name_the_actual_adapter` (OpenCode version
+  probe unavailable) and
+  `authenticated_restart_uses_original_deadline_and_cancellation` (missing
+  start marker). All three passed when rerun individually from the same
+  Desktop test binary with fresh private state. The reason for the failures
+  in the full run is unclassified; no unrelated repair was made.
 
 ## Checks
 

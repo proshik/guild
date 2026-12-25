@@ -6,6 +6,8 @@
 pub mod emulator;
 pub mod failure;
 pub mod ownership;
+pub mod pi_managed;
+pub mod pi_runtime;
 pub mod program_status;
 pub mod reply;
 pub mod resize;

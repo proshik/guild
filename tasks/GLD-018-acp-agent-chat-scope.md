@@ -62,13 +62,15 @@ are isolated from one another.
 **Agreed with the person (2026-12-25):** OpenCode is first; Chat offers
 only one-time permission decisions.
 
-The four Penpot boards below establish the approved visual direction.
-Interaction details not shown and the client split remain proposals. This
-approval does not authorize implementation, publication or external review.
+The four Penpot boards below establish the approved visual direction. The
+Desktop interaction and the client split below are also approved. The
+additional states described in the interaction are not confirmed Penpot
+boards. These approvals do not authorize implementation, publication or
+external review; external review was deferred.
 
 ## Acceptance
 
-- [ ] WHEN the task is taken THEN a mockup (Guild's components and tokens) and
+- [x] WHEN the task is taken THEN a mockup (Guild's components and tokens) and
       the open choices are put to the person, and the approved shape recorded
       before code; the rollout below scopes the work, not the open UI choices.
 - [ ] WHEN the official Rust `agent-client-protocol` SDK is evaluated THEN its
@@ -149,7 +151,7 @@ any supported operations use authorized server-owned terminals in the same
 scope. Not advertising a capability is not an OS sandbox: tools and configured
 plugins may still act using the agent process's ordinary access.
 
-### Desktop interaction proposal
+### Desktop interaction
 
 Use the existing `+` menu to open **OpenCode Chat** separately from Terminal;
 do not change the default launcher. Only offer a live Chat path for an eligible
@@ -237,11 +239,13 @@ Screens are outside this proposal.
   login. Terminal is a separate launch, not a view switch or resume guarantee.
   The server's lifetime still follows [GLD-013](GLD-013-session-server-keep-running.md).
 
-### Client slices (proposed, no cards filed)
+### Client slices (approved, no cards filed)
 
 All require [GLD-099](GLD-099-server-acp-runtime.md); its own prerequisites
 remain GLD-018 and GLD-015. These are local Guild protocol clients, not ACP
-peers. None is a parity gate or expands a terminal-only or remote slice.
+peers. Only Desktop starts new Chat sessions in the first release; TUI and
+`guild` attach to existing sessions. None is a parity gate or expands a
+terminal-only or remote slice.
 
 | Slice | Client base | First actions |
 | --- | --- | --- |
@@ -251,16 +255,16 @@ peers. None is a parity gate or expands a terminal-only or remote slice.
 
 ## Plan
 
-1. Record the approved visual direction from the four linked Penpot boards
-   (done). Confirm the remaining interaction details and the client split;
-   review any additional states separately before implementing them.
+1. Record the approved visual direction, Desktop interaction and client split
+   (done). Additional visual states need their own approval before they are
+   implemented.
 2. Review this card once with an independent architectural reviewer only after
    separate authorization for the review route. Verify findings against the
    agreed behavior and update only this design. No code review, implementation
    or live provider call.
-3. With approval of the client split, file the three dependent slices. Keep
-   the runtime and permission contracts under decision 61 and GLD-010;
-   no change to the lasting decision is proposed here.
+3. After the spec review, file the three agreed dependent slices. Keep the
+   runtime and permission contracts under decision 61 and GLD-010; no change
+   to the lasting decision is proposed here.
 
 ## Checks
 

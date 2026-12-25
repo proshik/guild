@@ -371,6 +371,11 @@ impl Ledger {
         self.finish_with_state(request, state, None)
     }
 
+    /// Settle a reserved delivery whose exact result could not be recovered.
+    pub fn finish_unknown(&mut self, request: &Attempt) -> Result<Receipt, String> {
+        self.finish_with_state(request, State::DeliveryUnknown, None)
+    }
+
     fn finish_with_state(
         &mut self,
         request: &Attempt,

@@ -10,6 +10,12 @@ use guild_session::{
     resume_handoff::{self, Attempt, Receipt},
 };
 
+pub(crate) struct PendingServerStartup {
+    attempt: Attempt,
+    outcome: tokio::sync::oneshot::Receiver<super::server::StartupOutcome>,
+    answer: std::sync::mpsc::Sender<Answer>,
+}
+
 fn reply(result: Result<Receipt, String>) -> Answer {
     match result {
         Ok(receipt) => Answer::SessionContinuation {
@@ -328,6 +334,16 @@ impl Root {
         &self,
         record: &guild_session::SessionRecord,
     ) -> Result<(), String> {
+        self.continuation_checkout(record)?;
+        if self.hook_launch().is_none() {
+            return Err(
+                "Guild session provenance is unavailable; continuation was not launched".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn continuation_checkout(&self, record: &guild_session::SessionRecord) -> Result<(), String> {
         if !record.cwd.is_absolute() || !record.cwd.is_dir() {
             return Err("cwd_unavailable: task cwd is not an available absolute directory".into());
         }
@@ -337,11 +353,6 @@ impl Root {
             .is_none_or(|p| !record.cwd.starts_with(&p.path))
         {
             return Err("worktree_binding: task no longer belongs to its project directory".into());
-        }
-        if self.hook_launch().is_none() {
-            return Err(
-                "Guild session provenance is unavailable; continuation was not launched".into(),
-            );
         }
         Ok(())
     }
@@ -412,6 +423,13 @@ impl Root {
         answer: std::sync::mpsc::Sender<Answer>,
         cx: &mut Context<Self>,
     ) {
+        if super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            let prepared = self.continuation_attempt(session, key, prompt, caller, front);
+            self.command_server_startup(prepared, prompt, front, answer, cx);
+            return;
+        }
         let prepared = (|| {
             super::server::require_embedded(cx).map_err(|err| err.to_string())?;
             let attempt = self.continuation_attempt(session, key, prompt, caller, front)?;
@@ -526,6 +544,116 @@ impl Root {
         })
         .detach();
     }
+    fn command_server_startup(
+        &mut self,
+        prepared: Result<Attempt, String>,
+        prompt: &str,
+        front: bool,
+        answer: std::sync::mpsc::Sender<Answer>,
+        cx: &mut Context<Self>,
+    ) {
+        use super::server::{Connection, Startup};
+        let prepared = prepared.and_then(|attempt| {
+            if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
+                return Ok((attempt, Some(receipt)));
+            }
+            if attempt.path != Some(resume_handoff::DeliveryPath::Startup)
+                || !matches!(
+                    attempt.kind(),
+                    guild_session::HarnessKind::Claude | guild_session::HarnessKind::Codex
+                )
+                || !matches!(
+                    self.continuation_runtime(attempt.session, cx)?,
+                    Runtime::Closed
+                )
+            {
+                return Err(
+                    "Server startup requires a closed Claude or Codex task; no input sent".into(),
+                );
+            }
+            let record = self
+                .desk
+                .session(attempt.session)
+                .ok_or("Task is not in this window")?;
+            self.continuation_checkout(record)?;
+            let Some(Connection::Running { boot }) = super::server::connection(cx) else {
+                return Err(super::server::UNAVAILABLE.into());
+            };
+            if !record.server_runtime.as_ref().is_some_and(|target| {
+                target.boot == boot
+                    && target.terminal.session == attempt.session
+                    && target.workspace == record.workspace
+                    && target.harness == attempt.kind()
+                    && target.conversation == attempt.conversation
+            }) {
+                return Err("No exact stopped server runtime matches this task".into());
+            }
+            let (receipt, fresh) = self.continuation_receipts.reserve(&attempt)?;
+            Ok((attempt, (!fresh).then_some(receipt)))
+        });
+        let attempt = match prepared {
+            Ok((attempt, None)) => attempt,
+            Ok((_, Some(receipt))) => {
+                let _ = answer.send(reply(Ok(receipt)));
+                return;
+            }
+            Err(error) => {
+                let _ = answer.send(reply(Err(error)));
+                return;
+            }
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let startup = Startup {
+            prompt: prompt.into(),
+            answer: sender,
+        };
+        if self
+            .reopen_server_startup(
+                attempt.session,
+                Conversation::Resume(attempt.conversation.clone()),
+                startup,
+                front,
+                cx,
+            )
+            .is_none()
+        {
+            let result = self.continuation_receipts.finish(&attempt, false);
+            let _ = answer.send(reply(result.and(Err("Server task did not open".into()))));
+            return;
+        }
+        self.pending_server_startups.push(PendingServerStartup {
+            attempt,
+            outcome: receiver,
+            answer,
+        });
+    }
+
+    pub(super) fn settle_server_startups(&mut self) {
+        use super::server::StartupOutcome;
+        use tokio::sync::oneshot::error::TryRecvError;
+        self.pending_server_startups.retain_mut(|pending| {
+            let outcome = match pending.outcome.try_recv() {
+                Ok(outcome) => outcome,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Closed) => StartupOutcome::Unknown,
+            };
+            let result = match outcome {
+                StartupOutcome::Launched => {
+                    self.continuation_receipts.finish(&pending.attempt, true)
+                }
+                StartupOutcome::Refused(reason) => self
+                    .continuation_receipts
+                    .finish(&pending.attempt, false)
+                    .and(Err(reason)),
+                StartupOutcome::Unknown => {
+                    self.continuation_receipts.finish_unknown(&pending.attempt)
+                }
+            };
+            let _ = pending.answer.send(reply(result));
+            false
+        });
+    }
+
     fn continuation_service_launch(&self, id: guild_session::SessionId) -> bool {
         let settings = self.session_launch_settings(id);
         let kind = guild_session::HarnessKind::OpenCode;

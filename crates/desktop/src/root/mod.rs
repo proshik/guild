@@ -82,7 +82,7 @@ pub(crate) mod transfers;
 
 pub(crate) mod repository_settings;
 
-mod resume_handoff;
+pub(crate) mod resume_handoff;
 
 #[cfg(feature = "adaptive-terminal-refresh")]
 mod terminal_visibility;

@@ -237,11 +237,23 @@ pub(crate) fn interrupt_preview_connection(cx: &App) {
 pub(crate) const UNAVAILABLE: &str =
     "This action is unavailable with the selected terminal backend.";
 
+pub(super) struct Startup {
+    pub prompt: String,
+    pub answer: oneshot::Sender<StartupOutcome>,
+}
+
+pub(super) enum StartupOutcome {
+    Launched,
+    Refused(String),
+    Unknown,
+}
+
 pub(crate) struct ManagedLaunch {
     pub record: SessionRecord,
     pub settings: Settings,
     pub conversation: guild_session::Conversation,
     previous: Option<AgentReconnect>,
+    startup: Option<Startup>,
     pub geometry: [u16; 2],
     pub network: guild_session::network::Network,
 }
@@ -354,6 +366,7 @@ impl crate::Root {
         id: SessionId,
         conversation: Option<guild_session::Conversation>,
         restore: bool,
+        startup: Option<Startup>,
         cx: &mut gpui::Context<Self>,
     ) -> crate::Body {
         let open = self.desk.session(id).and_then(|record| {
@@ -389,6 +402,7 @@ impl crate::Root {
                     settings: self.session_launch_settings(id),
                     conversation,
                     previous,
+                    startup,
                     geometry: [
                         size.cols.clamp(2, 512) as u16,
                         size.rows.clamp(1, 256) as u16,
@@ -1022,6 +1036,7 @@ struct Attachment {
     open_boot: Option<Uuid>,
     agent: Option<(HarnessKind, WorkspaceId)>,
     lookup: Option<AgentLookup>,
+    startup: Option<oneshot::Sender<StartupOutcome>>,
     slot: Arc<Slot>,
     projection: Projection,
     fit: Option<Fit>,
@@ -1033,6 +1048,12 @@ enum AgentLookup {
 }
 
 impl Attachment {
+    fn finish_startup(&mut self, outcome: StartupOutcome) {
+        if let Some(answer) = self.startup.take() {
+            let _ = answer.send(outcome);
+        }
+    }
+
     fn reconcile(&mut self, inventory: &Inventory) {
         if self.agent.is_none()
             && self.terminal.is_none()
@@ -1151,13 +1172,26 @@ impl Attachment {
             }
         };
         match result {
-            Ok(terminal) => self.terminal = Some((client.endpoint().boot, terminal)),
+            Ok(terminal) => {
+                self.terminal = Some((client.endpoint().boot, terminal));
+                self.finish_startup(StartupOutcome::Launched);
+            }
             Err(error) if !error.definite_refusal() && !error.code(rpc::UNKNOWN_OUTCOME) => {
                 return Err(error);
             }
-            Err(error) => self
-                .slot
-                .publish(None, false, Some(error.to_string()), Vec::new()),
+            Err(error) => {
+                self.finish_startup(
+                    if error.code(rpc::UNKNOWN_OUTCOME)
+                        || matches!(error, Error::AgentRuntimeChanged)
+                    {
+                        StartupOutcome::Unknown
+                    } else {
+                        StartupOutcome::Refused(error.to_string())
+                    },
+                );
+                self.slot
+                    .publish(None, false, Some(error.to_string()), Vec::new());
+            }
         }
         self.lookup = None;
         Ok(())
@@ -1433,6 +1467,7 @@ impl Actor {
                     open_boot: None,
                     agent: None,
                     lookup: None,
+                    startup: None,
                     slot: shared,
                     projection: Projection::default(),
                     fit: None,
@@ -1489,6 +1524,7 @@ impl Actor {
                     terminal: None,
                     open_boot: None,
                     lookup: None,
+                    startup: None,
                     slot,
                     projection: Projection::default(),
                     fit: None,
@@ -1497,8 +1533,13 @@ impl Actor {
                     ManagedOpen::Reconnect(target) => {
                         attachment.lookup = Some(AgentLookup::Reconnect(target));
                     }
-                    ManagedOpen::Launch(plan) => {
+                    ManagedOpen::Launch(mut plan) => {
+                        let prompt = plan.startup.take().map(|startup| {
+                            attachment.startup = Some(startup.answer);
+                            startup.prompt
+                        });
                         let Some(client) = client.as_mut() else {
+                            attachment.finish_startup(StartupOutcome::Refused(UNAVAILABLE.into()));
                             attachment.slot.publish(
                                 None,
                                 false,
@@ -1510,21 +1551,28 @@ impl Actor {
                         let (command, identity) = match plan.command(self.state.path()) {
                             Ok(launch) => launch,
                             Err(reason) => {
+                                attachment.finish_startup(StartupOutcome::Refused(reason.clone()));
                                 attachment
                                     .slot
                                     .publish(None, false, Some(reason), Vec::new());
                                 return Ok(());
                             }
                         };
-                        let outcome = if let Some(previous) = plan.previous {
-                            client.resume_agent(command, identity, previous)
-                        } else {
-                            client.open_agent(command, identity)
+                        let outcome = match (plan.previous, prompt) {
+                            (Some(previous), Some(prompt)) => {
+                                client.resume_agent_with_prompt(command, identity, previous, prompt)
+                            }
+                            (Some(previous), None) => {
+                                client.resume_agent(command, identity, previous)
+                            }
+                            (None, None) => client.open_agent(command, identity),
+                            (None, Some(_)) => Err(Error::AgentRuntimeChanged),
                         };
                         match outcome {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {
-                                    attachment.terminal = Some((client.endpoint().boot, terminal))
+                                    attachment.terminal = Some((client.endpoint().boot, terminal));
+                                    attachment.finish_startup(StartupOutcome::Launched);
                                 }
                                 Err(error) if !error.definite_refusal() => {
                                     attachment.lookup =
@@ -1533,6 +1581,8 @@ impl Actor {
                                     return Err(error);
                                 }
                                 Err(error) => {
+                                    attachment
+                                        .finish_startup(StartupOutcome::Refused(error.to_string()));
                                     attachment.slot.publish(
                                         None,
                                         false,
@@ -1543,6 +1593,8 @@ impl Actor {
                                 }
                             },
                             Err(error) => {
+                                attachment
+                                    .finish_startup(StartupOutcome::Refused(error.to_string()));
                                 attachment.slot.publish(
                                     None,
                                     false,
@@ -1905,6 +1957,7 @@ mod tests {
             open_boot: Some(boot),
             agent: None,
             lookup: None,
+            startup: None,
             terminal: None,
             slot: Arc::new(Slot::default()),
             projection: Projection::default(),
@@ -2573,6 +2626,125 @@ mod tests {
             inventory.sessions.len(),
             if resume_opencode { 4 } else { 3 }
         );
+        let mut desk = guild_session::persist::load(&state.path().join("workspace.json"));
+        let codex = desk
+            .sessions()
+            .filter_map(|record| record.server_runtime.clone())
+            .find(|target| target.harness == HarnessKind::Codex)
+            .unwrap();
+        client.close(codex.terminal).unwrap();
+        until(
+            || {
+                (!client
+                    .inventory()
+                    .unwrap()
+                    .sessions
+                    .iter()
+                    .any(|entry| entry.terminal == codex.terminal))
+                .then_some(())
+            },
+            "Codex did not retire before startup",
+        );
+        client.detach().unwrap();
+        drop(writer);
+        desk.close_session(codex.terminal.session);
+        desk.mark_task(codex.terminal.session);
+        let hook_dir = dir.join("cli-hooks");
+        let root = cx.update(|cx| {
+            DesktopStartup::qualify(state.path()).unwrap().install(cx);
+            let root = cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx));
+            root.update(cx, |root, _| root.attach_test_hooks(&hook_dir));
+            root
+        });
+        until(
+            || {
+                cx.update(|cx| {
+                    matches!(connection(cx), Some(Connection::Running { .. })).then_some(())
+                })
+            },
+            "Desktop did not attach for CLI startup",
+        );
+        let cli = std::env::var_os("GUILD_TEST_CLI")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("guild")
+            });
+        let prompt_file = dir.join("prompt.txt");
+        let prompt = "--literal λ $HOME";
+        std::fs::write(&prompt_file, prompt).unwrap();
+        let mut invoke = || {
+            let mut child = std::process::Command::new(&cli)
+                .args([
+                    "session",
+                    "resume",
+                    &codex.terminal.session.to_string(),
+                    "--request-id",
+                    "server-startup",
+                    "--from-file",
+                ])
+                .arg(&prompt_file)
+                .arg("--json")
+                .env("GUILD_SOCKET", hook_dir.join("h.sock"))
+                .env_remove("GUILD_SESSION")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            until(
+                || {
+                    root.update(cx, |root, cx| root.poll_status(cx));
+                    child.try_wait().unwrap()
+                },
+                "public resume did not answer",
+            );
+            child.wait_with_output().unwrap()
+        };
+        let first = invoke();
+        assert!(
+            first.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&first.stdout),
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(receipt["receipt"]["state"], "launched", "{receipt}");
+        let startup = checkout.join(".gld012-codex-startup.json");
+        let witness: serde_json::Value = until(
+            || {
+                std::fs::read(&startup)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            },
+            "startup prompt did not reach its PTY",
+        );
+        assert_eq!(witness["prompt"], prompt);
+        assert_eq!(witness["conversation"], codex.conversation);
+        let second = invoke();
+        assert!(
+            second.status.success(),
+            "{}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&second.stdout).unwrap(),
+            receipt
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(startup).unwrap()).unwrap(),
+            witness
+        );
+        root.update(cx, |root, cx| root.stop_every_process(cx));
+        drop(root);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        let writer = state.writer().unwrap();
+        let mut client = connect(&writer);
+        let inventory = client.inventory().unwrap();
         client
             .guarded_stop(inventory.boot, inventory.inventory_revision)
             .unwrap();

@@ -102,9 +102,11 @@ elif kind == "pi":
 else:
     raise AssertionError(kind)
 
-marker = cwd / (f".gld012-{kind}-resumed.json" if resuming else f".gld012-{kind}.json")
+prompt = option("--") if "--" in args else None
+suffix = "-startup" if prompt is not None else "-resumed" if resuming else ""
+marker = cwd / f".gld012-{kind}{suffix}.json"
 with marker.open("x") as output:
-    json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime), output)
+    json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt), output)
 print(f"GLD-012 {kind}: pid={os.getpid()} conversation={conversation}", flush=True)
 for line in sys.stdin:
     if line.strip() == "fixture-status":

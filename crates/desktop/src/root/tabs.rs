@@ -524,7 +524,7 @@ impl Root {
                     reason: super::server::UNAVAILABLE.into(),
                 }
             } else {
-                self.open_managed_server_agent(id, conversation, false, cx)
+                self.open_managed_server_agent(id, conversation, false, None, cx)
             }
         } else if matches!(runs, Runs::Pi(_)) {
             self.pending_pi_body(id, cwd, first, super::pi_managed::PiSource::Fresh, None, cx)
@@ -612,7 +612,7 @@ impl Root {
                     cx,
                 )
             } else {
-                self.open_managed_server_agent(id, None, true, cx)
+                self.open_managed_server_agent(id, None, true, None, cx)
             };
             self.adopt(Seat { workspace, project }, project, body, cx);
             return;
@@ -1492,6 +1492,36 @@ impl Root {
         prepared: Option<super::pi_managed::PreparedPi>,
         cx: &mut Context<Root>,
     ) -> Option<TabId> {
+        self.reopen_prepared(id, conversation, first, front, prepared, None, cx)
+    }
+
+    pub(super) fn reopen_server_startup(
+        &mut self,
+        id: SessionId,
+        conversation: Conversation,
+        startup: super::server::Startup,
+        front: bool,
+        cx: &mut Context<Root>,
+    ) -> Option<TabId> {
+        self.note_place(cx);
+        self.history.suspended += 1;
+        let result =
+            self.reopen_prepared(id, Some(conversation), None, front, None, Some(startup), cx);
+        self.history.suspended -= 1;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reopen_prepared(
+        &mut self,
+        id: SessionId,
+        conversation: Option<Conversation>,
+        first: Option<String>,
+        front: bool,
+        prepared: Option<super::pi_managed::PreparedPi>,
+        startup: Option<super::server::Startup>,
+        cx: &mut Context<Root>,
+    ) -> Option<TabId> {
         let record = self.desk.session(id)?;
         if matches!(record.runs, Runs::Pi(_))
             && (first.is_some() || (prepared.is_none() && self.pi_launching.contains(&id)))
@@ -1515,7 +1545,7 @@ impl Root {
             self.select_workspace(workspace, cx);
             let seat = Seat { workspace, project };
             if let Some((tab, pane)) = self.find_showing(seat, |body| body.session() == Some(id)) {
-                if first.is_some() {
+                if first.is_some() || startup.is_some() {
                     self.put_back(before, cx);
                     return None;
                 }
@@ -1537,6 +1567,12 @@ impl Root {
         let managed = runs.is_agent()
             && super::server::modes(cx).0
                 == Some(guild_session::server::local::Mode::ExperimentalServer);
+        if !managed && startup.is_some() {
+            if !front {
+                self.put_back(before, cx);
+            }
+            return None;
+        }
         // The same check as when restoring, unless the caller knows.
         let conversation = if managed {
             conversation
@@ -1570,7 +1606,7 @@ impl Root {
                             matches!(requested, Conversation::Resume(native) if native == &target.conversation)
                         })
                 }).map(|target| Conversation::Resume(target.conversation.clone()));
-                self.open_managed_server_agent(id, exact, false, cx)
+                self.open_managed_server_agent(id, exact, false, startup, cx)
             }
         } else if matches!(runs, Runs::Pi(_)) {
             if prepared

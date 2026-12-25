@@ -352,6 +352,7 @@ pub struct Root {
     overlays: guild_session::overlay::Board,
     terminal_jobs: terminal_job::LiveJobs,
     review_activity: review_activity::Activity,
+    pending_server_startups: Vec<root::resume_handoff::PendingServerStartup>,
     continuation_receipts: guild_session::resume_handoff::Ledger,
     continuation_starts: std::collections::HashMap<
         guild_session::SessionId,
@@ -1506,6 +1507,7 @@ impl Root {
             review_activity: review_activity::Activity::new(
                 state_dir.join("review-source-pins.json"),
             ),
+            pending_server_startups: Vec::new(),
             continuation_receipts: guild_session::resume_handoff::Ledger::load(
                 state_dir.join("session-continuations.json"),
             ),

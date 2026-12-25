@@ -263,6 +263,7 @@ impl Root {
     /// Everything the witnesses have said since the last look, on the
     /// watch loop's clock.
     pub(crate) fn poll_status(&mut self, cx: &mut Context<Root>) {
+        self.settle_server_startups();
         let mut changed = false;
         let mut records_changed = self.capture_server_bindings(cx);
         let fronts = if self.window_focused {

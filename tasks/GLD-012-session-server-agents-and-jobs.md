@@ -154,8 +154,12 @@ visibility shared, presentation local, and terminal output on its job stream.
   server itself a foreign holder during stopped recovery. Socket/PTY tests
   distinguish it from an unrelated holder, exercise leading hyphens and
   Unicode in the prompt, and recover the original launch after a lost reply.
-  No Desktop workflow or live-input gate is enabled by this route. Codex
-  stopped-history inspection keeps the exact file from metadata through
+  Desktop's public stopped-task continuation reserves in its existing ledger,
+  then asks the server. The worker reconciles a lost response through the
+  original receipt; Desktop only records `Launched` after confirmation.
+  The isolated CLI/Desktop/Unix-socket/PTY fixture checks literal argv and a
+  repeated request after launch. Live-input admission is still closed.
+  Codex stopped-history inspection keeps the exact file from metadata through
   the holder check: only that descriptor is excluded, not the whole server
   process. A second descriptor in the same process and a replaced path
   both refuse in the holder regression.

@@ -1,5 +1,6 @@
 //! Local session-server admission and lifetime, independent of Desktop and GPUI.
 
+mod hooks;
 mod peer;
 mod terminals;
 mod viewing;
@@ -16,11 +17,12 @@ use guild_session::server::{
     rpc::{self, Outcome, Reply, Request},
     socket::LocalListener,
 };
-use peer::{Call, Decision, Peer, ScreenWork};
+use peer::{Call, Decision, Incoming, Peer, ScreenWork};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io,
+    path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -42,9 +44,20 @@ pub fn serve(
     grace: Duration,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
+    let hook_listener = listener
+        .hooks()
+        .and_then(|hooks| {
+            hooks.set_nonblocking(true)?;
+            Ok(hooks)
+        })
+        .map_err(|error| eprintln!("session server hook endpoint is unavailable: {error}"))
+        .ok();
     let (queue, inbox) = mpsc::sync_channel::<Call>(MAX_PEERS);
     let mut peers: Vec<Peer> = Vec::new();
     let mut owner = Owner {
+        hook_socket: hook_listener
+            .as_ref()
+            .map(|listener| listener.path().to_owned()),
         state,
         receipts: Receipts::new(endpoint.boot, 5120, 4 * 1024 * 1024, RECEIPT_RETRY)
             .with_reserve(Pool::Control, 64, 128 * 1024)
@@ -89,34 +102,39 @@ pub fn serve(
             break Ok(());
         }
         let mut accept_error = None;
-        for _ in peers.len()..MAX_PEERS {
-            match listener.accept() {
-                Ok(peer) => {
-                    if peers.len() >= MAX_PEERS - DESKTOP_PEER_RESERVE
-                        && !state.is_desktop_writer_pid(peer.pid).unwrap_or(false)
+        for (source, hook_only) in std::iter::once((&listener, false))
+            .chain(hook_listener.as_ref().map(|listener| (listener, true)))
+        {
+            for _ in peers.len()..MAX_PEERS {
+                match source.accept() {
+                    Ok(peer) => {
+                        if peers.len() >= MAX_PEERS - DESKTOP_PEER_RESERVE
+                            && (hook_only
+                                || !state.is_desktop_writer_pid(peer.pid).unwrap_or(false))
+                        {
+                            continue;
+                        }
+                        if let Ok(peer) = Peer::start(peer, queue.clone(), hook_only) {
+                            peers.push(peer);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::PermissionDenied
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::NotConnected
+                        ) =>
                     {
                         continue;
                     }
-                    if let Ok(peer) = Peer::start(peer, queue.clone()) {
-                        peers.push(peer);
+                    Err(error) => {
+                        accept_error = Some(error);
+                        break;
                     }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::PermissionDenied
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::NotConnected
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    accept_error = Some(error);
-                    break;
                 }
             }
         }
@@ -136,7 +154,15 @@ pub fn serve(
                 .iter_mut()
                 .find(|peer| peer.id == call.peer && !peer.ended())
             {
-                let decision = owner.dispatch(peer, call.request);
+                let decision = match call.request {
+                    Incoming::Rpc(request) => owner.dispatch(peer, request),
+                    Incoming::Hook(_) if owner.stopping.is_some() => Decision::Hook(503),
+                    Incoming::Hook(hook) => Decision::Hook(if owner.terminals.admit_hook(hook) {
+                        204
+                    } else {
+                        403
+                    }),
+                };
                 if call.response.try_send(decision).is_err() {
                     owner.detach(peer.id);
                     peer.cancel();
@@ -150,11 +176,13 @@ pub fn serve(
     }
     drop(peers);
     let closed = listener.close();
+    let hooks_closed = hook_listener.map_or(Ok(()), LocalListener::close);
     let cleanup = owner.terminals.stop();
-    run.and(closed).and(cleanup)
+    run.and(closed).and(hooks_closed).and(cleanup)
 }
 
 struct Owner<'a> {
+    hook_socket: Option<PathBuf>,
     state: &'a StateDirectory,
     endpoint: Endpoint,
     grace: Duration,
@@ -219,6 +247,14 @@ struct Open {
     operation: OperationId,
     command: Command,
     agent: Option<ManagedAgent>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeenAgent {
+    attachment: Uuid,
+    terminal: TerminalId,
+    completion: u64,
 }
 
 #[derive(Deserialize)]
@@ -311,22 +347,28 @@ impl Owner<'_> {
             );
         }
         if !peer.greeted {
+            let mut capabilities = vec![
+                Capability::TerminalScreenV1,
+                Capability::TerminalDeltaPartsV1,
+                Capability::TerminalPastePartsV1,
+                Capability::TerminalProxyV1,
+            ];
+            if self.hook_socket.is_some() {
+                capabilities.push(Capability::AgentRuntimeV1);
+            }
             let welcome = if request.method == "hello" {
                 match serde_json::from_value::<Hello>(request.params) {
                     Ok(hello) => negotiate(
                         &hello,
                         &self.endpoint,
-                        &[
-                            Capability::TerminalScreenV1,
-                            Capability::TerminalDeltaPartsV1,
-                            Capability::TerminalPastePartsV1,
-                            Capability::TerminalProxyV1,
-                            Capability::AgentRuntimeV1,
-                        ],
+                        &capabilities,
                         &[
                             "session.list",
                             "agent.open",
                             "agent.receipt",
+                            "agent.status",
+                            "agent.seen",
+                            "agent.notified",
                             "desktop.attach",
                             "desktop.detach",
                             "desktop.epoch",
@@ -394,6 +436,12 @@ impl Owner<'_> {
             "terminal.paste.part" if peer.paste_parts => self.paste_part(peer, params),
             "terminal.ack" => self.acknowledge(peer, params),
             "terminal.effects" => self.effects(peer, params),
+            "agent.status" if peer.agent_runtime => {
+                Ok(json!(self.terminals.agents(self.endpoint.boot)))
+            }
+            "agent.seen" | "agent.notified" if peer.agent_runtime => {
+                self.advance_agent_cursor(peer, params, method == "agent.notified")
+            }
             "session.list" => Ok(json!({
                 "boot": self.endpoint.boot,
                 "inventory_revision": self.terminals.revision,
@@ -401,7 +449,7 @@ impl Owner<'_> {
                     "terminal": entry.id, "name": entry.name, "running": !entry.exited,
                     "closing": entry.is_closing(),
                     "cleanup_unverified": entry.cleanup_unverified(),
-                    "agent": entry.agent,
+                    "agent": entry.agent.as_ref().map(|agent| &agent.identity),
                 })).collect::<Vec<_>>()
             })),
             "desktop.attach" => self.attach(peer, params),
@@ -416,6 +464,21 @@ impl Owner<'_> {
             _ => Err((-32601, "method unavailable on this session server")),
         };
         Decision::Reply(answer(id, result), false)
+    }
+
+    fn advance_agent_cursor(
+        &mut self,
+        peer: &Peer,
+        params: Value,
+        notified: bool,
+    ) -> Result<Value, Failure> {
+        let seen: SeenAgent = parse(params)?;
+        self.qualified(peer, seen.attachment)?;
+        Ok(json!(self.terminals.advance_agent_cursor(
+            seen.terminal,
+            seen.completion,
+            notified
+        )?))
     }
 
     fn qualified(&self, peer: &Peer, id: Uuid) -> Result<Attachment, Failure> {
@@ -806,6 +869,7 @@ impl Owner<'_> {
                     open.command,
                     open.agent,
                     &owner.endpoint.machine_label,
+                    owner.hook_socket.as_deref(),
                 )?;
                 Ok(json!({"terminal": terminal}))
             },

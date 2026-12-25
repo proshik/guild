@@ -8,7 +8,7 @@ use guild_session::{
     transport::{Deadline, Interruptible, Stop, WriteGrant},
 };
 use std::{
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -23,7 +23,7 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(crate) struct Call {
     pub peer: Uuid,
-    pub request: Request,
+    pub request: Incoming,
     pub expires: Instant,
     pub response: mpsc::SyncSender<Decision>,
 }
@@ -33,9 +33,15 @@ pub(crate) type ScreenWork = Box<
         + Send,
 >;
 
+pub(crate) enum Incoming {
+    Rpc(Request),
+    Hook(crate::hooks::Hook),
+}
+
 pub(crate) enum Decision {
     Reply(Reply, bool),
     Screen(RequestId, ScreenWork),
+    Hook(u16),
 }
 
 pub(crate) struct Peer {
@@ -65,7 +71,11 @@ impl Grants {
 }
 
 impl Peer {
-    pub fn start(peer: LocalPeer, queue: mpsc::SyncSender<Call>) -> io::Result<Self> {
+    pub fn start(
+        peer: LocalPeer,
+        queue: mpsc::SyncSender<Call>,
+        hook_only: bool,
+    ) -> io::Result<Self> {
         let id = Uuid::new_v4();
         let stop = Stop::new()?;
         let read_deadline = deadline();
@@ -97,6 +107,20 @@ impl Peer {
                         let expires = (Instant::now() + IO_TIMEOUT)
                             .min(handshake_by.unwrap_or(Instant::now() + IO_TIMEOUT));
                         *read_deadline.lock().unwrap() = Some(expires);
+                        if hook_only {
+                            let status = match crate::hooks::read(&mut input) {
+                                Ok(hook) => dispatch(&queue, id, Incoming::Hook(hook), expires)
+                                    .and_then(|decision| match decision {
+                                        Decision::Hook(status) => Some(status),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(503),
+                                Err(status) => status,
+                            };
+                            *write_deadline.lock().unwrap() = Some(expires);
+                            write!(output, "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", if status == 204 { "No Content" } else { "Refused" })?;
+                            break;
+                        }
                         let Some(length) = read_length(&mut input)? else {
                             break;
                         };
@@ -113,24 +137,11 @@ impl Peer {
                         input.read_exact(&mut body)?;
                         let (body, close) = match serde_json::from_slice::<Request>(&body) {
                             Ok(request) if sane_request(&request) => {
-                                let (response, result) = mpsc::sync_channel(1);
-                                if queue
-                                    .try_send(Call {
-                                        peer: id,
-                                        request,
-                                        expires,
-                                        response,
-                                    })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                let Ok(decision) = result.recv_timeout(
-                                    expires.saturating_duration_since(Instant::now()),
-                                ) else {
+                                let Some(decision) = dispatch(&queue, id, Incoming::Rpc(request), expires) else {
                                     break;
                                 };
                                 match decision {
+                                    Decision::Hook(_) => break,
                                     Decision::Reply(reply, close) => {
                                         (serde_json::to_vec(&reply)?, close)
                                     }
@@ -218,6 +229,26 @@ impl Drop for Peer {
         self.cancel();
         let _ = self.worker.take().unwrap().join();
     }
+}
+
+fn dispatch(
+    queue: &mpsc::SyncSender<Call>,
+    peer: Uuid,
+    request: Incoming,
+    expires: Instant,
+) -> Option<Decision> {
+    let (response, result) = mpsc::sync_channel(1);
+    queue
+        .try_send(Call {
+            peer,
+            request,
+            expires,
+            response,
+        })
+        .ok()?;
+    result
+        .recv_timeout(expires.saturating_duration_since(Instant::now()))
+        .ok()
 }
 
 fn deadline() -> Deadline {

@@ -89,6 +89,19 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 - Resume still refuses: the existing positive quiescence and history checks
   have not yet moved to the server. Desktop still gates managed launches in
   server mode; this checkpoint does not enable an incomplete runtime path.
+- Implemented the headless part of the next step without enabling managed
+  Desktop launch. The server drains root OSC 7501 reports into its board;
+  snapshots include turn count, unread status and separate read and notified
+  positions. Its owner-only hook socket is distinct from framed RPC. Exact
+  Claude identity and a single OpenCode binding are checked against a private
+  launch nonce; these admissions cannot send terminal input. Codex durable
+  identity, the managed-input latch, and the Desktop consumers remain open.
+- The isolated `just check` reached the Desktop suite. Four tests failed:
+  `isolated_configured_prefix_body_launches`, `isolated_launch_descriptor_scope`,
+  `isolated_live_harness_limitations_name_the_actual_adapter`, and
+  `authenticated_restart_uses_original_deadline_and_cancellation`. The
+  server control suite also reproduced the login-shell boundary failure from
+  the base. These failures were not modified as part of GLD-012.
 
 ## Checks
 

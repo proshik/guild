@@ -82,6 +82,22 @@ Errors expose no credential or raw response. The executor remains standalone;
 workflow recovery retains its stricter existing holder guard. Unknown service
 versions, custom launch arguments/prefixes or uncertain clients fail closed.
 
+### Experimental managed runtime
+
+The private session-server protocol reserves a fresh managed launch under the
+qualified Desktop writer and server boot. A reconnect can inspect the original
+receipt by its unchanged request; receipt inspection cannot admit a launch.
+The managed runtime keeps its status board independently of Desktop and exposes
+its unread and notification positions separately. Terminal output remains on
+the existing server terminal stream.
+
+A separate private Unix socket receives legacy hook posts. Session and current
+launch nonce are checked before accepting an exact Claude conversation or binding
+an OpenCode conversation. The nonce is not a terminal handle or a CLI caller
+identity. This path does not qualify managed input or continuation. Until the
+remaining GLD-012 guards and adapters are in place, Desktop does not enable these
+managed launches in experimental server mode; Standalone is unchanged.
+
 ### Editor task runs
 
 Each project retains ordered Run entries with stable selected identities. An

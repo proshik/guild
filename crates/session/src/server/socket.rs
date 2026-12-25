@@ -61,8 +61,16 @@ impl SocketPath {
                 "runtime lease belongs to a different state directory",
             ));
         }
-        self.state.revalidate()?;
-        let parent = self.path.parent().unwrap();
+        Self::publish(self.path.clone(), &self.address, lease)
+    }
+
+    fn publish<'a>(
+        path: PathBuf,
+        address: &SockAddr,
+        lease: &'a RuntimeLease,
+    ) -> io::Result<LocalListener<'a>> {
+        lease.state.revalidate()?;
+        let parent = path.parent().unwrap();
         match DirBuilder::new().mode(0o700).create(parent) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
@@ -70,17 +78,17 @@ impl SocketPath {
         }
         let parent_id = private_parent(parent)?;
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        socket.bind(&self.address)?;
-        let id = socket_id(&self.path, false)?;
+        socket.bind(address)?;
+        let id = socket_id(&path, false)?;
         let mut local = LocalListener {
             listener: None,
-            path: self.path.clone(),
+            path,
             id,
             parent_id,
             published_at: Instant::now(),
             _lease: lease,
         };
-        fs::set_permissions(&self.path, Permissions::from_mode(0o600))?;
+        fs::set_permissions(&local.path, Permissions::from_mode(0o600))?;
         socket.listen(16)?;
         local.listener = Some(UnixListener::from(OwnedFd::from(socket)));
         Ok(local)
@@ -146,7 +154,18 @@ pub struct LocalListener<'a> {
     _lease: &'a RuntimeLease,
 }
 
-impl LocalListener<'_> {
+impl<'a> LocalListener<'a> {
+    /// Publish the legacy hook protocol separately under the same runtime lease.
+    pub fn hooks(&self) -> io::Result<Self> {
+        let path = self.path.with_extension("hook");
+        let address = SockAddr::unix(&path)?;
+        SocketPath::publish(path, &address, self._lease)
+    }
+
+    /// The address this listener published.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
     /// Monotonic start for grace, even before the first accept.
     pub fn published_at(&self) -> Instant {
         self.published_at

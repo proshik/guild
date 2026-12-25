@@ -1,7 +1,10 @@
 use crate::Failure;
-use guild_session::server::{
-    client::{Command, Display, ManagedAgent, TerminalId},
-    rpc,
+use guild_session::{
+    server::{
+        client::{AgentSnapshot, AgentStatus, Command, Display, ManagedAgent, TerminalId},
+        rpc,
+    },
+    status::{Board, Reported},
 };
 use guild_terminal::terminal::{
     emulator::{CleanupReceipt, Emulator, GridSize, Launch, TerminalEvent},
@@ -60,12 +63,35 @@ pub(crate) struct Terminal {
     pub id: TerminalId,
     pub emulator: Emulator,
     pub name: String,
-    pub agent: Option<ManagedAgent>,
+    pub agent: Option<Agent>,
     pub exited: bool,
     pub view: Option<crate::viewing::View>,
     pub display: Display,
     waiting: Vec<reply::Reply>,
     closing: Option<Closing>,
+}
+
+pub(crate) struct Agent {
+    pub identity: ManagedAgent,
+    hook_nonce: Uuid,
+    turns: u64,
+    completion: u64,
+    seen: u64,
+    notified: u64,
+    lost_reports: u64,
+}
+
+impl Agent {
+    fn report(&mut self, board: &mut Board, id: TerminalId, record: Option<Reported>) -> bool {
+        let outcome = board.report(id.session, record);
+        if outcome.ended {
+            self.turns += 1;
+        }
+        if outcome.changed && record == Some(Reported::Done) {
+            self.completion += 1;
+        }
+        outcome.changed
+    }
 }
 
 struct Closing {
@@ -115,6 +141,8 @@ impl Terminal {
 pub(crate) struct Terminals {
     pub entries: Vec<Terminal>,
     pub revision: u64,
+    agent_revision: u64,
+    board: Board,
     failed_starts: Vec<CleanupReceipt>,
     unverified_start: bool,
 }
@@ -125,6 +153,7 @@ impl Terminals {
         command: Command,
         agent: Option<ManagedAgent>,
         hostname: &str,
+        hook_socket: Option<&Path>,
     ) -> Result<TerminalId, Failure> {
         if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
             return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
@@ -140,8 +169,8 @@ impl Terminals {
             if agent.conversation.as_ref().is_some_and(|conversation| {
                 self.entries.iter().any(|entry| {
                     entry.agent.as_ref().is_some_and(|existing| {
-                        existing.harness == agent.harness
-                            && existing.conversation.as_ref() == Some(conversation)
+                        existing.identity.harness == agent.harness
+                            && existing.identity.conversation.as_ref() == Some(conversation)
                     })
                 })
             }) {
@@ -163,9 +192,17 @@ impl Terminals {
         };
         let mut builder = CommandBuilder::new(command.program);
         builder.args(command.args);
-        if agent.is_some() {
+        let hook_nonce = agent.as_ref().map(|_| Uuid::new_v4());
+        if let Some(nonce) = hook_nonce {
             builder.env(guild_session::SESSION_VAR, session.to_string());
-            builder.env("GUILD_RUNTIME", id.generation.to_string());
+            let hook_socket = hook_socket.ok_or((
+                rpc::ADMISSION_REFUSED,
+                "managed hook endpoint is unavailable",
+            ))?;
+            builder.env(guild_session::HOOK_SOCKET_VAR, hook_socket);
+            builder.env("GUILD_RUNTIME", nonce.to_string());
+            builder.env_remove(guild_session::SOCKET_VAR);
+            builder.env_remove("GUILD_IDENTITY_DIR");
         }
         if let Some(proxy) = command.proxy {
             for (key, value) in proxy
@@ -202,6 +239,18 @@ impl Terminals {
         // A successful open now owes its cleanup through the inventory entry.
         self.failed_starts.pop();
         emulator.hold_shell_material(material);
+        let agent = agent.zip(hook_nonce).map(|(identity, hook_nonce)| {
+            self.agent_revision += 1;
+            Agent {
+                identity,
+                hook_nonce,
+                turns: 0,
+                completion: 0,
+                seen: 0,
+                notified: 0,
+                lost_reports: 0,
+            }
+        });
         self.entries.push(Terminal {
             id,
             emulator,
@@ -215,6 +264,126 @@ impl Terminals {
         });
         self.revision += 1;
         Ok(id)
+    }
+
+    pub(crate) fn admit_hook(&mut self, hook: crate::hooks::Hook) -> bool {
+        use guild_session::HarnessKind;
+
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.id.session == hook.guild_session && !entry.exited && !entry.is_closing()
+        }) else {
+            return false;
+        };
+        let Some(agent) = self.entries[index].agent.as_ref() else {
+            return false;
+        };
+        if agent.hook_nonce != hook.guild_runtime
+            || hook.agent_id.is_some()
+            || hook.codex_session.is_some()
+        {
+            return false;
+        }
+        match agent.identity.harness {
+            HarnessKind::Claude => {
+                hook.oc_session.is_none()
+                    && hook.opencode_event.is_none()
+                    && hook
+                        .hook_event_name
+                        .is_some_and(|event| !event.is_empty() && event.len() <= 64)
+                    && hook.session_id.is_some()
+                    && hook.session_id == agent.identity.conversation
+            }
+            HarnessKind::OpenCode => {
+                if hook.hook_event_name.is_some()
+                    || !matches!(hook.opencode_event.as_deref(), Some("prompt" | "session"))
+                    || hook.session_id.as_deref() != Some(hook.guild_session.to_string().as_str())
+                {
+                    return false;
+                }
+                let Some(conversation) = hook.oc_session.filter(|id| {
+                    id.len() <= 256
+                        && id.strip_prefix("ses_").is_some_and(|suffix| {
+                            !suffix.is_empty()
+                                && suffix.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                                })
+                        })
+                }) else {
+                    return false;
+                };
+                if let Some(bound) = &agent.identity.conversation {
+                    return *bound == conversation;
+                }
+                if self.entries.iter().any(|entry| {
+                    entry.agent.as_ref().is_some_and(|other| {
+                        other.identity.harness == HarnessKind::OpenCode
+                            && other.identity.conversation.as_ref() == Some(&conversation)
+                    })
+                }) {
+                    return false;
+                }
+                self.entries[index]
+                    .agent
+                    .as_mut()
+                    .unwrap()
+                    .identity
+                    .conversation = Some(conversation);
+                self.agent_revision += 1;
+                true
+            }
+            HarnessKind::Codex | HarnessKind::Pi => false,
+        }
+    }
+
+    pub(crate) fn agents(&self, boot: Uuid) -> AgentSnapshot {
+        AgentSnapshot {
+            boot,
+            revision: self.agent_revision,
+            agents: self
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let agent = entry.agent.as_ref()?;
+                    Some(AgentStatus {
+                        terminal: entry.id,
+                        identity: agent.identity.clone(),
+                        status: self.board.status(entry.id.session),
+                        turns: agent.turns,
+                        completion: agent.completion,
+                        seen: agent.seen,
+                        notified: agent.notified,
+                        lost_reports: agent.lost_reports,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn advance_agent_cursor(
+        &mut self,
+        id: TerminalId,
+        completion: u64,
+        notified: bool,
+    ) -> Result<bool, Failure> {
+        let agent = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id && !entry.is_closing())
+            .and_then(|entry| entry.agent.as_mut())
+            .ok_or((rpc::TERMINAL_NOT_FOUND, "managed runtime is not available"))?;
+        if notified {
+            if completion <= agent.notified || completion > agent.completion {
+                return Ok(false);
+            }
+            agent.notified = completion;
+        } else {
+            if completion != agent.completion || !self.board.seen(id.session) {
+                return Ok(false);
+            }
+            agent.seen = completion;
+        }
+        self.agent_revision += 1;
+        Ok(true)
     }
 
     pub(crate) fn get(&mut self, id: TerminalId) -> Result<&mut Terminal, Failure> {
@@ -262,6 +431,10 @@ impl Terminals {
                 let result = closing.receipt.as_ref().map(Receiver::try_recv);
                 match result {
                     Some(Ok(true)) => {
+                        if terminal.agent.is_some() {
+                            self.board.forget(terminal.id.session);
+                            self.agent_revision += 1;
+                        }
                         self.entries.remove(i);
                         self.revision += 1;
                         continue;
@@ -295,6 +468,20 @@ impl Terminals {
                     }
                     Some(_) => {}
                     None => break,
+                }
+            }
+            if let Some(agent) = &mut terminal.agent {
+                let (changes, lost) = terminal.emulator.take_status_changes();
+                if lost != 0 {
+                    agent.lost_reports += lost;
+                    self.board.report(terminal.id.session, None);
+                    self.agent_revision += 1;
+                }
+                for change in changes {
+                    let record = change.record.as_ref().and_then(|record| record.reported());
+                    if agent.report(&mut self.board, terminal.id, record) {
+                        self.agent_revision += 1;
+                    }
                 }
             }
             i += 1;
@@ -357,8 +544,8 @@ mod tests {
             proxy: None,
         };
         let mut terminals = Terminals::default();
-        let closed = terminals.open(command(), None, "fixture").unwrap();
-        let neighbor = terminals.open(command(), None, "fixture").unwrap();
+        let closed = terminals.open(command(), None, "fixture", None).unwrap();
+        let neighbor = terminals.open(command(), None, "fixture", None).unwrap();
         let pid = terminals.get(neighbor).unwrap().emulator.process_id();
         terminals.close(closed).unwrap();
         let (failed, receipt) = std::sync::mpsc::channel();

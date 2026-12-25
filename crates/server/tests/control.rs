@@ -102,6 +102,240 @@ fn managed_launch_recovers_the_same_runtime_after_a_lost_reply() {
 }
 
 #[test]
+fn managed_status_retains_a_detached_completion_until_the_exact_revision_is_seen() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = guild_session::SessionId::new();
+        let terminal = result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment": attached["attachment"],
+                "operation": {"epoch": attached["epoch"], "nonce": Uuid::new_v4()},
+                "command": {
+                    "name": "Claude", "session": session, "program": "/bin/sh",
+                    "cwd": fixture.path(), "geometry": [40, 10],
+                    "args": ["-c", r"while [ ! -f complete ]; do sleep .01; done; printf '\033]7501;state=working\007\033]7501;state=blocked:kind=question\007\033]7501;state=done\007'; IFS= read -r line"]
+                },
+                "agent": {
+                    "harness": "claude", "conversation": session.to_string(), "workspace": Uuid::new_v4(),
+                    "resume": false
+                }
+            }),
+        ))["terminal"].clone();
+        let before = result(call(&mut desktop, 4, "agent.status", json!({})));
+        assert_eq!(before["agents"][0]["status"], "idle");
+        result(call(&mut desktop, 5, "desktop.detach", json!({})));
+        drop(desktop);
+
+        std::fs::write(fixture.path().join("complete"), b"").unwrap();
+        let mut observer = connect(socket);
+        managed_hello(&mut observer);
+        let until = std::time::Instant::now() + Duration::from_millis(300);
+        let mut id = 2;
+        let done = loop {
+            let status = result(call(&mut observer, id, "agent.status", json!({})));
+            id += 1;
+            if status["agents"][0]["status"] == "done" {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "never saw detached completion"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(done["agents"][0]["turns"], 1);
+        assert_eq!(done["agents"][0]["terminal"], terminal);
+        assert_eq!(done["agents"][0]["completion"], 1);
+        drop(observer);
+
+        let mut replacement = connect(socket);
+        managed_hello(&mut replacement);
+        let attached = desktop_attachment(&mut replacement, writer.generation());
+        let after = result(call(&mut replacement, 3, "agent.status", json!({})));
+        assert_eq!(after, done);
+        let mut seen = json!({
+            "attachment": attached["attachment"], "terminal": terminal, "completion": 0
+        });
+        assert_eq!(
+            result(call(&mut replacement, 4, "agent.seen", seen.clone())),
+            false
+        );
+        assert_eq!(
+            result(call(&mut replacement, 5, "agent.status", json!({}))),
+            done
+        );
+        seen["completion"] = json!(1);
+        assert_eq!(
+            result(call(&mut replacement, 6, "agent.seen", seen.clone())),
+            true
+        );
+        assert_eq!(result(call(&mut replacement, 7, "agent.seen", seen)), false);
+        let read = result(call(&mut replacement, 8, "agent.status", json!({})));
+        assert_eq!(read["agents"][0]["status"], "idle");
+        assert_eq!(read["agents"][0]["turns"], 1);
+        assert_eq!(read["agents"][0]["completion"], 1);
+        assert_eq!(read["agents"][0]["seen"], 1);
+        assert_eq!(read["agents"][0]["notified"], 0);
+        let notification = json!({
+            "attachment": attached["attachment"], "terminal": terminal, "completion": 1
+        });
+        assert_eq!(
+            result(call(
+                &mut replacement,
+                9,
+                "agent.notified",
+                notification.clone()
+            )),
+            true
+        );
+        assert_eq!(
+            result(call(&mut replacement, 10, "agent.notified", notification)),
+            false
+        );
+        result(call(&mut replacement, 11, "desktop.detach", json!({})));
+        let mut observer = connect(socket);
+        managed_hello(&mut observer);
+        let notified = result(call(&mut observer, 2, "agent.status", json!({})));
+        assert_eq!(notified["agents"][0]["notified"], 1);
+        assert_eq!(notified["agents"][0]["status"], "idle");
+    });
+}
+
+#[test]
+fn managed_hook_accepts_only_the_current_runtime_and_its_bound_conversation() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = guild_session::SessionId::new();
+        let terminal = result(call(&mut desktop, 3, "agent.open", json!({
+            "attachment": attached["attachment"],
+            "operation": {"epoch": attached["epoch"], "nonce": Uuid::new_v4()},
+            "command": {
+                "name": "Claude", "session": session, "program": "/bin/sh",
+                "cwd": fixture.path(), "geometry": [40, 10],
+                "args": ["-c", "printf '%s\\n%s\\n' \"$GUILD_HOOK_SOCKET\" \"$GUILD_RUNTIME\" > door; IFS= read -r line"]
+            },
+            "agent": {
+                "harness": "claude", "conversation": session.to_string(), "workspace": Uuid::new_v4(),
+                "resume": false
+            }
+        })))["terminal"].clone();
+        let door = fixture.path().join("door");
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !door.exists() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let launch = std::fs::read_to_string(door).unwrap();
+        let mut launch = launch.lines();
+        let hook_socket = std::path::Path::new(launch.next().unwrap());
+        assert_ne!(hook_socket, socket.path());
+        let runtime: Uuid = launch.next().unwrap().parse().unwrap();
+        assert_ne!(json!(runtime), terminal["generation"]);
+        let envelope = json!({
+            "guild_session": session, "guild_runtime": runtime,
+            "session_id": session, "hook_event_name": "SessionStart"
+        });
+        let post = |payload: Value| post_hook(hook_socket, &payload);
+        assert_eq!(post(envelope.clone()), 204);
+        for (field, wrong) in [
+            ("guild_session", json!(Uuid::new_v4())),
+            ("guild_runtime", json!(Uuid::new_v4())),
+            ("session_id", json!(Uuid::new_v4())),
+            ("guild_runtime", Value::Null),
+        ] {
+            let mut rejected = envelope.clone();
+            rejected[field] = wrong;
+            assert_eq!(post(rejected), 403, "{field}");
+        }
+        let mut wrong_harness = envelope;
+        wrong_harness["codex_session"] = json!(session);
+        assert_eq!(post(wrong_harness), 403);
+    });
+}
+
+#[test]
+fn an_opencode_hook_binds_only_one_conversation_to_its_runtime() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = guild_session::SessionId::new();
+        result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment": attached["attachment"],
+                "operation": {"epoch": attached["epoch"], "nonce": Uuid::new_v4()},
+                "command": {
+                    "name": "OpenCode", "session": session, "program": "/bin/sh",
+                    "cwd": fixture.path(), "geometry": [40, 10],
+                    "args": ["-c", "printf '%s\\n%s\\n' \"$GUILD_HOOK_SOCKET\" \"$GUILD_RUNTIME\" > door; IFS= read -r line"]
+                },
+                "agent": {"harness": "open_code", "workspace": Uuid::new_v4(), "resume": false}
+            }),
+        ));
+        let door = fixture.path().join("door");
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let launch = loop {
+            if let Ok(text) = std::fs::read_to_string(&door)
+                && text.lines().count() == 2
+            {
+                break text;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let mut launch = launch.lines();
+        let hook_socket = std::path::Path::new(launch.next().unwrap());
+        let mut payload = json!({
+            "guild_session": session, "guild_runtime": launch.next().unwrap(),
+            "session_id": session, "opencode_event": "session", "oc_session": "ses_exactTestID"
+        });
+        assert_eq!(post_hook(hook_socket, &payload), 204);
+        payload["oc_session"] = json!("ses_differentTestID");
+        assert_eq!(post_hook(hook_socket, &payload), 403);
+        let snapshot = result(call(&mut desktop, 4, "agent.status", json!({})));
+        assert_eq!(
+            snapshot["agents"][0]["identity"]["conversation"],
+            "ses_exactTestID"
+        );
+    });
+}
+
+fn post_hook(hook_socket: &std::path::Path, payload: &Value) -> u16 {
+    let stream = UnixStream::connect(hook_socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut connection = BufReader::new(stream);
+    let bytes = serde_json::to_vec(payload).unwrap();
+    write!(
+        connection.get_mut(),
+        "POST /hook HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        bytes.len()
+    )
+    .unwrap();
+    connection.get_mut().write_all(&bytes).unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut connection, &mut line).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
 fn a_reused_epoch_reports_its_remaining_admission_time() {
     with_server(|state, socket, ended| {
         let writer = state.writer().unwrap();

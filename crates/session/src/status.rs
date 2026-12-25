@@ -29,7 +29,8 @@ pub use latch::Latch;
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
 
 /// Why an agent is waiting for the person.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Why {
     /// A tool needs permission to run.
     Permission,
@@ -42,7 +43,8 @@ pub enum Why {
 }
 
 /// What the agent in a session is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     /// Nothing, as far as anything has said.
     #[default]

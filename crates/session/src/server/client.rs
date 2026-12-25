@@ -49,6 +49,25 @@ pub struct ManagedAgent {
     pub resume: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentStatus {
+    pub terminal: TerminalId,
+    pub identity: ManagedAgent,
+    pub status: crate::status::Status,
+    pub turns: u64,
+    pub completion: u64,
+    pub seen: u64,
+    pub notified: u64,
+    pub lost_reports: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentSnapshot {
+    pub boot: Uuid,
+    pub revision: u64,
+    pub agents: Vec<AgentStatus>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {

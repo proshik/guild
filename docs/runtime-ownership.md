@@ -93,8 +93,11 @@ the existing server terminal stream.
 
 A separate private Unix socket receives legacy hook posts. Session and current
 launch nonce are checked before accepting an exact Claude conversation or binding
-an OpenCode conversation. The nonce is not a terminal handle or a CLI caller
-identity. This path does not qualify managed input or continuation. Until the
+an OpenCode conversation. An exact Codex `SessionStart` also needs the
+root rollout, its conversation and launch directory; the server publishes a
+private durable candidate before reporting that binding. The hook nonce is not
+a terminal handle or a CLI caller identity. This path does not qualify managed
+input or continuation. Until the
 remaining GLD-012 guards and adapters are in place, Desktop does not enable these
 managed launches in experimental server mode; Standalone is unchanged.
 

@@ -12,8 +12,6 @@ guild-terminal = { path = "../terminal", default-features = false }
 portable-pty = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-uuid = { workspace = true }
-
-[dev-dependencies]
 libc = { workspace = true }
 tempfile = { workspace = true }
+uuid = { workspace = true }

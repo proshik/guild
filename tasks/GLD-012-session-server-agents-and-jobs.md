@@ -94,14 +94,22 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
   snapshots include turn count, unread status and separate read and notified
   positions. Its owner-only hook socket is distinct from framed RPC. Exact
   Claude identity and a single OpenCode binding are checked against a private
-  launch nonce; these admissions cannot send terminal input. Codex durable
-  identity, the managed-input latch, and the Desktop consumers remain open.
-- The isolated `just check` reached the Desktop suite. Four tests failed:
+  launch nonce; these admissions cannot send terminal input. Codex identity
+  is published durably after a matching root `SessionStart` and refused for
+  a subagent or stale launch. The managed-input latch and Desktop consumers
+  remain open.
+- The first `just check` run inherited the development shell's environment.
+  It reached the Desktop suite and failed in four tests:
   `isolated_configured_prefix_body_launches`, `isolated_launch_descriptor_scope`,
   `isolated_live_harness_limitations_name_the_actual_adapter`, and
-  `authenticated_restart_uses_original_deadline_and_cancellation`. The
-  server control suite also reproduced the login-shell boundary failure from
-  the base. These failures were not modified as part of GLD-012.
+  `authenticated_restart_uses_original_deadline_and_cancellation`. The initial
+  server control suite also reproduced the base's login-shell boundary failure.
+  A repeat with a private `HOME`, `ZDOTDIR` and `GUILD_STATE_DIR`, no inherited
+  Guild sockets and no global hooks passed the whole workspace suite before the
+  Codex identity checkpoint. The next full run passed fmt, Clippy and
+  dependency boundaries but did not repeat that success: the configured
+  prefix fixture timed out and the Sessions page fixture observed a different
+  working-session order. No changes to decision 61 were needed.
 
 ## Checks
 

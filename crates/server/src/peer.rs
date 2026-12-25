@@ -36,12 +36,18 @@ pub(crate) type ScreenWork = Box<
 pub(crate) enum Incoming {
     Rpc(Request),
     Hook(crate::hooks::Hook),
+    CodexStart(crate::hooks::CodexWitness),
+    CodexPersisted(crate::hooks::CodexBinding),
 }
 
 pub(crate) enum Decision {
     Reply(Reply, bool),
     Screen(RequestId, ScreenWork),
     Hook(u16),
+    PersistCodex(
+        crate::hooks::CodexBinding,
+        guild_session::server::local::StateDirectory,
+    ),
 }
 
 pub(crate) struct Peer {
@@ -108,15 +114,7 @@ impl Peer {
                             .min(handshake_by.unwrap_or(Instant::now() + IO_TIMEOUT));
                         *read_deadline.lock().unwrap() = Some(expires);
                         if hook_only {
-                            let status = match crate::hooks::read(&mut input) {
-                                Ok(hook) => dispatch(&queue, id, Incoming::Hook(hook), expires)
-                                    .and_then(|decision| match decision {
-                                        Decision::Hook(status) => Some(status),
-                                        _ => None,
-                                    })
-                                    .unwrap_or(503),
-                                Err(status) => status,
-                            };
+                            let status = hook_status(&mut input, &queue, id, expires);
                             *write_deadline.lock().unwrap() = Some(expires);
                             write!(output, "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", if status == 204 { "No Content" } else { "Refused" })?;
                             break;
@@ -141,7 +139,7 @@ impl Peer {
                                     break;
                                 };
                                 match decision {
-                                    Decision::Hook(_) => break,
+                                    Decision::Hook(_) | Decision::PersistCodex(..) => break,
                                     Decision::Reply(reply, close) => {
                                         (serde_json::to_vec(&reply)?, close)
                                     }
@@ -228,6 +226,44 @@ impl Drop for Peer {
     fn drop(&mut self) {
         self.cancel();
         let _ = self.worker.take().unwrap().join();
+    }
+}
+
+fn hook_status(
+    input: &mut impl BufRead,
+    queue: &mpsc::SyncSender<Call>,
+    peer: Uuid,
+    expires: Instant,
+) -> u16 {
+    let hook = match crate::hooks::read(input) {
+        Ok(hook) => hook,
+        Err(status) => return status,
+    };
+    let request = if hook.codex_session.is_some() {
+        let Some(witness) = hook.codex_witness() else {
+            return 403;
+        };
+        Incoming::CodexStart(witness)
+    } else {
+        Incoming::Hook(hook)
+    };
+    match dispatch(queue, peer, request, expires) {
+        Some(Decision::Hook(status)) => status,
+        Some(Decision::PersistCodex(binding, root)) => {
+            if Instant::now() >= expires
+                || root
+                    .revalidate()
+                    .and_then(|_| binding.persist(root.path()))
+                    .is_err()
+            {
+                return 503;
+            }
+            match dispatch(queue, peer, Incoming::CodexPersisted(binding), expires) {
+                Some(Decision::Hook(status)) => status,
+                _ => 503,
+            }
+        }
+        _ => 503,
     }
 }
 

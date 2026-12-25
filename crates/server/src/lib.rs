@@ -156,12 +156,20 @@ pub fn serve(
             {
                 let decision = match call.request {
                     Incoming::Rpc(request) => owner.dispatch(peer, request),
-                    Incoming::Hook(_) if owner.stopping.is_some() => Decision::Hook(503),
-                    Incoming::Hook(hook) => Decision::Hook(if owner.terminals.admit_hook(hook) {
-                        204
-                    } else {
-                        403
-                    }),
+                    _ if owner.stopping.is_some() => Decision::Hook(503),
+                    Incoming::Hook(hook) => hook_reply(owner.terminals.admit_hook(hook)),
+                    Incoming::CodexStart(witness) => {
+                        if owner.state.revalidate().is_ok()
+                            && owner.terminals.reserve_codex(&witness)
+                        {
+                            Decision::PersistCodex(witness.binding, owner.state.clone())
+                        } else {
+                            Decision::Hook(403)
+                        }
+                    }
+                    Incoming::CodexPersisted(binding) => {
+                        hook_reply(owner.terminals.bind_codex(binding))
+                    }
                 };
                 if call.response.try_send(decision).is_err() {
                     owner.detach(peer.id);
@@ -956,6 +964,10 @@ fn screen(id: rpc::RequestId, work: Result<ScreenWork, Failure>) -> Decision {
         Ok(work) => Decision::Screen(id, work),
         Err(error) => Decision::Reply(answer(id, Err(error)), false),
     }
+}
+
+fn hook_reply(admitted: bool) -> Decision {
+    Decision::Hook(if admitted { 204 } else { 403 })
 }
 
 fn recorded(id: rpc::RequestId, receipt: Result<Admission<'_>, ReceiptError>) -> Reply {

@@ -316,6 +316,115 @@ fn an_opencode_hook_binds_only_one_conversation_to_its_runtime() {
     });
 }
 
+#[test]
+fn codex_identity_is_committed_only_for_a_qualified_root_rollout() {
+    const PRIVATE_HOME: &str = "GUILD_TEST_PRIVATE_CODEX_IDENTITY";
+    if std::env::var_os(PRIVATE_HOME).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codex_identity_is_committed_only_for_a_qualified_root_rollout",
+            ])
+            .env(PRIVATE_HOME, "1")
+            .env("CODEX_HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = guild_session::SessionId::new();
+        result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment": attached["attachment"],
+                "operation": {"epoch": attached["epoch"], "nonce": Uuid::new_v4()},
+                "command": {
+                    "name": "Codex", "session": session, "program": "/bin/sh",
+                    "cwd": cwd, "geometry": [40, 10],
+                    "args": ["-c", "printf '%s\\n%s\\n' \"$GUILD_HOOK_SOCKET\" \"$GUILD_RUNTIME\" > door; IFS= read -r line"]
+                },
+                "agent": {"harness": "codex", "workspace": Uuid::new_v4(), "resume": false}
+            }),
+        ));
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let launch = loop {
+            if let Ok(text) = std::fs::read_to_string(cwd.join("door"))
+                && text.lines().count() == 2
+            {
+                break text;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let mut launch = launch.lines();
+        let hook_socket = std::path::Path::new(launch.next().unwrap());
+        let runtime = launch.next().unwrap();
+        let identities = state
+            .path()
+            .join("conversation-identities")
+            .join(session.to_string());
+        let sessions = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap())
+            .join("sessions/2026/12/25");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut conversation = Uuid::new_v4();
+        let write_rollout = |id: Uuid, source: Value| {
+            let path = sessions.join(format!("rollout-2026-12-25T00-00-00-{id}.jsonl"));
+            std::fs::write(
+                &path,
+                format!(
+                    "{}\n",
+                    json!({"type":"session_meta","payload":{"id": id, "cwd":cwd, "source":source}})
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let mut hook = json!({
+            "guild_session": session, "guild_runtime": runtime, "session_id": session,
+            "hook_event_name": "SessionStart", "codex_session": conversation,
+            "transcript_path": write_rollout(conversation, json!({"subagent": "review"}))
+        });
+        assert_eq!(post_hook(hook_socket, &hook), 403);
+        assert!(!identities.exists());
+        conversation = Uuid::new_v4();
+        hook["codex_session"] = json!(conversation);
+        hook["transcript_path"] = json!(write_rollout(conversation, json!("cli")));
+        hook["guild_runtime"] = json!(Uuid::new_v4());
+        assert_eq!(post_hook(hook_socket, &hook), 403);
+        assert!(!identities.exists());
+        hook["guild_runtime"] = json!(runtime);
+        assert_eq!(post_hook(hook_socket, &hook), 204);
+        let persisted: Value = serde_json::from_slice(
+            &std::fs::read(identities.join(format!("{conversation}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            persisted,
+            json!({"guild_session": session, "codex_session": conversation})
+        );
+        let snapshot = result(call(&mut desktop, 4, "agent.status", json!({})));
+        assert_eq!(
+            snapshot["agents"][0]["identity"]["conversation"],
+            json!(conversation)
+        );
+    });
+}
+
 fn post_hook(hook_socket: &std::path::Path, payload: &Value) -> u16 {
     let stream = UnixStream::connect(hook_socket).unwrap();
     stream

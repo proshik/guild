@@ -13,7 +13,7 @@ use guild_terminal::terminal::{
 use portable_pty::CommandBuilder;
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
@@ -74,6 +74,8 @@ pub(crate) struct Terminal {
 pub(crate) struct Agent {
     pub identity: ManagedAgent,
     hook_nonce: Uuid,
+    codex_cwd: Option<PathBuf>,
+    codex_candidate: Option<Uuid>,
     turns: u64,
     completion: u64,
     seen: u64,
@@ -192,6 +194,17 @@ impl Terminals {
         };
         let mut builder = CommandBuilder::new(command.program);
         builder.args(command.args);
+        let codex_cwd = agent
+            .as_ref()
+            .filter(|agent| agent.harness == guild_session::HarnessKind::Codex)
+            .map(|_| command.cwd.canonicalize())
+            .transpose()
+            .map_err(|_| {
+                (
+                    rpc::ADMISSION_REFUSED,
+                    "managed Codex working directory is unavailable",
+                )
+            })?;
         let hook_nonce = agent.as_ref().map(|_| Uuid::new_v4());
         if let Some(nonce) = hook_nonce {
             builder.env(guild_session::SESSION_VAR, session.to_string());
@@ -244,6 +257,8 @@ impl Terminals {
             Agent {
                 identity,
                 hook_nonce,
+                codex_cwd,
+                codex_candidate: None,
                 turns: 0,
                 completion: 0,
                 seen: 0,
@@ -333,6 +348,71 @@ impl Terminals {
             }
             HarnessKind::Codex | HarnessKind::Pi => false,
         }
+    }
+
+    pub(crate) fn reserve_codex(&mut self, witness: &crate::hooks::CodexWitness) -> bool {
+        let binding = witness.binding;
+        let conversation = binding.conversation.to_string();
+        if self
+            .entries
+            .iter()
+            .filter(|entry| entry.id.session != binding.session)
+            .any(|entry| {
+                entry.agent.as_ref().is_some_and(|agent| {
+                    agent.identity.harness == guild_session::HarnessKind::Codex
+                        && (agent.codex_candidate == Some(binding.conversation)
+                            || agent.identity.conversation.as_deref()
+                                == Some(conversation.as_str()))
+                })
+            })
+        {
+            return false;
+        }
+        let Some(agent) = self.codex_binding(binding) else {
+            return false;
+        };
+        if agent.codex_cwd.as_ref() != Some(&witness.cwd)
+            || agent
+                .codex_candidate
+                .is_some_and(|id| id != binding.conversation)
+            || agent
+                .identity
+                .conversation
+                .as_ref()
+                .is_some_and(|id| *id != conversation)
+        {
+            return false;
+        }
+        agent.codex_candidate = Some(binding.conversation);
+        true
+    }
+
+    pub(crate) fn bind_codex(&mut self, binding: crate::hooks::CodexBinding) -> bool {
+        let Some(agent) = self.codex_binding(binding) else {
+            return false;
+        };
+        if agent.codex_candidate != Some(binding.conversation) {
+            return false;
+        }
+        if agent.identity.conversation.is_none() {
+            agent.identity.conversation = Some(binding.conversation.to_string());
+            self.agent_revision += 1;
+        }
+        true
+    }
+
+    fn codex_binding(&mut self, binding: crate::hooks::CodexBinding) -> Option<&mut Agent> {
+        self.entries
+            .iter_mut()
+            .find(|entry| {
+                entry.id.session == binding.session && !entry.exited && !entry.is_closing()
+            })?
+            .agent
+            .as_mut()
+            .filter(|agent| {
+                agent.identity.harness == guild_session::HarnessKind::Codex
+                    && agent.hook_nonce == binding.runtime
+            })
     }
 
     pub(crate) fn agents(&self, boot: Uuid) -> AgentSnapshot {

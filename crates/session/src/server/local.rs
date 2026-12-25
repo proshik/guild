@@ -176,7 +176,8 @@ impl StateDirectory {
         Ok(lock)
     }
 
-    pub(super) fn revalidate(&self) -> io::Result<()> {
+    /// Check that the canonical directory still names the qualified inode.
+    pub fn revalidate(&self) -> io::Result<()> {
         let meta = fs::symlink_metadata(&self.path)?;
         if !meta.is_dir()
             || meta.dev() != self.device

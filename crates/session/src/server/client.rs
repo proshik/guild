@@ -50,6 +50,15 @@ pub struct ManagedAgent {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentReconnect {
+    pub boot: Uuid,
+    pub terminal: TerminalId,
+    pub workspace: crate::WorkspaceId,
+    pub harness: crate::HarnessKind,
+    pub conversation: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentStatus {
     pub terminal: TerminalId,
     pub identity: ManagedAgent,
@@ -59,6 +68,14 @@ pub struct AgentStatus {
     pub seen: u64,
     pub notified: u64,
     pub lost_reports: u64,
+    #[serde(default)]
+    pub input: AgentInput,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentInput {
+    pub epoch: u64,
+    pub pending: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -66,6 +83,18 @@ pub struct AgentSnapshot {
     pub boot: Uuid,
     pub revision: u64,
     pub agents: Vec<AgentStatus>,
+}
+
+pub struct AgentOpen {
+    pub receipt: AgentReceipt,
+    pub outcome: Result<TerminalId, Error>,
+}
+
+pub struct AgentReceipt {
+    boot: Uuid,
+    operation: OperationId,
+    command: Command,
+    agent: ManagedAgent,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -158,6 +187,12 @@ pub enum Error {
     PasteUnsupported,
     #[error("this session server does not support the configured terminal proxy")]
     ProxyUnsupported,
+    #[error("this session server does not support managed runtime admission")]
+    AgentOpenUnsupported,
+    #[error("this session server does not support managed runtime reconnection")]
+    AgentReconnectUnsupported,
+    #[error("the managed runtime belongs to another server boot")]
+    AgentRuntimeChanged,
 }
 
 impl Error {
@@ -169,6 +204,9 @@ impl Error {
                 | Self::AdmissionExpired
                 | Self::PasteUnsupported
                 | Self::ProxyUnsupported
+                | Self::AgentOpenUnsupported
+                | Self::AgentReconnectUnsupported
+                | Self::AgentRuntimeChanged
         ) && !self.code(rpc::UNKNOWN_OUTCOME)
     }
     pub fn code(&self, code: i32) -> bool {
@@ -188,6 +226,8 @@ pub struct Client {
     delta_parts: bool,
     paste_parts: bool,
     terminal_proxy: bool,
+    agent_open: bool,
+    agent_reconnect: bool,
     refresh_at: Instant,
     accept_until: Option<Instant>,
 }
@@ -236,6 +276,7 @@ impl Client {
                     Capability::TerminalDeltaPartsV1,
                     Capability::TerminalPastePartsV1,
                     Capability::TerminalProxyV1,
+                    Capability::AgentRuntimeV1,
                 ],
                 expected: Some(expected.clone()),
             }),
@@ -276,6 +317,12 @@ impl Client {
                 .capabilities
                 .contains(&Capability::TerminalPastePartsV1),
             terminal_proxy: welcome.capabilities.contains(&Capability::TerminalProxyV1),
+            agent_open: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
+                && ["agent.open", "agent.receipt"]
+                    .iter()
+                    .all(|method| welcome.methods.iter().any(|m| m == method)),
+            agent_reconnect: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
+                && welcome.methods.iter().any(|m| m == "agent.reconnect"),
             refresh_at: renewal_time(sent_at, accept_until),
             accept_until,
         })
@@ -296,6 +343,37 @@ impl Client {
             return Err(Error::Protocol);
         }
         Ok(inventory)
+    }
+
+    pub fn reconnect_agent(&mut self, target: &AgentReconnect) -> Result<AgentStatus, Error> {
+        if !self.agent_reconnect {
+            return Err(Error::AgentReconnectUnsupported);
+        }
+        if target.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        #[derive(Serialize)]
+        struct Reconnect<'a> {
+            attachment: Uuid,
+            #[serde(flatten)]
+            target: &'a AgentReconnect,
+        }
+        let status: AgentStatus = self.wire.call(
+            "agent.reconnect",
+            json!(Reconnect {
+                attachment: self.attached.attachment,
+                target
+            }),
+            None,
+        )?;
+        if status.terminal != target.terminal
+            || status.identity.workspace != target.workspace
+            || status.identity.harness != target.harness
+            || status.identity.conversation.as_deref() != Some(target.conversation.as_str())
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(status)
     }
 
     fn operation(&mut self) -> Result<OperationId, Error> {
@@ -329,6 +407,60 @@ impl Client {
         }
         let operation = self.operation()?;
         let opened: Opened = self.wire.call("terminal.open", json!({"attachment": self.attached.attachment, "operation": operation, "command": command}), None)?;
+        Ok(opened.terminal)
+    }
+
+    pub fn open_agent(
+        &mut self,
+        command: Command,
+        agent: ManagedAgent,
+    ) -> Result<AgentOpen, Error> {
+        if !self.agent_open {
+            return Err(Error::AgentOpenUnsupported);
+        }
+        if command.proxy.is_some() && !self.terminal_proxy {
+            return Err(Error::ProxyUnsupported);
+        }
+        let receipt = AgentReceipt {
+            boot: self.endpoint.boot,
+            operation: self.operation()?,
+            command,
+            agent,
+        };
+        let outcome = self.agent_admission("agent.open", &receipt);
+        Ok(AgentOpen { receipt, outcome })
+    }
+
+    pub fn agent_receipt(&mut self, receipt: &AgentReceipt) -> Result<TerminalId, Error> {
+        if !self.agent_open {
+            return Err(Error::AgentOpenUnsupported);
+        }
+        if receipt.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.agent_admission("agent.receipt", receipt)
+    }
+
+    fn agent_admission(
+        &mut self,
+        method: &str,
+        receipt: &AgentReceipt,
+    ) -> Result<TerminalId, Error> {
+        #[derive(Deserialize)]
+        struct Opened {
+            terminal: TerminalId,
+        }
+        let opened: Opened = self.wire.call(
+            method,
+            json!({"attachment": self.attached.attachment, "operation": receipt.operation,
+                "command": receipt.command, "agent": receipt.agent}),
+            None,
+        )?;
+        if receipt.command.session != Some(opened.terminal.session)
+            || opened.terminal.generation.is_nil()
+        {
+            return Err(Error::Protocol);
+        }
         Ok(opened.terminal)
     }
 
@@ -668,6 +800,8 @@ mod tests {
                 delta_parts: false,
                 paste_parts: false,
                 terminal_proxy: false,
+                agent_open: false,
+                agent_reconnect: false,
                 refresh_at: Instant::now() + REFRESH_EPOCH,
                 accept_until: None,
             };

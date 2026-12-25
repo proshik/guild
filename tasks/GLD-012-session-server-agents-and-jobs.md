@@ -98,6 +98,13 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
   is published durably after a matching root `SessionStart` and refused for
   a subagent or stale launch. The managed-input latch and Desktop consumers
   remain open.
+- The protected PTY writer now reports the live-input epoch and pending count.
+  A real PTY fixture blocked the writer, disconnected the client and reattached
+  to the original runtime: the abandoned operation did not advance the epoch
+  or reach the PTY, and the new client's input advanced it once. The read-only
+  projection does not grant managed submission. Menu launch and the Cmd+Q
+  milestone still require verified launch and resume admission, the server-side
+  adapter for Pi's sealed binding, and the source-bound live-input checks.
 - The first `just check` run inherited the development shell's environment.
   It reached the Desktop suite and failed in four tests:
   `isolated_configured_prefix_body_launches`, `isolated_launch_descriptor_scope`,
@@ -109,7 +116,43 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
   Codex identity checkpoint. The next full run passed fmt, Clippy and
   dependency boundaries but did not repeat that success: the configured
   prefix fixture timed out and the Sessions page fixture observed a different
-  working-session order. No changes to decision 61 were needed.
+  working-session order. Both passed on isolated repeats.
+- The full run with writer progress failed in `isolated_real_harness_failure_and_retry`
+  (fixture deadline) and `authenticated_restart_uses_original_deadline_and_cancellation`
+  (the fake executable did not write its start marker). The former passed on its
+  isolated rerun. The latter first failed again on the branch, then passed on
+  two alternated isolated runs each on clean `64f73a5` and on the branch; an
+  initial clean-base run also passed. The cause is unclassified, not proven
+  external to GLD-012. Neither Desktop test or its production code was changed.
+- The private client now submits managed launch once and exposes only a
+  read-only lookup for that admission receipt. A newly qualified Desktop writer
+  can locate a running managed terminal by the saved boot, exact terminal
+  generation, workspace, harness and conversation before subscribing. The
+  socket/PTY fixture rejects stale or mismatched records without admitting any
+  work. This is attachment to a surviving process, not harness resume or
+  evidence of a menu launch. No changes to decision 61 were needed.
+- Fresh Codex, OpenCode and Pi launch requests cannot supply a conversation ID:
+  the server must learn it from the respective harness authority. The socket
+  regression reproduced an accepted unverified Codex ID before the guard and
+  now verifies the refusal for all three harnesses without opening a terminal.
+- Menu launch and reconnect after Cmd+Q remain unverified for Claude Code,
+  Codex, OpenCode and Pi, both with stand-ins and with real CLIs. Desktop still
+  blocks managed launches in this mode; the native probe also reported no
+  Accessibility, screen capture or event posting permission in this session.
+  No provider was contacted for this check.
+- The next isolated `just check` passed formatting, Clippy and dependency
+  boundaries, then stopped in the Desktop library suite (1,119 passed, 8
+  failed, 352 ignored). The fixture deadline or observation timed out in
+  `isolated_real_harness_failure_and_retry`, `isolated_final_save_failure_live`,
+  `isolated_foreign_rollout_cannot_answer_local_permission`,
+  `isolated_launch_descriptor_scope`,
+  `isolated_live_harness_limitations_name_the_actual_adapter`,
+  `isolated_missing_prompt_tool_before_disk_start`,
+  `isolated_public_cli_recovery_for_all_three_harnesses` and
+  `isolated_shared_disk_without_runtime_hook_is_unqualified`. The public CLI
+  recovery fixture passed when rerun alone with fresh private state; the
+  failures are unclassified. The separate server control suite passed (37
+  tests, 1 opt-in ignored), as did all 4 server transport tests.
 
 ## Checks
 

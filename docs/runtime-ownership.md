@@ -87,6 +87,10 @@ versions, custom launch arguments/prefixes or uncertain clients fail closed.
 The private session-server protocol reserves a fresh managed launch under the
 qualified Desktop writer and server boot. A reconnect can inspect the original
 receipt by its unchanged request; receipt inspection cannot admit a launch.
+A new Desktop writer can look up a surviving managed terminal only by its boot,
+terminal generation, workspace, harness and exact bound conversation. That
+lookup does not grant input or start a harness; the screen subscription still
+names the exact terminal.
 The managed runtime keeps its status board independently of Desktop and exposes
 its unread and notification positions separately. Terminal output remains on
 the existing server terminal stream.
@@ -96,10 +100,17 @@ launch nonce are checked before accepting an exact Claude conversation or bindin
 an OpenCode conversation. An exact Codex `SessionStart` also needs the
 root rollout, its conversation and launch directory; the server publishes a
 private durable candidate before reporting that binding. The hook nonce is not
-a terminal handle or a CLI caller identity. This path does not qualify managed
-input or continuation. Until the
-remaining GLD-012 guards and adapters are in place, Desktop does not enable these
-managed launches in experimental server mode; Standalone is unchanged.
+a terminal handle or a CLI caller identity.
+
+For managed terminals, the writer advances the input epoch once per operation
+when its first write succeeds. Queued input and a partially written operation
+remain pending until the writer releases them. Revocation before the first
+write drops the pending operation without advancing the epoch; revocation
+later keeps the epoch already observed. The snapshot is a report, not a grant:
+future managed submission must check the live writer state as well as the
+harness latch. This path does not yet qualify managed input or continuation.
+Until the remaining GLD-012 guards and adapters are in place, Desktop does not
+enable these managed launches in experimental server mode; Standalone is unchanged.
 
 ### Editor task runs
 

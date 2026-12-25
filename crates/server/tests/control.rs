@@ -102,6 +102,164 @@ fn managed_launch_recovers_the_same_runtime_after_a_lost_reply() {
 }
 
 #[test]
+fn managed_fresh_launch_does_not_accept_a_client_assigned_conversation() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+
+        for (harness, conversation) in [
+            ("codex", Uuid::new_v4().to_string()),
+            ("open_code", "ses_unconfirmed".to_owned()),
+            ("pi", Uuid::new_v4().to_string()),
+        ] {
+            let response = call(
+                &mut desktop,
+                3,
+                "agent.open",
+                json!({
+                    "attachment": attached["attachment"],
+                    "operation": {"epoch": attached["epoch"], "nonce": Uuid::new_v4()},
+                    "command": {
+                        "name": harness, "session": guild_session::SessionId::new(),
+                        "program": "/bin/sh", "cwd": fixture.path(), "geometry": [40, 10],
+                        "args": ["-c", "IFS= read -r line"]
+                    },
+                    "agent": {
+                        "harness": harness, "workspace": Uuid::new_v4(),
+                        "conversation": conversation, "resume": false
+                    }
+                }),
+            );
+            assert_eq!(response["error"]["code"], -32602, "{harness}: {response}");
+        }
+        let listed = result(call(&mut desktop, 4, "session.list", json!({})));
+        assert_eq!(listed["sessions"], json!([]));
+    });
+}
+
+#[test]
+fn a_new_desktop_writer_recovers_only_the_exact_managed_runtime() {
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut first = connect(socket);
+        managed_hello(&mut first);
+        let attached = desktop_attachment(&mut first, writer.generation());
+        let session = guild_session::SessionId::new();
+        let identity = json!({
+            "harness": "claude", "workspace": Uuid::new_v4(),
+            "conversation": session.to_string(), "resume": false
+        });
+        let terminal = result(call(
+            &mut first,
+            3,
+            "agent.open",
+            json!({
+                "attachment": attached["attachment"],
+                "operation": {"epoch": attached["epoch"], "nonce": Uuid::new_v4()},
+                "command": {
+                    "name": "Claude", "session": session, "program": "/bin/sh",
+                    "cwd": fixture.path(), "geometry": [40, 10],
+                    "args": ["-c", "IFS= read -r line"]
+                },
+                "agent": identity
+            }),
+        ))["terminal"]
+            .clone();
+        let before = result(call(&mut first, 4, "session.list", json!({})));
+        result(call(&mut first, 5, "desktop.detach", json!({})));
+        drop(first);
+        drop(writer);
+
+        let writer = state.writer().unwrap();
+        let mut second = connect(socket);
+        managed_hello(&mut second);
+        let current = desktop_attachment(&mut second, writer.generation());
+        let target = json!({
+            "attachment": current["attachment"], "boot": before["boot"],
+            "terminal": terminal, "workspace": identity["workspace"],
+            "harness": "claude", "conversation": identity["conversation"]
+        });
+        let found = result(call(&mut second, 3, "agent.reconnect", target.clone()));
+        assert_eq!(found["terminal"], terminal);
+        assert_eq!(found["identity"], identity);
+        for (field, wrong) in [
+            ("attachment", attached["attachment"].clone()),
+            ("boot", json!(Uuid::new_v4())),
+            (
+                "terminal",
+                json!({"session": session, "generation": Uuid::new_v4()}),
+            ),
+            ("workspace", json!(Uuid::new_v4())),
+            ("harness", json!("codex")),
+            ("conversation", json!(Uuid::new_v4())),
+        ] {
+            let mut invalid = target.clone();
+            invalid[field] = wrong;
+            let error = call(&mut second, 4, "agent.reconnect", invalid);
+            assert_eq!(
+                error["error"]["code"],
+                if field == "attachment" {
+                    guild_session::server::rpc::NOT_QUALIFIED
+                } else {
+                    guild_session::server::rpc::TERMINAL_NOT_FOUND
+                },
+                "wrong {field}: {error}"
+            );
+        }
+        assert_eq!(
+            result(call(&mut second, 5, "session.list", json!({}))),
+            before
+        );
+        result(call(&mut second, 6, "desktop.detach", json!({})));
+        let mut client = guild_session::server::client::Client::connect(
+            socket,
+            &Identity {
+                machine: "fixture-machine".into(),
+                state: "fixture-state".into(),
+            },
+            writer.generation(),
+            guild_session::transport::Stop::new().unwrap(),
+        )
+        .unwrap();
+        let target = serde_json::from_value(target).unwrap();
+        let recovered = client.reconnect_agent(&target).unwrap();
+        assert_eq!(serde_json::to_value(recovered.identity).unwrap(), identity);
+        client
+            .baseline(recovered.terminal, &mut Projection::default())
+            .unwrap();
+
+        let launched = guild_session::SessionId::new();
+        let open = client
+            .open_agent(
+                guild_session::server::client::Command {
+                    name: "Claude".into(),
+                    session: Some(launched),
+                    program: "/bin/sh".into(),
+                    cwd: fixture.path().into(),
+                    geometry: [40, 10],
+                    args: vec!["-c".into(), "IFS= read -r line".into()],
+                    display: Default::default(),
+                    proxy: None,
+                },
+                guild_session::server::client::ManagedAgent {
+                    harness: guild_session::HarnessKind::Claude,
+                    workspace: target.workspace,
+                    conversation: Some(launched.to_string()),
+                    resume: false,
+                },
+            )
+            .unwrap();
+        let admitted = open.outcome.unwrap();
+        assert_eq!(client.agent_receipt(&open.receipt).unwrap(), admitted);
+        assert_eq!(client.inventory().unwrap().sessions.len(), 2);
+    });
+}
+
+#[test]
 fn managed_status_retains_a_detached_completion_until_the_exact_revision_is_seen() {
     with_server(|state, socket, _| {
         let writer = state.writer().unwrap();
@@ -1967,6 +2125,15 @@ fn burst_delta(
 
 #[test]
 fn disconnect_revokes_server_input_even_while_the_pty_writer_is_full() {
+    blocked_writer(false);
+}
+
+#[test]
+fn managed_input_epoch_counts_bytes_started_by_the_writer_not_queued_requests() {
+    blocked_writer(true);
+}
+
+fn blocked_writer(managed: bool) {
     use base64::Engine as _;
     with_server(|state, socket, ended| {
         let fixture = tempfile::tempdir().unwrap();
@@ -1974,18 +2141,34 @@ fn disconnect_revokes_server_input_even_while_the_pty_writer_is_full() {
         let wrote = fixture.path().join("wrote");
         let writer = state.writer().unwrap();
         let mut desktop = connect(socket);
-        hello(&mut desktop);
+        let greet = |desktop: &mut BufReader<UnixStream>| {
+            if managed {
+                managed_hello(desktop);
+            } else {
+                hello(desktop);
+            }
+        };
+        greet(&mut desktop);
         let attached = desktop_attachment(&mut desktop, writer.generation());
-        let opened = result(call(
-            &mut desktop,
-            3,
-            "terminal.open",
-            json!({
-                "attachment": attached["attachment"], "operation": operation(&attached),
-                "command": {"name":"Blocked input fixture", "program":"/bin/sh", "cwd":fixture.path(),
-                "geometry":[80, 24], "args":["-c", "stty raw -echo; printf ready; while [ ! -f \"$1\" ]; do sleep .01; done; IFS= read -r row; printf '\\r\\nresult:%s' \"${row##*x}\"; : > \"$2\"; IFS= read -r unused", "fixture", go, wrote]}
-            }),
-        ));
+        let session = guild_session::SessionId::new();
+        let mut open = json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "command": {"name":"Blocked input fixture", "session":session, "program":"/bin/sh", "cwd":fixture.path(),
+            "geometry":[80, 24], "args":["-c", "stty raw -echo; printf ready; while [ ! -f \"$1\" ]; do sleep .01; done; IFS= read -r row; printf '\\r\\nresult:%s' \"${row##*x}\"; : > \"$2\"; IFS= read -r unused", "fixture", go, wrote]}
+        });
+        let method = if managed {
+            open["agent"] = json!({"harness":"claude", "workspace":Uuid::new_v4(), "conversation":session.to_string(), "resume":false});
+            "agent.open"
+        } else {
+            "terminal.open"
+        };
+        let opened = result(call(&mut desktop, 3, method, open));
+        let clock = |desktop: &mut BufReader<UnixStream>| {
+            result(call(desktop, 21, "agent.status", json!({})))["agents"][0]["input"].clone()
+        };
+        if managed {
+            assert_eq!(clock(&mut desktop), json!({"epoch":0,"pending":0}));
+        }
         let terminal = opened["terminal"].clone();
         let target = json!({"attachment": attached["attachment"], "terminal": terminal});
         wait_for_screen(&mut desktop, &target, "ready");
@@ -2004,9 +2187,16 @@ fn disconnect_revokes_server_input_even_while_the_pty_writer_is_full() {
             send(&mut desktop, &target, &attached, &filler);
         }
         send(&mut desktop, &target, &attached, "c3RhbGUK");
+        let blocked_epoch = managed.then(|| {
+            let blocked = clock(&mut desktop);
+            let epoch = blocked["epoch"].as_u64().unwrap();
+            assert!((1..9).contains(&epoch), "{blocked}");
+            assert!(blocked["pending"].as_u64().unwrap() > 0, "{blocked}");
+            epoch
+        });
         drop(desktop);
         let mut second = connect(socket);
-        hello(&mut second);
+        greet(&mut second);
         let attached = desktop_attachment(&mut second, writer.generation());
         let target = json!({"attachment": attached["attachment"], "terminal": terminal});
         wait_for_screen(&mut second, &target, "ready");
@@ -2015,6 +2205,9 @@ fn disconnect_revokes_server_input_even_while_the_pty_writer_is_full() {
         wait_for_file(&wrote);
         let (text, _) = wait_for_screen(&mut second, &target, "result:fresh");
         assert!(!text.contains("stale"));
+        if let Some(epoch) = blocked_epoch {
+            assert_eq!(clock(&mut second), json!({"epoch":epoch + 1,"pending":0}));
+        }
         drop(second);
         ended.recv_timeout(Duration::from_secs(4)).unwrap();
     });

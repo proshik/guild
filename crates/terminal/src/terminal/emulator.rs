@@ -380,6 +380,45 @@ pub type SharedTerm = Arc<Mutex<Term<Listener>>>;
 struct InputOperation {
     bytes: Vec<u8>,
     grant: Option<Arc<crate::transport::WriteGrant>>,
+    observation: Option<InputObservation>,
+}
+
+/// Input progress owned by the PTY writer. Pending includes queued work and
+/// an operation that may already have written a prefix.
+#[derive(Clone, Default)]
+pub struct InputClock {
+    progress: Arc<Mutex<InputProgress>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputProgress {
+    pub epoch: u64,
+    pub pending: usize,
+}
+
+impl InputClock {
+    pub fn progress(&self) -> InputProgress {
+        *self.progress.lock().unwrap()
+    }
+
+    fn observe(&self) -> InputObservation {
+        self.progress.lock().unwrap().pending += 1;
+        InputObservation(self.clone())
+    }
+}
+
+struct InputObservation(InputClock);
+
+impl InputObservation {
+    fn started(&self) {
+        self.0.progress.lock().unwrap().epoch += 1;
+    }
+}
+
+impl Drop for InputObservation {
+    fn drop(&mut self) {
+        self.0.progress.lock().unwrap().pending -= 1;
+    }
 }
 
 /// A live terminal: the process, the grid and the channels to them.
@@ -714,7 +753,11 @@ impl Emulator {
             while let Some(mut permit) = input.pop(true, &write_stop) {
                 let operation = permit.value.take().unwrap();
                 let written = match operation.grant {
-                    Some(grant) => pty_writer.write_granted(&operation.bytes, &grant).map(|_| ()),
+                    Some(grant) => pty_writer.write_granted_observed(&operation.bytes, &grant, || {
+                        if let Some(observation) = &operation.observation {
+                            observation.started();
+                        }
+                    }).map(|_| ()),
                     None => pty_writer.write_all(&operation.bytes),
                 };
                 if let Err(err) = written {
@@ -1729,22 +1772,34 @@ impl Emulator {
         self.send_before(bytes, || {})
     }
     pub fn send_before(&mut self, bytes: &[u8], before: impl FnOnce()) -> bool {
-        self.queue_input(bytes, None, before)
+        self.queue_input(bytes, None, None, before)
     }
 
     /// Queue client input bound to an authority checked again at each PTY write.
     pub fn send_granted(&mut self, bytes: &[u8], grant: Arc<crate::transport::WriteGrant>) -> bool {
+        self.send_client_input(bytes, grant, None)
+    }
+
+    /// Track queued and started work for a managed runtime, under the same
+    /// revocable input authority used by ordinary terminal writes.
+    pub fn send_client_input(
+        &mut self,
+        bytes: &[u8],
+        grant: Arc<crate::transport::WriteGrant>,
+        clock: Option<&InputClock>,
+    ) -> bool {
         if !grant.is_active() {
             self.input_refusal = Some("Terminal input authority was revoked; nothing was queued");
             return false;
         }
-        self.queue_input(bytes, Some(grant), || {})
+        self.queue_input(bytes, Some(grant), clock.map(InputClock::observe), || {})
     }
 
     fn queue_input(
         &mut self,
         bytes: &[u8],
         grant: Option<Arc<crate::transport::WriteGrant>>,
+        observation: Option<InputObservation>,
         before: impl FnOnce(),
     ) -> bool {
         if bytes.len() > INPUT_BYTES {
@@ -1760,6 +1815,7 @@ impl Emulator {
                     InputOperation {
                         bytes: bytes.to_vec(),
                         grant,
+                        observation,
                     },
                     bytes.len(),
                     before,

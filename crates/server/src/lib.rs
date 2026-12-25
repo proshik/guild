@@ -7,7 +7,7 @@ mod viewing;
 
 use base64::Engine as _;
 use guild_session::server::{
-    client::{Command, Display, ManagedAgent, TerminalId},
+    client::{AgentReconnect, Command, Display, ManagedAgent, TerminalId},
     handshake::{
         Capability, Endpoint, Hello, Limits, MAX_PASTE_BYTES, PASTE_PART_BYTES, PASTE_TIMEOUT,
         negotiate,
@@ -258,6 +258,13 @@ struct Open {
 }
 
 #[derive(Deserialize)]
+struct ReconnectAgent {
+    attachment: Uuid,
+    #[serde(flatten)]
+    target: AgentReconnect,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SeenAgent {
     attachment: Uuid,
@@ -374,6 +381,7 @@ impl Owner<'_> {
                             "session.list",
                             "agent.open",
                             "agent.receipt",
+                            "agent.reconnect",
                             "agent.status",
                             "agent.seen",
                             "agent.notified",
@@ -444,6 +452,14 @@ impl Owner<'_> {
             "terminal.paste.part" if peer.paste_parts => self.paste_part(peer, params),
             "terminal.ack" => self.acknowledge(peer, params),
             "terminal.effects" => self.effects(peer, params),
+            "agent.reconnect" if peer.agent_runtime => (|| {
+                let ReconnectAgent { attachment, target } = parse(params)?;
+                self.qualified(peer, attachment)?;
+                if self.endpoint.boot != target.boot {
+                    return Err((rpc::TERMINAL_NOT_FOUND, "managed runtime is not available"));
+                }
+                Ok(json!(self.terminals.reconnect_agent(&target)?))
+            })(),
             "agent.status" if peer.agent_runtime => {
                 Ok(json!(self.terminals.agents(self.endpoint.boot)))
             }
@@ -725,7 +741,7 @@ impl Owner<'_> {
         let complete = paste.bytes.len() == paste.total;
         if !complete {
             self.paste = Some(paste);
-        } else if entry.exited || !entry.emulator.send_granted(&paste.bytes, grant) {
+        } else if !entry.send_input(&paste.bytes, grant) {
             return Err((rpc::ADMISSION_REFUSED, "terminal paste was not queued"));
         }
         Ok(json!({"accepted": complete}))
@@ -768,7 +784,7 @@ impl Owner<'_> {
                     .as_ref()
                     .and_then(|view| view.grant(epoch))
                     .ok_or(viewing::RESYNC)?;
-                if entry.exited || !entry.emulator.send_granted(&bytes, grant) {
+                if !entry.send_input(&bytes, grant) {
                     return Err((rpc::ADMISSION_REFUSED, "terminal input was not queued"));
                 }
                 Ok(json!({"accepted": true}))
@@ -828,10 +844,11 @@ impl Owner<'_> {
                     Err((rpc::ADMISSION_REFUSED, "managed runtime was not negotiated")),
                 );
             }
+            let requires_conversation =
+                agent.resume || agent.harness == guild_session::HarnessKind::Claude;
             if open.command.session.is_none()
                 || agent.workspace.is_nil()
-                || (agent.resume || agent.harness == guild_session::HarnessKind::Claude)
-                    && agent.conversation.is_none()
+                || requires_conversation != agent.conversation.is_some()
                 || agent.conversation.as_ref().is_some_and(|conversation| {
                     conversation.is_empty()
                         || conversation.len() > 256

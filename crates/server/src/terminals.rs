@@ -1,20 +1,27 @@
 use crate::Failure;
 use guild_session::{
     server::{
-        client::{AgentSnapshot, AgentStatus, Command, Display, ManagedAgent, TerminalId},
+        client::{
+            AgentInput, AgentReconnect, AgentSnapshot, AgentStatus, Command, Display, ManagedAgent,
+            TerminalId,
+        },
         rpc,
     },
     status::{Board, Reported},
+    transport::WriteGrant,
 };
 use guild_terminal::terminal::{
-    emulator::{CleanupReceipt, Emulator, GridSize, Launch, TerminalEvent},
+    emulator::{CleanupReceipt, Emulator, GridSize, InputClock, Launch, TerminalEvent},
     reply,
 };
 use portable_pty::CommandBuilder;
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -81,6 +88,8 @@ pub(crate) struct Agent {
     seen: u64,
     notified: u64,
     lost_reports: u64,
+    input: InputClock,
+    published_input: AgentInput,
 }
 
 impl Agent {
@@ -103,6 +112,15 @@ struct Closing {
 }
 
 impl Terminal {
+    pub(crate) fn send_input(&mut self, bytes: &[u8], grant: Arc<WriteGrant>) -> bool {
+        !self.exited
+            && self.emulator.send_client_input(
+                bytes,
+                grant,
+                self.agent.as_ref().map(|agent| &agent.input),
+            )
+    }
+
     pub(crate) fn is_closing(&self) -> bool {
         self.closing.is_some()
     }
@@ -264,6 +282,8 @@ impl Terminals {
                 seen: 0,
                 notified: 0,
                 lost_reports: 0,
+                input: Default::default(),
+                published_input: Default::default(),
             }
         });
         self.entries.push(Terminal {
@@ -422,20 +442,38 @@ impl Terminals {
             agents: self
                 .entries
                 .iter()
-                .filter_map(|entry| {
-                    let agent = entry.agent.as_ref()?;
-                    Some(AgentStatus {
-                        terminal: entry.id,
-                        identity: agent.identity.clone(),
-                        status: self.board.status(entry.id.session),
-                        turns: agent.turns,
-                        completion: agent.completion,
-                        seen: agent.seen,
-                        notified: agent.notified,
-                        lost_reports: agent.lost_reports,
-                    })
-                })
+                .filter_map(|entry| Some(self.agent_status(entry.id, entry.agent.as_ref()?)))
                 .collect(),
+        }
+    }
+
+    pub(crate) fn reconnect_agent(&self, target: &AgentReconnect) -> Result<AgentStatus, Failure> {
+        let agent = self
+            .entries
+            .iter()
+            .find(|entry| entry.id == target.terminal && !entry.exited && !entry.is_closing())
+            .and_then(|entry| entry.agent.as_ref())
+            .filter(|agent| {
+                let identity = &agent.identity;
+                identity.workspace == target.workspace
+                    && identity.harness == target.harness
+                    && identity.conversation.as_deref() == Some(target.conversation.as_str())
+            })
+            .ok_or((rpc::TERMINAL_NOT_FOUND, "managed runtime is not available"))?;
+        Ok(self.agent_status(target.terminal, agent))
+    }
+
+    fn agent_status(&self, terminal: TerminalId, agent: &Agent) -> AgentStatus {
+        AgentStatus {
+            terminal,
+            identity: agent.identity.clone(),
+            status: self.board.status(terminal.session),
+            turns: agent.turns,
+            completion: agent.completion,
+            seen: agent.seen,
+            notified: agent.notified,
+            lost_reports: agent.lost_reports,
+            input: agent.published_input,
         }
     }
 
@@ -551,6 +589,15 @@ impl Terminals {
                 }
             }
             if let Some(agent) = &mut terminal.agent {
+                let progress = agent.input.progress();
+                let input = AgentInput {
+                    epoch: progress.epoch,
+                    pending: progress.pending,
+                };
+                if input != agent.published_input {
+                    agent.published_input = input;
+                    self.agent_revision += 1;
+                }
                 let (changes, lost) = terminal.emulator.take_status_changes();
                 if lost != 0 {
                     agent.lost_reports += lost;

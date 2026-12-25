@@ -420,7 +420,19 @@ impl<T: AsRawFd + Read> Read for Interruptible<T> {
 impl<T: AsRawFd + Write> Interruptible<T> {
     /// Write a whole operation, unless its authority is revoked. `false` can
     /// mean a prefix was already written, and does not authorize any replay.
-    pub fn write_granted(&mut self, mut bytes: &[u8], grant: &WriteGrant) -> io::Result<bool> {
+    pub fn write_granted(&mut self, bytes: &[u8], grant: &WriteGrant) -> io::Result<bool> {
+        self.write_granted_observed(bytes, grant, || {})
+    }
+
+    /// Notify the input owner once, after the first successful write. A
+    /// queued operation revoked before any bytes reach the descriptor never notifies.
+    pub fn write_granted_observed(
+        &mut self,
+        mut bytes: &[u8],
+        grant: &WriteGrant,
+        first_byte: impl FnOnce(),
+    ) -> io::Result<bool> {
+        let mut first_byte = Some(first_byte);
         while !bytes.is_empty() {
             if !self.ready_granted(libc::POLLOUT, Some(grant))? {
                 return Ok(false);
@@ -431,6 +443,11 @@ impl<T: AsRawFd + Write> Interruptible<T> {
                 return Ok(false);
             }
             let written = self.inner.write(bytes);
+            if matches!(written, Ok(count) if count > 0)
+                && let Some(notify) = first_byte.take()
+            {
+                notify();
+            }
             drop(gate);
             match written {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),

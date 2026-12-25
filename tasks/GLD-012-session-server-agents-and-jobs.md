@@ -219,6 +219,21 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
   start marker. Both were observed before the status changes and passed on
   isolated repeats of the exact binary. Integration and later workspace suites
   did not run in this rerun.
+- The full isolated baseline at `3f8f6bb` passed after the fixture-only
+  cold-exec repair. Explicit interactive reopen now requires the stopped
+  server generation, exact saved checkout and history, and no other process
+  holder. The Claude socket/PTY fixture rejects a live owner, missing history,
+  wrong generation and wrong checkout, then recovers one resumed process by
+  receipt without replay. The Desktop fixture reopens Claude Code and Codex
+  after confirmed close and verifies refusal with a foreign OpenCode holder.
+  The opt-in positive OpenCode case is blocked on this host by a pre-existing
+  non-fixture OpenCode holder; no external process was changed. Automatic
+  continuation and managed input remain fail-closed. The first full run found
+  stale imports after the probe move; the next passed lint and dependency
+  checks, then stopped on `the_clock_refreshes_the_picture_and_an_older_answer_loses`,
+  which passed on the same binary in isolation. The final full isolated
+  `just check` passed with the positive OpenCode fixture still opt-in. No
+  Acceptance box or lasting decision was changed.
 
 ## Checks
 

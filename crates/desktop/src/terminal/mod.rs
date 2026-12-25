@@ -32,7 +32,7 @@ pub mod emulator {
 pub use guild_terminal::terminal::failure;
 pub(crate) mod ownership {
     pub(crate) use guild_terminal::terminal::ownership::{
-        Holder, Snapshot, await_holders, monotonic_birth, quiescent_session,
+        await_holders, monotonic_birth, quiescent_session,
     };
 }
 pub use guild_terminal::terminal::program_status;

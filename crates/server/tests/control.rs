@@ -102,6 +102,150 @@ fn managed_launch_recovers_the_same_runtime_after_a_lost_reply() {
 }
 
 #[test]
+fn stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying() {
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    let fixture = tempfile::Builder::new()
+        .prefix("gld-cr-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cwd = fixture.path().canonicalize().unwrap();
+    let state = StateDirectory::open(&cwd.join("state")).unwrap();
+    let home = cwd.join("home");
+    let history = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&history).unwrap();
+    let socket = SocketPath::new(&state, std::path::Path::new("/tmp")).unwrap();
+    let writer = state.writer().unwrap();
+    let mut server = Server(
+        std::process::Command::new(env!("CARGO_BIN_EXE_guild-server"))
+            .args(["--state-dir", state.path().to_str().unwrap()])
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_file(socket.path());
+    let mut desktop = connect(&socket);
+    managed_hello(&mut desktop);
+    let attachment = desktop_attachment(&mut desktop, writer.generation());
+    let session = guild_session::SessionId::new();
+    let workspace = Uuid::new_v4();
+    let launch = |resume| {
+        json!({
+            "attachment": attachment["attachment"], "operation": operation(&attachment),
+            "command": {"name": "Claude", "program": "/bin/sh", "session": session,
+                        "cwd": cwd, "geometry": [40, 10],
+                        "args": ["-c", if resume { "printf 'resumed\\n' >> restarts; read -r line" } else {
+                            "printf '%s\\n' \"$GUILD_RUNTIME\" \"$GUILD_HOOK_SOCKET\" > nonce.pending; mv nonce.pending nonce; while [ ! -f end ]; do sleep .02; done"
+                        }]},
+            "agent": {"harness": "claude", "workspace": workspace,
+                      "conversation": session.to_string(), "resume": resume}
+        })
+    };
+    let original = result(call(&mut desktop, 3, "agent.open", launch(false)))["terminal"].clone();
+    wait_for_file(&cwd.join("nonce"));
+    let lease = std::fs::read_to_string(cwd.join("nonce")).unwrap();
+    let mut lease = lease.lines();
+    let runtime = lease.next().unwrap();
+    let hook = std::path::Path::new(lease.next().unwrap());
+    assert_eq!(
+        post_hook(
+            hook,
+            &json!({"guild_session":session,"guild_runtime":runtime,
+        "session_id":session,"hook_event_name":"SessionStart"})
+        ),
+        204
+    );
+    let listed = result(call(&mut desktop, 4, "session.list", json!({})));
+    let previous = json!({"boot":listed["boot"],"terminal":original,"workspace":workspace,
+                         "harness":"claude","conversation": session.to_string()});
+    let request = || {
+        let mut params = launch(true);
+        params["previous"] = previous.clone();
+        params
+    };
+    let refused = guild_session::server::rpc::ADMISSION_REFUSED;
+    assert_eq!(
+        call(&mut desktop, 5, "agent.open", request())["error"]["code"],
+        refused
+    );
+    std::fs::write(cwd.join("end"), []).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let inventory = result(call(&mut desktop, 6, "session.list", json!({})));
+        if inventory["sessions"][0]["running"] == false {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "original PTY did not report exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        call(&mut desktop, 7, "agent.open", request())["error"]["code"],
+        refused
+    );
+    std::fs::write(history.join(format!("{session}.jsonl")), format!("{}\n", json!({
+        "type":"user", "cwd":cwd, "sessionId":session, "message":{"role":"user","content":"saved"}
+    }))).unwrap();
+    let mut changed = request();
+    changed["previous"]["terminal"]["generation"] = json!(Uuid::new_v4());
+    assert_eq!(
+        call(&mut desktop, 8, "agent.open", changed)["error"]["code"],
+        refused
+    );
+    let mut wrong_checkout = request();
+    wrong_checkout["command"]["cwd"] = json!(home);
+    assert_eq!(
+        call(&mut desktop, 8, "agent.open", wrong_checkout)["error"]["code"],
+        refused
+    );
+    assert!(!cwd.join("restarts").exists());
+
+    let mut params = request();
+    write_frame(
+        desktop.get_mut(),
+        &serde_json::to_vec(&json!({
+            "jsonrpc":"2.0","id": 9,"method":"agent.open","params":params
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    wait_for_file(&cwd.join("restarts"));
+    drop(desktop);
+    let mut desktop = connect(&socket);
+    managed_hello(&mut desktop);
+    let attachment = desktop_attachment(&mut desktop, writer.generation());
+    params["attachment"] = attachment["attachment"].clone();
+    let resumed = result(call(&mut desktop, 3, "agent.receipt", params));
+    assert_ne!(resumed["terminal"], original);
+    let listed = result(call(&mut desktop, 4, "session.list", json!({})));
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["terminal"], resumed["terminal"]);
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("restarts")).unwrap(),
+        "resumed\n"
+    );
+    result(call(
+        &mut desktop,
+        5,
+        "server.stop",
+        json!({"attachment":attachment["attachment"],
+        "operation":operation(&attachment),"boot":listed["boot"],"inventory_revision":listed["inventory_revision"]}),
+    ));
+    drop(desktop);
+    assert!(server.0.wait().unwrap().success());
+}
+
+#[test]
 fn managed_fresh_launch_does_not_accept_a_client_assigned_conversation() {
     with_server(|state, socket, _| {
         let writer = state.writer().unwrap();

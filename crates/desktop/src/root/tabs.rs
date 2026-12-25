@@ -1563,16 +1563,14 @@ impl Root {
                     session: id,
                     reason: super::server::UNAVAILABLE.into(),
                 }
-            } else if matches!(runs, Runs::Pi(_)) {
+            } else {
                 let exact = self.desk.session(id).and_then(|record| record.server_runtime.as_ref()).filter(|target| {
-                    target.terminal.session == id && target.harness == guild_session::HarnessKind::Pi
+                    target.terminal.session == id && Some(target.harness) == runs.harness()
                         && target.workspace == workspace && conversation.as_ref().is_none_or(|requested| {
                             matches!(requested, Conversation::Resume(native) if native == &target.conversation)
                         })
                 }).map(|target| Conversation::Resume(target.conversation.clone()));
                 self.open_managed_server_agent(id, exact, false, cx)
-            } else {
-                self.open_managed_server_agent(id, None, true, cx)
             }
         } else if matches!(runs, Runs::Pi(_)) {
             if prepared

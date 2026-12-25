@@ -1,4 +1,7 @@
-use crate::Failure;
+use crate::{
+    Failure,
+    recovery::{self, Stopped},
+};
 use guild_session::{
     server::{
         client::{
@@ -131,7 +134,7 @@ pub(crate) struct Agent {
     pub identity: ManagedAgent,
     pub bound: bool,
     hook_nonce: Uuid,
-    codex_cwd: Option<PathBuf>,
+    cwd: PathBuf,
     codex_candidate: Option<Uuid>,
     turns: u64,
     completion: u64,
@@ -214,11 +217,63 @@ pub(crate) struct Terminals {
     pub revision: u64,
     agent_revision: u64,
     board: Board,
+    retired: std::collections::VecDeque<Retired>,
     failed_starts: Vec<CleanupReceipt>,
     unverified_start: bool,
 }
 
+struct Retired {
+    terminal: TerminalId,
+    identity: ManagedAgent,
+    cwd: PathBuf,
+}
+
+fn matches_agent(identity: &ManagedAgent, target: &AgentReconnect) -> bool {
+    identity.workspace == target.workspace
+        && identity.harness == target.harness
+        && identity.conversation.as_deref() == Some(target.conversation.as_str())
+}
+
 impl Terminals {
+    pub(crate) fn stopped(&mut self, target: &AgentReconnect) -> Result<Stopped, Failure> {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == target.terminal)
+        {
+            let agent = entry
+                .agent
+                .as_ref()
+                .filter(|agent| agent.bound && matches_agent(&agent.identity, target))
+                .ok_or(recovery::UNPROVEN)?;
+            if !entry.exited || entry.is_closing() || entry.emulator.exit_status().is_none() {
+                return Err(recovery::UNPROVEN);
+            }
+            let leader = entry.emulator.recovery_leader().ok_or(recovery::UNPROVEN)?;
+            return Ok(Stopped {
+                cwd: agent.cwd.clone(),
+                leader: Some(leader),
+            });
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.id.session == target.terminal.session)
+        {
+            return Err(recovery::UNPROVEN);
+        }
+        self.retired
+            .iter()
+            .find(|record| {
+                record.terminal == target.terminal && matches_agent(&record.identity, target)
+            })
+            .map(|record| Stopped {
+                cwd: record.cwd.clone(),
+                leader: None,
+            })
+            .ok_or(recovery::UNPROVEN)
+    }
+
     pub(crate) fn open(
         &mut self,
         command: Command,
@@ -226,6 +281,7 @@ impl Terminals {
         hostname: &str,
         hook_socket: Option<&Path>,
         state: &Path,
+        resume: Option<(&AgentReconnect, &Stopped)>,
     ) -> Result<TerminalId, Failure> {
         if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
             return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
@@ -234,8 +290,17 @@ impl Terminals {
         let pi = agent
             .as_ref()
             .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Pi);
+        let predecessor = resume.map(|(target, _)| target.terminal);
+        if let Some((target, checked)) = resume
+            && self.stopped(target)? != *checked
+        {
+            return Err(recovery::UNPROVEN);
+        }
         if let Some(agent) = &agent {
-            if self.unverified_start || !self.failed_starts.is_empty() || agent.resume && !pi {
+            if self.unverified_start
+                || !self.failed_starts.is_empty()
+                || (agent.resume && !pi) != resume.is_some()
+            {
                 return Err((
                     rpc::ADMISSION_REFUSED,
                     "managed launch quiescence is unverified",
@@ -243,10 +308,11 @@ impl Terminals {
             }
             if agent.conversation.as_ref().is_some_and(|conversation| {
                 self.entries.iter().any(|entry| {
-                    entry.agent.as_ref().is_some_and(|existing| {
-                        existing.identity.harness == agent.harness
-                            && existing.identity.conversation.as_ref() == Some(conversation)
-                    })
+                    Some(entry.id) != predecessor
+                        && entry.agent.as_ref().is_some_and(|existing| {
+                            existing.identity.harness == agent.harness
+                                && existing.identity.conversation.as_ref() == Some(conversation)
+                        })
                 })
             }) {
                 return Err((
@@ -255,7 +321,11 @@ impl Terminals {
                 ));
             }
         }
-        if self.entries.iter().any(|entry| entry.id.session == session) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.id.session == session && Some(entry.id) != predecessor)
+        {
             return Err((
                 rpc::ADMISSION_REFUSED,
                 "session already has a terminal runtime",
@@ -270,17 +340,19 @@ impl Terminals {
         if let Some(path) = command.path {
             builder.env("PATH", path);
         }
-        let codex_cwd = agent
+        let managed_cwd = agent
             .as_ref()
-            .filter(|agent| agent.harness == guild_session::HarnessKind::Codex)
             .map(|_| command.cwd.canonicalize())
             .transpose()
             .map_err(|_| {
                 (
                     rpc::ADMISSION_REFUSED,
-                    "managed Codex working directory is unavailable",
+                    "managed working directory is unavailable",
                 )
             })?;
+        if resume.is_some_and(|(_, checked)| managed_cwd.as_ref() != Some(&checked.cwd)) {
+            return Err(recovery::UNPROVEN);
+        }
         let pi = if pi {
             let refused = (
                 rpc::ADMISSION_REFUSED,
@@ -355,6 +427,25 @@ impl Terminals {
                     "terminal shell integration could not start",
                 )
             })?;
+        if let Some((target, checked)) = resume
+            && let Some(leader) = checked.leader
+        {
+            let index = self
+                .entries
+                .iter()
+                .position(|entry| entry.id == target.terminal)
+                .ok_or(recovery::UNPROVEN)?;
+            self.entries[index]
+                .emulator
+                .release_quiescent(leader)
+                .map_err(|_| recovery::UNPROVEN)?;
+            self.entries.remove(index);
+            self.board.forget(session);
+            self.revision += 1;
+            self.agent_revision += 1;
+        }
+        self.retired
+            .retain(|entry| entry.terminal.session != session);
         let cleanup = CleanupReceipt::default();
         self.failed_starts.push(cleanup.clone());
         let mut emulator = Emulator::spawn_server(
@@ -383,7 +474,7 @@ impl Terminals {
                 identity,
                 bound: false,
                 hook_nonce,
-                codex_cwd,
+                cwd: managed_cwd.expect("managed launch has a checkout"),
                 codex_candidate: None,
                 turns: 0,
                 completion: 0,
@@ -484,7 +575,14 @@ impl Terminals {
                     return false;
                 };
                 if let Some(bound) = &agent.identity.conversation {
-                    return *bound == conversation;
+                    if *bound != conversation {
+                        return false;
+                    }
+                    if !agent.bound {
+                        self.entries[index].agent.as_mut().unwrap().bound = true;
+                        self.agent_revision += 1;
+                    }
+                    return true;
                 }
                 if self.entries.iter().any(|entry| {
                     entry.agent.as_ref().is_some_and(|other| {
@@ -525,7 +623,7 @@ impl Terminals {
         let Some(agent) = self.codex_binding(binding) else {
             return false;
         };
-        if agent.codex_cwd.as_ref() != Some(&witness.cwd)
+        if agent.cwd != witness.cwd
             || agent
                 .codex_candidate
                 .is_some_and(|id| id != binding.conversation)
@@ -548,7 +646,7 @@ impl Terminals {
         if agent.codex_candidate != Some(binding.conversation) {
             return false;
         }
-        if agent.identity.conversation.is_none() {
+        if !agent.bound {
             agent.identity.conversation = Some(binding.conversation.to_string());
             agent.bound = true;
             self.agent_revision += 1;
@@ -686,7 +784,19 @@ impl Terminals {
                 let result = closing.receipt.as_ref().map(Receiver::try_recv);
                 match result {
                     Some(Ok(true)) => {
-                        if terminal.agent.is_some() {
+                        if let Some(agent) = &terminal.agent {
+                            if agent.bound
+                                && agent.identity.harness != guild_session::HarnessKind::Pi
+                            {
+                                if self.retired.len() == MAX_TERMINALS * 2 {
+                                    self.retired.pop_front();
+                                }
+                                self.retired.push_back(Retired {
+                                    terminal: terminal.id,
+                                    identity: agent.identity.clone(),
+                                    cwd: agent.cwd.clone(),
+                                });
+                            }
                             self.board.forget(terminal.id.session);
                             self.agent_revision += 1;
                         }
@@ -817,10 +927,10 @@ mod tests {
         };
         let mut terminals = Terminals::default();
         let closed = terminals
-            .open(command(), None, "fixture", None, cwd.path())
+            .open(command(), None, "fixture", None, cwd.path(), None)
             .unwrap();
         let neighbor = terminals
-            .open(command(), None, "fixture", None, cwd.path())
+            .open(command(), None, "fixture", None, cwd.path(), None)
             .unwrap();
         let pid = terminals.get(neighbor).unwrap().emulator.process_id();
         terminals.close(closed).unwrap();

@@ -90,7 +90,17 @@ receipt by its unchanged request; receipt inspection cannot admit a launch.
 A new Desktop writer can look up a surviving managed terminal only by its boot,
 terminal generation, workspace, harness and exact bound conversation. That
 lookup does not grant input or start a harness; the screen subscription still
-names the exact terminal.
+names the exact terminal. An explicit interactive reopen is different: for
+Claude Code, Codex and OpenCode the server requires a prior exact generation
+from this boot. It keeps bounded evidence of verified closes and can also
+inspect a naturally exited, unreaped leader for positive session quiescence.
+It reserves the request before checking exact history and process holders off
+its control loop. Only the still-qualified Desktop can finish that reservation;
+no unknown process is signaled or replaced. A missing original generation is a
+refusal, not a fallback to transcript-only recovery. OpenCode still refuses a
+separate process holder and rechecks the exact standalone export before launch.
+The automatic continuation and input gates are unchanged.
+
 The managed runtime keeps its status board independently of Desktop and exposes
 its unread and notification positions separately. Desktop mirrors the exact
 attached terminal's status and turn count, not its input-readiness evidence.

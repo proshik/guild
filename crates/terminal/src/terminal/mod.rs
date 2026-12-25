@@ -3,6 +3,7 @@
 //! 7501 record table and process ownership. There is no GPUI here: a headless
 //! process can own a terminal and a test can check it without a window.
 
+pub mod continuation;
 pub mod emulator;
 pub mod failure;
 pub mod ownership;

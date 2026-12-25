@@ -241,6 +241,7 @@ pub(crate) struct ManagedLaunch {
     pub record: SessionRecord,
     pub settings: Settings,
     pub conversation: guild_session::Conversation,
+    previous: Option<AgentReconnect>,
     pub geometry: [u16; 2],
     pub network: guild_session::network::Network,
 }
@@ -368,15 +369,26 @@ impl crate::Root {
                 Some(ManagedOpen::Reconnect(target.clone()))
             } else {
                 let conversation = conversation?;
-                let fresh = matches!(conversation, guild_session::Conversation::New(_));
-                if !fresh && harness != HarnessKind::Pi {
-                    return None;
-                }
+                let previous = match &conversation {
+                    guild_session::Conversation::Resume(native) if harness != HarnessKind::Pi => {
+                        let target = record.server_runtime.as_ref()?;
+                        if target.terminal.session != id
+                            || target.workspace != record.workspace
+                            || target.harness != harness
+                            || target.conversation != *native
+                        {
+                            return None;
+                        }
+                        Some(target.clone())
+                    }
+                    _ => None,
+                };
                 let size = self.start_size.get();
                 Some(ManagedOpen::Launch(Box::new(ManagedLaunch {
                     record: record.clone(),
                     settings: self.session_launch_settings(id),
                     conversation,
+                    previous,
                     geometry: [
                         size.cols.clamp(2, 512) as u16,
                         size.rows.clamp(1, 256) as u16,
@@ -1504,7 +1516,12 @@ impl Actor {
                                 return Ok(());
                             }
                         };
-                        match client.open_agent(command, identity) {
+                        let outcome = if let Some(previous) = plan.previous {
+                            client.resume_agent(command, identity, previous)
+                        } else {
+                            client.open_agent(command, identity)
+                        };
+                        match outcome {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {
                                     attachment.terminal = Some((client.endpoint().boot, terminal))
@@ -1936,24 +1953,39 @@ mod tests {
 
     #[test]
     fn isolated_managed_server_tabs_reattach_all_four_harnesses() {
-        use std::os::unix::fs::PermissionsExt as _;
+        run_managed_tabs_fixture(false);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated host with no external OpenCode holder"]
+    fn isolated_server_resumes_stopped_opencode_without_other_holders() {
+        run_managed_tabs_fixture(true);
+    }
+
+    fn run_managed_tabs_fixture(resume_opencode: bool) {
+        let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
         let fixture = tempfile::Builder::new()
             .prefix("gld-ms-")
             .tempdir_in("/tmp")
             .unwrap();
         let dir = fixture.path();
-        for child in ["bin", "home", "state", "project"] {
+        for child in ["bin", "scripts", "home", "state", "project"] {
             std::fs::create_dir(dir.join(child)).unwrap();
         }
         std::fs::write(dir.join("project/.owned-gld-012-fixture"), []).unwrap();
         for name in ["claude", "codex", "opencode", "pi"] {
-            let script = dir.join("bin").join(name);
+            let script = dir.join("scripts").join(name);
             std::fs::write(
                 &script,
                 include_bytes!("../../tests/fixtures/server-harness.py"),
             )
             .unwrap();
-            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                dir.join("bin").join(format!("{name}.sh")),
+                format!("exec /usr/bin/python3 '{}' \"$@\"\n", script.display()),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&launch, dir.join("bin").join(name)).unwrap();
         }
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1974,12 +2006,17 @@ mod tests {
             .env("SHELL", "/bin/sh")
             .env("ZDOTDIR", dir.join("home"))
             .env("CODEX_HOME", dir.join("home/.codex"))
+            .env("CLAUDE_CONFIG_DIR", dir.join("home/.claude"))
             .env("GUILD_STATE_DIR", dir.join("state"))
             .env("GUILD_NO_GLOBAL_HOOKS", "1")
             .env_remove("GUILD_SOCKET")
             .env_remove("GUILD_SESSION")
             .env_remove("GUILD_HOOK_SOCKET")
             .env("GUILD_MANAGED_SERVER_FIXTURE", dir)
+            .env(
+                "GUILD_TEST_STOPPED_OPENCODE",
+                if resume_opencode { "1" } else { "0" },
+            )
             .output()
             .unwrap();
         assert!(
@@ -2399,6 +2436,143 @@ mod tests {
         let mut client = connect(&writer);
         let inventory = client.inventory().unwrap();
         assert_eq!(inventory.sessions.len(), 4);
+        let stopped: Vec<_> = saved
+            .iter()
+            .filter(|target| target.harness != HarnessKind::Pi)
+            .collect();
+        for target in &stopped {
+            client.close(target.terminal).unwrap();
+        }
+        until(
+            || (client.inventory().unwrap().sessions.len() == 1).then_some(()),
+            "close did not verify retirement of the three original PTYs",
+        );
+        client.detach().unwrap();
+        drop(writer);
+
+        let resume_opencode = std::env::var_os("GUILD_TEST_STOPPED_OPENCODE").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let _foreign = (!resume_opencode).then(|| {
+            let holder = dir.join("opencode");
+            std::fs::write(
+                &holder,
+                "printf ready > holder-ready; IFS= read -r keep
+",
+            )
+            .unwrap();
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .arg(holder)
+                .current_dir(&checkout)
+                .stdin(std::process::Stdio::piped());
+            let foreign = guild_session::process::ProcessGroup::spawn(&mut command).unwrap();
+            until(
+                || checkout.join("holder-ready").is_file().then_some(()),
+                "foreign fixture did not start",
+            );
+            foreign
+        });
+        let mut desk = guild_session::persist::load(&state.path().join("workspace.json"));
+        for target in &stopped {
+            desk.close_session(target.terminal.session);
+        }
+        let reopened = cx.update(|cx| {
+            DesktopStartup::qualify(state.path()).unwrap().install(cx);
+            cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
+        });
+        until(
+            || {
+                cx.update(|cx| {
+                    matches!(connection(cx), Some(Connection::Running { .. })).then_some(())
+                })
+            },
+            "replacement Desktop did not acquire the writer before resume",
+        );
+        reopened.update(cx, |root, cx| {
+            for target in &stopped {
+                assert!(
+                    root.reopen_into(target.terminal.session, None, true, cx)
+                        .is_some()
+                );
+            }
+        });
+        until(
+            || {
+                reopened.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    stopped
+                        .iter()
+                        .all(|previous| {
+                            let session = previous.terminal.session;
+                            let body = root
+                                .tabs
+                                .iter()
+                                .flat_map(crate::Tab::bodies)
+                                .find(|body| body.session() == Some(session));
+                            let problem = match body {
+                                Some(crate::Body::Broken { reason, .. }) => Some(reason.clone()),
+                                Some(crate::Body::Terminal { view, .. }) => {
+                                    view.read(cx).server_view().unwrap().snapshot().problem
+                                }
+                                _ => None,
+                            };
+                            if !resume_opencode && previous.harness == HarnessKind::OpenCode {
+                                return problem.is_some_and(|message| {
+                                    assert!(
+                                        message.contains("OpenCode has another process holder"),
+                                        "{message}"
+                                    );
+                                    true
+                                });
+                            }
+                            assert!(
+                                problem.is_none(),
+                                "resume {:?} {session}: {problem:?}",
+                                previous.harness
+                            );
+                            root.desk
+                                .session(session)
+                                .unwrap()
+                                .server_runtime
+                                .as_ref()
+                                .is_some_and(|active| {
+                                    active.boot == previous.boot
+                                        && active.terminal != previous.terminal
+                                        && active.conversation == previous.conversation
+                                })
+                        })
+                        .then_some(())
+                })
+            },
+            "Desktop did not settle the exact stopped conversations",
+        );
+        for previous in stopped {
+            if !resume_opencode && previous.harness == HarnessKind::OpenCode {
+                assert!(!checkout.join(".gld012-opencode-resumed.json").exists());
+                continue;
+            }
+            let pid = |suffix: &str| {
+                let path = checkout.join(format!(
+                    ".gld012-{}{suffix}.json",
+                    previous.harness.program()
+                ));
+                let witness: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(witness["conversation"], previous.conversation);
+                witness["pid"].as_u64().unwrap()
+            };
+            assert_ne!(pid(""), pid("-resumed"));
+        }
+        reopened.update(cx, |root, cx| root.stop_every_process(cx));
+        drop(reopened);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        let writer = state.writer().unwrap();
+        let mut client = connect(&writer);
+        let inventory = client.inventory().unwrap();
+        assert_eq!(
+            inventory.sessions.len(),
+            if resume_opencode { 4 } else { 3 }
+        );
         client
             .guarded_stop(inventory.boot, inventory.inventory_revision)
             .unwrap();

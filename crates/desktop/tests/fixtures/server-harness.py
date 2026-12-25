@@ -16,8 +16,16 @@ if args == ["--version"]:
 
 cwd = pathlib.Path.cwd()
 assert (cwd / ".owned-gld-012-fixture").is_file()
+if kind == "opencode" and args[:2] == ["session", "export"]:
+    assert args[3:] == ["--standalone"]
+    history = json.loads((cwd / ".fixture-opencode-history").read_text())
+    assert history["info"]["id"] == args[2]
+    print(json.dumps(history))
+    sys.exit(0)
+
 session = os.environ["GUILD_SESSION"]
 runtime = os.environ["GUILD_RUNTIME"]
+resuming = False
 
 
 def option(name):
@@ -45,23 +53,42 @@ def hook(**fields):
 
 
 if kind == "claude":
-    conversation = option("--session-id")
+    resuming = "--resume" in args
+    conversation = option("--resume" if resuming else "--session-id")
     assert pathlib.Path(option("--settings")).is_file()
+    directory = pathlib.Path(os.environ["HOME"]) / ".claude" / "projects" / "fixture"
+    history = directory / f"{conversation}.jsonl"
+    if resuming:
+        assert history.is_file()
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
+        history.write_text(json.dumps({"type": "user", "cwd": str(cwd), "sessionId": conversation,
+                                      "message": {"role": "user", "content": "fixture"}}) + "\n")
     hook(session_id=conversation, hook_event_name="SessionStart")
 elif kind == "codex":
     assert "--no-daemon" in args
-    conversation = str(uuid.uuid4())
-    directory = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions"
+    resuming = "resume" in args
+    conversation = option("resume") if resuming else str(uuid.uuid4())
+    directory = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "25"
     directory.mkdir(parents=True, exist_ok=True)
     rollout = directory / f"rollout-fixture-{conversation}.jsonl"
-    rollout.write_text(json.dumps({"type": "session_meta", "payload": {
-        "id": conversation, "cwd": str(cwd), "source": "cli",
-    }}) + "\n")
+    if resuming:
+        assert rollout.is_file()
+    else:
+        rollout.write_text(json.dumps({"type": "session_meta", "payload": {
+            "id": conversation, "cwd": str(cwd), "source": "cli",
+        }}) + "\n")
     hook(session_id=session, hook_event_name="SessionStart", codex_session=conversation,
          transcript_path=str(rollout))
 elif kind == "opencode":
     assert "--standalone" in args
-    conversation = f"ses_{uuid.uuid4().hex}"
+    resuming = "--session" in args
+    conversation = option("--session") if resuming else f"ses_{uuid.uuid4().hex}"
+    history = cwd / ".fixture-opencode-history"
+    if resuming:
+        assert json.loads(history.read_text())["info"]["id"] == conversation
+    else:
+        history.write_text(json.dumps({"info": {"id": conversation, "directory": str(cwd)}, "messages": []}))
     hook(session_id=session, oc_session=conversation, opencode_event="session")
 elif kind == "pi":
     extension = pathlib.Path(option("--extension")).read_text()
@@ -75,7 +102,7 @@ elif kind == "pi":
 else:
     raise AssertionError(kind)
 
-marker = cwd / f".gld012-{kind}.json"
+marker = cwd / (f".gld012-{kind}-resumed.json" if resuming else f".gld012-{kind}.json")
 with marker.open("x") as output:
     json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime), output)
 print(f"GLD-012 {kind}: pid={os.getpid()} conversation={conversation}", flush=True)

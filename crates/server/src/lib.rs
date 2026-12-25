@@ -2,6 +2,7 @@
 
 mod hooks;
 mod peer;
+mod recovery;
 mod terminals;
 mod viewing;
 
@@ -156,6 +157,9 @@ pub fn serve(
             {
                 let decision = match call.request {
                     Incoming::Rpc(request) => owner.dispatch(peer, request),
+                    Incoming::ResumeChecked(resume, inspected) => {
+                        Decision::Reply(owner.finish_resume(peer, *resume, inspected), false)
+                    }
                     _ if owner.stopping.is_some() => Decision::Hook(503),
                     Incoming::Hook(hook) => hook_reply(owner.terminals.admit_hook(hook, peer.pid)),
                     Incoming::CodexStart(witness) => {
@@ -255,6 +259,23 @@ struct Open {
     operation: OperationId,
     command: Command,
     agent: Option<ManagedAgent>,
+    previous: Option<AgentReconnect>,
+}
+
+pub(crate) struct Resume {
+    id: rpc::RequestId,
+    open: Open,
+    stopped: recovery::Stopped,
+}
+
+impl Resume {
+    pub(crate) fn inspect(&self, until: Instant) -> Result<(), Failure> {
+        self.stopped.inspect(
+            self.open.previous.as_ref().expect("qualified source"),
+            &self.open.command,
+            until,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -434,7 +455,7 @@ impl Owner<'_> {
                 return Decision::Reply(reply, self.stopping.is_some());
             }
             "terminal.open" | "agent.open" | "agent.receipt" => {
-                return Decision::Reply(self.open(peer, id, params, method), false);
+                return self.open(peer, id, params, method);
             }
             "terminal.resize" => return Decision::Reply(self.resize(peer, id, params), false),
             "terminal.close" => {
@@ -826,21 +847,22 @@ impl Owner<'_> {
         )
     }
 
-    fn open(&mut self, peer: &Peer, id: rpc::RequestId, params: Value, method: &str) -> Reply {
+    fn open(&mut self, peer: &Peer, id: rpc::RequestId, params: Value, method: &str) -> Decision {
+        let reply = |id, outcome| Decision::Reply(answer(id, outcome), false);
         let Ok(open) = serde_json::from_value::<Open>(params) else {
-            return answer(id, Err((-32602, "invalid terminal open")));
+            return reply(id, Err((-32602, "invalid terminal open")));
         };
         let attachment = match self.qualified(peer, open.attachment) {
             Ok(attachment) => attachment,
-            Err(error) => return answer(id, Err(error)),
+            Err(error) => return reply(id, Err(error)),
         };
         let managed = method != "terminal.open";
         if managed != open.agent.is_some() || !managed && open.command.path.is_some() {
-            return answer(id, Err((-32602, "invalid managed launch parameters")));
+            return reply(id, Err((-32602, "invalid managed launch parameters")));
         }
         if let Some(agent) = &open.agent {
             if !peer.agent_runtime {
-                return answer(
+                return reply(
                     id,
                     Err((rpc::ADMISSION_REFUSED, "managed runtime was not negotiated")),
                 );
@@ -856,11 +878,11 @@ impl Owner<'_> {
                         || conversation.chars().any(char::is_control)
                 })
             {
-                return answer(id, Err((-32602, "invalid managed launch identity")));
+                return reply(id, Err((-32602, "invalid managed launch identity")));
             }
         }
         if open.command.proxy.is_some() && !peer.terminal_proxy {
-            return answer(
+            return reply(
                 id,
                 Err((
                     rpc::ADMISSION_REFUSED,
@@ -869,38 +891,116 @@ impl Owner<'_> {
             );
         }
         if let Err(error) = terminals::validate(&open.command) {
-            return answer(id, Err(error));
+            return reply(id, Err(error));
         }
         let verb = if managed {
             "agent.open"
         } else {
             "terminal.open"
         };
-        let intent = serde_json::to_vec(&(verb, &open.command, &open.agent)).unwrap();
+        let intent =
+            serde_json::to_vec(&(verb, &open.command, &open.agent, &open.previous)).unwrap();
         if method == "agent.receipt" {
-            return recorded(
-                id,
-                self.receipts
-                    .inspect(attachment.writer, open.operation, &intent, Instant::now()),
+            return Decision::Reply(
+                recorded(
+                    id,
+                    self.receipts.inspect(
+                        attachment.writer,
+                        open.operation,
+                        &intent,
+                        Instant::now(),
+                    ),
+                ),
+                false,
             );
         }
-        self.mutate(
-            id,
-            attachment.writer,
-            open.operation,
-            &intent,
-            Pool::Ordinary,
-            |owner| {
-                let terminal = owner.terminals.open(
-                    open.command,
-                    open.agent,
-                    &owner.endpoint.machine_label,
-                    owner.hook_socket.as_deref(),
-                    owner.state.path(),
-                )?;
-                Ok(json!({"terminal": terminal}))
-            },
+        let needs_proof = open
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.resume && agent.harness != guild_session::HarnessKind::Pi);
+        if needs_proof {
+            let admission = self.receipts.admit_from(
+                Pool::Ordinary,
+                attachment.writer,
+                open.operation,
+                &intent,
+                1024,
+                Instant::now(),
+            );
+            if !matches!(admission, Ok(Admission::New)) {
+                return Decision::Reply(recorded(id, admission), false);
+            }
+            let agent = open.agent.as_ref().unwrap();
+            let source = open
+                .previous
+                .as_ref()
+                .ok_or(recovery::UNPROVEN)
+                .and_then(|target| {
+                    if target.boot != self.endpoint.boot
+                        || Some(target.terminal.session) != open.command.session
+                        || target.workspace != agent.workspace
+                        || target.harness != agent.harness
+                        || Some(target.conversation.as_str()) != agent.conversation.as_deref()
+                    {
+                        return Err(recovery::UNPROVEN);
+                    }
+                    self.terminals.stopped(target)
+                });
+            return match source {
+                Ok(stopped) => Decision::PrepareResume(Box::new(Resume { id, open, stopped })),
+                Err(error) => {
+                    Decision::Reply(self.finish_mutation(id, open.operation, Err(error)), false)
+                }
+            };
+        }
+        if open.previous.is_some() {
+            return reply(id, Err((-32602, "unexpected stopped agent source")));
+        }
+        Decision::Reply(
+            self.mutate(
+                id,
+                attachment.writer,
+                open.operation,
+                &intent,
+                Pool::Ordinary,
+                |owner| owner.launch(open, None),
+            ),
+            false,
         )
+    }
+
+    fn finish_resume(
+        &mut self,
+        peer: &Peer,
+        resume: Resume,
+        inspected: Result<(), Failure>,
+    ) -> Reply {
+        let Resume { id, open, stopped } = resume;
+        let operation = open.operation;
+        let result = inspected.and_then(|()| {
+            self.qualified(peer, open.attachment)?;
+            if self.stopping.is_some() {
+                return Err(recovery::UNPROVEN);
+            }
+            self.launch(open, Some(&stopped))
+        });
+        self.finish_mutation(id, operation, result)
+    }
+
+    fn launch(
+        &mut self,
+        open: Open,
+        stopped: Option<&recovery::Stopped>,
+    ) -> Result<Value, Failure> {
+        let terminal = self.terminals.open(
+            open.command,
+            open.agent,
+            &self.endpoint.machine_label,
+            self.hook_socket.as_deref(),
+            self.state.path(),
+            open.previous.as_ref().zip(stopped),
+        )?;
+        Ok(json!({"terminal": terminal}))
     }
 
     fn mutate(
@@ -924,7 +1024,17 @@ impl Owner<'_> {
             Ok(Admission::New) => {}
             existing => return recorded(id, existing),
         }
-        let reply = answer(id.clone(), run(self));
+        let result = run(self);
+        self.finish_mutation(id, operation, result)
+    }
+
+    fn finish_mutation(
+        &mut self,
+        id: rpc::RequestId,
+        operation: OperationId,
+        result: Result<Value, Failure>,
+    ) -> Reply {
+        let reply = answer(id.clone(), result);
         let data = serde_json::to_vec(&reply.outcome).expect("serializable RPC outcome");
         if self.receipts.finish(operation, &data).is_err() {
             return answer(id, Err((rpc::UNKNOWN_OUTCOME, "unknown operation outcome")));

@@ -97,6 +97,7 @@ pub struct AgentReceipt {
     operation: OperationId,
     command: Command,
     agent: ManagedAgent,
+    previous: Option<AgentReconnect>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -455,6 +456,27 @@ impl Client {
         command: Command,
         agent: ManagedAgent,
     ) -> Result<AgentOpen, Error> {
+        self.open_managed_agent(command, agent, None)
+    }
+
+    pub fn resume_agent(
+        &mut self,
+        command: Command,
+        agent: ManagedAgent,
+        previous: AgentReconnect,
+    ) -> Result<AgentOpen, Error> {
+        if previous.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.open_managed_agent(command, agent, Some(previous))
+    }
+
+    fn open_managed_agent(
+        &mut self,
+        command: Command,
+        agent: ManagedAgent,
+        previous: Option<AgentReconnect>,
+    ) -> Result<AgentOpen, Error> {
         if !self.agent_open {
             return Err(Error::AgentOpenUnsupported);
         }
@@ -466,6 +488,7 @@ impl Client {
             operation: self.operation()?,
             command,
             agent,
+            previous,
         };
         let outcome = self.agent_admission("agent.open", &receipt);
         Ok(AgentOpen { receipt, outcome })
@@ -493,7 +516,7 @@ impl Client {
         let opened: Opened = self.wire.call(
             method,
             json!({"attachment": self.attached.attachment, "operation": receipt.operation,
-                "command": receipt.command, "agent": receipt.agent}),
+                "command": receipt.command, "agent": receipt.agent, "previous": receipt.previous}),
             None,
         )?;
         if receipt.command.session != Some(opened.terminal.session)

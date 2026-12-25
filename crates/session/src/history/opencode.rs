@@ -270,7 +270,12 @@ pub fn qualify_conversation(path: &OsStr, folder: &Path, id: &str) -> Result<(),
     // borrow the user's background service merely to inspect saved identity.
     let bytes = ask_args(path, folder, &["session", "export", id, "--standalone"])
         .ok_or("workflow.recovery: exact OpenCode export unavailable")?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
+    qualify_export(&bytes, folder, id)
+}
+
+/// Check the exact conversation and directory in an exported OpenCode session.
+pub fn qualify_export(bytes: &[u8], folder: &Path, id: &str) -> Result<(), String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|_| "workflow.recovery: corrupt OpenCode conversation export")?;
     let info = &value["info"];
     // V2 exports location.directory. Retain the previously supported legacy

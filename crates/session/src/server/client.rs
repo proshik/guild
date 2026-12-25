@@ -40,6 +40,15 @@ pub struct TerminalId {
     pub generation: Uuid,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedAgent {
+    pub harness: crate::HarnessKind,
+    pub workspace: crate::WorkspaceId,
+    pub conversation: Option<String>,
+    pub resume: bool,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {

@@ -1,6 +1,6 @@
 use crate::Failure;
 use guild_session::server::{
-    client::{Command, Display, TerminalId},
+    client::{Command, Display, ManagedAgent, TerminalId},
     rpc,
 };
 use guild_terminal::terminal::{
@@ -60,6 +60,7 @@ pub(crate) struct Terminal {
     pub id: TerminalId,
     pub emulator: Emulator,
     pub name: String,
+    pub agent: Option<ManagedAgent>,
     pub exited: bool,
     pub view: Option<crate::viewing::View>,
     pub display: Display,
@@ -119,19 +120,53 @@ pub(crate) struct Terminals {
 }
 
 impl Terminals {
-    pub(crate) fn open(&mut self, command: Command, hostname: &str) -> Result<TerminalId, Failure> {
+    pub(crate) fn open(
+        &mut self,
+        command: Command,
+        agent: Option<ManagedAgent>,
+        hostname: &str,
+    ) -> Result<TerminalId, Failure> {
         if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
             return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
         }
         let session = command.session.unwrap_or_default();
+        if let Some(agent) = &agent {
+            if self.unverified_start || !self.failed_starts.is_empty() || agent.resume {
+                return Err((
+                    rpc::ADMISSION_REFUSED,
+                    "managed launch quiescence is unverified",
+                ));
+            }
+            if agent.conversation.as_ref().is_some_and(|conversation| {
+                self.entries.iter().any(|entry| {
+                    entry.agent.as_ref().is_some_and(|existing| {
+                        existing.harness == agent.harness
+                            && existing.conversation.as_ref() == Some(conversation)
+                    })
+                })
+            }) {
+                return Err((
+                    rpc::ADMISSION_REFUSED,
+                    "conversation already has a terminal runtime",
+                ));
+            }
+        }
         if self.entries.iter().any(|entry| entry.id.session == session) {
             return Err((
                 rpc::ADMISSION_REFUSED,
                 "session already has a terminal runtime",
             ));
         }
+        let id = TerminalId {
+            session,
+            generation: Uuid::new_v4(),
+        };
         let mut builder = CommandBuilder::new(command.program);
         builder.args(command.args);
+        if agent.is_some() {
+            builder.env(guild_session::SESSION_VAR, session.to_string());
+            builder.env("GUILD_RUNTIME", id.generation.to_string());
+        }
         if let Some(proxy) = command.proxy {
             for (key, value) in proxy
                 .environment()
@@ -167,14 +202,11 @@ impl Terminals {
         // A successful open now owes its cleanup through the inventory entry.
         self.failed_starts.pop();
         emulator.hold_shell_material(material);
-        let id = TerminalId {
-            session,
-            generation: Uuid::new_v4(),
-        };
         self.entries.push(Terminal {
             id,
             emulator,
             name: command.name,
+            agent,
             exited: false,
             view: None,
             display: command.display,
@@ -325,8 +357,8 @@ mod tests {
             proxy: None,
         };
         let mut terminals = Terminals::default();
-        let closed = terminals.open(command(), "fixture").unwrap();
-        let neighbor = terminals.open(command(), "fixture").unwrap();
+        let closed = terminals.open(command(), None, "fixture").unwrap();
+        let neighbor = terminals.open(command(), None, "fixture").unwrap();
         let pid = terminals.get(neighbor).unwrap().emulator.process_id();
         terminals.close(closed).unwrap();
         let (failed, receipt) = std::sync::mpsc::channel();

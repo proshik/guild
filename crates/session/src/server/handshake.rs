@@ -32,6 +32,9 @@ pub enum Capability {
     /// A shell launch can carry Guild's resolved terminal proxy policy.
     #[serde(rename = "terminal.proxy.v1")]
     TerminalProxyV1,
+    /// Server-owned managed harness launch and identity.
+    #[serde(rename = "agent.runtime.v1")]
+    AgentRuntimeV1,
     /// An optional capability this build cannot use.
     #[serde(other)]
     Unknown,

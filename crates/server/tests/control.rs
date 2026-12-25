@@ -17,6 +17,90 @@ use uuid::Uuid;
 
 const GRACE: Duration = Duration::from_millis(500);
 
+fn managed_hello(client: &mut BufReader<UnixStream>) {
+    let welcome = result(call(
+        client,
+        1,
+        "hello",
+        json!({"generations": [1], "build": "fixture", "capabilities": ["agent.runtime.v1"]}),
+    ));
+    assert_eq!(welcome["capabilities"], json!(["agent.runtime.v1"]));
+}
+
+#[test]
+fn managed_launch_recovers_the_same_runtime_after_a_lost_reply() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = guild_session::SessionId::new();
+        let conversation = session.to_string();
+        let workspace = Uuid::new_v4();
+        let mut params = json!({
+            "attachment": attached["attachment"],
+            "operation": {"epoch": attached["epoch"], "nonce": Uuid::new_v4()},
+            "command": {
+                "name": "Claude", "session": session, "program": "/bin/sh",
+                "cwd": fixture.path(), "geometry": [40, 10],
+                "args": ["-c", "printf '%s\\n' \"$GUILD_SESSION\" >> launches; IFS= read -r line"]
+            },
+            "agent": {
+                "harness": "claude", "conversation": conversation, "workspace": workspace,
+                "resume": false
+            }
+        });
+        let request = json!({"jsonrpc": "2.0", "id": 3, "method": "agent.open", "params": params});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        let launches = fixture.path().join("launches");
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !launches.exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "managed PTY did not launch"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(desktop);
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        params["attachment"] = attached["attachment"].clone();
+        let opened = result(call(&mut desktop, 3, "agent.receipt", params.clone()));
+        let listed = result(call(&mut desktop, 4, "session.list", json!({})));
+        assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["sessions"][0]["terminal"], opened["terminal"]);
+        assert_eq!(listed["sessions"][0]["agent"], params["agent"]);
+        assert_eq!(opened["terminal"]["session"], json!(session));
+        assert_eq!(
+            std::fs::read_to_string(launches).unwrap(),
+            format!("{session}\n")
+        );
+
+        params["agent"]["workspace"] = json!(Uuid::new_v4());
+        let changed = call(&mut desktop, 5, "agent.receipt", params.clone());
+        assert_eq!(
+            changed["error"]["code"],
+            guild_session::server::rpc::OPERATION_CONFLICT
+        );
+
+        params["agent"]["workspace"] = json!(workspace);
+        params["operation"]["nonce"] = json!(Uuid::new_v4());
+        let missing = call(&mut desktop, 6, "agent.receipt", params.clone());
+        assert_eq!(
+            missing["error"]["code"],
+            guild_session::server::rpc::UNKNOWN_OUTCOME
+        );
+        params["agent"]["resume"] = json!(true);
+        let resumed = call(&mut desktop, 7, "agent.open", params);
+        assert_eq!(
+            resumed["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED
+        );
+    });
+}
+
 #[test]
 fn a_reused_epoch_reports_its_remaining_admission_time() {
     with_server(|state, socket, ended| {

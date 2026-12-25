@@ -6,7 +6,7 @@ mod viewing;
 
 use base64::Engine as _;
 use guild_session::server::{
-    client::{Command, Display, TerminalId},
+    client::{Command, Display, ManagedAgent, TerminalId},
     handshake::{
         Capability, Endpoint, Hello, Limits, MAX_PASTE_BYTES, PASTE_PART_BYTES, PASTE_TIMEOUT,
         negotiate,
@@ -218,6 +218,7 @@ struct Open {
     attachment: Uuid,
     operation: OperationId,
     command: Command,
+    agent: Option<ManagedAgent>,
 }
 
 #[derive(Deserialize)]
@@ -320,9 +321,12 @@ impl Owner<'_> {
                             Capability::TerminalDeltaPartsV1,
                             Capability::TerminalPastePartsV1,
                             Capability::TerminalProxyV1,
+                            Capability::AgentRuntimeV1,
                         ],
                         &[
                             "session.list",
+                            "agent.open",
+                            "agent.receipt",
                             "desktop.attach",
                             "desktop.detach",
                             "desktop.epoch",
@@ -350,6 +354,8 @@ impl Owner<'_> {
                             .contains(&Capability::TerminalPastePartsV1);
                         peer.terminal_proxy =
                             welcome.capabilities.contains(&Capability::TerminalProxyV1);
+                        peer.agent_runtime =
+                            welcome.capabilities.contains(&Capability::AgentRuntimeV1);
                         json!(welcome)
                     })
                     .map_err(|_| (rpc::HANDSHAKE_REFUSED, "incompatible session server hello")),
@@ -369,7 +375,9 @@ impl Owner<'_> {
                 let reply = self.stop(peer, id, params);
                 return Decision::Reply(reply, self.stopping.is_some());
             }
-            "terminal.open" => return Decision::Reply(self.open(peer, id, params), false),
+            "terminal.open" | "agent.open" | "agent.receipt" => {
+                return Decision::Reply(self.open(peer, id, params, method), false);
+            }
             "terminal.resize" => return Decision::Reply(self.resize(peer, id, params), false),
             "terminal.close" => {
                 return Decision::Reply(self.close_terminal(peer, id, params), false);
@@ -393,6 +401,7 @@ impl Owner<'_> {
                     "terminal": entry.id, "name": entry.name, "running": !entry.exited,
                     "closing": entry.is_closing(),
                     "cleanup_unverified": entry.cleanup_unverified(),
+                    "agent": entry.agent,
                 })).collect::<Vec<_>>()
             })),
             "desktop.attach" => self.attach(peer, params),
@@ -729,7 +738,7 @@ impl Owner<'_> {
         )
     }
 
-    fn open(&mut self, peer: &Peer, id: rpc::RequestId, params: Value) -> Reply {
+    fn open(&mut self, peer: &Peer, id: rpc::RequestId, params: Value, method: &str) -> Reply {
         let Ok(open) = serde_json::from_value::<Open>(params) else {
             return answer(id, Err((-32602, "invalid terminal open")));
         };
@@ -737,6 +746,30 @@ impl Owner<'_> {
             Ok(attachment) => attachment,
             Err(error) => return answer(id, Err(error)),
         };
+        let managed = method != "terminal.open";
+        if managed != open.agent.is_some() {
+            return answer(id, Err((-32602, "invalid managed launch parameters")));
+        }
+        if let Some(agent) = &open.agent {
+            if !peer.agent_runtime {
+                return answer(
+                    id,
+                    Err((rpc::ADMISSION_REFUSED, "managed runtime was not negotiated")),
+                );
+            }
+            if open.command.session.is_none()
+                || agent.workspace.is_nil()
+                || (agent.resume || agent.harness == guild_session::HarnessKind::Claude)
+                    && agent.conversation.is_none()
+                || agent.conversation.as_ref().is_some_and(|conversation| {
+                    conversation.is_empty()
+                        || conversation.len() > 256
+                        || conversation.chars().any(char::is_control)
+                })
+            {
+                return answer(id, Err((-32602, "invalid managed launch identity")));
+            }
+        }
         if open.command.proxy.is_some() && !peer.terminal_proxy {
             return answer(
                 id,
@@ -749,7 +782,19 @@ impl Owner<'_> {
         if let Err(error) = terminals::validate(&open.command) {
             return answer(id, Err(error));
         }
-        let intent = serde_json::to_vec(&("terminal.open", &open.command)).unwrap();
+        let verb = if managed {
+            "agent.open"
+        } else {
+            "terminal.open"
+        };
+        let intent = serde_json::to_vec(&(verb, &open.command, &open.agent)).unwrap();
+        if method == "agent.receipt" {
+            return recorded(
+                id,
+                self.receipts
+                    .inspect(attachment.writer, open.operation, &intent, Instant::now()),
+            );
+        }
         self.mutate(
             id,
             attachment.writer,
@@ -757,9 +802,11 @@ impl Owner<'_> {
             &intent,
             Pool::Ordinary,
             |owner| {
-                let terminal = owner
-                    .terminals
-                    .open(open.command, &owner.endpoint.machine_label)?;
+                let terminal = owner.terminals.open(
+                    open.command,
+                    open.agent,
+                    &owner.endpoint.machine_label,
+                )?;
                 Ok(json!({"terminal": terminal}))
             },
         )
@@ -784,38 +831,7 @@ impl Owner<'_> {
                 .admit_from(pool, writer, operation, intent, result_budget, now);
         match admission {
             Ok(Admission::New) => {}
-            Ok(Admission::Pending) => {
-                return answer(
-                    id,
-                    Err((rpc::UNKNOWN_OUTCOME, "operation is still pending")),
-                );
-            }
-            Ok(Admission::Replay(saved)) => {
-                let outcome =
-                    serde_json::from_slice::<Outcome>(saved).expect("recorded RPC outcome");
-                return match outcome {
-                    Outcome::Success { result } => Reply::success(id, result),
-                    Outcome::Error { error } => Reply::error(Some(id), error.code, error.message),
-                };
-            }
-            Err(error) => {
-                return answer(
-                    id,
-                    Err(match error {
-                        ReceiptError::UnknownOutcome => {
-                            (rpc::UNKNOWN_OUTCOME, "unknown operation outcome")
-                        }
-                        ReceiptError::ConflictingIntent => (
-                            rpc::OPERATION_CONFLICT,
-                            "operation ID was already used for different arguments",
-                        ),
-                        ReceiptError::Full => (
-                            rpc::ADMISSION_REFUSED,
-                            "operation receipt capacity exceeded",
-                        ),
-                    }),
-                );
-            }
+            existing => return recorded(id, existing),
         }
         let reply = answer(id.clone(), run(self));
         let data = serde_json::to_vec(&reply.outcome).expect("serializable RPC outcome");
@@ -876,6 +892,31 @@ fn screen(id: rpc::RequestId, work: Result<ScreenWork, Failure>) -> Decision {
         Ok(work) => Decision::Screen(id, work),
         Err(error) => Decision::Reply(answer(id, Err(error)), false),
     }
+}
+
+fn recorded(id: rpc::RequestId, receipt: Result<Admission<'_>, ReceiptError>) -> Reply {
+    let failure = match receipt {
+        Ok(Admission::Replay(saved)) => {
+            let outcome = serde_json::from_slice::<Outcome>(saved).expect("recorded RPC outcome");
+            return match outcome {
+                Outcome::Success { result } => Reply::success(id, result),
+                Outcome::Error { error } => Reply::error(Some(id), error.code, error.message),
+            };
+        }
+        Ok(Admission::Pending) => (rpc::UNKNOWN_OUTCOME, "operation is still pending"),
+        Ok(Admission::New) | Err(ReceiptError::UnknownOutcome) => {
+            (rpc::UNKNOWN_OUTCOME, "unknown operation outcome")
+        }
+        Err(ReceiptError::ConflictingIntent) => (
+            rpc::OPERATION_CONFLICT,
+            "operation ID was already used for different arguments",
+        ),
+        Err(ReceiptError::Full) => (
+            rpc::ADMISSION_REFUSED,
+            "operation receipt capacity exceeded",
+        ),
+    };
+    answer(id, Err(failure))
 }
 
 fn answer(id: rpc::RequestId, result: Result<Value, Failure>) -> Reply {

@@ -80,6 +80,16 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
       owns and what the
       window still owns.
 
+### Implementation checkpoint
+
+- The private `agent.runtime.v1` capability has a fresh-launch reservation and
+  an exact, read-only receipt lookup under the admitting Desktop writer and
+  server boot. The socket/PTY test drops the launch reply, reconnects and
+  recovers one process; altered intent and a missing receipt do not admit work.
+- Resume still refuses: the existing positive quiescence and history checks
+  have not yet moved to the server. Desktop still gates managed launches in
+  server mode; this checkpoint does not enable an incomplete runtime path.
+
 ## Checks
 
 - Tests first; the existing status, chime, managed-input, workflow and

@@ -82,6 +82,19 @@ struct Slot {
     outcome: Outcome,
 }
 
+impl Slot {
+    fn inspect(&self, intent: &[u8]) -> Result<Admission<'_>, ReceiptError> {
+        if *self.intent != *intent {
+            return Err(ReceiptError::ConflictingIntent);
+        }
+        match &self.outcome {
+            Outcome::Pending => Ok(Admission::Pending),
+            Outcome::Settled(result) => Ok(Admission::Replay(result)),
+            Outcome::Unknown => Err(ReceiptError::UnknownOutcome),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Budget {
     items: usize,
@@ -195,6 +208,22 @@ impl Receipts {
         Ok((epoch, self.retry))
     }
 
+    /// Read an exact receipt without ever reserving a vacant slot.
+    pub fn inspect(
+        &self,
+        caller: Uuid,
+        id: OperationId,
+        intent: &[u8],
+        now: Instant,
+    ) -> Result<Admission<'_>, ReceiptError> {
+        self.windows
+            .get(&id.epoch)
+            .filter(|window| window.caller == caller && now < window.replay_until)
+            .ok_or(ReceiptError::UnknownOutcome)?;
+        let slot = self.slots.get(&id).ok_or(ReceiptError::UnknownOutcome)?;
+        slot.inspect(intent)
+    }
+
     /// Reserve before doing work. `intent` encodes the validated method, target and arguments.
     pub fn admit(
         &mut self,
@@ -224,17 +253,7 @@ impl Receipts {
             .filter(|w| w.caller == caller && now < w.replay_until)
             .ok_or(ReceiptError::UnknownOutcome)?;
         match self.slots.entry(id) {
-            std::collections::hash_map::Entry::Occupied(slot) => {
-                let slot = slot.into_mut();
-                if *slot.intent != *intent {
-                    return Err(ReceiptError::ConflictingIntent);
-                }
-                match &slot.outcome {
-                    Outcome::Pending => Ok(Admission::Pending),
-                    Outcome::Settled(result) => Ok(Admission::Replay(result)),
-                    Outcome::Unknown => Err(ReceiptError::UnknownOutcome),
-                }
-            }
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut().inspect(intent),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 if now >= window.accept_until {
                     return Err(ReceiptError::UnknownOutcome);

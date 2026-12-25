@@ -1157,6 +1157,16 @@ the child-owned directory so an outer test-runner override cannot mask a missing
 wrapper override. Restore-only paths must also be audited for indirect saves.
 
 
+### Fresh executable fixtures can exhaust a deadline before entering the script
+
+On macOS a four-worker launch probe saw newly written executable shell scripts
+miss a two-second deadline before their first builtin. The same bodies passed
+when read by `/bin/sh` or reached through a symlink to one stable launcher.
+Keep per-test data and shell bodies private, but reuse a checked-in entry point
+when the test requires direct executable discovery. For Git SSH tests, name
+`/bin/sh` explicitly and pin the SSH variant so Git does not probe the stub.
+This preserves real timeout, cancellation, diagnostic and cleanup assertions.
+
 ### A worktree destination alias can leave a successful write waiting forever
 
 Git reports canonical paths in `worktree list`; the command's pending `Listed`

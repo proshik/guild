@@ -237,8 +237,10 @@ fn stalled_http_body_is_an_idle_timeout_instead_of_a_successful_metadata_read() 
     assert_eq!(result.unwrap_err(), Error::Network);
 }
 fn fake_gh(body: &[u8], failure: bool) -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
+    let launch =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
+    std::os::unix::fs::symlink(launch, dir.path().join("gh")).unwrap();
     std::fs::write(dir.path().join("body"), body).unwrap();
     let script = if failure {
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\nprintf 'fixture-credential-must-not-leak' >&2\nexit 1\n"
@@ -246,12 +248,7 @@ fn fake_gh(body: &[u8], failure: bool) -> tempfile::TempDir {
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\nprintf 'HTTP/2.0 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n'\ncat \"$(dirname \"$0\")/body\"\nprintf 'fixture-credential-must-not-leak' >&2\n"
     };
     // Fixed scripts only; neither shell source nor args contain production credentials.
-    std::fs::write(dir.path().join("gh"), script).unwrap();
-    std::fs::set_permissions(
-        dir.path().join("gh"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("gh.sh"), script).unwrap();
     dir
 }
 #[test]
@@ -303,7 +300,7 @@ fn gh_rate_limits_and_payload_limits_are_sanitized_and_do_not_retry_anonymous() 
     let fake = fake_gh(b"forbidden", false);
     // Keep literal fake headers separate from shell source and raw diagnostic output.
     let script = "#!/bin/sh\ncat \"$(dirname \"$0\")/headers\" \"$(dirname \"$0\")/body\"\nprintf 'fixture-credential-must-not-leak' >&2\n";
-    std::fs::write(fake.path().join("gh"), script).unwrap();
+    std::fs::write(fake.path().join("gh.sh"), script).unwrap();
     std::fs::write(
         fake.path().join("headers"),
         b"HTTP/2.0 429 Too Many Requests\r\nRetry-After: 10\r\n\r\n",
@@ -359,7 +356,7 @@ touch "$fixture_dir/started"
 (sleep 2; touch "$fixture_dir/survived") &
 wait
 "#;
-    std::fs::write(fake.path().join("gh"), script).unwrap();
+    std::fs::write(fake.path().join("gh.sh"), script).unwrap();
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel = cancelled.clone();
     let cancellation = std::thread::spawn(move || {
@@ -394,7 +391,7 @@ wait
 fn github_retry_after_http_date_is_honored() {
     let fake = fake_gh(b"", false);
     std::fs::write(
-        fake.path().join("gh"),
+        fake.path().join("gh.sh"),
         "#!/bin/sh\ncat \"$(dirname \"$0\")/headers\"\n",
     )
     .unwrap();
@@ -452,7 +449,7 @@ fn provider_does_not_retry_through_rate_limit_or_accept_wrong_gh_response_kind()
     for limited in [true, false] {
         let fake = fake_gh(b"{}", false);
         if limited {
-            std::fs::write(fake.path().join("gh"),"#!/bin/sh\nprintf 'HTTP/2.0 429 Too Many Requests\\r\\nRetry-After: 60\\r\\n\\r\\n'\n").unwrap();
+            std::fs::write(fake.path().join("gh.sh"),"#!/bin/sh\nprintf 'HTTP/2.0 429 Too Many Requests\\r\\nRetry-After: 60\\r\\n\\r\\n'\n").unwrap();
         }
         let (origin, requests, thread) = server_status(vec![(404, b"private or missing".to_vec())]);
         let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
@@ -760,7 +757,7 @@ fn reuse_still_requires_current_trusted_signature_keys() {
 #[test]
 fn gh_throttle_after_anonymous_throttle_never_loops() {
     let fake = fake_gh(b"", false);
-    std::fs::write(fake.path().join("gh"), "#!/bin/sh\necho call >> \"$(dirname \"$0\")/calls\"\nprintf 'HTTP/2.0 429 Too Many Requests\\r\\nRetry-After: 3600\\r\\n\\r\\n'\nexit 1\n").unwrap();
+    std::fs::write(fake.path().join("gh.sh"), "#!/bin/sh\necho call >> \"$(dirname \"$0\")/calls\"\nprintf 'HTTP/2.0 429 Too Many Requests\\r\\nRetry-After: 3600\\r\\n\\r\\n'\nexit 1\n").unwrap();
     let (origin, requests, thread) = server_status(vec![(429, vec![])]);
     let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
     provider.origin = origin;
@@ -858,7 +855,7 @@ fn later_page_throttle_restarts_authenticated_listing_before_draft_boundary_shif
     )
     .unwrap();
     std::fs::write(
-        fake.path().join("gh"),
+        fake.path().join("gh.sh"),
         r#"#!/bin/sh
 fixture_dir=$(dirname "$0")
 for argument in "$@"; do endpoint=$argument; done
@@ -915,7 +912,7 @@ fn authenticated_restart_keeps_ten_page_bound_and_never_returns_partial_rows() {
         .unwrap();
     }
     std::fs::write(
-        fake.path().join("gh"),
+        fake.path().join("gh.sh"),
         r#"#!/bin/sh
 fixture_dir=$(dirname "$0")
 for argument in "$@"; do endpoint=$argument; done
@@ -947,7 +944,7 @@ cat "$fixture_dir/page${endpoint##*=}"
 fn authenticated_restart_uses_original_deadline_and_cancellation() {
     let fake = fake_gh(b"[]", false);
     std::fs::write(
-        fake.path().join("gh"),
+        fake.path().join("gh.sh"),
         r#"#!/bin/sh
 fixture_dir=$(dirname "$0")
 touch "$fixture_dir/started"
@@ -1009,7 +1006,7 @@ fn later_authenticated_throttle_does_not_fall_back_or_publish_partial_listing() 
         serde_json::to_vec(&first).unwrap(),
     )
     .unwrap();
-    std::fs::write(fake.path().join("gh"), r#"#!/bin/sh
+    std::fs::write(fake.path().join("gh.sh"), r#"#!/bin/sh
 fixture_dir=$(dirname "$0")
 for argument in "$@"; do endpoint=$argument; done
 printf '%s\n' "$endpoint" >> "$fixture_dir/calls"
@@ -1049,7 +1046,7 @@ fn metadata_asset_throttling_uses_exact_gh_asset_and_still_verifies_candidate() 
         std::fs::write(fake.path().join("manifest"), &bytes).unwrap();
         std::fs::write(fake.path().join("signature"), &sig).unwrap();
         std::fs::write(
-            fake.path().join("gh"),
+            fake.path().join("gh.sh"),
             r#"#!/bin/sh
 fixture_dir=$(dirname "$0")
 for argument in "$@"; do endpoint=$argument; done

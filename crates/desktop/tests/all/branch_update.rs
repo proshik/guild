@@ -321,7 +321,6 @@ fn corrections_local_main_uses_new_upstream_without_moving_local_main() {
 
 #[test]
 fn corrections_fetch_timeout_stops_children_and_never_merges_stale_tip() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
     let remote = repo();
     let local = tempfile::tempdir().unwrap();
@@ -332,10 +331,14 @@ fn corrections_fetch_timeout_stops_children_and_never_merges_stale_tip() {
     let env = helper.path().join("env");
     let late = helper.path().join("late");
     std::fs::write(&script, format!("#!/bin/sh\nprintf '%s %s' \"$GIT_TERMINAL_PROMPT\" \"$SSH_ASKPASS_REQUIRE\" > '{}'\necho fixture-diagnostic >&2\n(sleep 3; touch '{}') &\nwait\n", env.display(), late.display())).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    git_at(root, &["config", "ssh.variant", "ssh"]);
     git_at(
         root,
-        &["config", "core.sshCommand", script.to_str().unwrap()],
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("/bin/sh {}", shell_words::quote(script.to_str().unwrap())),
+        ],
     );
     git_at(
         root,

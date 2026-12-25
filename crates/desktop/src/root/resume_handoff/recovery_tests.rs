@@ -166,7 +166,7 @@ fn isolated_live_harness_limitations_name_the_actual_adapter() {
     run_fixture("live-limitations");
 }
 fn run_fixture(case: &str) {
-    use std::os::unix::fs::PermissionsExt;
+    let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
     let owned = tempfile::Builder::new()
         .prefix("gr-")
         .tempdir_in("/tmp")
@@ -182,16 +182,12 @@ fn run_fixture(case: &str) {
         std::fs::write(&implementation, format!("{prefix}{FAKE_TAIL}")).unwrap();
         // A normal supported shell wrapper is the foreground group leader;
         // Python implements only this isolated no-provider harness protocol.
-        let program = bin.join(name);
         std::fs::write(
-            &program,
-            format!(
-                "#!/bin/sh\n/usr/bin/python3 '{}' \"$@\"\n",
-                implementation.display()
-            ),
+            bin.join(format!("{name}.sh")),
+            format!("/usr/bin/python3 '{}' \"$@\"\n", implementation.display()),
         )
         .unwrap();
-        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&launch, bin.join(name)).unwrap();
     }
     // Recipes build the current CLI in this target/profile before desktop tests.
     // Bare cargo users must do the same; the explicit override supports isolated

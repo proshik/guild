@@ -856,7 +856,7 @@ fn runtime_source_switch_cancels_private_child_and_runs_only_the_latest_local_jo
     .unwrap();
     let fake = fake_gh(b"", false);
     std::fs::write(
-        fake.path().join("gh"),
+        fake.path().join("gh.sh"),
         r#"#!/bin/sh
 fixture_dir=$(dirname "$0")
 printf 'HTTP/2.0 200 OK\r\n\r\n'

@@ -63,6 +63,15 @@ impl Root {
                 text,
                 caller,
             } => match resolved_caller(caller.as_deref(), &self.started_as) {
+                Ok(caller) if !super::server::embedded(cx) => {
+                    self.request_server_overlay(
+                        (operation, id, title, text),
+                        caller.as_deref(),
+                        answer,
+                        cx,
+                    );
+                    return;
+                }
                 Ok(caller) => {
                     self.command_overlay(operation, id, title, text, caller.as_deref(), cx)
                 }

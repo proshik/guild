@@ -142,7 +142,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-# The WebSocket `claude --ide` speaks to us over.
+guild-ide = { path = "../ide" }
 tungstenite = { workspace = true }
 
 # What a language server says, in the types the editor component takes.

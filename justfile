@@ -64,6 +64,7 @@ quick:
 # All tests. Four concurrent tests bound native processes and filesystem contention;
 # per-test deadlines remain real assertions, not load-dependent startup benchmarks.
 test:
+    cargo build -p guild-cli -p guild-server -p guild-ide
     cargo test --workspace -- --test-threads=4
 
 # Portable headless CI; Darwin terminal and server crates run with the macOS workspace.
@@ -80,7 +81,7 @@ test-live:
 # Bare cargo regression commands must first run cargo build -p guild-cli --bin guild
 # with the same target/profile (or explicitly supply GUILD_TEST_CLI for isolated tests).
 test-crate crate *ARGS:
-    if [ "{{crate}}" = guild-desktop ]; then cargo build -p guild-cli -p guild-server; fi
+    if [ "{{crate}}" = guild-desktop ]; then cargo build -p guild-cli -p guild-server -p guild-ide; fi
     cargo test -p {{crate}} {{ARGS}}
 
 # A quick compilation check.
@@ -105,7 +106,7 @@ desktop: prepare-diagrams
 # assets/icon.png so that building needs no Python or SVG renderer.
 # assets/icon.py renders the committed PNG from the editable assets/icon.svg.
 bundle: prepare-diagrams
-    cargo build --release -p guild-desktop -p guild-cli -p guild-server --locked
+    cargo build --release -p guild-desktop -p guild-cli -p guild-server -p guild-ide --locked
     bash scripts/bundle.sh target/release/Guild.app target/release target/diagram-runtime
 
 # Build and open Guild.app.
@@ -282,7 +283,7 @@ desktop-dev dir state=(env_var("HOME") / ".config/guild-dev"):
         exit 1
     fi
     just prepare-diagrams
-    cargo build -p guild-desktop -p guild-cli -p guild-server
+    cargo build -p guild-desktop -p guild-cli -p guild-server -p guild-ide
     cd "$dir"
     GUILD_DIAGRAM_RESOURCES="{{justfile_directory()}}/target/diagram-runtime" GUILD_STATE_DIR="{{state}}" exec "{{justfile_directory()}}/target/debug/guild-desktop"
 

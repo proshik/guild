@@ -135,6 +135,50 @@ visibility shared, presentation local, and terminal output on its job stream.
 
 ### Implementation checkpoint
 
+- At `b84ea3f`, the next server change gives a completion notification its
+  own writer-bound operation receipt. A socket fixture leaves the mutator's
+  reply unread, reattaches the same qualified writer and recovers the
+  original notification decision; a changed descriptor conflicts and a
+  new notification does not advance the cursor again. The unread cursor is
+  unchanged. Desktop otherwise inspects that same receipt after transport
+  loss; it does not submit the notification a second time. This is not
+  atomic playback across a process crash. Targeted server log:
+  `/tmp/g012-suite-diagnosis.IZ9OOxFf/notification-receipt-green.2kGSfbha/test.log` (0).
+  Clippy and the Desktop isolated socket/PTY and chime fixture:
+  `/tmp/g012-suite-diagnosis.IZ9OOxFf/notification-desktop.XfXfNmKK/test.log` (0).
+
+- The bundled loopback IDE adapter kept its port across replacement Desktop
+  attachments in a real WebSocket fixture. The old parked diff was rejected,
+  an unqualified peer could not poll, and accepting a fresh diff did not write
+  the file. Adapter, server and Desktop lint, IDE tests and dependency bounds
+  passed in `ide-adapter-ready.duFPzgw9/test.log` (0) under the same scratch
+  directory as the notification logs. This did not build a signed app bundle
+  or exercise native window gestures.
+- The private job RPC fixture leaves the start reply unread, reattaches the
+  same writer, inspects the exact receipt without a second spawn, and reads
+  the same PTY after hiding, detach and exit. A long launch context first
+  overflowed the operation's reply budget (`server-job-large-red.cDMCOKS4`,
+  101); recording the stable job ID instead keeps receipt recovery bounded.
+  The server waits for durable reservation before spawn without waiting on
+  disk in its control loop. Its overlay limits test retains exactly 1 MiB of
+  UTF-8 text and 64 surfaces across attachment replacement. Server control
+  tests and server/session Clippy: `job-overlay-verified.jkWdx7TC/test.log`
+  (0; 44 passed, 1 opt-in ignored). The initial set found an older assertion
+  missing `started_epoch: null` in the managed-input snapshot; both changed
+  assertions still require no observed turn start. These are private endpoint
+  checks, not yet public terminal-job or workflow parity.
+- The public CLI opens and hides a text overlay through Desktop. A new
+  qualified attachment reads the same text, title and hidden state from the
+  running server. Before wiring the route the same fixture found zero retained
+  overlays: `desktop-overlay-red.gahLYqra/test.log` (101). It passed with the
+  route connected: `desktop-overlay-green.H7f8a9Bi/test.log` (0).
+  The subsequent isolated `just check` on `b84ea3f` plus this checkpoint's
+  diff passed formatting, lint, boundaries and Desktop, and exited 101 in
+  `guild-session` integration tests (670 passed, 6 ignored). The failures were
+  `history::opencode_s_own_exit_does_not_wait_for_what_it_left_running` and
+  `merge_requests_glab::an_abort_ends_the_child_in_flight`. Neither timing
+  failure is classified yet. Log: `overlay-checkpoint-full.kaPJu5uv/test.log`.
+
 - Public `guild session resume` now uses the experimental server's live Codex
   route for an exact managed task. It reserves before delivery and reconciles
   uncertain replies by the original read-only receipt. `Submitted` confirms
@@ -147,9 +191,10 @@ visibility shared, presentation local, and terminal output on its job stream.
   starts; admission compares the reconciled turn and complete byte boundary
   again after holder inspection. The server fixture checks human permission
   requests, exact correlation, a covering server text overlay, and delivery
-  after hiding it. Server text records are bounded and retained across a
-  Desktop attachment, but the shared Desktop overlay projection, job
-  ownership, IDE adapter and lost-notification reply reconciliation remain open.
+  after hiding it. At that checkpoint the bounded server text records were
+  retained across a Desktop attachment; the Desktop text projection, job
+  ownership, IDE adapter and lost-notification reply reconciliation still had
+  to be wired.
 - The first full run of this slice stopped at Clippy because an existing
   `Client` fixture lacked the new capability field; the public CLI run above
   did not build that test target. Full log:

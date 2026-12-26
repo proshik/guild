@@ -522,7 +522,7 @@ pub struct Root {
     /// The socket `claude --ide` connects to, once there is a project
     /// to name in its lock file. M8.6. `None` when nothing is listening
     /// — a window with no project, or a port that would not bind.
-    ide: Option<ide::server::Server>,
+    ide: Option<root::ide::WindowIde>,
     /// The hook package and the socket it posts to — M5.10. `None` when
     /// either could not be made; the window works without them, and its
     /// terminal tabs simply say nothing about their agents.
@@ -1185,7 +1185,7 @@ impl Root {
             .load()
             .unwrap_or_default();
         let mut root = Self::from_state(settings, load_desk(), cx);
-        root.start_ide();
+        root.start_ide(cx);
         root.start_hooks(
             root::server::modes(cx).0 == Some(guild_session::server::local::Mode::Standalone),
         );

@@ -1,4 +1,4 @@
-use guild_server::{GRACE_PERIOD, serve};
+use guild_server::{GRACE_PERIOD, serve_with_local_ide};
 use guild_session::{
     server::{handshake::Endpoint, local::StateDirectory, socket::SocketPath},
     update::installation::{Server, enclosing_app},
@@ -47,7 +47,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let listen_failure = match socket.listen(&runtime) {
         Ok(listener) => {
-            serve(listener, &state, endpoint, GRACE_PERIOD)?;
+            serve_with_local_ide(
+                listener,
+                &state,
+                endpoint,
+                GRACE_PERIOD,
+                &executable.with_file_name("guild-ide"),
+            )?;
             None
         }
         Err(error) => Some(error),

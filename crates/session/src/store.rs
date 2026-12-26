@@ -344,14 +344,23 @@ impl<T: Default + Serialize + DeserializeOwned + Normalise> Store<T> {
     /// **Refused for a path this run could not read** —
     /// [`StoreError::NotRead`], nothing queued.
     pub fn save(&self, state: &T) -> Result<(), StoreError> {
+        self.save_confirmation(state)?
+            .recv()
+            .map_err(|_| StoreError::Write {
+                path: self.path.clone(),
+                source: std::io::Error::other("state writer stopped"),
+            })?
+    }
+
+    /// Queue a durable save and hand its completion to a polling owner.
+    pub fn save_confirmation(
+        &self,
+        state: &T,
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), StoreError>>, StoreError> {
         let text = serde_json::to_string_pretty(state).map_err(StoreError::Encode)?;
-        let writer = writer();
         let (send, receive) = std::sync::mpsc::channel();
-        writer.queue(self.path.clone(), text, Some(send))?;
-        receive.recv().map_err(|_| StoreError::Write {
-            path: self.path.clone(),
-            source: std::io::Error::other("state writer stopped"),
-        })?
+        writer().queue(self.path.clone(), text, Some(send))?;
+        Ok(receive)
     }
 
     /// Write the state without waiting for the disk.

@@ -17,6 +17,20 @@ use guild_session::{PaneId, ProjectId};
 
 use crate::{Root, TabId};
 
+pub(crate) enum WindowIde {
+    Embedded(Server),
+    Server(super::server::IdeLink),
+}
+
+impl WindowIde {
+    fn answer(&self, connection: u64, id: Value, result: Value) {
+        match self {
+            Self::Embedded(server) => server.answer(connection, id, result),
+            Self::Server(link) => link.answer(connection, id, result),
+        }
+    }
+}
+
 /// A call the window has not answered yet.
 ///
 /// **`openDiff` blocks the agent.** It waits until the person accepts or
@@ -46,13 +60,19 @@ impl Root {
     ///
     /// Called from the render, like the watcher: the projects have to be
     /// loaded before the lock file can name them.
-    pub(crate) fn start_ide(&mut self) {
+    pub(crate) fn start_ide(&mut self, cx: &gpui::App) {
         if !self.integrations.external() {
             return;
         }
         #[cfg(test)]
         self.integrations.assert_external_boundary();
         if self.ide.is_some() {
+            return;
+        }
+        if super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            self.ide = super::server::ide_link(cx).map(WindowIde::Server);
             return;
         }
         let folders: Vec<PathBuf> = self
@@ -64,7 +84,7 @@ impl Root {
             return;
         }
         match Server::start(&folders) {
-            Ok(server) => self.ide = Some(server),
+            Ok(server) => self.ide = Some(WindowIde::Embedded(server)),
             Err(err) => {
                 // Not a notice: a person who has not asked for an agent
                 // does not need to hear that a socket would not open.
@@ -79,7 +99,10 @@ impl Root {
     /// `--ide` at all: a flag naming a socket that does not exist is a
     /// session that spends its first seconds failing to connect.
     pub(crate) fn ide_port(&self) -> Option<u16> {
-        self.ide.as_ref().map(|server| server.port)
+        match &self.ide {
+            Some(WindowIde::Embedded(server)) => Some(server.port),
+            _ => None,
+        }
     }
 
     /// Everything the socket has said, on the watch loop's clock.
@@ -92,13 +115,19 @@ impl Root {
             .projects()
             .map(|project| project.path.clone())
             .collect();
-        if let Some(server) = self.ide.as_mut() {
-            server.announce(&folders);
-        }
-        // Taken in one go rather than iterated from the borrow: answering
-        // a call needs the whole window, and the server is part of it.
-        let Some(events) = self.ide.as_ref().map(Server::poll) else {
-            return;
+        let events = match self.ide.as_mut() {
+            Some(WindowIde::Embedded(server)) => {
+                server.announce(&folders);
+                server.poll()
+            }
+            Some(WindowIde::Server(link)) => {
+                let (replaced, events) = link.poll();
+                if replaced {
+                    self.parked.clear();
+                }
+                events
+            }
+            None => return,
         };
         for event in events {
             self.note_place(cx);

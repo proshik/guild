@@ -6,10 +6,12 @@ use guild_session::{
     HarnessKind, SessionId, SessionRecord, Settings, WorkspaceId,
     server::{
         client::{
-            AgentDelivery, AgentReceipt, AgentReconnect, AgentSnapshot, AgentStatus,
-            AgentSubmission, Client, Command, Display, Error, Inventory, ManagedAgent, TerminalId,
+            AgentDelivery, AgentNotification, AgentReceipt, AgentReconnect, AgentSnapshot,
+            AgentStatus, AgentSubmission, Client, Command, Display, Error, Inventory, ManagedAgent,
+            TerminalId,
         },
         handshake::Endpoint,
+        ide::Event,
         local::{DesktopWriter, LeaseError, Mode, RuntimeLease, StateDirectory},
         rpc,
         screen::{Effect, Projection, Screen},
@@ -640,6 +642,7 @@ struct Worker {
     status: watch::Receiver<Connection>,
     requests: mpsc::SyncSender<Request>,
     paste_busy: Arc<AtomicBool>,
+    ide: Arc<Mutex<IdeMailbox>>,
     stopping: Arc<AtomicBool>,
     connection: Arc<Mutex<Option<Arc<Stop>>>>,
 }
@@ -650,6 +653,7 @@ impl Worker {
         let stopping = Arc::new(AtomicBool::new(false));
         let connection = Arc::new(Mutex::new(None));
         let (report, status) = watch::channel(Connection::Connecting);
+        let ide = Arc::new(Mutex::new(IdeMailbox::default()));
         let worker = Actor {
             report,
             restart: false,
@@ -661,6 +665,7 @@ impl Worker {
             child: None,
             views: Vec::new(),
             live_lookups: Vec::new(),
+            ide: ide.clone(),
         };
         std::thread::Builder::new()
             .name("guild-desktop-session-server".into())
@@ -669,6 +674,7 @@ impl Worker {
             status,
             requests,
             paste_busy: Arc::new(AtomicBool::new(false)),
+            ide,
             stopping,
             connection,
         })
@@ -739,13 +745,87 @@ fn request<T>(
     Ok(result)
 }
 
+pub(super) struct TextOverlay {
+    pub session: SessionId,
+    pub operation: String,
+    pub id: String,
+    pub title: String,
+    pub text: String,
+}
+
+type CommandAnswer = mpsc::Sender<guild_session::command::Answer>;
+
+pub(super) fn text_overlay(
+    cx: &App,
+    action: TextOverlay,
+    answer: CommandAnswer,
+) -> Result<(), String> {
+    let worker = cx
+        .try_global::<Backend>()
+        .and_then(|backend| backend.worker.as_ref())
+        .ok_or(UNAVAILABLE)?;
+    worker
+        .requests
+        .try_send(Request::Overlay(action, answer))
+        .map_err(|_| UNAVAILABLE.into())
+}
+
 enum Request {
+    Overlay(TextOverlay, CommandAnswer),
     Inventory(ResultSender<Inventory>),
     Restart(Uuid, u64, ResultSender<Restarted>),
     Open(SessionId, Option<Command>, Arc<Slot>),
     Managed(ManagedOpen, Arc<Slot>),
     Input(Weak<Slot>, u64, Vec<u8>, Option<BusyPermit>),
     Live(LiveRequest),
+    IdeAnswer(u64, u64, serde_json::Value, serde_json::Value),
+}
+
+#[derive(Default)]
+struct IdeMailbox {
+    generation: u64,
+    online: bool,
+    events: VecDeque<Event>,
+}
+
+impl IdeMailbox {
+    fn disconnect(&mut self) {
+        if self.online {
+            self.generation += 1;
+            self.online = false;
+            self.events.clear();
+        }
+    }
+}
+
+pub(crate) struct IdeLink {
+    mailbox: Arc<Mutex<IdeMailbox>>,
+    requests: mpsc::SyncSender<Request>,
+    generation: u64,
+}
+
+pub(super) fn ide_link(cx: &App) -> Option<IdeLink> {
+    let worker = cx.try_global::<Backend>()?.worker.as_ref()?;
+    Some(IdeLink {
+        mailbox: worker.ide.clone(),
+        requests: worker.requests.clone(),
+        generation: 0,
+    })
+}
+
+impl IdeLink {
+    pub(super) fn poll(&mut self) -> (bool, Vec<Event>) {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        let replaced = mailbox.generation != self.generation;
+        self.generation = mailbox.generation;
+        (replaced, mailbox.events.drain(..).collect())
+    }
+
+    pub(super) fn answer(&self, connection: u64, id: serde_json::Value, result: serde_json::Value) {
+        let _ = self
+            .requests
+            .try_send(Request::IdeAnswer(self.generation, connection, id, result));
+    }
 }
 
 pub(super) enum LiveOutcome {
@@ -807,6 +887,7 @@ enum CloseState {
 
 #[derive(Default)]
 struct Slot {
+    overlays: Mutex<Option<Vec<guild_session::overlay::Overlay>>>,
     agent_status: Mutex<Option<AgentStatus>>,
     live_input_busy: Arc<AtomicBool>,
     agent_ack: Mutex<Option<AgentAck>>,
@@ -853,6 +934,9 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    pub(super) fn take_overlays(&self) -> Option<Vec<guild_session::overlay::Overlay>> {
+        self.slot.overlays.lock().unwrap().take()
+    }
     pub(crate) fn agent_status(&self) -> Option<AgentStatus> {
         self.slot.agent_status.lock().unwrap().clone()
     }
@@ -1102,6 +1186,8 @@ struct Attachment {
     agent: Option<(HarnessKind, WorkspaceId)>,
     lookup: Option<AgentLookup>,
     startup: Option<oneshot::Sender<StartupOutcome>>,
+    notification: Option<AgentNotification>,
+    overlays_at: Option<(Uuid, u64)>,
     slot: Arc<Slot>,
     projection: Projection,
     fit: Option<Fit>,
@@ -1154,8 +1240,11 @@ impl Attachment {
             .cloned();
     }
 
-    fn acknowledge_agent(&self, client: &mut Client) -> Result<(), Error> {
+    fn acknowledge_agent(&mut self, client: &mut Client) -> Result<(), Error> {
         use guild_session::status::Status;
+        if let Some(notice) = self.notification.take() {
+            return self.confirm_notification(client, notice, true);
+        }
         let Some(ack) = self.slot.agent_ack.lock().unwrap().take() else {
             return Ok(());
         };
@@ -1177,6 +1266,11 @@ impl Attachment {
         {
             return Ok(());
         }
+        if !ack.seen
+            && let Some(notice) = client.prepare_agent_notification(ack.terminal, ack.completion)?
+        {
+            return self.confirm_notification(client, notice, false);
+        }
         match client.acknowledge_agent(ack.terminal, ack.completion, ack.seen) {
             Ok(true) => {
                 if let Some(status) = self.slot.agent_status.lock().unwrap().as_mut() {
@@ -1192,6 +1286,30 @@ impl Attachment {
             Ok(false) => {}
             Err(error) if error.definite_refusal() => {}
             Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn confirm_notification(
+        &mut self,
+        client: &mut Client,
+        notice: AgentNotification,
+        lookup: bool,
+    ) -> Result<(), Error> {
+        match client.agent_notification(&notice, lookup) {
+            Ok(true) => {
+                if let Some(status) = self.slot.agent_status.lock().unwrap().as_mut() {
+                    status.notified = status.notified.max(notice.completion);
+                }
+                self.slot.chime.store(true, Ordering::Release);
+            }
+            Ok(false) => {}
+            Err(error)
+                if error.definite_refusal() || lookup && error.code(rpc::UNKNOWN_OUTCOME) => {}
+            Err(error) => {
+                self.notification = Some(notice);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -1274,6 +1392,7 @@ struct Actor {
     child: Option<Child>,
     views: Vec<Attachment>,
     live_lookups: Vec<LiveLookup>,
+    ide: Arc<Mutex<IdeMailbox>>,
 }
 
 impl Actor {
@@ -1285,6 +1404,7 @@ impl Actor {
         let mut launch = true;
         let mut launch_until = Instant::now() + BUNDLE_REPLACEMENT_WAIT;
         let mut heartbeat = Instant::now();
+        let mut next_ide_poll = Instant::now();
         let mut diagnostic = None;
         while !self.stopping.load(Ordering::Acquire) {
             if self
@@ -1393,6 +1513,7 @@ impl Actor {
                 let checked = self.refresh(connected).and_then(|()| {
                     if Instant::now() >= heartbeat {
                         let inventory = connected.inventory()?;
+                        self.refresh_overlays(connected)?;
                         for view in &self.views {
                             view.record_binding(&inventory);
                         }
@@ -1405,7 +1526,11 @@ impl Actor {
                         }
                         heartbeat = Instant::now() + Duration::from_millis(500);
                     }
-                    for view in &self.views {
+                    if Instant::now() >= next_ide_poll {
+                        self.poll_ide(connected)?;
+                        next_ide_poll = Instant::now() + Duration::from_millis(64);
+                    }
+                    for view in &mut self.views {
                         view.acknowledge_agent(connected)?;
                     }
                     Ok(())
@@ -1436,7 +1561,24 @@ impl Actor {
         }
     }
 
+    fn poll_ide(&mut self, client: &mut Client) -> Result<(), Error> {
+        if self.ide.lock().unwrap().events.len() >= 32 {
+            return Ok(());
+        }
+        match client.poll_ide() {
+            Ok(events) => {
+                let mut ide = self.ide.lock().unwrap();
+                ide.online = true;
+                ide.events.extend(events);
+            }
+            Err(error) if error.definite_refusal() => self.ide.lock().unwrap().disconnect(),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     fn stale(&mut self, diagnostic: Option<String>) {
+        self.ide.lock().unwrap().disconnect();
         for view in &mut self.views {
             view.projection.invalidate();
             view.fit = None;
@@ -1577,7 +1719,56 @@ impl Actor {
 
     fn handle(&mut self, client: &mut Option<Client>, request: Request) -> Result<(), Error> {
         match request {
+            Request::Overlay(action, answer) => {
+                use guild_session::command::Answer;
+                let Some(client) = client.as_mut() else {
+                    let _ = answer.send(Answer::Refused {
+                        because: UNAVAILABLE.into(),
+                    });
+                    return Ok(());
+                };
+                let TextOverlay {
+                    session,
+                    operation,
+                    id,
+                    title,
+                    text,
+                } = action;
+                let result = client
+                    .change_text_overlay(session, &operation, &id, &title, &text)
+                    .and_then(|()| client.overlays(session));
+                match result {
+                    Ok(overlays) => {
+                        for view in &self.views {
+                            if view.terminal.is_some_and(|(boot, terminal)| {
+                                boot == client.endpoint().boot && terminal.session == session
+                            }) {
+                                *view.slot.overlays.lock().unwrap() = Some(overlays.clone());
+                            }
+                        }
+                        let _ = answer.send(Answer::Overlays { overlays });
+                    }
+                    Err(error) => {
+                        let _ = answer.send(Answer::Refused {
+                            because: error.to_string(),
+                        });
+                        if !error.definite_refusal() {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             Request::Live(request) => return self.submit_live(client.as_mut(), request),
+            Request::IdeAnswer(generation, connection, id, result) => {
+                let current = self.ide.lock().unwrap().generation;
+                if generation == current
+                    && let Some(client) = client.as_mut()
+                    && let Err(error) = client.answer_ide(connection, id, result)
+                    && !error.definite_refusal()
+                {
+                    return Err(error);
+                }
+            }
             Request::Inventory(answer) => {
                 if let Some(client) = client.as_mut() {
                     match client.inventory() {
@@ -1626,6 +1817,8 @@ impl Actor {
                     agent: None,
                     lookup: None,
                     startup: None,
+                    notification: None,
+                    overlays_at: None,
                     slot: shared,
                     projection: Projection::default(),
                     fit: None,
@@ -1683,6 +1876,8 @@ impl Actor {
                     open_boot: None,
                     lookup: None,
                     startup: None,
+                    notification: None,
+                    overlays_at: None,
                     slot,
                     projection: Projection::default(),
                     fit: None,
@@ -1916,6 +2111,29 @@ impl Actor {
         Ok(Restarted::Replacing)
     }
 
+    fn refresh_overlays(&mut self, client: &mut Client) -> Result<(), Error> {
+        let boot = client.endpoint().boot;
+        let Some(revision) = client.overlay_revision()? else {
+            return Ok(());
+        };
+        for view in &mut self.views {
+            let Some((known_boot, terminal)) = view.terminal else {
+                continue;
+            };
+            if view.overlays_at == Some((boot, revision)) {
+                continue;
+            }
+            let overlays = if known_boot == boot {
+                client.overlays(terminal.session)?
+            } else {
+                Vec::new()
+            };
+            *view.slot.overlays.lock().unwrap() = Some(overlays);
+            view.overlays_at = Some((boot, revision));
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self, client: &mut Client) -> Result<(), Error> {
         let boot = client.endpoint().boot;
         for view in &mut self.views {
@@ -2116,6 +2334,8 @@ mod tests {
             agent: None,
             lookup: None,
             startup: None,
+            notification: None,
+            overlays_at: None,
             terminal: None,
             slot: Arc::new(Slot::default()),
             projection: Projection::default(),
@@ -2941,11 +3161,73 @@ mod tests {
             live_receipt
         );
         assert_eq!(std::fs::read_to_string(written).unwrap(), expected);
+        let caller = codex.terminal.session.to_string();
+        let mut overlay = |args: &[&str]| {
+            let mut child = std::process::Command::new(&cli)
+                .arg("overlay")
+                .args(args)
+                .arg("--json")
+                .env("GUILD_SOCKET", hook_dir.join("h.sock"))
+                .env("GUILD_SESSION", &caller)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            until(
+                || {
+                    root.update(cx, |root, cx| root.poll_status(cx));
+                    child.try_wait().unwrap()
+                },
+                "public overlay command did not answer",
+            );
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        overlay(&[
+            "open",
+            "fixture-text",
+            "--title",
+            "Fixture text",
+            "--from-file",
+            prompt_file.to_str().unwrap(),
+        ]);
+        overlay(&["hide", "fixture-text"]);
+        until(
+            || {
+                root.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    root.overlays
+                        .get("fixture-text")
+                        .filter(|row| !row.visible)
+                        .map(|_| ())
+                })
+            },
+            "Desktop did not project the server's hidden overlay",
+        );
         root.update(cx, |root, cx| root.stop_every_process(cx));
         drop(root);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
         let writer = state.writer().unwrap();
         let mut client = connect(&writer);
+        let overlays = client.overlays(codex.terminal.session).unwrap();
+        assert_eq!(
+            overlays.len(),
+            1,
+            "the public overlay must survive a new attachment"
+        );
+        assert_eq!(overlays[0].title, "Fixture text");
+        assert!(!overlays[0].visible);
+        assert_eq!(
+            overlays[0].content,
+            guild_session::overlay::Content::Text {
+                text: live_prompt.into()
+            }
+        );
         let inventory = client.inventory().unwrap();
         client
             .guarded_stop(inventory.boot, inventory.inventory_revision)

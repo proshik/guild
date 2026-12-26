@@ -1217,6 +1217,302 @@ fn codex_identity_is_committed_only_for_a_qualified_root_rollout() {
     });
 }
 
+#[test]
+fn notification_reply_can_be_recovered_without_advancing_unread_state() {
+    use guild_session::server::rpc::{OPERATION_CONFLICT, UNKNOWN_OUTCOME};
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = guild_session::SessionId::new();
+        let terminal = result(call(&mut desktop, 3, "agent.open", json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "command": {
+                "name": "Claude", "session": session, "program": "/bin/sh",
+                "cwd": fixture.path(), "geometry": [40, 10],
+                "args": ["-c", r"printf '\033]7501;state=working\007\033]7501;state=done\007'; IFS= read -r line"]
+            },
+            "agent": {"harness":"claude", "conversation":session, "workspace":Uuid::new_v4(), "resume":false}
+        })))["terminal"].clone();
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let status = result(call(&mut desktop, 4, "agent.status", json!({})));
+            if status["agents"][0]["completion"] == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "PTY did not report completion: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut notice = json!({"attachment":attached["attachment"], "operation":operation(&attached),
+            "terminal":terminal, "completion":1});
+        assert_eq!(
+            call(
+                &mut desktop,
+                5,
+                "agent.notification.receipt",
+                notice.clone()
+            )["error"]["code"],
+            UNKNOWN_OUTCOME
+        );
+        write_frame(
+            desktop.get_mut(),
+            &serde_json::to_vec(&json!({
+                "jsonrpc":"2.0", "id":6, "method":"agent.notification", "params":notice
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut observer = connect(socket);
+        managed_hello(&mut observer);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = result(call(&mut observer, 2, "agent.status", json!({})));
+            if status["agents"][0]["notified"] == 1 {
+                assert_eq!(status["agents"][0]["seen"], 0);
+                assert_eq!(status["agents"][0]["status"], "done");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "notification did not settle: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(desktop);
+        let mut replacement = connect(socket);
+        managed_hello(&mut replacement);
+        let attached = desktop_attachment(&mut replacement, writer.generation());
+        notice["attachment"] = attached["attachment"].clone();
+        assert_eq!(
+            result(call(
+                &mut replacement,
+                3,
+                "agent.notification.receipt",
+                notice.clone()
+            )),
+            true
+        );
+        let mut changed = notice.clone();
+        changed["completion"] = json!(0);
+        assert_eq!(
+            call(&mut replacement, 4, "agent.notification.receipt", changed)["error"]["code"],
+            OPERATION_CONFLICT
+        );
+        notice["operation"] = operation(&attached);
+        assert_eq!(
+            result(call(&mut replacement, 5, "agent.notification", notice)),
+            false
+        );
+    });
+}
+
+#[test]
+fn a_hidden_job_survives_reattach_and_recovers_its_original_receipt() {
+    use guild_session::server::rpc::{OPERATION_CONFLICT, UNKNOWN_OUTCOME};
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attach = desktop_attachment(&mut desktop, writer.generation());
+        let owner = guild_session::SessionId::new();
+        let caller = result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment":attach["attachment"], "operation":operation(&attach),
+                "command":{"name":"Owner","session":owner,"program":"/bin/sh","cwd":cwd,
+                    "geometry":[40,10],"args":["-c","IFS= read -r line"]}
+            }),
+        ))["terminal"]
+            .clone();
+        let project = Uuid::new_v4();
+        let mut start = json!({"attachment":attach["attachment"],"operation":operation(&attach),
+            "caller":caller,"owner":owner,"project":project,
+            "context":{"program_cwd":cwd,"root_path":cwd.join("long-context/".repeat(100))},
+            "spec":{"version":1,"request_id":"same-job","program":"/bin/sh","cwd":cwd,
+                "title":"Fixture Job","target":{"kind":"session","id":owner},
+                "args":["-c","printf '%s\\n' \"$$\" >> launches; printf 'retained-job-output\\n'; while [ ! -f release ]; do sleep .01; done; exit 7"]}
+        });
+        assert_eq!(
+            call(&mut desktop, 4, "job.receipt", start.clone())["error"]["code"],
+            UNKNOWN_OUTCOME
+        );
+        write_frame(
+            desktop.get_mut(),
+            &serde_json::to_vec(
+                &json!({"jsonrpc":"2.0","id":5,"method":"job.start","params":start}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        wait_for_file(&cwd.join("launches"));
+        drop(desktop);
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attach = desktop_attachment(&mut desktop, writer.generation());
+        start["attachment"] = attach["attachment"].clone();
+        let recovered = result(call(&mut desktop, 3, "job.receipt", start.clone()));
+        assert_eq!(recovered["receipt"]["state"], "running");
+        let mut changed = start.clone();
+        changed["spec"]["title"] = json!("Other descriptor");
+        assert_eq!(
+            call(&mut desktop, 4, "job.receipt", changed)["error"]["code"],
+            OPERATION_CONFLICT
+        );
+        let id = recovered["receipt"]["id"].clone();
+        let mut scope = json!({"attachment":attach["attachment"],"caller":caller,"owner":owner,"project":project,"job":id});
+        result(call(&mut desktop, 5, "job.show", scope.clone()));
+        result(call(&mut desktop, 6, "job.hide", scope.clone()));
+        let overlay_id = format!("terminal-{}", id.as_str().unwrap());
+        let hidden = result(call(
+            &mut desktop,
+            7,
+            "overlay.get",
+            json!({"attachment":attach["attachment"],"session":owner,"id":overlay_id}),
+        ));
+        assert_eq!(hidden["visible"], false);
+        assert_eq!(hidden["content"], json!({"kind":"terminal","job":id}));
+        let running = result(call(&mut desktop, 8, "job.status", scope.clone()));
+        assert_eq!(running["receipt"]["state"], "running");
+        assert_eq!(running["terminal"], recovered["terminal"]);
+        result(call(&mut desktop, 9, "desktop.detach", json!({})));
+        drop(desktop);
+        std::fs::write(cwd.join("release"), []).unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attach = desktop_attachment(&mut desktop, writer.generation());
+        scope["attachment"] = attach["attachment"].clone();
+        let by = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let ending = result(call(&mut desktop, 10, "job.status", scope.clone()));
+            if ending["receipt"]["state"] == "exited" {
+                assert_eq!(ending["receipt"]["exit_code"], 7);
+                assert_eq!(ending["receipt"]["presentation"], "hidden");
+                assert_eq!(ending["terminal"], recovered["terminal"]);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < by,
+                "job did not finish: {ending}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let job_target =
+            json!({"attachment":attach["attachment"],"terminal":recovered["terminal"]});
+        wait_for_screen(&mut desktop, &job_target, "retained-job-output");
+        let mut close = job_target;
+        close["operation"] = operation(&attach);
+        assert_eq!(
+            call(&mut desktop, 10, "terminal.close", close)["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn overlay_limits_are_shared_and_text_survives_reconnecting() {
+    use base64::Engine as _;
+    use guild_session::{overlay::MAX_TEXT_BYTES, server::handshake::PASTE_PART_BYTES};
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attach = desktop_attachment(&mut desktop, writer.generation());
+        let session = guild_session::SessionId::new();
+        result(call(
+            &mut desktop,
+            3,
+            "terminal.open",
+            json!({
+                "attachment":attach["attachment"], "operation":operation(&attach),
+                "command":{"name":"Owner","session":session,"program":"/bin/sh","cwd":fixture.path(),
+                    "geometry":[40,10],"args":["-c","IFS= read -r line"]}
+            }),
+        ));
+        let prepare = |id: &str, size| {
+            json!({"attachment":attach["attachment"], "session":session,
+            "id":id, "title":"Log", "total":size})
+        };
+        assert_eq!(
+            call(
+                &mut desktop,
+                4,
+                "overlay.text.begin",
+                prepare("too-long", MAX_TEXT_BYTES + 1)
+            )["error"]["code"],
+            -32602
+        );
+        let text = "λ".repeat(MAX_TEXT_BYTES / "λ".len());
+        let transfer = result(call(
+            &mut desktop,
+            5,
+            "overlay.text.begin",
+            prepare("text", text.len()),
+        ))["transfer"]
+            .clone();
+        let mut offset = 0;
+        for part in text.as_bytes().chunks(PASTE_PART_BYTES) {
+            let response = result(call(
+                &mut desktop,
+                6,
+                "overlay.text.part",
+                json!({
+                    "attachment":attach["attachment"], "transfer":transfer, "offset":offset,
+                    "bytes":base64::engine::general_purpose::STANDARD.encode(part)
+                }),
+            ));
+            offset += part.len();
+            assert_eq!(response["complete"], offset == text.len());
+        }
+        for i in 1..64 {
+            result(call(
+                &mut desktop,
+                7,
+                "overlay.text.begin",
+                prepare(&format!("log-{i}"), 0),
+            ));
+        }
+        assert_eq!(
+            call(
+                &mut desktop,
+                8,
+                "overlay.text.begin",
+                prepare("too-many", 0)
+            )["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED
+        );
+        result(call(&mut desktop, 9, "desktop.detach", json!({})));
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attach = desktop_attachment(&mut desktop, writer.generation());
+        let mut overlay = json!({"attachment":attach["attachment"],"session":session,"id":"text"});
+        let saved = result(call(&mut desktop, 3, "overlay.get", overlay.clone()));
+        assert_eq!(saved["content"]["text"], text);
+        assert_eq!(saved["visible"], false);
+        overlay["session"] = json!(guild_session::SessionId::new());
+        assert_eq!(
+            call(&mut desktop, 4, "overlay.get", overlay)["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED
+        );
+    });
+}
+
 fn post_hook(hook_socket: &std::path::Path, payload: &Value) -> u16 {
     let stream = UnixStream::connect(hook_socket).unwrap();
     stream
@@ -2804,7 +3100,10 @@ fn blocked_writer(managed: bool) {
             result(call(desktop, 21, "agent.status", json!({})))["agents"][0]["input"].clone()
         };
         if managed {
-            assert_eq!(clock(&mut desktop), json!({"epoch":0,"pending":0}));
+            assert_eq!(
+                clock(&mut desktop),
+                json!({"epoch":0,"pending":0,"started_epoch":null})
+            );
         }
         let terminal = opened["terminal"].clone();
         let target = json!({"attachment": attached["attachment"], "terminal": terminal});
@@ -2843,7 +3142,10 @@ fn blocked_writer(managed: bool) {
         let (text, _) = wait_for_screen(&mut second, &target, "result:fresh");
         assert!(!text.contains("stale"));
         if let Some(epoch) = blocked_epoch {
-            assert_eq!(clock(&mut second), json!({"epoch":epoch + 1,"pending":0}));
+            assert_eq!(
+                clock(&mut second),
+                json!({"epoch":epoch + 1,"pending":0,"started_epoch":null})
+            );
         }
         drop(second);
         ended.recv_timeout(Duration::from_secs(4)).unwrap();

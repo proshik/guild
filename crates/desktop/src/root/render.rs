@@ -289,7 +289,7 @@ impl Render for Root {
         // project announces itself then; one that already listens
         // stops at the first line of `start_ide`.
         if background_services {
-            self.start_ide();
+            self.start_ide(cx);
         }
         // The code face, from the installed list — once, not per frame.
         self.refresh_code_font(window, cx);

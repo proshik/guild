@@ -257,6 +257,167 @@ fn a_connection_is_checked_answered_and_forgotten() {
     );
 }
 
+#[test]
+fn server_ide_keeps_its_port_and_refuses_a_parked_diff_after_detach() {
+    use guild_session::server::{
+        local::StateDirectory,
+        socket::SocketPath,
+        wire::{read_frame, write_frame},
+    };
+    use serde_json::{Value, json};
+    use std::{
+        io::BufReader,
+        os::unix::net::UnixStream,
+        path::Path,
+        process::{Child, Command},
+    };
+
+    struct ServerChild(Child);
+    impl Drop for ServerChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    fn rpc(stream: &mut BufReader<UnixStream>, method: &str, params: Value) -> Value {
+        write_frame(
+            stream.get_mut(),
+            &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+                .unwrap(),
+        )
+        .unwrap();
+        serde_json::from_slice(&read_frame(stream).unwrap().unwrap()).unwrap()
+    }
+    fn connect(path: &SocketPath) -> BufReader<UnixStream> {
+        let stream = path.connect(PATIENCE).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut stream = BufReader::new(stream);
+        assert!(
+            rpc(
+                &mut stream,
+                "hello",
+                json!({"generations":[1],"build":"ide-fixture","capabilities":["agent.runtime.v1"]})
+            )["result"]
+                .is_object()
+        );
+        stream
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let original = scratch.path().join("original.txt");
+    std::fs::write(&original, "before").unwrap();
+    let state = StateDirectory::open(&scratch.path().join("state")).unwrap();
+    let path = SocketPath::new(&state, Path::new("/tmp")).unwrap();
+    let writer = state.writer().unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("guild-server");
+    let _server = ServerChild(
+        Command::new(binary)
+            .arg("--state-dir")
+            .arg(state.path())
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .spawn()
+            .unwrap(),
+    );
+    until(|| path.path().exists().then_some(())).expect("server socket");
+    let mut desktop = connect(&path);
+    let attached = rpc(
+        &mut desktop,
+        "desktop.attach",
+        json!({"writer":writer.generation()}),
+    );
+    let attachment = attached["result"]["attachment"].clone();
+    let attached_port = |link: &mut BufReader<UnixStream>, attachment: &Value| {
+        until(|| {
+            let described = rpc(link, "ide.status", json!({"attachment":attachment}));
+            assert!(
+                described["result"].is_object(),
+                "adapter unavailable: {described}"
+            );
+            if described["result"]["ready"] == true {
+                described["result"]["port"].as_u64()
+            } else {
+                None
+            }
+        })
+        .expect("adapter did not apply the Desktop attachment") as u16
+    };
+    let port = attached_port(&mut desktop, &attachment);
+    let lock_path = home.join(format!(".claude/ide/{port}.lock"));
+    let token: Value = serde_json::from_slice(&std::fs::read(lock_path).unwrap()).unwrap();
+    let mut cli = speak(port, token["authToken"].as_str().unwrap()).unwrap();
+    let mut other = connect(&path);
+    assert!(rpc(&mut other, "ide.poll", json!({"attachment":attachment}))["error"].is_object());
+    drop(other);
+
+    let proposal = |id| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"openDiff","arguments":{"old_file_path":original,"new_file_contents":"after","tab_name":"Proposal"}
+        }})
+    };
+    let wait_for_proposal = |link: &mut BufReader<UnixStream>, attachment: &Value| {
+        until(|| {
+            let response = rpc(link, "ide.poll", json!({"attachment":attachment}));
+            response["result"]["events"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{response}"))
+                .iter()
+                .find(|event| event["tool"] == "openDiff")
+                .cloned()
+        })
+        .expect("qualified Desktop receives the proposal")
+    };
+    send(&mut cli, proposal(10));
+    let parked = wait_for_proposal(&mut desktop, &attachment);
+    assert_eq!(
+        rpc(&mut desktop, "desktop.detach", json!({}))["result"],
+        Value::Null
+    );
+    drop(desktop);
+    assert_eq!(
+        read(&mut cli).unwrap()["result"]["content"][0]["text"],
+        ide::REJECTED
+    );
+    let refused = ask(
+        &mut cli,
+        11,
+        "tools/call",
+        json!({"name":"getWorkspaceFolders","arguments":{}}),
+    );
+    assert_eq!(refused["result"]["isError"], true);
+
+    let mut replacement = connect(&path);
+    let attached = rpc(
+        &mut replacement,
+        "desktop.attach",
+        json!({"writer":writer.generation()}),
+    );
+    let attachment = attached["result"]["attachment"].clone();
+    assert_eq!(attached_port(&mut replacement, &attachment), port);
+    let reply = |event: Value| json!({"attachment":attachment,"connection":event["connection"],"id":event["id"],"result":ide::accepted("after")});
+    assert!(rpc(&mut replacement, "ide.answer", reply(parked))["error"].is_object());
+    send(&mut cli, proposal(12));
+    let fresh = wait_for_proposal(&mut replacement, &attachment);
+    assert_eq!(
+        rpc(&mut replacement, "ide.answer", reply(fresh))["result"],
+        true
+    );
+    assert_eq!(
+        read(&mut cli).unwrap()["result"]["content"][0]["text"],
+        ide::ACCEPTED
+    );
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "before");
+}
+
 /// How long a test waits for another thread. A clock rather than a count
 /// of iterations: a hundred short sleeps is two seconds on an idle
 /// machine and much less under a full `just check`.

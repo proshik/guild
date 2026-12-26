@@ -35,6 +35,67 @@ impl Root {
         });
     }
 
+    fn overlay_caller(&self, caller: Option<&str>, operation: &str) -> Result<SessionId, String> {
+        let caller = caller.ok_or("Run overlay commands inside a Guild session")?;
+        let session: SessionId = caller.parse().map_err(|_| "Invalid calling session")?;
+        let record = self
+            .desk
+            .session(session)
+            .ok_or("Calling session is not in this window")?;
+        if !record.open {
+            return Err("Calling session is closed".into());
+        }
+        if matches!(operation, "open" | "show") && !self.overlay_may_open(&Target::Session(session))
+        {
+            return Err("The terminal is delivering a managed prompt".into());
+        }
+        Ok(session)
+    }
+
+    pub(super) fn request_server_overlay(
+        &mut self,
+        action: (&str, &str, &str, &str),
+        caller: Option<&str>,
+        answer: std::sync::mpsc::Sender<Answer>,
+        cx: &mut Context<Self>,
+    ) {
+        let (operation, id, title, text) = action;
+        let request = self.overlay_caller(caller, operation).and_then(|session| {
+            super::server::text_overlay(
+                cx,
+                super::server::TextOverlay {
+                    session,
+                    operation: operation.into(),
+                    id: id.into(),
+                    title: title.into(),
+                    text: text.into(),
+                },
+                answer.clone(),
+            )
+        });
+        if let Err(because) = request {
+            let _ = answer.send(Answer::Refused { because });
+        }
+    }
+
+    pub(super) fn project_server_overlays(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for body in self.tabs.iter().flat_map(|tab| tab.bodies()) {
+            if let crate::Body::Terminal { session, view, .. } = body
+                && let Some(overlays) = view
+                    .read(cx)
+                    .server_view()
+                    .and_then(|view| view.take_overlays())
+            {
+                self.overlays.project_text(*session, overlays);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn command_overlay(
         &mut self,
         operation: &str,
@@ -45,20 +106,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Answer {
         let result = (|| {
-            let caller = caller.ok_or("Run overlay commands inside a Guild session")?;
-            let session: SessionId = caller.parse().map_err(|_| "Invalid calling session")?;
-            let record = self
-                .desk
-                .session(session)
-                .ok_or("Calling session is not in this window")?;
-            if !record.open {
-                return Err("Calling session is closed".to_owned());
-            }
-            if matches!(operation, "open" | "show")
-                && !self.overlay_may_open(&Target::Session(session))
-            {
-                return Err("The terminal is delivering a managed prompt".into());
-            }
+            let session = self.overlay_caller(caller, operation)?;
+            let caller = caller.expect("validated overlay caller");
             match operation {
                 "open" => self.overlays.open(
                     id,
@@ -91,6 +140,20 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !super::server::embedded(cx)
+            && let Some(entry) = self.overlays.get(id)
+            && matches!(entry.target, Target::Session(_))
+            && matches!(entry.content, Content::Text { .. })
+        {
+            let (answer, _) = std::sync::mpsc::channel();
+            self.request_server_overlay(
+                (if close { "close" } else { "hide" }, id, "", ""),
+                Some(owner),
+                answer,
+                cx,
+            );
+            return;
+        }
         if let Some(entry) = self.overlays.get(id)
             && let Content::Terminal { job } = entry.content
         {

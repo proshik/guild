@@ -33,34 +33,10 @@ const LOOK: Duration = Duration::from_millis(16);
 /// is a client that connects and then says nothing at all.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-/// What the window hears from the socket.
-#[derive(Debug)]
-pub enum Event {
-    /// A CLI has connected, and says which process it is.
-    Connected {
-        /// Which connection, for the answer to go back to.
-        connection: u64,
-        /// The CLI's own pid, from its `ide_connected` notification.
-        pid: Option<u32>,
-    },
-    /// It has asked for something. **Every one of these must be
-    /// answered**, or the agent waits for ever.
-    Ask {
-        /// Which connection asked.
-        connection: u64,
-        /// The JSON-RPC id to answer with.
-        id: Value,
-        /// The tool's name.
-        tool: String,
-        /// Its arguments.
-        arguments: Value,
-    },
-    /// It has gone.
-    Gone {
-        /// Which connection.
-        connection: u64,
-    },
-}
+pub use guild_session::server::ide::Event;
+use guild_session::server::ide::RoutedEvent;
+use std::sync::Mutex;
+use uuid::Uuid;
 
 /// What the window sends back.
 #[derive(Debug)]
@@ -86,7 +62,8 @@ pub struct Server {
     /// The projects the lock file currently names.
     folders: Vec<PathBuf>,
     /// What the connections have to say.
-    events: Receiver<Event>,
+    events: Receiver<RoutedEvent>,
+    route: Arc<Mutex<Option<Uuid>>>,
     /// Where an answer goes, per connection.
     answers: Sender<Answer>,
     /// Cleared when the window stops the server, which is how the
@@ -115,7 +92,8 @@ impl Server {
         }
         std::fs::write(&lock, lock_json(port, folders, &token).to_string())?;
 
-        let (to_window, events) = channel::<Event>();
+        let (to_window, events) = std::sync::mpsc::sync_channel::<RoutedEvent>(64);
+        let route = Arc::new(Mutex::new(None));
         let (answers, from_window) = channel::<Answer>();
         let running = Arc::new(AtomicBool::new(true));
 
@@ -124,6 +102,7 @@ impl Server {
             to_window,
             running.clone(),
             std::sync::Mutex::new(from_window),
+            route.clone(),
         );
         std::thread::Builder::new()
             .name("ide-accept".to_owned())
@@ -136,6 +115,7 @@ impl Server {
             lock,
             folders: folders.to_vec(),
             events,
+            route,
             answers,
             running,
         })
@@ -167,7 +147,15 @@ impl Server {
 
     /// Everything the connections have said since the last look.
     pub fn poll(&self) -> Vec<Event> {
-        self.events.try_iter().collect()
+        self.events.try_iter().map(|routed| routed.event).collect()
+    }
+
+    pub fn next_routed(&self) -> Option<RoutedEvent> {
+        self.events.try_recv().ok()
+    }
+
+    pub fn route_to(&self, attachment: Option<Uuid>) {
+        *self.route.lock().unwrap() = attachment;
     }
 
     /// Answer a call. **Any call, at any time** — that is the whole
@@ -197,9 +185,10 @@ impl Drop for Server {
 
 type Accepting = (
     String,
-    Sender<Event>,
+    std::sync::mpsc::SyncSender<RoutedEvent>,
     Arc<AtomicBool>,
-    std::sync::Mutex<Receiver<Answer>>,
+    Mutex<Receiver<Answer>>,
+    Arc<Mutex<Option<Uuid>>>,
 );
 
 /// The queue of each live connection, by its number: the one channel the
@@ -208,7 +197,7 @@ type Fan = Arc<std::sync::Mutex<Vec<(u64, Sender<Answer>)>>>;
 
 /// Take connections until the window stops.
 fn accept_loop(listener: TcpListener, accepting: Accepting) {
-    let (token, to_window, running, from_window) = accepting;
+    let (token, to_window, running, from_window, route) = accepting;
     let next = AtomicU64::new(1);
     // One queue per connection, fed by the one the window writes to.
     let fan: Fan = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -254,19 +243,41 @@ fn accept_loop(listener: TcpListener, accepting: Accepting) {
             Ok((stream, _)) => {
                 let connection = next.fetch_add(1, Ordering::Relaxed);
                 let (mine, ours) = channel::<Answer>();
-                if let Ok(mut fan) = fan.lock() {
-                    fan.push((connection, mine));
+                {
+                    let mut active = fan.lock().unwrap();
+                    if active.len() >= 32 {
+                        continue;
+                    }
+                    active.push((connection, mine));
                 }
                 let token = token.clone();
                 let to_window = to_window.clone();
                 let running = running.clone();
-                std::thread::Builder::new()
+                let destination = route.clone();
+                let fan_owner = fan.clone();
+                let spawned = std::thread::Builder::new()
                     .name(format!("ide-{connection}"))
                     .spawn(move || {
-                        serve(stream, connection, &token, &to_window, &ours, &running);
-                        let _ = to_window.send(Event::Gone { connection });
-                    })
-                    .ok();
+                        serve(
+                            stream,
+                            connection,
+                            &token,
+                            (&to_window, &destination),
+                            &ours,
+                            &running,
+                        );
+                        fan_owner
+                            .lock()
+                            .unwrap()
+                            .retain(|(id, _)| *id != connection);
+                        let _ = to_window.try_send(RoutedEvent::new(
+                            *destination.lock().unwrap(),
+                            Event::Gone { connection },
+                        ));
+                    });
+                if spawned.is_err() {
+                    fan.lock().unwrap().retain(|(id, _)| *id != connection);
+                }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => std::thread::sleep(LOOK),
             Err(err) => {
@@ -287,7 +298,10 @@ fn serve(
     stream: TcpStream,
     connection: u64,
     token: &str,
-    to_window: &Sender<Event>,
+    destination: (
+        &std::sync::mpsc::SyncSender<RoutedEvent>,
+        &Mutex<Option<Uuid>>,
+    ),
     answers: &Receiver<Answer>,
     running: &AtomicBool,
 ) {
@@ -352,7 +366,10 @@ fn serve(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 if let Some(event) = read(connection, &text, &mut socket)
-                    && to_window.send(event).is_err()
+                    && destination
+                        .0
+                        .try_send(RoutedEvent::new(*destination.1.lock().unwrap(), event))
+                        .is_err()
                 {
                     return;
                 }

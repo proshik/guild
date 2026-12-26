@@ -1,6 +1,8 @@
 //! Local session-server admission and lifetime, independent of Desktop and GPUI.
 
 mod hooks;
+mod ide_adapter;
+mod jobs;
 mod managed_input;
 mod overlays;
 mod peer;
@@ -46,6 +48,30 @@ pub fn serve(
     endpoint: Endpoint,
     grace: Duration,
 ) -> io::Result<()> {
+    serve_owned(listener, state, endpoint, grace, None)
+}
+
+/// Serve the local endpoint and supervise its bundled loopback IDE process.
+pub fn serve_with_local_ide(
+    listener: LocalListener<'_>,
+    state: &StateDirectory,
+    endpoint: Endpoint,
+    grace: Duration,
+    binary: &std::path::Path,
+) -> io::Result<()> {
+    let ide = ide_adapter::Adapter::start(binary, state.path(), endpoint.boot)
+        .map_err(|error| eprintln!("session server IDE adapter is unavailable: {error}"))
+        .ok();
+    serve_owned(listener, state, endpoint, grace, ide)
+}
+
+fn serve_owned(
+    listener: LocalListener<'_>,
+    state: &StateDirectory,
+    endpoint: Endpoint,
+    grace: Duration,
+    ide: Option<ide_adapter::Adapter>,
+) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let hook_listener = listener
         .hooks()
@@ -55,7 +81,8 @@ pub fn serve(
         })
         .map_err(|error| eprintln!("session server hook endpoint is unavailable: {error}"))
         .ok();
-    let (queue, inbox) = mpsc::sync_channel::<Call>(MAX_PEERS);
+    let max_peers = MAX_PEERS + usize::from(ide.is_some());
+    let (queue, inbox) = mpsc::sync_channel::<Call>(max_peers);
     let mut peers: Vec<Peer> = Vec::new();
     let mut owner = Owner {
         hook_socket: hook_listener
@@ -70,17 +97,25 @@ pub fn serve(
         deadline: listener.published_at() + grace,
         interactive: None,
         terminals: terminals::Terminals::default(),
+        ide,
         overlays: overlays::Overlays::default(),
+        jobs: jobs::Jobs::load(state.path()),
+        pending_job: None,
         paste: None,
         managed: Vec::new(),
         stopping: None,
     };
     let run = loop {
+        if owner.ide.as_mut().is_some_and(ide_adapter::Adapter::exited) {
+            owner.ide = None;
+            eprintln!("session server IDE adapter exited; its port will not be replaced");
+        }
         if owner.paste.as_ref().is_some_and(|paste| !paste.active()) {
             owner.paste = None;
         }
         owner.overlays.expire();
         owner.terminals.tick();
+        owner.jobs.tick(&mut owner.terminals);
         owner.settle_live();
         if let Some(attachment) = owner.interactive
             && !state
@@ -100,6 +135,7 @@ pub fn serve(
                 true
             }
         });
+        owner.settle_job(&peers);
         let now = Instant::now();
         if let Some((peer, expires)) = owner.stopping {
             if now >= expires || !peers.iter().any(|current| current.id == peer) {
@@ -112,16 +148,19 @@ pub fn serve(
         for (source, hook_only) in std::iter::once((&listener, false))
             .chain(hook_listener.as_ref().map(|listener| (listener, true)))
         {
-            for _ in peers.len()..MAX_PEERS {
+            for _ in peers.len()..max_peers {
                 match source.accept() {
                     Ok(peer) => {
-                        if peers.len() >= MAX_PEERS - DESKTOP_PEER_RESERVE
+                        let local_ide = !hook_only
+                            && owner.ide.as_ref().is_some_and(|ide| ide.pid() == peer.pid);
+                        if peers.len() >= max_peers - DESKTOP_PEER_RESERVE
+                            && !local_ide
                             && (hook_only
                                 || !state.is_desktop_writer_pid(peer.pid).unwrap_or(false))
                         {
                             continue;
                         }
-                        if let Ok(peer) = Peer::start(peer, queue.clone(), hook_only) {
+                        if let Ok(peer) = Peer::start(peer, queue.clone(), hook_only, local_ide) {
                             peers.push(peer);
                         }
                     }
@@ -162,7 +201,7 @@ pub fn serve(
                 .find(|peer| peer.id == call.peer && !peer.ended())
             {
                 let decision = match call.request {
-                    Incoming::Rpc(request) => owner.dispatch(peer, request),
+                    Incoming::Rpc(request) => owner.dispatch(peer, request, call.expires),
                     Incoming::ResumeChecked(resume, inspected) => {
                         Decision::Reply(owner.finish_resume(peer, *resume, inspected), false)
                     }
@@ -206,6 +245,16 @@ pub fn serve(
     run.and(closed).and(hooks_closed).and(cleanup)
 }
 
+struct PendingJob {
+    peer: Uuid,
+    attachment: Uuid,
+    operation: OperationId,
+    id: rpc::RequestId,
+    expires: Instant,
+    reserved: Box<jobs::Reserved>,
+    reply: mpsc::SyncSender<Reply>,
+}
+
 struct Owner<'a> {
     hook_socket: Option<PathBuf>,
     state: &'a StateDirectory,
@@ -215,7 +264,10 @@ struct Owner<'a> {
     interactive: Option<Attachment>,
     receipts: Receipts,
     terminals: terminals::Terminals,
+    ide: Option<ide_adapter::Adapter>,
     overlays: overlays::Overlays,
+    jobs: jobs::Jobs,
+    pending_job: Option<PendingJob>,
     paste: Option<Paste>,
     managed: Vec<PendingDelivery>,
     stopping: Option<(Uuid, Instant)>,
@@ -353,6 +405,14 @@ struct SeenAgent {
 }
 
 #[derive(Deserialize)]
+struct Notification {
+    attachment: Uuid,
+    terminal: TerminalId,
+    completion: u64,
+    operation: OperationId,
+}
+
+#[derive(Deserialize)]
 struct DesktopProof {
     writer: Uuid,
 }
@@ -424,6 +484,9 @@ impl Owner<'_> {
             self.interactive = None;
             self.paste = None;
             self.overlays.detach();
+            if let Some(ide) = self.ide.as_mut() {
+                ide.detach();
+            }
             self.terminals.clear_views();
             self.deadline = Instant::now() + self.grace;
             true
@@ -432,7 +495,7 @@ impl Owner<'_> {
         }
     }
 
-    fn dispatch(&mut self, peer: &mut Peer, request: Request) -> Decision {
+    fn dispatch(&mut self, peer: &mut Peer, request: Request, expires: Instant) -> Decision {
         if self.stopping.is_some() {
             return Decision::Reply(
                 answer(
@@ -469,6 +532,16 @@ impl Owner<'_> {
                             "agent.status",
                             "agent.seen",
                             "agent.notified",
+                            "agent.notification",
+                            "agent.notification.receipt",
+                            "job.start",
+                            "job.receipt",
+                            "job.status",
+                            "job.show",
+                            "job.hide",
+                            "job.close",
+                            "job.cancel",
+                            "overlay.version",
                             "overlay.text.begin",
                             "overlay.text.part",
                             "overlay.list",
@@ -476,6 +549,9 @@ impl Owner<'_> {
                             "overlay.show",
                             "overlay.hide",
                             "overlay.close",
+                            "ide.status",
+                            "ide.poll",
+                            "ide.answer",
                             "desktop.attach",
                             "desktop.detach",
                             "desktop.epoch",
@@ -527,6 +603,15 @@ impl Owner<'_> {
             "terminal.open" | "agent.open" | "agent.startup" | "agent.receipt" => {
                 return self.open(peer, id, params, method);
             }
+            "job.start" | "job.receipt" => {
+                return self.start_job(peer, id, params, method == "job.receipt", expires);
+            }
+            "agent.notification" | "agent.notification.receipt" if peer.agent_runtime => {
+                return Decision::Reply(
+                    self.notify_agent(peer, id, params, method.ends_with(".receipt")),
+                    false,
+                );
+            }
             "agent.submit" | "agent.delivery" if peer.agent_runtime => {
                 return self.live(peer, id, params, method == "agent.delivery");
             }
@@ -538,12 +623,25 @@ impl Owner<'_> {
             _ => {}
         }
         let result = match method {
+            "overlay.version" => (|| {
+                let proof: AttachmentProof = parse(params)?;
+                self.qualified(peer, proof.attachment)?;
+                Ok(json!(self.overlays.revision()))
+            })(),
             "overlay.text.begin" | "overlay.text.part" | "overlay.list" | "overlay.get"
             | "overlay.show" | "overlay.hide" | "overlay.close" => (|| {
                 let attachment = parse(params["attachment"].clone())?;
                 self.qualified(peer, attachment)?;
                 self.overlays.request(method, params, &mut self.terminals)
             })(),
+            "job.status" | "job.show" | "job.hide" | "job.close" | "job.cancel" => (|| {
+                let request: jobs::Access = parse(params)?;
+                self.qualified(peer, request.attachment)?;
+                self.jobs
+                    .access(method, request, &mut self.terminals, &mut self.overlays)
+            })(),
+            "ide.bridge" => self.poll_ide_adapter(peer, params),
+            "ide.status" | "ide.poll" | "ide.answer" => self.desktop_ide(peer, method, params),
             "terminal.attach" => return screen(id, self.subscribe(peer, params)),
             "terminal.next" => return screen(id, self.next(peer, params)),
             "terminal.delta" => return screen(id, self.delta(peer, params)),
@@ -589,6 +687,50 @@ impl Owner<'_> {
             _ => Err((-32601, "method unavailable on this session server")),
         };
         Decision::Reply(answer(id, result), false)
+    }
+
+    fn poll_ide_adapter(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let request: guild_session::server::ide::Exchange = parse(params)?;
+        let ide = self
+            .ide
+            .as_mut()
+            .filter(|ide| ide.pid() == peer.pid && request.boot == self.endpoint.boot)
+            .ok_or((
+                rpc::NOT_QUALIFIED,
+                "connection is not the session server's IDE adapter",
+            ))?;
+        let attachment = self
+            .interactive
+            .filter(|attachment| {
+                self.state
+                    .qualifies_desktop(attachment.pid, attachment.writer)
+                    .unwrap_or(false)
+            })
+            .map(|attachment| attachment.id);
+        if attachment.is_none() {
+            ide.detach();
+        }
+        let response = ide.exchange(request, attachment)?;
+        peer.mark_attached();
+        Ok(json!(response))
+    }
+
+    fn desktop_ide(&mut self, peer: &Peer, method: &str, params: Value) -> Result<Value, Failure> {
+        let proof: AttachmentProof = parse(params.clone())?;
+        self.qualified(peer, proof.attachment)?;
+        let ide = self.ide.as_mut().ok_or((
+            rpc::ADMISSION_REFUSED,
+            "session server IDE adapter is unavailable",
+        ))?;
+        match method {
+            "ide.status" => Ok(json!({"port": ide.port(), "ready": ide.ready(proof.attachment)})),
+            "ide.poll" => Ok(json!({"events": ide.poll().into_iter().collect::<Vec<_>>()})),
+            "ide.answer" => {
+                ide.answer(parse(params)?)?;
+                Ok(json!(true))
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn live(
@@ -698,7 +840,7 @@ impl Owner<'_> {
                     delivery,
                     reply,
                 });
-                Decision::WaitLive(wait)
+                Decision::WaitReceipt(wait)
             }
             Err(error) => {
                 Decision::Reply(self.finish_mutation(id, input.operation, Err(error)), false)
@@ -737,6 +879,156 @@ impl Owner<'_> {
             let reply = self.finish_mutation(pending.id, pending.operation, result);
             let _ = pending.reply.try_send(reply);
         }
+    }
+
+    fn start_job(
+        &mut self,
+        peer: &Peer,
+        id: rpc::RequestId,
+        params: Value,
+        receipt: bool,
+        expires: Instant,
+    ) -> Decision {
+        let reply = |message| Decision::Reply(message, false);
+        let request: jobs::Start = match parse(params) {
+            Ok(request) => request,
+            Err(error) => return reply(answer(id, Err(error))),
+        };
+        let writer = match self.qualified(peer, request.attachment) {
+            Ok(attachment) => attachment.writer,
+            Err(error) => return reply(answer(id, Err(error))),
+        };
+        let intent =
+            serde_json::to_vec(&("job.start", request.scope, &request.spec, &request.context))
+                .unwrap();
+        let scope = request.scope;
+        let operation = request.operation;
+        let now = Instant::now();
+        let prior = self.receipts.inspect(writer, operation, &intent, now);
+        if receipt || !matches!(prior, Err(ReceiptError::UnknownOutcome)) {
+            return reply(self.job_outcome(recorded(id, prior), scope));
+        }
+        if self.pending_job.is_some() {
+            return reply(answer(
+                id,
+                Err((
+                    rpc::ADMISSION_REFUSED,
+                    "another terminal job is being reserved",
+                )),
+            ));
+        }
+        match self
+            .receipts
+            .admit_from(Pool::Ordinary, writer, operation, &intent, 1024, now)
+        {
+            Ok(Admission::New) => {}
+            prior => {
+                let recorded = recorded(id, prior);
+                return reply(self.job_outcome(recorded, scope));
+            }
+        }
+        let attachment = request.attachment;
+        let result = match self.jobs.reserve(&mut self.terminals, request) {
+            Ok(jobs::Launch::Reserved(reserved)) => {
+                let (send, receive) = mpsc::sync_channel(1);
+                self.pending_job = Some(PendingJob {
+                    peer: peer.id,
+                    attachment,
+                    operation,
+                    id,
+                    expires,
+                    reserved,
+                    reply: send,
+                });
+                return Decision::WaitReceipt(receive);
+            }
+            Ok(jobs::Launch::Existing(job)) => Ok(json!(job)),
+            Err(error) => Err(error),
+        };
+        let finished = self.finish_mutation(id, operation, result);
+        reply(self.job_outcome(finished, scope))
+    }
+
+    fn settle_job(&mut self, peers: &[Peer]) {
+        let Some(pending) = &self.pending_job else {
+            return;
+        };
+        let saved = match pending.reserved.saved.try_recv() {
+            Ok(result) => result.is_ok(),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        };
+        let pending = self.pending_job.take().expect("checked pending job");
+        let admitted = self.stopping.is_none()
+            && Instant::now() < pending.expires
+            && peers
+                .iter()
+                .find(|peer| peer.id == pending.peer)
+                .is_some_and(|peer| self.qualified(peer, pending.attachment).is_ok());
+        let scope = pending.reserved.scope;
+        let result = self
+            .jobs
+            .settle_launch(
+                &mut self.terminals,
+                &self.endpoint.machine_label,
+                *pending.reserved,
+                saved,
+                admitted,
+            )
+            .map(|job| json!(job));
+        let finished = self.finish_mutation(pending.id, pending.operation, result);
+        let _ = pending.reply.try_send(self.job_outcome(finished, scope));
+    }
+
+    fn job_outcome(&self, reply: Reply, scope: jobs::Scope) -> Reply {
+        match reply.outcome {
+            Outcome::Success { result } => answer(
+                reply.id.expect("job response has a request ID"),
+                parse(result).and_then(|job| self.jobs.status(job, scope)),
+            ),
+            _ => reply,
+        }
+    }
+
+    fn notify_agent(
+        &mut self,
+        peer: &Peer,
+        id: rpc::RequestId,
+        params: Value,
+        receipt: bool,
+    ) -> Reply {
+        let notice: Notification = match parse(params) {
+            Ok(notice) => notice,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let writer = match self.qualified(peer, notice.attachment) {
+            Ok(attachment) => attachment.writer,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let intent =
+            serde_json::to_vec(&("agent.notification", notice.terminal, notice.completion))
+                .unwrap();
+        if receipt {
+            return recorded(
+                id,
+                self.receipts
+                    .inspect(writer, notice.operation, &intent, Instant::now()),
+            );
+        }
+        self.mutate(
+            id,
+            writer,
+            notice.operation,
+            &intent,
+            Pool::Control,
+            |owner| {
+                Ok(json!(owner.terminals.advance_agent_cursor(
+                    notice.terminal,
+                    notice.completion,
+                    true
+                )?))
+            },
+        )
     }
 
     fn advance_agent_cursor(
@@ -1248,9 +1540,12 @@ impl Owner<'_> {
         let terminal = self.terminals.open(
             open.command,
             open.agent,
-            &self.endpoint.machine_label,
-            self.hook_socket.as_deref(),
-            self.state.path(),
+            terminals::LaunchEnvironment {
+                hostname: &self.endpoint.machine_label,
+                hook_socket: self.hook_socket.as_deref(),
+                state: self.state.path(),
+                ide_port: self.ide.as_ref().and_then(ide_adapter::Adapter::port),
+            },
             open.previous.as_ref().zip(stopped),
         )?;
         if let Some(boundary) = boundary

@@ -18,6 +18,7 @@ check() {
 check guild-session gpui
 check guild-cli gpui
 check guild-terminal gpui --all-features
-check guild-server gpui --all-features
+check guild-server 'gpui|tungstenite' --all-features
+check guild-ide gpui
 check guild-desktop 'bezel-gpui|gpui-terminal'
 echo "boundaries hold: no gpui in session, cli, terminal or server; no gpui fork in the desktop"

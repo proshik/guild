@@ -1,0 +1,15 @@
+[package]
+name = "guild-ide"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+guild-session = { path = "../session" }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tungstenite = { workspace = true }
+uuid = { workspace = true }

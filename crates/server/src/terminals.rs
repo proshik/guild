@@ -125,7 +125,9 @@ pub(crate) struct Terminal {
     pub id: TerminalId,
     pub emulator: Emulator,
     pub name: String,
+    pub cwd: PathBuf,
     pub agent: Option<Agent>,
+    job_cleanup: Option<CleanupReceipt>,
     pub exited: bool,
     pub view: Option<crate::viewing::View>,
     pub display: Display,
@@ -321,6 +323,13 @@ fn matches_agent(identity: &ManagedAgent, target: &AgentReconnect) -> bool {
         && identity.conversation.as_deref() == Some(target.conversation.as_str())
 }
 
+pub(crate) struct LaunchEnvironment<'a> {
+    pub hostname: &'a str,
+    pub hook_socket: Option<&'a Path>,
+    pub state: &'a Path,
+    pub ide_port: Option<u16>,
+}
+
 impl Terminals {
     pub(crate) fn stopped(&mut self, target: &AgentReconnect) -> Result<Stopped, Failure> {
         if let Some(entry) = self
@@ -365,11 +374,15 @@ impl Terminals {
         &mut self,
         command: Command,
         mut agent: Option<ManagedAgent>,
-        hostname: &str,
-        hook_socket: Option<&Path>,
-        state: &Path,
+        environment: LaunchEnvironment<'_>,
         resume: Option<(&AgentReconnect, &Stopped)>,
     ) -> Result<TerminalId, Failure> {
+        let LaunchEnvironment {
+            hostname,
+            hook_socket,
+            state,
+            ide_port,
+        } = environment;
         if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
             return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
         }
@@ -422,7 +435,24 @@ impl Terminals {
             session,
             generation: Uuid::new_v4(),
         };
+        let claude = agent
+            .as_ref()
+            .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Claude);
+        let claude_ide = ide_port.filter(|_| {
+            claude
+                && command
+                    .program
+                    .file_name()
+                    .is_some_and(|name| name == "claude")
+        });
         let mut builder = CommandBuilder::new(command.program);
+        if claude {
+            builder.env_remove("CLAUDE_CODE_SSE_PORT");
+        }
+        if let Some(port) = claude_ide {
+            builder.arg("--ide");
+            builder.env("CLAUDE_CODE_SSE_PORT", port.to_string());
+        }
         builder.args(command.args);
         if let Some(path) = command.path {
             builder.env("PATH", path);
@@ -578,10 +608,67 @@ impl Terminals {
             id,
             emulator,
             name: command.name,
+            cwd: command.cwd,
             agent,
+            job_cleanup: None,
             exited: false,
             view: None,
             display: command.display,
+            managed_write: None,
+            waiting: Vec::new(),
+            closing: None,
+        });
+        self.revision += 1;
+        Ok(id)
+    }
+
+    pub(crate) fn open_job(
+        &mut self,
+        spec: &guild_session::terminal_job::LaunchSpec,
+        hostname: &str,
+    ) -> Result<TerminalId, Failure> {
+        if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
+            return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
+        }
+        let id = TerminalId {
+            session: guild_session::SessionId::new(),
+            generation: Uuid::new_v4(),
+        };
+        let mut builder = CommandBuilder::new(&spec.program);
+        builder.args(&spec.args);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GUILD_") {
+                builder.env_remove(key);
+            }
+        }
+        for (key, value) in &spec.env {
+            builder.env(key, value);
+        }
+        let cleanup = CleanupReceipt::default();
+        self.failed_starts.push(cleanup.clone());
+        let emulator = Emulator::spawn_with(
+            builder,
+            &spec.cwd,
+            GridSize::new(80, 24),
+            Launch {
+                hostname: hostname.to_owned(),
+                cleanup: Some(cleanup.clone()),
+                ..Default::default()
+            },
+            true,
+        )
+        .map_err(|_| (rpc::ADMISSION_REFUSED, "terminal job could not start"))?;
+        self.failed_starts.pop();
+        self.entries.push(Terminal {
+            id,
+            name: spec.title.clone(),
+            cwd: spec.cwd.clone(),
+            emulator,
+            agent: None,
+            job_cleanup: Some(cleanup),
+            exited: false,
+            view: None,
+            display: Display::default(),
             managed_write: None,
             waiting: Vec::new(),
             closing: None,
@@ -896,6 +983,12 @@ impl Terminals {
 
     pub(crate) fn close(&mut self, id: TerminalId) -> Result<(), Failure> {
         let entry = self.get(id)?;
+        if entry.job_cleanup.is_some() {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "use terminal job controls for this stream",
+            ));
+        }
         if let Some(grant) = &entry.managed_write {
             grant.revoke();
         }
@@ -1043,15 +1136,21 @@ impl Terminals {
 
     pub(crate) fn stop(&mut self) -> io::Result<()> {
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        let mut jobs = Vec::new();
         let receipts = self
             .entries
             .iter_mut()
-            .map(|terminal| {
+            .filter_map(|terminal| {
                 terminal.view = None;
-                match terminal.closing.take() {
+                if let Some(cleanup) = terminal.job_cleanup.take() {
+                    terminal.emulator.hang_up_for_quit();
+                    jobs.push(cleanup);
+                    return None;
+                }
+                Some(match terminal.closing.take() {
                     Some(closing) => (closing.receipt, closing.deadline),
                     None => (terminal.emulator.let_go_verified(), deadline),
-                }
+                })
             })
             .collect::<Vec<_>>();
         self.entries.clear();
@@ -1061,6 +1160,7 @@ impl Terminals {
                 receipt.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Ok(true)
             });
         }
+        self.failed_starts.extend(jobs);
         while !self.failed_starts.is_empty() {
             self.settle_failed_starts();
             if self.failed_starts.is_empty() || Instant::now() >= deadline {
@@ -1099,10 +1199,30 @@ mod tests {
         };
         let mut terminals = Terminals::default();
         let closed = terminals
-            .open(command(), None, "fixture", None, cwd.path(), None)
+            .open(
+                command(),
+                None,
+                LaunchEnvironment {
+                    hostname: "fixture",
+                    hook_socket: None,
+                    state: cwd.path(),
+                    ide_port: None,
+                },
+                None,
+            )
             .unwrap();
         let neighbor = terminals
-            .open(command(), None, "fixture", None, cwd.path(), None)
+            .open(
+                command(),
+                None,
+                LaunchEnvironment {
+                    hostname: "fixture",
+                    hook_socket: None,
+                    state: cwd.path(),
+                    ide_port: None,
+                },
+                None,
+            )
             .unwrap();
         let pid = terminals.get(neighbor).unwrap().emulator.process_id();
         terminals.close(closed).unwrap();

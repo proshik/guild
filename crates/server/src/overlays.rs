@@ -4,6 +4,7 @@ use guild_session::{
     SessionId,
     overlay::{Board, Content, MAX_TEXT_BYTES, Target},
     server::{client::TerminalId, handshake::PASTE_PART_BYTES, rpc},
+    terminal_job::{JobId, JobReceipt, Presentation},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,7 +24,9 @@ pub(crate) const COVERED: Failure = (
 #[derive(Default)]
 pub(crate) struct Overlays {
     board: Board,
+    job_scopes: std::collections::HashMap<JobId, SessionId>,
     upload: Option<Upload>,
+    revision: u64,
 }
 
 struct Upload {
@@ -58,8 +61,68 @@ struct Entry {
 }
 
 impl Overlays {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
     pub(crate) fn covers(&self, session: SessionId) -> bool {
         self.board.visible(&Target::Session(session)).is_some()
+            || self.job_scopes.iter().any(|(&job, &scope)| {
+                scope == session && self.job_presentation(job) == Presentation::Shown
+            })
+    }
+
+    pub fn present_job(
+        &mut self,
+        job: &JobReceipt,
+        session: SessionId,
+        presentation: Presentation,
+        terminals: &mut Terminals,
+    ) -> Result<(), Failure> {
+        let id = format!("terminal-{}", job.id);
+        let owner = job.owner.to_string();
+        match presentation {
+            Presentation::Shown => {
+                let target = job.target.clone().ok_or(REFUSED)?;
+                if matches!(target, Target::Session(target) if target != session) {
+                    return Err(REFUSED);
+                }
+                terminals.revoke_managed_for(session);
+                self.board
+                    .open(
+                        &id,
+                        &owner,
+                        target,
+                        &job.title,
+                        Content::Terminal { job: job.id },
+                    )
+                    .map_err(|_| REFUSED)?;
+                self.board.show(&id, &owner).map_err(|_| REFUSED)?;
+                self.job_scopes.insert(job.id, session);
+            }
+            Presentation::Hidden => {
+                if self.job_scopes.contains_key(&job.id) {
+                    self.board.hide(&id, &owner).map_err(|_| REFUSED)?;
+                }
+            }
+            Presentation::Closed => {
+                if self.job_scopes.contains_key(&job.id) {
+                    self.board.close(&id, &owner).map_err(|_| REFUSED)?;
+                    self.job_scopes.remove(&job.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn job_presentation(&self, job: JobId) -> Presentation {
+        if !self.job_scopes.contains_key(&job) {
+            return Presentation::Closed;
+        }
+        match self.board.get(&format!("terminal-{job}")) {
+            Some(overlay) if overlay.visible => Presentation::Shown,
+            Some(_) => Presentation::Hidden,
+            None => Presentation::Closed,
+        }
     }
 
     pub(crate) fn detach(&mut self) {
@@ -150,8 +213,17 @@ impl Overlays {
                 let session =
                     serde_json::from_value(params["session"].clone()).map_err(|_| INVALID)?;
                 let target = Target::Session(session);
-                let mut ids = self.board.ids_at(&target).collect::<Vec<_>>();
-                ids.sort_unstable();
+                let text_only = params["text_only"].as_bool().unwrap_or(false);
+                let ids =
+                    self.board
+                        .ids_at(&target)
+                        .filter(|id| {
+                            !text_only
+                                || self.board.get(id).is_some_and(|entry| {
+                                    matches!(entry.content, Content::Text { .. })
+                                })
+                        })
+                        .collect::<Vec<_>>();
                 Ok(json!(ids))
             }
             _ => {
@@ -175,6 +247,7 @@ impl Overlays {
                     _ => return Err(INVALID),
                 }
                 .map_err(|_| REFUSED)?;
+                self.revision = self.revision.wrapping_add(1);
                 Ok(json!(true))
             }
         }
@@ -199,6 +272,8 @@ impl Overlays {
                 &upload.title,
                 Content::Text { text },
             )
-            .map_err(|_| REFUSED)
+            .map_err(|_| REFUSED)?;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
     }
 }

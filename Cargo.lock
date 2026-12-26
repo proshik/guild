@@ -3061,6 +3061,7 @@ dependencies = [
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
+ "guild-ide",
  "guild-session",
  "guild-terminal",
  "ignore",
@@ -3125,6 +3126,19 @@ dependencies = [
  "ureq",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "guild-ide"
+version = "0.1.0"
+dependencies = [
+ "guild-session",
+ "libc",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tungstenite",
+ "uuid",
 ]
 
 [[package]]

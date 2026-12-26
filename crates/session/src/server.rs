@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod handshake;
+pub mod ide;
 pub mod local;
 pub mod receipts;
 pub mod rpc;

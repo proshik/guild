@@ -103,6 +103,13 @@ pub struct AgentSnapshot {
     pub agents: Vec<AgentStatus>,
 }
 
+pub struct AgentNotification {
+    boot: Uuid,
+    terminal: TerminalId,
+    pub completion: u64,
+    operation: OperationId,
+}
+
 pub struct AgentOpen {
     pub receipt: AgentReceipt,
     pub outcome: Result<TerminalId, Error>,
@@ -254,9 +261,12 @@ pub struct Client {
     terminal_proxy: bool,
     agent_open: bool,
     agent_startup: bool,
+    overlays: bool,
     agent_live: bool,
     agent_reconnect: bool,
     agent_projection: bool,
+    agent_notification_receipts: bool,
+    ide: bool,
     refresh_at: Instant,
     accept_until: Option<Instant>,
 }
@@ -354,6 +364,10 @@ impl Client {
                 && ["agent.open", "agent.receipt"]
                     .iter()
                     .all(|method| welcome.methods.iter().any(|m| m == method)),
+            overlays: welcome
+                .methods
+                .iter()
+                .any(|method| method == "overlay.version"),
             agent_live: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && [
                     "agent.submit",
@@ -369,6 +383,13 @@ impl Client {
                 && ["agent.status", "agent.seen", "agent.notified"]
                     .iter()
                     .all(|method| welcome.methods.iter().any(|m| m == method)),
+            agent_notification_receipts: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
+                && ["agent.notification", "agent.notification.receipt"]
+                    .iter()
+                    .all(|method| welcome.methods.iter().any(|m| m == method)),
+            ide: ["ide.poll", "ide.answer"]
+                .iter()
+                .all(|method| welcome.methods.iter().any(|m| m == method)),
             refresh_at: renewal_time(sent_at, accept_until),
             accept_until,
         })
@@ -381,6 +402,110 @@ impl Client {
     /// The process the kernel identified on this socket, not an RPC field.
     pub fn peer_pid(&self) -> u32 {
         self.peer_pid
+    }
+
+    pub fn poll_ide(&mut self) -> Result<Vec<super::ide::Event>, Error> {
+        if !self.ide {
+            return Ok(Vec::new());
+        }
+        #[derive(Deserialize)]
+        struct Events {
+            events: Vec<super::ide::Event>,
+        }
+        let events: Events = self.wire.call(
+            "ide.poll",
+            json!({"attachment":self.attached.attachment}),
+            None,
+        )?;
+        Ok(events.events)
+    }
+
+    pub fn answer_ide(&mut self, connection: u64, id: Value, result: Value) -> Result<(), Error> {
+        let accepted: bool = self.wire.call(
+            "ide.answer",
+            json!(super::ide::Answer {
+                attachment: self.attached.attachment,
+                connection,
+                id,
+                result,
+            }),
+            None,
+        )?;
+        accepted.then_some(()).ok_or(Error::Protocol)
+    }
+
+    /// Revision of the retained overlay board for this server boot.
+    pub fn overlay_revision(&mut self) -> Result<Option<u64>, Error> {
+        if !self.overlays {
+            return Ok(None);
+        }
+        self.wire
+            .call(
+                "overlay.version",
+                json!({"attachment":self.attached.attachment}),
+                None,
+            )
+            .map(Some)
+    }
+
+    /// Apply one of the existing CLI text overlay operations.
+    pub fn change_text_overlay(
+        &mut self,
+        session: SessionId,
+        operation: &str,
+        id: &str,
+        title: &str,
+        text: &str,
+    ) -> Result<(), Error> {
+        let attachment = self.attached.attachment;
+        match operation {
+            "list" => {}
+            "open" => {
+                #[derive(Deserialize)]
+                struct Begin {
+                    transfer: Uuid,
+                }
+                if text.len() > crate::overlay::MAX_TEXT_BYTES {
+                    return Err(Error::RequestTooLarge);
+                }
+                let Begin { transfer } = self.wire.call("overlay.text.begin", json!({"attachment":attachment,"session":session,"id":id,"title":title,"total":text.len()}), None)?;
+                for (index, part) in text.as_bytes().chunks(PASTE_PART_BYTES).enumerate() {
+                    let bytes = base64::engine::general_purpose::STANDARD.encode(part);
+                    self.wire.call::<Value>("overlay.text.part", json!({"attachment":attachment,"transfer":transfer,"offset":index * PASTE_PART_BYTES,"bytes":bytes}), None)?;
+                }
+            }
+            "show" | "hide" | "close" => {
+                self.wire.call::<bool>(
+                    &format!("overlay.{operation}"),
+                    json!({"attachment":attachment,"session":session,"id":id}),
+                    None,
+                )?;
+            }
+            _ => return Err(Error::Protocol),
+        }
+        Ok(())
+    }
+
+    /// Read the retained text surfaces of one session through the qualified Desktop attachment.
+    pub fn overlays(&mut self, session: SessionId) -> Result<Vec<crate::overlay::Overlay>, Error> {
+        let attachment = self.attached.attachment;
+        let ids: Vec<String> = self.wire.call(
+            "overlay.list",
+            json!({"attachment":attachment,"session":session,"text_only":true}),
+            None,
+        )?;
+        if ids.len() > 64 {
+            return Err(Error::Protocol);
+        }
+        ids.into_iter()
+            .map(|id| {
+                self.wire.call(
+                    "overlay.get",
+                    json!({"attachment":attachment,"session":session,"id":id}),
+                    None,
+                )
+            })
+            .collect()
     }
 
     pub fn inventory(&mut self) -> Result<Inventory, Error> {
@@ -414,6 +539,46 @@ impl Client {
         self.wire.call(
             if seen { "agent.seen" } else { "agent.notified" },
             json!({"attachment": self.attached.attachment, "terminal": terminal, "completion": completion}),
+            None,
+        )
+    }
+
+    pub fn prepare_agent_notification(
+        &mut self,
+        terminal: TerminalId,
+        completion: u64,
+    ) -> Result<Option<AgentNotification>, Error> {
+        if !self.agent_notification_receipts {
+            return Ok(None);
+        }
+        Ok(Some(AgentNotification {
+            boot: self.endpoint.boot,
+            terminal,
+            completion,
+            operation: self.operation()?,
+        }))
+    }
+
+    pub fn agent_notification(
+        &mut self,
+        notice: &AgentNotification,
+        receipt: bool,
+    ) -> Result<bool, Error> {
+        if notice.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.wire.call(
+            if receipt {
+                "agent.notification.receipt"
+            } else {
+                "agent.notification"
+            },
+            json!({
+                "attachment": self.attached.attachment,
+                "operation": notice.operation,
+                "terminal": notice.terminal,
+                "completion": notice.completion,
+            }),
             None,
         )
     }
@@ -970,9 +1135,12 @@ mod tests {
                 terminal_proxy: false,
                 agent_open: false,
                 agent_startup: false,
+                overlays: false,
                 agent_live: false,
                 agent_reconnect: false,
                 agent_projection: false,
+                agent_notification_receipts: false,
+                ide: false,
                 refresh_at: Instant::now() + REFRESH_EPOCH,
                 accept_until: None,
             };

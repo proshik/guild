@@ -240,7 +240,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let root = cx.new(|cx| Root::diagnostic(Default::default(), state.path().into(), cx));
         root.update(cx, |root, cx| {
-            root.start_ide();
+            root.start_ide(cx);
             root.start_hooks(false);
             root.poll_usage(cx);
             assert!(root.ide.is_none());

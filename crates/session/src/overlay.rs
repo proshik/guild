@@ -126,6 +126,17 @@ impl Board {
         self.entries.retain(|e| e.id != id);
         Ok(())
     }
+    /// Replace the retained text projection of one server session, leaving local surfaces alone.
+    pub fn project_text(&mut self, session: SessionId, overlays: Vec<Overlay>) {
+        let target = Target::Session(session);
+        self.entries.retain(|entry| {
+            entry.target != target || !matches!(entry.content, Content::Text { .. })
+        });
+        self.entries.extend(overlays.into_iter().filter(|entry| {
+            entry.target == target && matches!(entry.content, Content::Text { .. })
+        }));
+    }
+
     /// Drop presentation belonging to sessions no longer present in the window.
     pub fn prune_sessions(&mut self, live: &[SessionId]) {
         self.entries.retain(|entry| match entry.target {

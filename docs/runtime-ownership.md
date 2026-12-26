@@ -109,9 +109,10 @@ its unread and notification positions separately. Desktop mirrors the exact
 attached terminal's status and turn count, not its input-readiness evidence.
 A focused front acknowledges the current unread completion. A background
 completion sounds only after the server advances its notification cursor;
-Desktop drains confirmations it already received before orderly quit. Losing
-an acknowledgement or the Desktop after the server advances that cursor but
-before playback can still lose the sound, not the unread state. Terminal
+Desktop drains confirmations it already received before orderly quit. If the
+reply is lost, the same qualified writer can inspect the original operation
+receipt without advancing either cursor again. A Desktop crash before playback
+or an expired receipt can still lose the sound, not the unread state. Terminal
 output remains on the existing server terminal stream.
 
 A separate private Unix socket receives legacy hook posts. Session and current
@@ -149,6 +150,15 @@ sealed conversation. The server-mode launch does not install hooks in the person
 harness configuration: Claude uses scoped settings, and native Codex and
 OpenCode need their existing Guild hook or plugin. Unsupported custom launch
 settings fail closed. Standalone retains its existing behavior.
+
+The experimental Claude IDE loopback listener belongs to the bundled
+`guild-ide` process. The server qualifies that process by its parent-owned PID
+and boot on the private Unix socket; the server itself has no TCP listener.
+Claude keeps the same loopback port when Desktop reattaches. An IDE request
+belongs to the attachment observed when it arrived, and a new attachment is
+eligible only after the helper has applied it. Detach invalidates parked diffs.
+The Desktop still decides which files and projects it may show, and accepting a
+diff answers the IDE request without writing the proposed content.
 
 ### Editor task runs
 

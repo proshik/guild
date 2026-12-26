@@ -38,7 +38,7 @@ sed -e "s/VERSION/$version/g" -e "s/BUILD_NUMBER/$build_number/g" \
 cp "$bin/guild-desktop" "$app/Contents/MacOS/"
 # The command sessions call, beside the window that answers it: the
 # window puts this folder on every session's PATH (M13).
-cp "$bin/guild" "$bin/guild-server" "$app/Contents/MacOS/"
+cp "$bin/guild" "$bin/guild-server" "$bin/guild-ide" "$app/Contents/MacOS/"
 printf '1\n' > "$app/Contents/Resources/session-server"
 cp assets/update-keys.json "$app/Contents/Resources/"
 if [ "${GITHUB_ACTIONS:-false}" = true ] || [ "${GUILD_PRODUCTION_BUNDLE:-0}" = 1 ]; then
@@ -59,7 +59,7 @@ cp tools/diagrams/renderer/LICENSE "$app/Contents/Resources/diagrams/HELPER-LICE
 # Existing ad-hoc trust route: sign secondary executables first. The outer
 # app signing signs the primary executable and seals its resource envelope.
 lipo "$app/Contents/MacOS/guild-desktop" -verify_arch arm64
-for executable in guild guild-server guild-diagram-renderer; do
+for executable in guild guild-server guild-ide guild-diagram-renderer; do
     codesign --force --sign - "$app/Contents/MacOS/$executable"
     lipo "$app/Contents/MacOS/$executable" -verify_arch arm64
 done

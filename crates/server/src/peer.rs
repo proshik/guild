@@ -54,7 +54,7 @@ pub(crate) enum Decision {
     Reply(Reply, bool),
     PrepareResume(Box<crate::Resume>),
     PrepareLive(Box<crate::Live>),
-    WaitLive(mpsc::Receiver<Reply>),
+    WaitReceipt(mpsc::Receiver<Reply>),
     Screen(RequestId, ScreenWork),
     Hook(u16),
     PersistCodex(
@@ -94,6 +94,7 @@ impl Peer {
         peer: LocalPeer,
         queue: mpsc::SyncSender<Call>,
         hook_only: bool,
+        local_ide: bool,
     ) -> io::Result<Self> {
         let id = Uuid::new_v4();
         let stop = Stop::new()?;
@@ -141,7 +142,7 @@ impl Peer {
                         } else {
                             HELLO_BYTES
                         };
-                        if length > limit {
+                        if length > limit && !(greeted && local_ide) {
                             break;
                         }
                         let mut body = vec![0; length];
@@ -173,14 +174,17 @@ impl Peer {
                                         }
                                         match dispatch(&queue, id, Incoming::LiveChecked(live, inspected), expires) {
                                             Some(Decision::Reply(reply, close)) => (serde_json::to_vec(&reply)?, close),
-                                            Some(Decision::WaitLive(wait)) => {
+                                            Some(Decision::WaitReceipt(wait)) => {
                                                 let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };
                                                 (serde_json::to_vec(&reply)?, false)
                                             }
                                             _ => break,
                                         }
                                     }
-                                    Decision::WaitLive(_) => break,
+                                    Decision::WaitReceipt(wait) => {
+                                        let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };
+                                        (serde_json::to_vec(&reply)?, false)
+                                    }
                                     Decision::Screen(id, work) => {
                                         let cancelled = || {
                                             worker_stop.load(Ordering::Acquire)

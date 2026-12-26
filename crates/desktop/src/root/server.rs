@@ -2760,9 +2760,23 @@ mod tests {
                 .unwrap(),
         );
         let socket = SocketPath::new(&state, Path::new("/tmp")).unwrap();
+        // Desktop owns the first hello, so the readiness probe sends no frames.
         until(
-            || socket.path().exists().then_some(()),
-            "server did not publish the fixture socket",
+            || match socket.connect(Duration::from_millis(10)) {
+                Ok(_) => Some(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => panic!("fixture server connect: {error}"),
+            },
+            "fixture server did not accept a qualified connection",
         );
         let mut desk = Desk::default();
         let project = desk.open_in(desk.active_workspace(), &checkout);

@@ -150,8 +150,7 @@ fn stopped_managed_agent(codex: bool, startup: bool) {
             .spawn()
             .unwrap(),
     );
-    wait_for_file(socket.path());
-    let mut desktop = connect(&socket);
+    let mut desktop = connect_starting_server(&socket, Duration::from_secs(2));
     managed_hello(&mut desktop);
     let attachment = desktop_attachment(&mut desktop, writer.generation());
     let session = guild_session::SessionId::new();
@@ -686,15 +685,7 @@ fn managed_pi_publishes_only_the_binding_accepted_from_its_pty_process() {
             .spawn()
             .unwrap(),
     );
-    let until = std::time::Instant::now() + Duration::from_secs(4);
-    while !socket.path().exists() {
-        assert!(
-            std::time::Instant::now() < until,
-            "server did not publish its socket"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let mut desktop = connect(&socket);
+    let mut desktop = connect_starting_server(&socket, Duration::from_secs(4));
     managed_hello(&mut desktop);
     let attached = desktop_attachment(&mut desktop, writer.generation());
     let session = guild_session::SessionId::new();
@@ -3762,8 +3753,38 @@ fn with_server(test: impl FnOnce(&StateDirectory, &SocketPath, &mpsc::Receiver<(
     });
 }
 
+fn connect_starting_server(socket: &SocketPath, timeout: Duration) -> BufReader<UnixStream> {
+    use std::{io::ErrorKind, time::Instant};
+
+    // bind publishes the path before the server sets mode 0600 and listens.
+    let deadline = Instant::now() + timeout;
+    let mut remaining = timeout;
+    loop {
+        match socket.connect(remaining.min(Duration::from_secs(2))) {
+            Ok(stream) => return control_reader(stream),
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        ErrorKind::NotFound
+                            | ErrorKind::PermissionDenied
+                            | ErrorKind::ConnectionRefused
+                    ),
+                    "fixture server connect: {error}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+                remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "fixture server not ready: {error}");
+            }
+        }
+    }
+}
+
 fn connect(socket: &SocketPath) -> BufReader<UnixStream> {
-    let stream = socket.connect(Duration::from_secs(2)).unwrap();
+    control_reader(socket.connect(Duration::from_secs(2)).unwrap())
+}
+
+fn control_reader(stream: UnixStream) -> BufReader<UnixStream> {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

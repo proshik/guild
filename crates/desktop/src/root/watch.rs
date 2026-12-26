@@ -36,6 +36,7 @@ impl Root {
     }
 
     pub(super) fn poll_integrations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        super::server::activate(window, cx);
         self.poll_workflows(cx);
         if self.network_check.poll() {
             cx.notify();

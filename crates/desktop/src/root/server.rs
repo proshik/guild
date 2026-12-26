@@ -44,8 +44,12 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
 const CLOSE_UNKNOWN: &str = "The session server could not confirm that the terminal closed.";
 const BUNDLE_REPLACEMENT_WAIT: Duration = Duration::from_secs(75);
 
+type InitialConnection = (Client, Arc<Stop>);
+
 /// State qualification takes place before reading any writable preferences.
 pub struct DesktopStartup {
+    connected: Option<InitialConnection>,
+    next_mode: Option<Mode>,
     initial_lifetime: LifetimeChoice,
     state: StateDirectory,
     writer: Arc<DesktopWriter>,
@@ -56,14 +60,52 @@ pub struct DesktopStartup {
 impl DesktopStartup {
     /// Take the Desktop writer before loading settings or layouts.
     pub fn qualify(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::prepare(path, None)
+    }
+
+    pub fn from_menu(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+            return Err("Open Guild requires a private ticket".into());
+        }
+        let mut bytes = [0; 72];
+        std::io::stdin().read_exact(&mut bytes)?;
+        let boot = Uuid::try_parse_ascii(&bytes[..36])?;
+        let ticket = Uuid::try_parse_ascii(&bytes[36..])?;
+        Self::prepare(path, Some((boot, ticket)))
+    }
+
+    fn prepare(
+        path: &Path,
+        menu: Option<(Uuid, Uuid)>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let state = StateDirectory::open(path)?;
         let writer = state.writer()?;
-        let mode = writer.mode();
+        let saved = writer.mode();
+        let next_mode = saved.as_ref().ok().copied();
+        let (mode, connected) = if let Some((boot, ticket)) = menu {
+            let stop = Stop::new()?;
+            let socket = SocketPath::new(&state, Path::new("/tmp"))?;
+            let expected = Endpoint::local(&state, env!("CARGO_PKG_VERSION"))?;
+            let client = Client::connect_only(
+                &socket,
+                &expected.identity,
+                writer.generation(),
+                stop.clone(),
+                Some(boot),
+                Some(ticket),
+            )?;
+            (Ok(Mode::ExperimentalServer), Some((client, stop)))
+        } else {
+            (saved, None)
+        };
         let initial_lifetime = state.lifetime().unwrap_or_default().choice;
         let runtime = matches!(mode, Ok(Mode::Standalone)).then(|| state.runtime());
         Ok(Self {
             state,
             initial_lifetime,
+            connected,
+            next_mode,
             writer: Arc::new(writer),
             mode,
             runtime,
@@ -75,7 +117,11 @@ impl DesktopStartup {
         let (worker, error) = match &self.mode {
             Ok(Mode::Standalone) => (None, None),
             Ok(Mode::ExperimentalServer) => {
-                match Worker::start(self.state.clone(), self.writer.generation()) {
+                match Worker::start(
+                    self.state.clone(),
+                    self.writer.generation(),
+                    self.connected.take(),
+                ) {
                     Ok(worker) => (Some(worker), None),
                     Err(error) => (None, Some(error.to_string())),
                 }
@@ -91,7 +137,7 @@ impl DesktopStartup {
             tracing::warn!(%error, "terminal backend is unavailable");
         }
         crate::system::set_quit_needs_routing(runtime.is_some() || worker.is_some());
-        let next_mode = self.mode.as_ref().ok().copied();
+        let next_mode = self.next_mode;
         cx.set_global(Backend {
             startup: self,
             next_mode,
@@ -369,6 +415,7 @@ impl ManagedLaunch {
 }
 
 pub(crate) enum ManagedOpen {
+    Admitted(Uuid, TerminalId, HarnessKind, guild_session::WorkspaceId),
     Launch(Box<ManagedLaunch>),
     Reconnect(AgentReconnect),
 }
@@ -394,6 +441,17 @@ impl crate::Root {
         let open = self.desk.session(id).and_then(|record| {
             let harness = record.runs.harness()?;
             if restore {
+                if let Some((boot, terminal)) = record.server_admission
+                    && terminal.session == id
+                    && record.server_runtime.is_none()
+                {
+                    return Some(ManagedOpen::Admitted(
+                        boot,
+                        terminal,
+                        harness,
+                        record.workspace,
+                    ));
+                }
                 let target = record.server_runtime.as_ref()?;
                 if target.terminal.session != id
                     || target.workspace != record.workspace
@@ -617,6 +675,9 @@ impl crate::Root {
                     .update(cx, |root, cx| {
                         if matches!(connection(cx), Some(Connection::Running { .. })) {
                             root.session_server_recovery = false;
+                            if effective_lifetime(cx).is_some() {
+                                root.lifetime.pending = false;
+                            }
                         }
                         cx.notify();
                     })
@@ -700,7 +761,36 @@ pub(crate) fn save_lifetime(
     })
 }
 
+struct Activation {
+    boot: Uuid,
+    token: Uuid,
+    deadline: Instant,
+    handled: bool,
+}
+type ActivationSlot = Arc<Mutex<Option<Activation>>>;
+
+pub(super) fn activate(window: &mut gpui::Window, cx: &mut gpui::Context<crate::Root>) {
+    let Some(backend) = cx.try_global::<Backend>().filter(|b| !b.draining) else {
+        return;
+    };
+    let Some(worker) = &backend.worker else {
+        return;
+    };
+    let slot = worker.activation.clone();
+    let mut pending = slot.lock().unwrap();
+    if let Some(open) = pending.as_mut()
+        && !open.handled
+        && Instant::now() < open.deadline
+        && matches!(*worker.status.borrow(),Connection::Running{boot} if boot==open.boot)
+    {
+        open.handled = true;
+        drop(pending);
+        super::quit::bring_forward(window, cx);
+    }
+}
+
 struct Worker {
+    activation: ActivationSlot,
     lifetime: EffectiveLifetime,
     notifications: NotificationGate,
     notifications_drained: Option<mpsc::Receiver<std::convert::Infallible>>,
@@ -714,7 +804,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(state: StateDirectory, writer: Uuid) -> io::Result<Self> {
+    fn start(
+        state: StateDirectory,
+        writer: Uuid,
+        connected: Option<InitialConnection>,
+    ) -> io::Result<Self> {
         let (requests, inbox) = mpsc::sync_channel(128);
         let stopping = Arc::new(AtomicBool::new(false));
         let connection = Arc::new(Mutex::new(None));
@@ -724,7 +818,11 @@ impl Worker {
         let (permit, drained) = mpsc::channel();
         let notifications = Arc::new(Mutex::new(Some(permit)));
         let lifetime = EffectiveLifetime::default();
+        let activation = ActivationSlot::default();
         let worker = Actor {
+            activation: activation.clone(),
+            pinned: connected.as_ref().map(|(c, _)| c.endpoint().boot),
+            connected,
             lifetime: lifetime.clone(),
             notifications: notifications.clone(),
             jobs: jobs.clone(),
@@ -746,6 +844,7 @@ impl Worker {
             .name("guild-desktop-session-server".into())
             .spawn(move || worker.run())?;
         Ok(Self {
+            activation,
             lifetime,
             notifications,
             notifications_drained: Some(drained),
@@ -1041,6 +1140,7 @@ enum CloseState {
 
 #[derive(Default)]
 struct Slot {
+    admission: Mutex<Option<(Uuid, TerminalId)>>,
     active: Mutex<Option<(Uuid, TerminalId)>>,
     overlays: Mutex<Option<Vec<guild_session::overlay::Overlay>>>,
     agent_status: Mutex<Option<AgentStatus>>,
@@ -1092,6 +1192,9 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    pub(super) fn admission(&self) -> Option<(Uuid, TerminalId)> {
+        *self.slot.admission.lock().unwrap()
+    }
     pub(super) fn active(&self) -> Option<(Uuid, TerminalId)> {
         *self.slot.active.lock().unwrap()
     }
@@ -1364,6 +1467,7 @@ struct Attachment {
 }
 
 enum AgentLookup {
+    Admitted(Uuid, TerminalId, Instant),
     Receipt(Box<AgentReceipt>),
     Reconnect(AgentReconnect),
 }
@@ -1529,7 +1633,6 @@ impl Attachment {
                 view.generation = view.generation.wrapping_add(1);
                 self.slot.changed.notify_one();
             }
-            return;
         }
         let Some((harness, workspace)) = self.agent else {
             return;
@@ -1553,6 +1656,46 @@ impl Attachment {
             return Ok(());
         };
         let result = match lookup {
+            AgentLookup::Admitted(boot, terminal, _) => {
+                let (harness, workspace) = self.agent.expect("managed attachment");
+                let inventory = client.inventory()?;
+                let entry = inventory.sessions.iter().find(|e| {
+                    inventory.boot == *boot
+                        && e.terminal == *terminal
+                        && !e.closing
+                        && !e.cleanup_unverified
+                        && e.agent
+                            .as_ref()
+                            .is_some_and(|a| a.harness == harness && a.workspace == workspace)
+                });
+                if let Some(entry) = entry
+                    && !entry.agent_bound
+                    && entry.running
+                {
+                    self.lookup = Some(AgentLookup::Admitted(
+                        *boot,
+                        *terminal,
+                        Instant::now() + Duration::from_millis(500),
+                    ));
+                    return Ok(());
+                }
+                if let Some(conversation) = entry
+                    .filter(|e| e.agent_bound)
+                    .and_then(|e| e.agent.as_ref()?.conversation.clone())
+                {
+                    client
+                        .reconnect_agent(&AgentReconnect {
+                            boot: *boot,
+                            terminal: *terminal,
+                            workspace,
+                            harness,
+                            conversation,
+                        })
+                        .map(|a| a.terminal)
+                } else {
+                    Err(Error::AgentRuntimeChanged)
+                }
+            }
             AgentLookup::Receipt(receipt) => client.agent_receipt(receipt),
             AgentLookup::Reconnect(target) => {
                 client.reconnect_agent(target).map(|agent| agent.terminal)
@@ -1561,6 +1704,7 @@ impl Attachment {
         match result {
             Ok(terminal) => {
                 self.terminal = Some((client.endpoint().boot, terminal));
+                *self.slot.admission.lock().unwrap() = self.terminal;
                 self.finish_startup(StartupOutcome::Launched);
             }
             Err(error) if !error.definite_refusal() && !error.code(rpc::UNKNOWN_OUTCOME) => {
@@ -1586,6 +1730,9 @@ impl Attachment {
 }
 
 struct Actor {
+    activation: ActivationSlot,
+    pinned: Option<Uuid>,
+    connected: Option<InitialConnection>,
     lifetime: EffectiveLifetime,
     notifications: NotificationGate,
     jobs: JobInventory,
@@ -1610,7 +1757,7 @@ impl Actor {
         let expected = Endpoint::local(&self.state, env!("CARGO_PKG_VERSION"));
         let mut client = None;
         let mut next_connect = Instant::now();
-        let mut launch = true;
+        let mut launch = self.pinned.is_none();
         let mut launch_until = Instant::now() + BUNDLE_REPLACEMENT_WAIT;
         let mut heartbeat = Instant::now();
         let mut next_ide_poll = Instant::now();
@@ -1625,6 +1772,7 @@ impl Actor {
             }
             if self.restart {
                 self.restart = false;
+                self.pinned = None;
                 client = None;
                 diagnostic = None;
                 self.stale(None);
@@ -1699,7 +1847,9 @@ impl Actor {
                 self.resolve_jobs(client.as_mut())?;
                 if let Some(client) = client.as_mut() {
                     for view in &mut self.views {
-                        if view.lookup.is_some() {
+                        if view.lookup.is_some()
+                            && !matches!(view.lookup,Some(AgentLookup::Admitted(_,_,at)) if Instant::now()<at)
+                        {
                             // A reconnect can be read-only. Check exit before the first fit or input.
                             heartbeat = Instant::now();
                             view.resolve_agent(client)?;
@@ -1727,6 +1877,25 @@ impl Actor {
             if let Some(connected) = client.as_mut() {
                 let checked = (|| {
                     if Instant::now() >= heartbeat {
+                        let ack = self
+                            .activation
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .filter(|a| a.handled)
+                            .map(|a| a.token);
+                        let sent = Instant::now();
+                        let next = connected.activation(ack)?;
+                        let mut slot = self.activation.lock().unwrap();
+                        if next.as_ref().map(|a| a.token) != slot.as_ref().map(|a| a.token) {
+                            *slot = next.map(|a| Activation {
+                                boot: connected.endpoint().boot,
+                                token: a.token,
+                                deadline: sent + Duration::from_millis(a.remaining_ms.min(15000)),
+                                handled: false,
+                            });
+                        }
+                        drop(slot);
                         let inventory = connected.inventory()?;
                         self.refresh_overlays(connected)?;
                         self.refresh_jobs(connected)?;
@@ -1795,6 +1964,7 @@ impl Actor {
     }
 
     fn stale(&mut self, diagnostic: Option<String>) {
+        *self.activation.lock().unwrap() = None;
         *self.lifetime.lock().unwrap() = None;
         self.ide.lock().unwrap().disconnect();
         for view in &mut self.views {
@@ -1816,12 +1986,27 @@ impl Actor {
     ) -> Result<Client, Error> {
         let mut waiting_until = None;
         loop {
-            let stop = Stop::new()?;
+            let initial = self.connected.take();
+            let stop = match &initial {
+                Some((_, stop)) => stop.clone(),
+                None => Stop::new()?,
+            };
             *self.connection.lock().unwrap() = Some(stop.clone());
             if self.stopping.load(Ordering::Acquire) {
                 return Err(io::Error::from(io::ErrorKind::Interrupted).into());
             }
-            match Client::connect(socket, &expected.identity, self.writer, stop) {
+            let connected = match initial {
+                Some((client, _)) => Ok(client),
+                None => Client::connect_only(
+                    socket,
+                    &expected.identity,
+                    self.writer,
+                    stop,
+                    self.pinned,
+                    None,
+                ),
+            };
+            match connected {
                 Ok(mut client) => {
                     let effective = if let Some(mut current) = client.lifetime()? {
                         match self.state.lifetime() {
@@ -1843,6 +2028,7 @@ impl Actor {
                 }
                 Err(Error::Io(error))
                     if may_launch
+                        && self.pinned.is_none()
                         && waiting_until.is_none()
                         && error.kind() == io::ErrorKind::NotFound =>
                 {
@@ -2276,6 +2462,9 @@ impl Actor {
                     return Ok(());
                 }
                 let (session, harness, workspace) = match &open {
+                    ManagedOpen::Admitted(_, terminal, harness, workspace) => {
+                        (terminal.session, *harness, *workspace)
+                    }
                     ManagedOpen::Launch(plan) => (
                         plan.record.id,
                         plan.record
@@ -2302,6 +2491,10 @@ impl Actor {
                     fit: None,
                 };
                 match open {
+                    ManagedOpen::Admitted(boot, terminal, ..) => {
+                        attachment.lookup =
+                            Some(AgentLookup::Admitted(boot, terminal, Instant::now()));
+                    }
                     ManagedOpen::Reconnect(target) => {
                         attachment.lookup = Some(AgentLookup::Reconnect(target));
                     }
@@ -2344,6 +2537,8 @@ impl Actor {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {
                                     attachment.terminal = Some((client.endpoint().boot, terminal));
+                                    *attachment.slot.admission.lock().unwrap() =
+                                        attachment.terminal;
                                     attachment.finish_startup(StartupOutcome::Launched);
                                 }
                                 Err(error) if !error.definite_refusal() => {
@@ -2795,7 +2990,7 @@ mod tests {
             false,
         ));
         attachment.reconcile(&inventory(boot, terminal, true));
-        let managed: Inventory = serde_json::from_value(serde_json::json!({
+        let mut managed: Inventory = serde_json::from_value(serde_json::json!({
             "boot": boot, "inventory_revision": 1,
             "sessions": [{"terminal": terminal, "name": "Claude", "running": true,
                 "closing": false, "cleanup_unverified": false, "agent": {
@@ -2804,6 +2999,27 @@ mod tests {
                 }}]
         }))
         .unwrap();
+        let final_screen = &mut managed;
+        final_screen.sessions[0].running = false;
+        final_screen.sessions[0].agent_bound = true;
+        let agent = final_screen.sessions[0].agent.as_ref().unwrap();
+        attachment.agent = Some((agent.harness, agent.workspace));
+        attachment.terminal = Some((boot, terminal));
+        attachment.record_binding(final_screen);
+        assert_eq!(
+            attachment
+                .slot
+                .binding
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|b| b.terminal),
+            Some(terminal),
+            "a first observation after exit still qualifies the exact final screen"
+        );
+        attachment.terminal = None;
+        attachment.agent = None;
+        attachment.slot = Arc::new(Slot::default());
         attachment.reconcile(&managed);
         assert!(
             attachment.terminal.is_none(),
@@ -3033,10 +3249,11 @@ mod tests {
             Runs::OpenCode(SessionMode::Terminal),
             Runs::Pi(SessionMode::Terminal),
         ];
-        first.update(cx, |root, cx| {
+        let mut starting = first.update(cx, |root, cx| {
             for runs in runs {
                 root.open_tab(project, runs, cx);
             }
+            root.desk.clone()
         });
         let saved = until(
             || {
@@ -3193,7 +3410,18 @@ mod tests {
             });
             desktop
         };
-        let second = restore(desk, cx);
+        // Simulate the first quit before Desktop received any conversation bindings.
+        for target in &saved {
+            assert!(starting.record_server_admission(boot, target.terminal));
+            assert!(
+                starting
+                    .session(target.terminal.session)
+                    .unwrap()
+                    .server_runtime
+                    .is_none()
+            );
+        }
+        let second = restore(starting, cx);
         until(
             || {
                 second.read_with(cx, |root, cx| {

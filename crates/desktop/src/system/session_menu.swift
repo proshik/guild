@@ -1,0 +1,371 @@
+import AppKit
+import Security
+
+private typealias Object = [String: Any]
+private let args = CommandLine.arguments
+guard args.count == 4, UUID(uuidString: args[1]) != nil,
+      let parent = Int32(args[3]), parent == getppid(),
+      fcntl(0, F_SETFD, FD_CLOEXEC) == 0 else { exit(1) }
+guard let session = CGSessionCopyCurrentDictionary() as? Object,
+      session[kCGSessionLoginDoneKey as String] as? Bool == true else { exit(77) }
+private let boot = args[1]
+private let state = URL(fileURLWithPath: args[2], isDirectory: true)
+private let control = DispatchQueue(label: "guild.menu.control")
+private let owner = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .main)
+private let stream = FileHandle(fileDescriptor: 0, closeOnDealloc: false)
+private let disconnect = DispatchSource.makeReadSource(fileDescriptor: 0, queue: control)
+private var sequence = 0
+private var russian = false
+private func tr(_ en: String, _ ru: String) -> String { russian ? ru : en }
+
+private func request(_ op: String, _ params: Object = [:]) throws -> Object {
+    sequence += 1
+    var message = params
+    message["boot"] = boot
+    message["seq"] = sequence
+    message["op"] = op
+    var bytes = try JSONSerialization.data(withJSONObject: message)
+    bytes.append(10)
+    try stream.write(contentsOf: bytes)
+    var reply = Data()
+    while reply.last != 10 {
+        guard let part = try stream.read(upToCount: 8192), !part.isEmpty,
+              reply.count + part.count <= 262144 else { throw CocoaError(.fileReadUnknown) }
+        reply.append(part)
+    }
+    guard let result = try JSONSerialization.jsonObject(with: reply) as? Object else {
+        throw CocoaError(.fileReadCorruptFile)
+    }
+    return result
+}
+
+private func openGuild() throws {
+    let response = try request("open")
+    guard let token = response["token"] as? String, UUID(uuidString: token) != nil else {
+        throw CocoaError(.executableNotLoadable)
+    }
+    if response["status"] as? String == "launch" {
+        let dir = URL(fileURLWithPath: args[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+        let desktop = dir.appendingPathComponent("guild-desktop")
+        guard desktop.resolvingSymlinksInPath().path == desktop.path,
+              let code = verifiedCode(desktop), SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess else {
+            throw CocoaError(.executableNotLoadable)
+        }
+        let process = Process()
+        process.executableURL = desktop
+        process.currentDirectoryURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        process.arguments = ["--guild-open"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["GUILD_STATE_DIR"] = state.path
+        process.environment = environment
+        let pipe = Pipe()
+        process.standardInput = pipe
+        try process.run()
+        try pipe.fileHandleForWriting.write(contentsOf: Data((boot + token).utf8))
+        try pipe.fileHandleForWriting.close()
+    } else if response["status"] as? String != "activate" { throw CocoaError(.executableNotLoadable) }
+    let until = ProcessInfo.processInfo.systemUptime + 16
+    while ProcessInfo.processInfo.systemUptime < until {
+        let answer = try request("check", ["token": token])
+        if answer["status"] as? String == "opened" { return }
+        if answer["status"] as? String != "pending" { break }
+        Thread.sleep(forTimeInterval: 0.2)
+    }
+    throw CocoaError(.executableNotLoadable)
+}
+
+private func verifiedCode(_ url: URL) -> SecStaticCode? {
+    var code: SecStaticCode?
+    guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess else { return nil }
+    return code
+}
+
+private final class Card: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { accessory.dismiss() }
+}
+
+private final class Canvas: NSView { override var isFlipped: Bool { true } }
+
+// The native accessory does not load GPUI. These are theme::palettes and
+// theme::worktree_confirmation, in AppKit points.
+private struct Palette {
+    let dark: Bool
+    let width: CGFloat = 400, inset: CGFloat = 20, gap: CGFloat = 16, row: CGFloat = 40, button: CGFloat = 34
+    func color(_ light: Int, _ night: Int) -> NSColor {
+        let rgb = dark ? night : light
+        return NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
+    var card: NSColor { color(0xffffff, 0x26282c) }
+    var raised: NSColor { color(0xdbe3ec, 0x313337) }
+    var primary: NSColor { color(0x172337, 0xbcbec4) }
+    var secondary: NSColor { color(0x33465d, 0x9fa2a8) }
+    var accent: NSColor { color(0x286493, 0x548af7) }
+    var danger: NSColor { color(0xc4452a, 0xf75464) }
+    var contrast: NSColor { color(0xffffff, 0x131416) }
+}
+
+private final class Accessory: NSObject, NSMenuDelegate {
+    private var item: NSStatusItem!
+    private var card: Card?
+    private var revision: NSNumber?
+    private var busy = false
+    private var submitted = false
+    private var appearance: String?
+    private var query = 0
+
+    func start() {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let image = NSImage(systemSymbolName: "display", accessibilityDescription: "Guild Server")
+        image?.isTemplate = true
+        item.button?.image = image
+        item.button?.toolTip = "Guild Server · \(boot.prefix(8))"
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        item.menu = menu
+        refresh()
+    }
+
+    func finish() {
+        card?.orderOut(nil)
+        NSStatusBar.system.removeStatusItem(item)
+        NSApp.terminate(nil)
+    }
+
+    private func refresh() {
+        control.async {
+            let url = state.appendingPathComponent("settings.json")
+            guard let data = try? Data(contentsOf: url), let settings = try? JSONSerialization.jsonObject(with: data) as? Object else { return }
+            let language = settings["language"] as? String
+            let mode = settings["theme_mode"] as? String
+            DispatchQueue.main.async {
+                russian = language == "russian"
+                self.appearance = mode
+            }
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refresh()
+        menu.removeAllItems()
+        menu.addItem(withTitle: tr("Guild Server · Running", "Сервер Guild · Работает"), action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(.separator())
+        for (text, action) in [(tr("Open Guild", "Открыть Guild"), #selector(openWindow)),
+                               (tr("Stop server…", "Остановить сервер…"), #selector(checkWork))] {
+            let entry = menu.addItem(withTitle: text, action: action, keyEquivalent: "")
+            entry.target = self
+            entry.isEnabled = !busy && !submitted
+        }
+    }
+
+    @objc private func openWindow() {
+        guard !busy && !submitted else { return }
+        dismiss()
+        busy = true
+        control.async {
+            let success = (try? openGuild()) != nil
+            DispatchQueue.main.async {
+                self.busy = false
+                if !success { self.show("openFailed") }
+            }
+        }
+    }
+
+    @objc func dismiss() {
+        guard !submitted else { return }
+        query += 1
+        card?.orderOut(nil)
+        card = nil
+        revision = nil
+    }
+
+    @objc private func checkWork() {
+        guard !busy && !submitted else { return }
+        dismiss()
+        show("checking")
+        ask("work", [:])
+    }
+
+    @objc private func confirm() {
+        guard !busy, !submitted, let revision else { return }
+        submitted = true
+        show("stopping")
+        ask("stop", ["revision": revision])
+    }
+
+    private func ask(_ operation: String, _ params: Object) {
+        busy = true
+        let id = query
+        control.async {
+            let result = try? request(operation, params)
+            DispatchQueue.main.async {
+                self.busy = false
+                guard self.query == id else { return }
+                let status = result?["status"] as? String ?? (self.submitted ? "unknown" : "unavailable")
+                if status == "stopping" { return }
+                self.submitted = false
+                if (status == "work" || status == "changed"), let revision = result?["revision"] as? NSNumber,
+                   let rows = result?["rows"] as? [Object], rows.count <= 66 {
+                    self.revision = revision
+                    self.show(status, rows)
+                } else { self.show(status == "unknown" ? status : "unavailable") }
+            }
+        }
+    }
+
+    private func show(_ phase: String, _ rows: [Object] = []) {
+        let title: String, message: String
+        let question = tr("Stop the session server?", "Остановить сервер сессий?")
+        switch phase {
+        case "checking":
+            title = question
+            message = tr("Checking which sessions and jobs would end…", "Проверяем, какие сессии и задания завершатся…")
+        case "work":
+            title = question
+            message = (rows.isEmpty ? tr("No sessions or jobs are running.", "Нет запущенных сессий и заданий.") : tr("These sessions and jobs will end.", "Эти сессии и задания завершатся.")) + tr(" Screens kept only on this server will be lost.", " Экраны, сохранённые только на этом сервере, будут потеряны.")
+        case "changed":
+            title = tr("Review changes before stopping", "Проверьте изменения перед остановкой")
+            message = tr("Work changed. Nothing was stopped. Review the updated list before stopping the server. Unsaved terminal screens will be lost.", "Список изменился. Ничего не остановлено. Проверьте новый список перед остановкой сервера. Несохранённые экраны терминалов будут потеряны.")
+        case "stopping":
+            title = tr("Stopping the session server…", "Останавливаем сервер сессий…")
+            message = tr("Waiting for sessions and jobs to finish closing.", "Ждём завершения сессий и заданий.")
+        case "openFailed":
+            title = tr("Can’t open Guild", "Не удалось открыть Guild")
+            message = tr("This server is unavailable or the window is busy. No new server was started.", "Этот сервер недоступен или окно занято. Новый сервер не запускался.")
+        case "unknown":
+            title = tr("Can’t confirm shutdown", "Остановка не подтверждена")
+            message = tr("The server didn’t confirm the request. Check the menu bar before trying again.", "Сервер не подтвердил запрос. Проверьте строку меню перед повторной попыткой.")
+        default:
+            title = tr("Can’t verify running work", "Не удалось проверить список")
+            message = tr("Guild couldn’t load the full list. Nothing was stopped. Try again from the menu bar.", "Не удалось загрузить полный список. Ничего не остановлено. Повторите попытку из строки меню.")
+        }
+        let panel = card ?? Card(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.isFloatingPanel = true
+        panel.isMovableByWindowBackground = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.title = title
+        let systemDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let p = Palette(dark: appearance == "dark" || (appearance != "light" && systemDark))
+        let width = p.width - p.inset * 2
+        let body = Canvas()
+        func surface(_ view: NSView, _ color: NSColor, _ radius: CGFloat) {
+            view.wantsLayer = true
+            view.layer?.backgroundColor = color.cgColor
+            view.layer?.cornerRadius = radius
+            view.layer?.borderWidth = 1
+            view.layer?.borderColor = p.primary.withAlphaComponent(0.17).cgColor
+        }
+        surface(body, p.card, 14)
+        var y = p.inset
+        for (text, heading) in [(title, true), (message, false)] {
+            let field = NSTextField(wrappingLabelWithString: text)
+            field.font = heading ? .boldSystemFont(ofSize: 14) : .systemFont(ofSize: 13)
+            field.textColor = heading ? p.primary : p.secondary
+            field.preferredMaxLayoutWidth = width
+            let height = ceil(field.fittingSize.height / 18) * 18
+            field.frame = NSRect(x: p.inset, y: y, width: width, height: height)
+            body.addSubview(field)
+            y += height + (heading ? 4 : p.gap)
+        }
+        if !rows.isEmpty {
+            let scroll = NSScrollView()
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            scroll.scrollerStyle = .overlay
+            let full = CGFloat(rows.count) * (p.row + p.gap) - p.gap
+            let height = min(full, max(p.row, (NSScreen.main?.visibleFrame.height ?? 640) - y - 140))
+            scroll.frame = NSRect(x: p.inset, y: y, width: width, height: height)
+            let list = Canvas(frame: NSRect(x: 0, y: 0, width: width, height: full))
+            for (index, row) in rows.enumerated() {
+                let line = NSView(frame: NSRect(x: 0, y: CGFloat(index) * (p.row + p.gap), width: width, height: p.row))
+                surface(line, p.raised, 8)
+                let agent = (row["kind"] as? Object)?["agent"] as? String
+                let job = row["kind"] as? String == "job"
+                let kind = agent.map { ["open_code":"OpenCode", "opencode":"OpenCode"][$0] ?? $0.capitalized } ?? (job ? tr("Job", "Задание") : tr("Shell", "Терминал"))
+                let name = row["name"] as? String ?? ""
+                let short = (row["id"] as? String ?? "").prefix(8)
+                let generic = name.isEmpty || name.lowercased() == (agent ?? "shell").replacingOccurrences(of: "_", with: "")
+                let text = generic ? "\(kind) · \(short)" : "\(kind) · \(name) · \(short)"
+                let symbol = agent == nil ? (job ? "square" : "terminal") : "sparkle"
+                let icon = NSImageView(frame: NSRect(x: 9, y: 12, width: 16, height: 16))
+                icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: kind)
+                icon.contentTintColor = agent == nil ? p.secondary : p.accent
+                line.addSubview(icon)
+                let value = row["state"] as? String ?? "unverified"
+                let labels = ["working":"Работает", "running":"Запущено", "idle":"Простой", "starting":"Запуск", "waiting":"Ожидает", "closing":"Завершение", "failed":"Ошибка", "unverified":"Не проверено"]
+                let status = NSTextField(labelWithString: tr(value.capitalized, labels[value] ?? "Неизвестно"))
+                status.textColor = p.secondary
+                status.sizeToFit()
+                status.setFrameOrigin(NSPoint(x: width - status.frame.width - 10, y: (p.row - status.frame.height) / 2))
+                let label = NSTextField(labelWithString: text)
+                label.lineBreakMode = .byTruncatingMiddle
+                label.textColor = p.primary
+                label.frame = NSRect(x: 32, y: 11, width: status.frame.minX - 40, height: 18)
+                label.toolTip = text
+                line.addSubview(label)
+                line.addSubview(status)
+                list.addSubview(line)
+            }
+            scroll.documentView = list
+            body.addSubview(scroll)
+            y += height + p.gap
+        }
+        var right = p.width - p.inset
+        func button(_ text: String, _ danger: Bool, _ action: Selector) -> NSButton {
+            let button = NSButton(title: text, target: self, action: action)
+            button.isBordered = false
+            button.attributedTitle = NSAttributedString(string: text, attributes: [.foregroundColor: danger ? p.contrast : p.primary, .font: NSFont.systemFont(ofSize: 13)])
+            let w = ceil(button.attributedTitle.size().width) + 34
+            right -= w
+            button.frame = NSRect(x: right, y: y, width: w, height: p.button)
+            surface(button, danger ? p.danger : p.card, p.button/2)
+            button.layer?.borderColor = (danger ? p.danger : p.accent).cgColor
+            body.addSubview(button)
+            right -= 8
+            return button
+        }
+        let deciding = ["work", "changed", "checking"].contains(phase)
+        if deciding || submitted {
+            let stop = button(submitted ? tr("Stopping…", "Остановка…") : tr("Stop server", "Остановить сервер"), true, #selector(confirm))
+            stop.isEnabled = !submitted && phase != "checking"
+            if !stop.isEnabled { stop.alphaValue = 0.45 }
+        }
+        let cancel = submitted ? nil : button(deciding ? tr("Cancel", "Отмена") : tr("Close", "Закрыть"), false, #selector(dismiss))
+        cancel?.keyEquivalent = "\u{1b}"
+        body.frame = NSRect(x: 0, y: 0, width: p.width, height: y + p.button + p.inset)
+        panel.setContentSize(body.frame.size)
+        panel.contentView = body
+        panel.defaultButtonCell = nil
+        panel.initialFirstResponder = cancel
+        panel.center()
+        if card == nil { NSApp.activate(ignoringOtherApps: true) }
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(cancel)
+        card = panel
+    }
+}
+
+private let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+private let accessory = Accessory()
+accessory.start()
+owner.setEventHandler { accessory.finish() }
+owner.resume()
+// The serial queue reads replies synchronously. Outside a request, EOF means
+// that the owner has finished its drain and is waiting for this child.
+disconnect.setEventHandler {
+    var byte: UInt8 = 0
+    if recv(0, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0 {
+        disconnect.cancel()
+        DispatchQueue.main.async { accessory.finish() }
+    }
+}
+disconnect.resume()
+if getppid() != parent { exit(0) }
+app.run()

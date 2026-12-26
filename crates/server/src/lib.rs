@@ -5,6 +5,7 @@ mod ide_adapter;
 mod jobs;
 mod lifetime;
 mod managed_input;
+mod menu;
 mod overlays;
 mod peer;
 #[cfg(target_os = "macos")]
@@ -52,7 +53,7 @@ pub fn serve(
     endpoint: Endpoint,
     grace: Duration,
 ) -> io::Result<()> {
-    serve_owned(listener, state, endpoint, grace, None)
+    serve_owned(listener, state, endpoint, grace, None, None)
 }
 
 /// Serve the local endpoint and supervise its bundled loopback IDE process.
@@ -63,7 +64,8 @@ pub fn serve_with_local_ide(
     grace: Duration,
     binary: &std::path::Path,
 ) -> io::Result<()> {
-    serve_owned(listener, state, endpoint, grace, Some(binary))
+    let menu = menu::Menu::start(state.path(), endpoint.boot);
+    serve_owned(listener, state, endpoint, grace, Some(binary), menu)
 }
 
 fn serve_owned(
@@ -72,6 +74,7 @@ fn serve_owned(
     endpoint: Endpoint,
     grace: Duration,
     ide_binary: Option<&std::path::Path>,
+    menu: Option<menu::Menu>,
 ) -> io::Result<()> {
     let ide = ide_binary.and_then(|binary| {
         ide_adapter::Adapter::start(binary, state.path(), endpoint.boot)
@@ -101,6 +104,8 @@ fn serve_owned(
         endpoint,
         clock: lifetime::Clock::new(state, grace, listener.published_at()),
         interactive: None,
+        opening: None,
+        menu_revision: None,
         terminals: terminals::Terminals::default(),
         ide_enabled: ide_binary.is_some(),
         ide,
@@ -157,6 +162,14 @@ fn serve_owned(
             }
             owner.clock.poll(state, now);
             if owner.clock.expired(now) {
+                break Ok(());
+            }
+        }
+        if let Some(menu) = &menu
+            && owner.stopping.is_none()
+        {
+            menu.poll(&mut owner);
+            if owner.stopping.is_some() {
                 break Ok(());
             }
         }
@@ -275,6 +288,7 @@ fn serve_owned(
     let closed = listener.close();
     let hooks_closed = hook_listener.map_or(Ok(()), LocalListener::close);
     let cleanup = owner.jobs.shutdown(&mut owner.terminals);
+    drop(menu);
     run.and(closed).and(hooks_closed).and(cleanup)
 }
 
@@ -294,6 +308,8 @@ struct Owner<'a> {
     endpoint: Endpoint,
     clock: lifetime::Clock,
     interactive: Option<Attachment>,
+    opening: Option<menu::Opening>,
+    menu_revision: Option<u64>,
     receipts: Receipts,
     terminals: terminals::Terminals,
     ide_enabled: bool,
@@ -478,6 +494,8 @@ struct Notification {
 #[derive(Deserialize)]
 struct DesktopProof {
     writer: Uuid,
+    boot: Option<Uuid>,
+    ticket: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -545,6 +563,7 @@ impl Owner<'_> {
             .is_some_and(|attachment| attachment.peer == peer)
         {
             self.interactive = None;
+            self.opening = None;
             self.cancel_preparation();
             self.paste = None;
             self.overlays.detach();
@@ -622,6 +641,7 @@ impl Owner<'_> {
                             "ide.answer",
                             "desktop.attach",
                             "desktop.detach",
+                            "desktop.activation",
                             "desktop.epoch",
                             "terminal.open",
                             "terminal.close",
@@ -812,6 +832,16 @@ impl Owner<'_> {
                     "agent_bound": entry.agent.as_ref().is_some_and(|agent| agent.bound),
                 })).collect::<Vec<_>>()
             })),
+            "desktop.activation" => (|| {
+                #[derive(Deserialize)]
+                struct Poll {
+                    attachment: Uuid,
+                    ack: Option<Uuid>,
+                }
+                let poll: Poll = parse(params)?;
+                self.qualified(peer, poll.attachment)?;
+                Ok(self.activation(poll.attachment, poll.ack))
+            })(),
             "desktop.attach" => self.attach(peer, params),
             "desktop.epoch" => self.refresh_epoch(peer, params),
             "desktop.detach" => {
@@ -1814,6 +1844,12 @@ impl Owner<'_> {
             .issue_with_lifetime(proof.writer, Instant::now(), peer::IO_TIMEOUT * 2)
             .map_err(|_| (rpc::ADMISSION_REFUSED, "admission unavailable"))?;
         let id = Uuid::new_v4();
+        if proof.boot.is_some_and(|boot| boot != self.endpoint.boot)
+            || proof.ticket.is_some() && proof.boot.is_none()
+        {
+            return Err((rpc::NOT_QUALIFIED, "session server boot changed"));
+        }
+        self.admit_open(proof.ticket, id)?;
         self.clock.attach();
         self.interactive = Some(Attachment {
             peer: peer.id,

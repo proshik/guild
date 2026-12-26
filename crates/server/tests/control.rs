@@ -2632,6 +2632,28 @@ fn a_saved_lifetime_applies_to_this_boot_and_survives_desktop_loss() {
 }
 
 #[test]
+fn a_forged_menu_ticket_cannot_attach_or_extend_the_server_clock() {
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = hello(&mut desktop);
+        let reply = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({
+                "writer": writer.generation(), "boot": welcome["endpoint"]["boot"], "ticket": Uuid::new_v4()
+            }),
+        );
+        assert_eq!(
+            reply["error"]["code"],
+            guild_session::server::rpc::NOT_QUALIFIED
+        );
+        ended.recv_timeout(GRACE * 3).unwrap();
+    });
+}
+
+#[test]
 fn hello_and_one_shot_requests_do_not_pin_the_published_server() {
     with_server(|state, socket, ended| {
         let mut client = connect(socket);

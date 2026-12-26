@@ -11,6 +11,7 @@ pub(crate) struct Lifetime {
     pub draft: Option<(String, Unit)>,
     saving: Option<Choice>,
     saved: Option<Saved>,
+    pub(crate) pending: bool,
 }
 
 impl Root {
@@ -34,7 +35,7 @@ impl Root {
             return Text::LifetimeNext;
         }
         if server::effective_lifetime(cx).is_none() {
-            return if self.lifetime.saved.is_some() {
+            return if self.lifetime.pending {
                 Text::LifetimePending
             } else {
                 Text::LifetimeOffline
@@ -93,6 +94,7 @@ impl Root {
                 root.lifetime.saving = None;
                 match result {
                     Ok(Ok(saved)) => {
+                        root.lifetime.pending = server::effective_lifetime(cx).is_none();
                         root.lifetime.saved = Some(saved);
                         root.lifetime.draft = None;
                     }

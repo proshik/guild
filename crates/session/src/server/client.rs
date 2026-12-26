@@ -360,6 +360,12 @@ impl Error {
     }
 }
 
+#[derive(Deserialize)]
+pub struct Activation {
+    pub token: Uuid,
+    pub remaining_ms: u64,
+}
+
 pub struct Client {
     wire: Wire,
     endpoint: Endpoint,
@@ -374,6 +380,7 @@ pub struct Client {
     jobs: bool,
     agent_live: bool,
     agent_reconnect: bool,
+    activation: bool,
     lifetime: bool,
     agent_projection: bool,
     agent_notification_receipts: bool,
@@ -413,6 +420,17 @@ impl Client {
         writer: Uuid,
         stop: Arc<Stop>,
     ) -> Result<Self, Error> {
+        Self::connect_only(socket, expected, writer, stop, None, None)
+    }
+
+    pub fn connect_only(
+        socket: &SocketPath,
+        expected: &Identity,
+        writer: Uuid,
+        stop: Arc<Stop>,
+        boot: Option<Uuid>,
+        ticket: Option<Uuid>,
+    ) -> Result<Self, Error> {
         let stream = socket.connect(IO_TIMEOUT)?;
         let peer_pid = super::socket::qualify_peer(&stream)?;
         let mut wire = Wire::new(stream, stop)?;
@@ -435,6 +453,9 @@ impl Client {
         if welcome.generation != GENERATION
             || welcome.endpoint.identity != *expected
             || welcome.endpoint.boot.is_nil()
+            || boot.is_some_and(|id| id != welcome.endpoint.boot)
+            || ticket.is_some()
+                && (boot.is_none() || !welcome.methods.iter().any(|m| m == "desktop.activation"))
             || welcome.limits != Limits::V1
             || !welcome.capabilities.contains(&Capability::TerminalScreenV1)
             || ![
@@ -453,7 +474,12 @@ impl Client {
         }
         wire.request_bytes = welcome.limits.request_bytes;
         let sent_at = Instant::now();
-        let attached: Attached = wire.call("desktop.attach", json!({"writer": writer}), None)?;
+        let mut proof = json!({"writer":writer});
+        if let Some(boot) = boot {
+            proof["boot"] = json!(boot);
+            proof["ticket"] = json!(ticket);
+        }
+        let attached: Attached = wire.call("desktop.attach", proof, None)?;
         let accept_until = attached.issued.deadline(sent_at);
         Ok(Self {
             wire,
@@ -499,6 +525,7 @@ impl Client {
                 .all(|method| welcome.methods.iter().any(|m| m == method)),
             agent_reconnect: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && welcome.methods.iter().any(|m| m == "agent.reconnect"),
+            activation: welcome.methods.iter().any(|m| m == "desktop.activation"),
             lifetime: ["server.lifetime", "server.applyLifetime"]
                 .iter()
                 .all(|m| welcome.methods.iter().any(|name| name == m)),
@@ -737,6 +764,17 @@ impl Client {
         self.wire.call(
             "job.list",
             json!({"attachment":self.attached.attachment,"since":since,"offset":offset}),
+            None,
+        )
+    }
+
+    pub fn activation(&mut self, ack: Option<Uuid>) -> Result<Option<Activation>, Error> {
+        if !self.activation {
+            return Ok(None);
+        }
+        self.wire.call(
+            "desktop.activation",
+            json!({"attachment":self.attached.attachment,"ack":ack}),
             None,
         )
     }
@@ -1406,6 +1444,7 @@ mod tests {
                 jobs: false,
                 agent_live: false,
                 agent_reconnect: false,
+                activation: false,
                 lifetime: false,
                 agent_projection: false,
                 agent_notification_receipts: false,

@@ -241,6 +241,9 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Exact attachment to the running server generation, not a resume request.
     pub server_runtime: Option<crate::server::client::AgentReconnect>,
+    /// A positive launch receipt before the harness proves its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_admission: Option<(Uuid, crate::server::client::TerminalId)>,
     /// The absolute session file reported by the owned Pi runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_session_file: Option<PathBuf>,
@@ -306,6 +309,7 @@ impl SessionRecord {
             workflow_run: None,
             last_activity: None,
             server_runtime: None,
+            server_admission: None,
         }
     }
 
@@ -1184,6 +1188,29 @@ impl Desk {
         }
     }
 
+    /// Never infer a conversation from the reserved ID of a starting process.
+    pub fn record_server_admission(
+        &mut self,
+        boot: Uuid,
+        terminal: crate::server::client::TerminalId,
+    ) -> bool {
+        let Some(record) = self.session_mut(terminal.session) else {
+            return false;
+        };
+        if record.runs.harness().is_none()
+            || record.server_admission == Some((boot, terminal))
+            || record
+                .server_runtime
+                .as_ref()
+                .is_some_and(|r| r.boot == boot && r.terminal == terminal)
+        {
+            return false;
+        }
+        record.server_admission = Some((boot, terminal));
+        record.server_runtime = None;
+        true
+    }
+
     /// Record the harness's own conversation identity.
     pub fn record_server_runtime(&mut self, target: crate::server::client::AgentReconnect) -> bool {
         let Some(record) = self.session_mut(target.terminal.session) else {
@@ -1196,6 +1223,7 @@ impl Desk {
             return false;
         }
         record.harness_session = Some(target.conversation.clone());
+        record.server_admission = None;
         record.server_runtime = Some(target);
         true
     }

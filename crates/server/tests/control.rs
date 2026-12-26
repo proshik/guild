@@ -1060,6 +1060,141 @@ sys.stdin.readline()
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "observes macOS power assertions by the real server PID"]
+fn only_working_agents_hold_one_assertion_even_while_detached() {
+    use std::{process::Command, time::Instant};
+    let root = tempfile::tempdir().unwrap();
+    let state = StateDirectory::open(root.path()).unwrap();
+    let writer = state.writer().unwrap();
+    writer
+        .set_lifetime(guild_session::server::lifetime::Choice::Never)
+        .unwrap();
+    let socket = SocketPath::new(&state, std::path::Path::new("/tmp")).unwrap();
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if self.0.try_wait().unwrap().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_guild-server"))
+            .arg("--state-dir")
+            .arg(state.path())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = server.0.id();
+    let observe = |expected| {
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let out = Command::new("/usr/bin/pmset")
+                .args(["-g", "assertions"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let count = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| {
+                    line.contains(&format!("pid {pid}("))
+                        && line.contains("PreventUserIdleSystemSleep")
+                })
+                .count();
+            if count == expected {
+                eprintln!("guild-server pid {pid}: {count} idle sleep assertions");
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "server {pid}: {count} assertions, expected {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut desktop = connect_starting_server(&socket, Duration::from_secs(3));
+    managed_hello(&mut desktop);
+    let attached = desktop_attachment(&mut desktop, writer.generation());
+    observe(0);
+    for (end, action) in [
+        (
+            "rest",
+            r"printf '\033]7501;state=blocked:kind=question\007'; read line",
+        ),
+        ("exit", "exit 0"),
+    ] {
+        let session = guild_session::SessionId::new();
+        let script = format!(
+            r"printf '\033]7501;state=working\007'; while [ ! -f {end} ]; do sleep .02; done; {action}"
+        );
+        result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment": attached["attachment"], "operation":operation(&attached),
+                "command":{"name":end,"session":session,"program":"/bin/sh","cwd":state.path(),"geometry":[40,10],"args":["-c",script]},
+                "agent":{"harness":"claude","conversation":session.to_string(),"workspace":Uuid::new_v4(),"resume":false}
+            }),
+        ));
+    }
+    let snapshot = |desktop: &mut BufReader<UnixStream>, id: &Value| {
+        result(call(
+            desktop,
+            4,
+            "server.work",
+            json!({"attachment":id["attachment"]}),
+        ))
+    };
+    let until = Instant::now() + Duration::from_secs(3);
+    let before = loop {
+        let cut = snapshot(&mut desktop, &attached);
+        if cut["affected_work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["state"] == "working")
+            .count()
+            == 2
+        {
+            break cut;
+        }
+        assert!(Instant::now() < until, "{cut}");
+    };
+    observe(1);
+    drop(desktop);
+    std::fs::write(state.path().join("rest"), b"").unwrap();
+    let mut observer = connect(&socket);
+    managed_hello(&mut observer);
+    let until = Instant::now() + Duration::from_secs(3);
+    while !result(call(&mut observer, 6, "agent.status", json!({})))["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["status"].get("waiting").is_some())
+    {
+        assert!(Instant::now() < until);
+    }
+    observe(1);
+    std::fs::write(state.path().join("exit"), b"").unwrap();
+    observe(0);
+    let attached = desktop_attachment(&mut observer, writer.generation());
+    let after = snapshot(&mut observer, &attached);
+    assert_eq!(after["boot"], before["boot"]);
+    assert_ne!(after["inventory_revision"], before["inventory_revision"]);
+    result(call(
+        &mut observer,
+        7,
+        "server.stop",
+        json!({"attachment":attached["attachment"],"operation":operation(&attached),"boot":after["boot"],"inventory_revision":after["inventory_revision"]}),
+    ));
+    assert!(server.0.wait().unwrap().success());
+    observe(0);
+}
+
 #[test]
 fn managed_status_retains_a_detached_completion_until_the_exact_revision_is_seen() {
     with_server(|state, socket, _| {

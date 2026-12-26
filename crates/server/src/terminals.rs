@@ -3,6 +3,7 @@ use crate::{
     managed_input::{CodexRuntime, LiveOwner, NOT_READY, RolloutReads},
     recovery::{self, Stopped},
 };
+use guild_session::server::client::WorkState;
 use guild_session::{
     server::{
         client::{
@@ -330,8 +331,34 @@ pub(crate) struct LaunchEnvironment<'a> {
 }
 
 impl Terminals {
+    #[cfg(target_os = "macos")]
+    pub(super) fn working(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|t| !t.exited && self.work_state(t) == WorkState::Working)
+    }
+
+    fn work_state(&self, t: &Terminal) -> WorkState {
+        if t.cleanup_unverified() {
+            WorkState::Unverified
+        } else if t.is_closing() {
+            WorkState::Closing
+        } else if let Some(agent) = &t.agent {
+            match self.board.reported(t.id.session) {
+                Some(Reported::Working) => WorkState::Working,
+                Some(Reported::Blocked(_)) => WorkState::Waiting,
+                Some(Reported::Error) => WorkState::Failed,
+                Some(Reported::Idle | Reported::Done) => WorkState::Idle,
+                None if !agent.bound => WorkState::Starting,
+                None => WorkState::Running,
+            }
+        } else {
+            WorkState::Running
+        }
+    }
+
     pub(super) fn work(&self) -> Result<Vec<guild_session::server::client::Work>, Failure> {
-        use guild_session::server::client::{Work, WorkKind, WorkState};
+        use guild_session::server::client::{Work, WorkKind};
         if !self.failed_starts.is_empty() || self.unverified_start {
             return Err((rpc::ADMISSION_REFUSED, "launch cleanup is unverified"));
         }
@@ -340,22 +367,7 @@ impl Terminals {
             .iter()
             .filter(|t| t.job_cleanup.is_none() && (!t.exited || t.is_closing()))
             .map(|t| {
-                let state = if t.cleanup_unverified() {
-                    WorkState::Unverified
-                } else if t.is_closing() {
-                    WorkState::Closing
-                } else if let Some(agent) = &t.agent {
-                    match self.board.reported(t.id.session) {
-                        Some(Reported::Working) => WorkState::Working,
-                        Some(Reported::Blocked(_)) => WorkState::Waiting,
-                        Some(Reported::Error) => WorkState::Failed,
-                        Some(Reported::Idle | Reported::Done) => WorkState::Idle,
-                        None if !agent.bound => WorkState::Starting,
-                        None => WorkState::Running,
-                    }
-                } else {
-                    WorkState::Running
-                };
+                let state = self.work_state(t);
                 Work {
                     id: t.id.generation,
                     session: Some(t.id.session),

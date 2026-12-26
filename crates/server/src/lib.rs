@@ -7,6 +7,8 @@ mod lifetime;
 mod managed_input;
 mod overlays;
 mod peer;
+#[cfg(target_os = "macos")]
+mod power;
 mod recovery;
 mod terminals;
 mod viewing;
@@ -110,6 +112,8 @@ fn serve_owned(
         managed: Vec::new(),
         stopping: None,
     };
+    #[cfg(target_os = "macos")]
+    let mut power = power::Power::default();
     let run = loop {
         if owner.ide.as_mut().is_some_and(ide_adapter::Adapter::exited) {
             owner.ide = None;
@@ -120,6 +124,8 @@ fn serve_owned(
         }
         owner.overlays.expire();
         owner.observe_work();
+        #[cfg(target_os = "macos")]
+        power.reconcile(owner.stopping.is_none() && owner.terminals.working());
         owner.settle_live();
         if let Some(attachment) = owner.interactive
             && !state
@@ -257,6 +263,8 @@ fn serve_owned(
             }
         }
     };
+    #[cfg(target_os = "macos")]
+    drop(power);
     owner.cancel_preparation();
     owner.terminals.clear_views();
     drop(inbox);

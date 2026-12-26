@@ -393,10 +393,26 @@ scope key would require filesystem access on the UI thread. The store uses
 
 Implementation notes from the window and regression tests:
 
-- Restore on the first activation of a seat, after the ordinary arrangement is
-  known. Save changed placements and drain at shutdown, not on every frame.
-  Unvisited placements are checked against the common directory on binding;
+- Restore after the ordinary arrangement is known. The first implementation
+  treated a visited seat as fully restored. A failed read or missing Git
+  metadata made that assumption lose tabs. Instead, replace placements only
+  for IDs mounted in that seat. Retry unresolved entries on reactivation,
+  without moving an existing front. Save changed placements and drain at
+  shutdown. Binding checks unvisited placements against the common directory;
   project IDs alone would discard a linked worktree's tabs.
+- Each activation invalidates the previous scope, even a return to the same
+  path. Keep inaccessible editors owned for close and quit, but do not mount
+  them, their comparisons or their labels. Closing an inaccessible editor
+  outright could lose an unconfirmed edit. A mixed tab can still show its
+  other panes. Repository settings are not a second source of scratch scope.
+- Filter the store in Git workers and directory discovery. Refuse an explicit
+  folder pathspec containing the store as a whole; grouped selection expands
+  to eligible leaves. This retains literal pathspecs and index safeguards.
+- Pin the export root before accepting input. Reopening the path only at
+  submission could silently choose a different checkout. A successful rename
+  also changes the save guard independently of directory sync: retain the new
+  inode and bytes for comparison, but acknowledge a clean editor only after
+  sync succeeds.
 - Tab and Shift+Tab switch Explorer sections. Arrow keys stop at the last
   project file as before; taking Down there broke Explorer speed search. In
   Scratches use the arrows, Enter and F10. Selection capture is on the editor
@@ -458,7 +474,7 @@ Implementation notes from the window and regression tests:
   Compare actual output to the approved boards. Record failures and unverified
   cases separately; do not use the person's window, data or live providers.
 
-### Evidence on the task branch
+### Evidence before code review (396e83b)
 
 The acceptance boxes describe the implemented behaviours. The checks below
 separate the evidence for them from what was not exercised end to end.
@@ -510,6 +526,45 @@ separate the evidence for them from what was not exercised end to end.
   application relaunch, injected fsync failures or a concurrent last-instant
   rename by another process. No live provider or language server was used to
   inspect private text. The preview creates a fresh desk on every launch.
+
+### Corrections after code review (83b6d1f)
+
+All seven failures were reproduced before correction. Ten regression tests
+under `root/scratches/tests/` passed with the existing sixteen scratch tests.
+
+- `boundaries.rs`: real Git initially staged the private files and exposed a
+  Changes row. A collapsed untracked ancestor now yields only the ordinary
+  `other/scratches/public` leaf for grouped staging. Direct writes covering
+  the store fail without changing the index or external status. A private
+  entry staged externally blocks commit preparation. A stale Changes click
+  cannot open a project file or Diff.
+- `ownership.rs`: a submitted form used to follow focus, and search snippets
+  stayed on screen. Switching projects or workspaces now removes the picker.
+  Swapping a parent for a symlink to another repository after the form opens
+  writes neither copy; restoring it and reopening the form works under `/tmp`.
+  A test-only I/O error at directory sync after a real rename reproduces Undo
+  accepting the previous clean value. Close now writes the undone text and
+  reopen reads it back; an intervening external edit instead blocks close.
+- `reactivation.rs`: replacing `.git` previously left the old Diff visible.
+  Switching away and back, rapid switches and selecting the same project again
+  now require current identity. Global remains visible; the original editor
+  retains its conflicted edit when the matching checkout returns. Broken Git
+  metadata and a missing content file no longer lose placements when Quick
+  Note opens. Restoring access and revisiting keeps Quick Note in front; a
+  later visit does not resurrect a closed or deleted document.
+- Both Diff pointer tests in `boundaries.rs` initially found no menu. Right
+  press and release now open it immediately, consume the target and let a
+  left click capture the selected source. The isolated macOS window also
+  produced Rust and Markdown scratches from a working-tree Diff and a scratch
+  pair respectively. Switching projects removed the search and export forms.
+  Export inside state was refused; outside state the copy matched byte for
+  byte and Git reported it as untracked.
+- Fresh `just check` in the same isolated environment passed in one run:
+  3,752 passed, 375 ignored, zero failed. No added skips. Native input was
+  dispatched through GPUI in an inactive, PID-checked window. Physical input,
+  IME, native confirmation sheets, full mixed-split relaunch, actual storage
+  hardware failure and an external rename racing the final syscall remain
+  unverified. No new lasting decision beyond decision 62.
 
 ## Limits / non-goals
 

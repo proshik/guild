@@ -1255,11 +1255,11 @@ impl Owner<'_> {
             .filter(|attachment| {
                 attachment.peer == peer.id
                     && attachment.id == id
-                    && !peer.ended()
                     && self
                         .state
                         .qualifies_desktop(peer.pid, attachment.writer)
                         .unwrap_or(false)
+                    && peer.connected()
             })
             .ok_or((
                 rpc::NOT_QUALIFIED,

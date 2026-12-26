@@ -78,6 +78,43 @@ f.read(1)
         let mut desktop = connect(socket);
         managed_hello(&mut desktop);
         let attached = desktop_attachment(&mut desktop, writer.generation());
+        let shell = fixture_shell(&mut desktop, &attached, dir.path(), "read line");
+        wait_for_file(&state.path().join("connected"));
+        fs::write(state.path().join("announce"), []).unwrap();
+        wait_for_file(&state.path().join("announced"));
+        let mut observer = connect(socket);
+        managed_hello(&mut observer);
+        let before = result(call(&mut observer, 2, "session.list", json!({})));
+        let mut params = launch(&attached);
+        let request = json!({"jsonrpc":"2.0","id":3,"method":"agent.open","params":params});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        let until = std::time::Instant::now() + GRACE;
+        while result(call(&mut observer, 3, "session.list", json!({})))["inventory_revision"]
+            == before["inventory_revision"]
+        {
+            assert!(std::time::Instant::now() < until);
+        }
+        drop(desktop);
+        fs::write(state.path().join("apply"), []).unwrap();
+        let again = desktop_attachment(&mut observer, writer.generation());
+        params["attachment"] = again["attachment"].clone();
+        let reply = call(&mut observer, 4, "agent.receipt", params);
+        assert_eq!(
+            reply["error"]["code"],
+            guild_session::server::rpc::NOT_QUALIFIED,
+            "{reply}"
+        );
+        let list = result(call(&mut observer, 5, "session.list", json!({})));
+        assert_eq!(list["sessions"], before["sessions"]);
+        assert_eq!(list["sessions"][0]["terminal"], shell);
+        assert_eq!(list["sessions"][0]["running"], true);
+        assert!(!launches.exists());
+    });
+    with_adapter(Some(&adapter), |state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
         wait_for_file(&state.path().join("connected"));
         let empty = result(call(&mut desktop, 10, "session.list", json!({})));
         let params = launch(&attached);
@@ -104,6 +141,10 @@ f.read(1)
             );
             assert!(pending, "Claude launch answered before {phase}");
             assert!(!launches.exists());
+            if phase == "apply" {
+                let next = json!({"jsonrpc":"2.0","id":11,"method":"session.list","params":{}});
+                write_frame(desktop.get_mut(), &serde_json::to_vec(&next).unwrap()).unwrap();
+            }
             fs::write(state.path().join(phase), []).unwrap();
             if phase == "announce" {
                 wait_for_file(&state.path().join("announced"));
@@ -115,6 +156,10 @@ f.read(1)
             .unwrap();
         let opened =
             result(serde_json::from_slice(&read_frame(&mut desktop).unwrap().unwrap()).unwrap());
+        let next: Value =
+            serde_json::from_slice(&read_frame(&mut desktop).unwrap().unwrap()).unwrap();
+        assert_eq!(next["id"], 11);
+        assert_eq!(result(next)["sessions"][0]["terminal"], opened["terminal"]);
         assert_eq!(
             result(call(&mut desktop, 4, "agent.receipt", params.clone())),
             opened
@@ -1057,6 +1102,28 @@ sys.stdin.readline()
         inventory["sessions"][0]["agent"]["conversation"],
         report["id"]
     );
+    assert_eq!(inventory["sessions"][0]["running"], true);
+    let legacy = call(
+        &mut desktop,
+        10,
+        "server.stop",
+        json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "boot": inventory["boot"], "inventory_revision": inventory["inventory_revision"]
+        }),
+    );
+    assert_eq!(
+        legacy["error"]["code"],
+        guild_session::server::rpc::INVENTORY_CHANGED,
+        "{legacy}"
+    );
+    let inventory = result(call(
+        &mut desktop,
+        11,
+        "server.work",
+        json!({"attachment":attached["attachment"]}),
+    ));
+    assert_eq!(inventory["affected_work"].as_array().unwrap().len(), 1);
     result(call(
         &mut desktop,
         5,
@@ -1856,6 +1923,65 @@ fn fixture_job(
 }
 
 #[test]
+fn eof_before_the_job_reservation_is_saved_refuses_only_the_new_job() {
+    use std::{fs, os::unix::fs::OpenOptionsExt, time::Instant};
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let cwd = state.path();
+        let shell = fixture_shell(&mut desktop, &attached, cwd, "read line");
+        let mut params = fixture_job(
+            &attached,
+            &shell,
+            cwd,
+            "pending",
+            "touch unexpected; read line",
+        );
+        // With a backup present the ordered writer reads the previous bytes before rename.
+        let fifo = cwd.join("server-jobs.json");
+        fs::write(cwd.join("server-jobs.json.bak"), []).unwrap();
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let request = json!({"jsonrpc":"2.0","id":4,"method":"job.start","params":params});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        let gate = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(gate) => break gate,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < until => {
+                    std::thread::yield_now()
+                }
+                Err(e) => panic!("reservation never reached the writer: {e}"),
+            }
+        };
+        drop(desktop);
+        fs::remove_file(&fifo).unwrap();
+        drop(gate);
+        let mut second = connect(socket);
+        managed_hello(&mut second);
+        let again = desktop_attachment(&mut second, writer.generation());
+        params["attachment"] = again["attachment"].clone();
+        let reply = call(&mut second, 5, "job.receipt", params);
+        assert_eq!(
+            reply["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED,
+            "{reply}"
+        );
+        let list = result(call(&mut second, 6, "session.list", json!({})));
+        assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(list["sessions"][0]["terminal"], shell);
+        assert_eq!(list["sessions"][0]["running"], true);
+        assert!(!cwd.join("unexpected").exists());
+    });
+}
+
+#[test]
 fn retained_job_streams_do_not_exhaust_live_terminals_and_release_frees_one_slot() {
     with_server(|state, socket, _| {
         let fixture = tempfile::tempdir().unwrap();
@@ -2626,13 +2752,13 @@ int main(int argc, char **argv) {
         }
     }
     assert!(installation::Replacement::acquire(&app).is_err());
-    let inventory = first_client.inventory().unwrap();
+    let inventory = first_client.work().unwrap();
     first_client
         .guarded_stop(inventory.boot, inventory.inventory_revision)
         .unwrap();
     assert!(first.exit().success());
     assert!(installation::Replacement::acquire(&app).is_err());
-    let inventory = second_client.inventory().unwrap();
+    let inventory = second_client.work().unwrap();
     second_client
         .guarded_stop(inventory.boot, inventory.inventory_revision)
         .unwrap();
@@ -2688,7 +2814,12 @@ fn a_saved_lifetime_applies_to_this_boot_and_survives_desktop_loss() {
             json!({"writer": writer.generation()}),
         )["result"]
             .clone();
-        let inventory = call(&mut desktop, 3, "session.list", json!({}))["result"].clone();
+        let inventory = result(call(
+            &mut desktop,
+            3,
+            "server.work",
+            json!({"attachment":attached["attachment"]}),
+        ));
         let reply = call(
             &mut desktop,
             4,
@@ -4067,6 +4198,19 @@ fn stopping_requires_the_displayed_inventory_and_reaps_the_owned_job() {
         assert_eq!(unsafe { libc::kill(job, 0) }, 0);
         let inventory = result(call(&mut desktop, 6, "session.list", json!({})));
         assert_eq!(inventory["sessions"][0]["name"], "Background job");
+        stop["operation"] = operation(&attached);
+        stop["inventory_revision"] = inventory["inventory_revision"].clone();
+        assert_eq!(
+            call(&mut desktop, 7, "server.stop", stop.clone())["error"]["code"],
+            -32010
+        );
+        let inventory = result(call(
+            &mut desktop,
+            8,
+            "server.work",
+            json!({"attachment":attached["attachment"]}),
+        ));
+        assert_eq!(inventory["affected_work"][0]["name"], "Background job");
         stop["operation"] = operation(&attached);
         stop["inventory_revision"] = inventory["inventory_revision"].clone();
         assert_eq!(

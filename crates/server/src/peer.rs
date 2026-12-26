@@ -74,6 +74,7 @@ pub(crate) struct Peer {
     pub stop: Arc<Stop>,
     attached: Arc<AtomicBool>,
     grants: Arc<Grants>,
+    socket: std::os::unix::net::UnixStream,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -104,8 +105,8 @@ impl Peer {
             Interruptible::new(peer.stream.try_clone()?, stop.clone())?
                 .with_deadline(read_deadline.clone()),
         );
-        let mut output =
-            Interruptible::new(peer.stream, stop.clone())?.with_deadline(write_deadline.clone());
+        let mut output = Interruptible::new(peer.stream.try_clone()?, stop.clone())?
+            .with_deadline(write_deadline.clone());
         let accepted_at = Instant::now();
         let grants = Arc::new(Grants(Mutex::new(Some(Vec::new()))));
         let worker_grants = Arc::clone(&grants);
@@ -236,12 +237,42 @@ impl Peer {
             stop,
             attached,
             grants,
+            socket: peer.stream,
             worker: Some(worker),
         })
     }
 
     pub fn mark_attached(&self) {
         self.attached.store(true, Ordering::Release);
+    }
+
+    // A worker waiting for the owner or the IDE cannot observe EOF itself. Only
+    // ended() permits joining it; qualification must not drain its next frame.
+    pub fn connected(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        if self.ended() || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut fd = libc::pollfd {
+            fd: self.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&mut fd, 1, 0) } {
+            0 => true,
+            1 if fd.revents == libc::POLLIN => {
+                let mut byte = 0u8;
+                unsafe {
+                    libc::recv(
+                        fd.fd,
+                        (&raw mut byte).cast(),
+                        1,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    ) > 0
+                }
+            }
+            _ => false,
+        }
     }
 
     pub fn ended(&self) -> bool {

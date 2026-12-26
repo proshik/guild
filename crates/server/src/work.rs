@@ -89,14 +89,10 @@ impl Owner<'_> {
         revision: u64,
     ) -> Result<serde_json::Value, Failure> {
         let current = self.work()?;
-        let incomplete = self
-            .interactive
-            .is_some_and(|a| a.peer == peer && a.work_revision != Some(revision))
-            && (self.preparing.is_some()
-                || current
-                    .affected_work
-                    .iter()
-                    .any(|r| r.kind == WorkKind::Job));
+        let incomplete = !peer.is_nil()
+            && !self
+                .interactive
+                .is_some_and(|a| a.peer == peer && a.work_revision == Some(revision));
         if incomplete || boot != current.boot || revision != current.inventory_revision {
             return Err((
                 rpc::INVENTORY_CHANGED,

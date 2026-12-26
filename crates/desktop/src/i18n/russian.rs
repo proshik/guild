@@ -1247,6 +1247,8 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::LogHistory => "История",
         Text::LogMessage => "Сообщение",
         Text::LogPanels => "Панели",
+        Text::LogAnyBranch => "Все",
+        Text::LogAnyDate => "Любая",
         Text::LogFilters => "Фильтры",
         Text::LogCopySelection => "Копировать выделение",
         Text::DiffViewTitle => "Вид дифа",

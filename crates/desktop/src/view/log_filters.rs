@@ -38,8 +38,18 @@ impl Pane {
 }
 
 impl Root {
-    pub(crate) fn render_log_controls(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        self.log()?;
+    pub(crate) fn render_log_controls(
+        &self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let state = self.log()?;
+        if matches!(
+            state.error,
+            Some(crate::git::GitError::NoGit | crate::git::GitError::NoRepository)
+        ) {
+            return None;
+        }
         let layout = self.log_geometry();
         let theme = self.theme;
         let ui = self.ui();
@@ -49,6 +59,62 @@ impl Root {
             .gap(space::TREE_INSET)
             .text_size(theme::size::META)
             .text_color(rgb(theme.text.secondary));
+        let controls = controls.when(state.fragment_text().is_some(), |bar| {
+            let label = ui.text(Text::LogCopySelection);
+            let compact = layout.width < space::LOG_COPY_WIDE.0 * crate::scale::BASE;
+            bar.child(
+                div()
+                    .id("log-copy-selection")
+                    .debug_selector(|| "log-copy-selection".into())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(space::TREE_GAP)
+                    .h(space::HEAD_TAB)
+                    .px(space::CHIP_PADDING)
+                    .rounded(theme::radius::STATUS_BUTTON)
+                    .bg(rgb(theme.accent.patina_bg))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::control_hover_lit(theme)))
+                    .hint(label, theme)
+                    .child(
+                        crate::icons::toolbar("ui/menu-copy.svg")
+                            .text_color(rgb(theme.text.secondary)),
+                    )
+                    .when(!compact, |button| {
+                        button.child(label).children(
+                            window
+                                .highest_precedence_binding_for_action_in(
+                                    &crate::actions::Copy,
+                                    &state.fragment_focus,
+                                )
+                                .map(|binding| {
+                                    crate::actions::printed(
+                                        &binding
+                                            .keystrokes()
+                                            .iter()
+                                            .map(ToString::to_string)
+                                            .collect::<Vec<_>>()
+                                            .join(" "),
+                                    )
+                                }),
+                        )
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                        window.prevent_default()
+                    })
+                    .on_click(cx.listener(|root, _, _, cx| root.copy_fragment(cx))),
+            )
+            .when(!compact, |d| {
+                d.child(
+                    div()
+                        .mx(space::CARD_GAP)
+                        .w(px(1.))
+                        .h(space::HEAD_ICON)
+                        .bg(rgb(theme.surface.divider)),
+                )
+            })
+        });
         Some(
             if !layout.wide {
                 controls.child(self.log_dropdown(true, layout.width, cx))
@@ -156,8 +222,7 @@ impl Root {
         width: f32,
         cx: &mut Context<Root>,
     ) -> gpui::AnyElement {
-        let compact =
-            width < (space::LOG_DETAIL + space::LOG_SUMMARY_MIN * 2.).0 * crate::scale::BASE;
+        let compact = width < space::LOG_FILTERS_WIDE.0 * crate::scale::BASE;
         div()
             .flex_none()
             .flex()
@@ -188,6 +253,9 @@ impl Root {
 
         div()
             .id("log-branch-field")
+            .flex_1()
+            .min_w_0()
+            .debug_selector(|| "log-branch-field".into())
             .h(theme::space::HEAD_TAB)
             .flex()
             .items_center()
@@ -195,10 +263,6 @@ impl Root {
             .rounded(theme::radius::ROW)
             .bg(rgb(theme.surface.inset))
             .cursor_pointer()
-            .when(
-                self.log_typing() == crate::root::log::Typing::Branch,
-                |field| field.border_1().border_color(rgb(theme.accent.brass)),
-            )
             .text_size(theme::size::META)
             .text_color(rgb(if empty {
                 theme.text.faint
@@ -219,6 +283,7 @@ impl Root {
                     }),
                 )
                 .placeholder(ui.text(Text::LogBranchSearch))
+                .keep_hint()
                 .list()
                 .when(
                     self.log_typing() == crate::root::log::Typing::Branch,
@@ -254,10 +319,6 @@ impl Root {
             .rounded(theme::radius::ROW)
             .bg(rgb(theme.surface.inset))
             .cursor_pointer()
-            .when(
-                self.log_typing() == crate::root::log::Typing::Filter,
-                |field| field.border_1().border_color(rgb(theme.accent.brass)),
-            )
             .text_size(theme::size::META)
             .text_color(rgb(if empty {
                 theme.text.faint
@@ -273,6 +334,7 @@ impl Root {
                     }),
                 )
                 .placeholder(ui.text(Text::LogSearch))
+                .keep_hint()
                 .list()
                 .when(
                     self.log_typing() == crate::root::log::Typing::Filter,
@@ -308,7 +370,7 @@ impl Root {
                 // cross; `HEAD` is a choice like any branch and does.
                 crate::git::Scope::All => (
                     Text::LogBranchFilter,
-                    ui.text(Text::LogAllBranches).to_owned(),
+                    ui.text(Text::LogAnyBranch).to_owned(),
                     false,
                 ),
                 crate::git::Scope::Head => (
@@ -335,7 +397,7 @@ impl Root {
                 ),
                 None => (
                     Text::LogDateFilter,
-                    ui.text(Text::LogAnyTime).to_owned(),
+                    ui.text(Text::LogAnyDate).to_owned(),
                     false,
                 ),
             },
@@ -391,7 +453,8 @@ impl Root {
                     .child(
                         div()
                             .text_color(rgb(theme.text.secondary))
-                            .truncate()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .child(format!("{}:", ui.text(name))),
                     )
                     .child(
@@ -402,7 +465,7 @@ impl Root {
                                 theme.text.primary
                             }))
                             .truncate()
-                            .child(value),
+                            .child(self.log_text(("log-filter-value", slot), value, cx)),
                     )
                     // A cross where the chevron is, once the filter is
                     // set: taking a narrowing off is a gesture of its own,

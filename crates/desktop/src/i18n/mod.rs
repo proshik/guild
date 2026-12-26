@@ -1091,6 +1091,8 @@ labels! {
     LogMessage,
     LogPanels,
     LogFilters,
+    LogAnyBranch,
+    LogAnyDate,
     LogCopySelection,
     // The diff view
     DiffViewTitle,

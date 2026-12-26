@@ -69,8 +69,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if let Ok(branches) = result {
-            self.branch_lists
-                .insert(project, in_reading_order(branches));
+            let branches = in_reading_order(branches);
+            if let Some(log) = self.logs.get_mut(&project)
+                && self.branch_lists.get(&project) != Some(&branches)
+            {
+                log.fragment = None;
+            }
+            self.branch_lists.insert(project, branches);
             // The list the highlight was counted against has just been
             // replaced: a branch deleted under it leaves it past the end.
             if self.active_project == Some(project) && self.branch_popup_open() {

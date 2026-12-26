@@ -29,10 +29,10 @@ Make room for history, the changed files or the message without fighting an invi
 
 ## Acceptance
 
-- [ ] With saved widths 200 and 320 in a 700-point Log, dragging the visible 140-point branch edge left by two immediately shows 138. At either limit reversing moves immediately. Scale and container changes, release outside and double-click reset work on all three edges. A 9-point target adds no space to its 1-point line.
-- [ ] When a project reopens it remembers sizes and four independent visibility choices. Legacy state opens. No selection reserves no details space, and changing scope or losing a selection cannot strand the user without history. The last available pane stays.
-- [ ] In the bottom dock one toolbar lines up the searches, three filters and Files count/tree actions. History starts with ancestry and ends with refs, date and author. The message has its own ground, full-width rule, hash copy action, subject, wrapped body and metadata. Narrow docks retain filters and the Panels menu. Keyboard navigation, folding, multi-selection and empty results still work.
-- [ ] Dragging across displayed branch, history, tree or message text selects a Unicode fragment; Cmd+C and Copy selection copy that fragment, including hard line breaks. Clicks and modifier clicks still select or open. Escape, focus, data and project changes cannot leave stale copy targets. Text fields own editing; file selection still copies paths when there is no fragment.
+- [x] With saved widths 200 and 320 in a 700-point Log, dragging the visible 140-point branch edge left by two immediately shows 138. At either limit reversing moves immediately. Scale and container changes, release outside and double-click reset work on all three edges. A 9-point target adds no space to its 1-point line.
+- [x] When a project reopens it remembers sizes and four independent visibility choices. Legacy state opens. No selection reserves no details space, and changing scope or losing a selection cannot strand the user without history. The last available pane stays.
+- [x] In the bottom dock one toolbar lines up the searches, three filters and Files count/tree actions. History starts with ancestry and ends with refs, date and author. The message has its own ground, full-width rule, hash copy action, subject, wrapped body and metadata. Narrow docks retain filters and the Panels menu. Keyboard navigation, folding, multi-selection and empty results still work.
+- [x] Dragging across displayed branch, history, tree or message text selects a Unicode fragment; Cmd+C and Copy selection copy that fragment, including hard line breaks. Clicks and modifier clicks still select or open. Escape, focus, data and project changes cannot leave stale copy targets. Text fields own editing; file selection still copies paths when there is no fragment.
 
 ## Design
 
@@ -42,12 +42,14 @@ Use the approved [Git Log proposals](https://design.penpot.app/#/workspace?team-
 
 - [x] Pin the stuck drag in a production Root fixture. Share the visible layout between drawing and dragging; store project sizes and visibility, with legacy fallback. The 700-point case uses a side dock: the window minimum prevents a 714-point frame from being a reliable test of a 700-point bottom dock.
 - [x] Exercise visibility and filter access; implement the responsive dock, toolbars, history and details, including EN/RU strings and measures. Exercise all 15 nonempty configurations, the side dock and a changed font scale on a mounted Root.
-- [ ] Exercise fragment gestures, then implement selection, copy and invalidation. Compare isolated native fixtures with the approved views, update §6.13 and Unreleased, and run the workspace checks.
-- [ ] Record any lasting decisions or state that none arose.
+- [x] Exercise fragment gestures, then implement selection, copy and invalidation. Compare isolated native fixtures with the approved views, update §6.13 and Unreleased, and run the workspace checks.
+- [x] No new cross-project decision arose. The Log-specific measures and interaction rules are in §6.13.
 
 ## Checks
 
-Run targeted session, layout and isolated GPUI regressions, a background native preview and `just check` with disposable state and no global hooks. Use GPUI's private test clipboard for copy assertions, never the person's pasteboard.
+The isolated GPUI suite exercises actual down, move, release, click and key dispatch on Root. It covers all 15 nonempty pane combinations, project reload, scale, minimal dimensions, filter access, wrapping, Unicode and copy routing through the test clipboard. The native check used a hidden diagnostic window and a disposable project. Frames at 1440, 820 and 494 points were compared to the proposals; pointer dispatch moved the 700-point Log’s edges from 140 to 138, and the wide Log’s details from 442 to 462 and message from 144 to 164 and back. The native probe did not touch the system clipboard.
+
+The first native frames exposed a 16-point branch search field and clipped metadata at the minimum dock width. The field fills the padded column; below 320 history points the chip yields, and below 240 only graph and subject remain. At the minimum dock height the details scroll instead of collapsing a pane to zero. Run `just check` with disposable state and global hooks disabled.
 
 ## Limits / non-goals
 

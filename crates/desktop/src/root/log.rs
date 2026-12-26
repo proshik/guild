@@ -19,6 +19,8 @@ use guild_session::{Base, ProjectId};
 use crate::Root;
 use crate::git::GitError;
 use crate::git::log::{Commit, FileChange};
+mod fragment;
+pub(crate) use fragment::Cell;
 mod reveal;
 pub(crate) use reveal::{Navigation, PageReply, RevealReply};
 
@@ -52,6 +54,8 @@ pub(crate) enum Typing {
 /// One project's log as the window holds it.
 pub(crate) struct LogState {
     pub viewport: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
+    pub fragment: Option<fragment::Fragment>,
+    pub fragment_focus: FocusHandle,
     pub reveal_history: bool,
     pub epoch: u64,
     pub navigation: Option<Navigation>,
@@ -93,6 +97,7 @@ pub(crate) struct LogState {
     pub in_flight: bool,
     /// Immutable inspection key: selected hashes in displayed log order.
     pub opened: Option<String>,
+    pub opened_index: usize,
     pub selection: crate::push_dialog::Selection,
     pub cursor: Option<String>,
     /// Files cached by immutable inspection key, once answered.
@@ -122,6 +127,8 @@ impl Root {
         self.logs.insert(
             project,
             LogState {
+                fragment: None,
+                fragment_focus: cx.focus_handle(),
                 reveal_history: false,
                 viewport: Default::default(),
                 epoch: 0,
@@ -140,6 +147,7 @@ impl Root {
                 exhausted: false,
                 in_flight: false,
                 opened: None,
+                opened_index: 0,
                 selection: Default::default(),
                 cursor: None,
                 files: HashMap::new(),
@@ -228,6 +236,9 @@ impl Root {
             return;
         };
         state.in_flight = false;
+        if skip == 0 || result.is_err() {
+            state.fragment = None;
+        }
         match result {
             Ok(page) => {
                 let short = page.len() < PAGE;
@@ -270,6 +281,7 @@ impl Root {
     ) {
         if let Some(state) = self.logs.get_mut(&project) {
             if state.opened.as_ref() == Some(&sha) {
+                state.fragment = None;
                 match &result {
                     Ok(files) => state.file_tree.refresh(files),
                     // Hide stale rows/selection during an error, but retain the last
@@ -294,7 +306,12 @@ impl Root {
         let Some(project) = self.active_project else {
             return;
         };
-        if !self.select_log_commit(project, sha, modifiers.platform, modifiers.shift) {
+        if !self.select_log_commit(
+            project,
+            sha,
+            modifiers.platform || modifiers.control,
+            modifiers.shift,
+        ) {
             return;
         }
         let focus = self.logs[&project].focus.clone();
@@ -324,6 +341,7 @@ impl Root {
         if !shas.contains(&sha) {
             return false;
         }
+        state.fragment = None;
         state.selection.click(sha, &shas, toggle, extend);
         state.cursor = Some(sha.to_owned());
         state.sync_selection();
@@ -441,6 +459,7 @@ impl Root {
         let Some(state) = self.logs.get_mut(&project) else {
             return;
         };
+        state.fragment = None;
         change(state);
         state.reveal_history = true;
         state.navigation = None;
@@ -494,6 +513,9 @@ impl Root {
         if let Ok(branches) = branches
             && let Some(state) = self.logs.get_mut(&project)
         {
+            if state.opened.as_ref() == Some(&sha) && state.contains.get(&sha) != Some(&branches) {
+                state.fragment = None;
+            }
             state.contains.insert(sha, branches);
         }
     }
@@ -632,11 +654,14 @@ impl Root {
             return;
         };
         let rows = state.file_paths();
-        state
-            .file_selection
-            .click(path, &rows, modifiers.platform, modifiers.shift);
+        state.file_selection.click(
+            path,
+            &rows,
+            modifiers.platform || modifiers.control,
+            modifiers.shift,
+        );
         let focus = state.file_focus.clone();
-        if !modifiers.platform && !modifiers.shift {
+        if !modifiers.platform && !modifiers.control && !modifiers.shift {
             self.open_diff(
                 Some(path.to_path_buf()),
                 Base::Commit(sha.to_owned()),
@@ -782,6 +807,12 @@ impl LogState {
         {
             self.cursor = self.selection.shas.first().cloned();
         }
+        // A refresh may move the same commit without changing the comparison key.
+        self.opened_index = key
+            .as_deref()
+            .and_then(|key| key.split(',').next())
+            .and_then(|first| shas.iter().position(|sha| *sha == first))
+            .unwrap_or_default();
         if key == self.opened {
             return;
         }
@@ -815,6 +846,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if let Some(state) = self.active_project.and_then(|p| self.logs.get_mut(&p)) {
+            state.fragment = None;
             state.file_tree.toggle(key);
             state.file_selection.retain(&state.file_paths());
             state.speed = None;
@@ -837,6 +869,7 @@ impl Root {
 
     fn fold_log_files(&mut self, expand: bool, cx: &mut Context<Self>) {
         if let Some(state) = self.active_project.and_then(|p| self.logs.get_mut(&p)) {
+            state.fragment = None;
             if expand {
                 state.file_tree.expand_all();
             } else {

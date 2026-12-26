@@ -1253,6 +1253,8 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::LogHistory => "History",
         Text::LogMessage => "Message",
         Text::LogPanels => "Panels",
+        Text::LogAnyBranch => "All",
+        Text::LogAnyDate => "All",
         Text::LogFilters => "Filters",
         Text::LogCopySelection => "Copy selection",
         Text::DiffViewTitle => "Diff view",

@@ -107,6 +107,15 @@ impl Render for Root {
         #[cfg(feature = "adaptive-terminal-refresh")]
         self.sync_terminal_visibility(window, cx);
         self.settle_speed_search();
+        // A data reply can retire a passage without a pointer or key event.
+        if let Some(log) = self.log()
+            && log.fragment.is_none()
+            && log.fragment_focus.is_focused(window)
+            && self.tool_is_up(guild_session::Tool::Git)
+            && self.git_face() == guild_session::GitFace::Log
+        {
+            window.focus(&log.focus, cx);
+        }
         self.enforce_frame_minimum(window, cx);
         self.viewport = window.viewport_size();
         self.scale_factor = window.scale_factor();

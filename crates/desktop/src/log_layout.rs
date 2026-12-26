@@ -51,6 +51,7 @@ pub(crate) struct Geometry {
     pub details: f32,
     pub message: f32,
     pub stack_height: f32,
+    pub min_details: f32,
     pub history: bool,
     pub files: bool,
     pub message_up: bool,
@@ -110,9 +111,13 @@ impl Geometry {
             (height / scale / f32::from(units)).max(base(space::LOG_TOOLBAR + space::LOG_ROW * 2.));
         let detail_height = if wide { height / scale } else { unit * 2. };
         let (min, max) = Columns::MESSAGE_BOUNDS;
-        let message_limit = (detail_height
-            - base(space::LOG_TOOLBAR + space::TREE_ROW + space::TREE_INSET * 2.))
-        .clamp(0., max);
+        let files_min = base(space::LOG_TOOLBAR + space::TREE_ROW + space::TREE_INSET * 2.);
+        let min_details = if files && message_up {
+            files_min + min
+        } else {
+            files_min
+        };
+        let message_limit = (detail_height - files_min).clamp(min, max);
         Self {
             wide,
             width,
@@ -125,7 +130,8 @@ impl Geometry {
             branches: branches * scale,
             details: details * scale,
             stack_height: unit * scale,
-            message: view.message.clamp(min.min(message_limit), message_limit) * scale,
+            min_details: min_details * scale,
+            message: view.message.clamp(min, message_limit) * scale,
             branch_limit,
             detail_limit,
             message_limit,
@@ -178,18 +184,12 @@ impl Geometry {
                 Columns::DETAILS_BOUNDS.0,
                 self.detail_limit,
             ),
-            Column::LogMessage
-                if self.files
-                    && self.message_up
-                    && self.message_limit >= Columns::MESSAGE_BOUNDS.0 =>
-            {
-                (
-                    &mut view.message,
-                    self.message,
-                    Columns::MESSAGE_BOUNDS.0,
-                    self.message_limit,
-                )
-            }
+            Column::LogMessage if self.files && self.message_up => (
+                &mut view.message,
+                self.message,
+                Columns::MESSAGE_BOUNDS.0,
+                self.message_limit,
+            ),
             _ => return,
         };
         *value = ((visible + delta) / self.scale).clamp(min, limit);

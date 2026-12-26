@@ -15,6 +15,9 @@ would notice adds its line under `Unreleased` in its own branch.
 - Keep `guild overlay` text, titles and hidden state when reopening Guild while the experimental session server is running.
 - In Experimental server mode, reconnect to the same terminal jobs and their output after reopening Guild. Hiding a job keeps it running, and Terminal Jobs can still show its output or open its saved archive.
 
+### Changed
+- Git Log now remembers which panes you show and how you size them in each project. Drag over text to copy a passage, or copy the full commit hash beside the message.
+
 ## [nightly-2026-12-16-d08fb45c] - 2026-12-16
 
 ### Added

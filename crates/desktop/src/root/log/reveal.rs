@@ -40,6 +40,7 @@ impl Root {
         let Some(state) = self.logs.get_mut(&project) else {
             return;
         };
+        state.fragment = None;
         state.reveal_history = true;
         state.epoch += 1;
         let intent = Navigation {
@@ -78,6 +79,7 @@ impl Root {
         if state.epoch != reply.intent.epoch || state.navigation.as_ref() != Some(&reply.intent) {
             return;
         }
+        state.fragment = None;
         state.navigation = None;
         state.in_flight = false;
         state.exhausted = true;
@@ -106,6 +108,7 @@ impl Root {
             .click(&commit.sha, &[commit.sha.as_str()], false, false);
         state.cursor = Some(commit.sha.clone());
         state.opened = Some(commit.sha.clone());
+        state.opened_index = 0;
         state.commits = vec![commit];
         state.graph = std::rc::Rc::new(crate::log_graph::Graph::of(&state.commits));
         state.scroll.scroll_to_item(0, ScrollStrategy::Top);

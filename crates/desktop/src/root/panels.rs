@@ -291,6 +291,7 @@ impl Root {
         }
         let mut view = self.log_preferences();
         let state = self.logs.get_mut(&id).unwrap();
+        state.fragment = None;
         match pane {
             Pane::Branches => view.hide_branches = geometry.checked(pane),
             Pane::History => {

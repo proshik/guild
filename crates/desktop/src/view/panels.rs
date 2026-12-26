@@ -170,7 +170,7 @@ impl Root {
                 Text::PanelLogEmpty,
                 self.render_git_tool(window, cx),
                 if self.git_face() == guild_session::GitFace::Log {
-                    self.render_log_controls(cx)
+                    self.render_log_controls(window, cx)
                 } else {
                     match self.log_scope() {
                         crate::git::Scope::All => None,

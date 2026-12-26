@@ -15,6 +15,54 @@ use crate::view::tooltip::Hint as _;
 use crate::{Root, icons, theme};
 
 impl Root {
+    pub(crate) fn log_text(
+        &self,
+        cell: crate::root::log::Cell,
+        value: String,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let log = self.log().expect("mounted Log");
+        let text: SharedString = value.into();
+        let styled = if let Some(range) = log.highlight(cell, &text) {
+            gpui::StyledText::new(text.clone()).with_highlights([(
+                range,
+                gpui::HighlightStyle {
+                    background_color: Some(
+                        rgb(self.theme.accent.patina)
+                            .opacity(theme::alpha::LOG_SELECTION)
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+            )])
+        } else if cell.0 == "log-file-name"
+            && let Some(speed) = &log.speed
+        {
+            crate::view::speed_search::label(text.to_string(), &speed.query, self.theme)
+        } else {
+            gpui::StyledText::new(text.clone())
+        };
+        let layout = styled.layout().clone();
+        div()
+            .min_w_0()
+            .debug_selector(move || format!("{}-{}", cell.0, cell.1))
+            .cursor_text()
+            .child(styled)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |root, event: &gpui::MouseDownEvent, window, cx| {
+                    root.begin_fragment(
+                        cell,
+                        text.clone(),
+                        layout.clone(),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+    }
+
     /// The log of the active project as the panel's body, or `None` when
     /// there is nothing to list yet.
     pub(crate) fn render_log(
@@ -51,7 +99,7 @@ impl Root {
         };
         let theme = self.theme;
         let ui = self.ui();
-        let family: SharedString = self.code_font.clone();
+        let mono = self.code_font.clone();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -61,9 +109,12 @@ impl Root {
 
         let geometry = self.log_geometry();
         let count = state.commits.len();
+        let history_width = geometry.history_width();
+        let metadata = history_width >= crate::log_layout::COMMITS_MIN;
+        let show_refs = history_width >= space::LOG_DETAIL.0 * crate::scale::BASE;
         let focus = state.focus.clone();
         let scroll = state.scroll.clone();
-        let mono = family.clone();
+
         let graph = state.graph.clone();
 
         let list = uniform_list(
@@ -75,7 +126,9 @@ impl Root {
                 if range.end >= count {
                     root.ask_log_page(project);
                 }
-                let state = &root.logs[&project];
+                let Some(state) = root.logs.get(&project) else {
+                    return Vec::new();
+                };
                 range
                     .filter_map(|index| {
                         let row = state.commits.get(index)?;
@@ -116,41 +169,64 @@ impl Root {
                                         .truncate()
                                         .text_size(theme::size::UI)
                                         .text_color(rgb(theme.text.primary))
-                                        .child(row.summary.clone()),
+                                        .child(root.log_text(
+                                            ("log-summary", index),
+                                            row.summary.clone(),
+                                            cx,
+                                        )),
                                 )
-                                .children((!refs.is_empty()).then(|| {
-                                    div()
-                                        .flex_none()
-                                        .max_w(gpui::relative(theme::space::LOG_REFS_FRACTION))
-                                        .flex_shrink(1.0)
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .child(ref_chip(&refs, opened, theme))
-                                }))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_size(theme::size::META)
-                                        .text_color(rgb(if opened {
-                                            theme.text.secondary
-                                        } else {
-                                            theme.text.faint
+                                .when(metadata, |row_view| {
+                                    row_view
+                                        .children((show_refs && !refs.is_empty()).then(|| {
+                                            div()
+                                                .flex_none()
+                                                .max_w(gpui::relative(
+                                                    theme::space::LOG_REFS_FRACTION,
+                                                ))
+                                                .flex_shrink(1.0)
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .child(ref_chip(
+                                                    root.log_text(("log-ref", index), refs, cx),
+                                                    opened,
+                                                    theme,
+                                                ))
                                         }))
-                                        .child(ui.commit_date(row.time, now, offset)),
-                                )
-                                .child(
-                                    div()
-                                        .w(gpui::relative(space::LOG_AUTHOR_FRACTION))
-                                        .max_w(space::LOG_AUTHOR)
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_right()
-                                        .text_size(theme::size::META)
-                                        .text_color(rgb(theme.text.secondary))
-                                        .child(row.author.clone()),
-                                )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_weight(gpui::FontWeight::NORMAL)
+                                                .font_family(mono.clone())
+                                                .text_size(theme::size::META)
+                                                .text_color(rgb(if opened {
+                                                    theme.text.secondary
+                                                } else {
+                                                    theme.text.faint
+                                                }))
+                                                .child(root.log_text(
+                                                    ("log-date", index),
+                                                    ui.commit_date(row.time, now, offset),
+                                                    cx,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(gpui::relative(space::LOG_AUTHOR_FRACTION))
+                                                .max_w(space::LOG_AUTHOR)
+                                                .min_w_0()
+                                                .truncate()
+                                                .flex()
+                                                .justify_end()
+                                                .text_size(theme::size::META)
+                                                .text_color(rgb(theme.text.secondary))
+                                                .child(root.log_text(
+                                                    ("log-author", index),
+                                                    row.author.clone(),
+                                                    cx,
+                                                )),
+                                        )
+                                })
                                 .on_mouse_down(
                                     gpui::MouseButton::Right,
                                     cx.listener({
@@ -210,7 +286,8 @@ impl Root {
             .min_h_0()
             .min_w_0()
             .flex()
-            .when(!wide, |d| d.flex_col().overflow_y_scroll())
+            .overflow_y_scroll()
+            .when(!wide, |d| d.flex_col())
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(|root, event: &gpui::MouseDownEvent, window, cx| {
@@ -286,6 +363,32 @@ impl Root {
                 .flex_1()
                 .min_h_0()
                 .child(columns)
+                .child(
+                    div()
+                        .absolute()
+                        .size_0()
+                        .track_focus(&state.fragment_focus)
+                        .on_action(cx.listener(|root, _: &crate::actions::Copy, _, cx| {
+                            root.copy_fragment(cx)
+                        }))
+                        .on_action(cx.listener(
+                            |root, _: &crate::actions::ClosePanel, window, cx| {
+                                root.clear_fragment(window, cx);
+                                cx.stop_propagation();
+                            },
+                        ))
+                        .on_key_down(cx.listener(|root, e: &gpui::KeyDownEvent, window, cx| {
+                            root.clear_fragment(window, cx);
+                            if e.keystroke.key == "escape" || root.log_files_key(e, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        })),
+                )
+                .child(super::resize::capture(
+                    cx,
+                    Self::fragment_move,
+                    Self::fragment_release,
+                ))
                 .child(super::overlay_viewport::measure(state.viewport.clone(), cx))
                 .when(geometry.branch_edge(), |log| {
                     log.child(self.render_column_grip(Column::LogBranches, geometry.branches, cx))
@@ -373,7 +476,8 @@ impl Root {
                         row.text_color(rgb(theme.text.secondary))
                     })
                     .hover(|row| row.bg(crate::theme::control_hover(theme, theme.surface.panel)))
-                    .child(ui.text(Text::LogHeadRow))
+                    .truncate()
+                    .child(self.log_text(("log-head", 0), ui.text(Text::LogHeadRow).to_owned(), cx))
                     .on_click(cx.listener(|root, _event, _window, cx| {
                         cx.stop_propagation();
                         root.show_branch_log(crate::git::Scope::Head, cx);
@@ -476,7 +580,7 @@ impl Root {
                                 } else {
                                     theme.text.secondary
                                 }))
-                                .child(branch.name),
+                                .child(self.log_text(("log-branch-name", index), branch.name, cx)),
                         )
                 })
             }))
@@ -491,10 +595,7 @@ impl Root {
     ) -> Option<gpui::AnyElement> {
         let state = self.log()?;
         let sha = state.opened.clone()?;
-        let commit = state
-            .commits
-            .iter()
-            .find(|c| c.sha == sha.split(',').next().unwrap_or_default())?;
+        let commit = state.commits.get(state.opened_index)?;
         let multiple = state.selection.shas.len() > 1;
         let theme = self.theme;
         let ui = self.ui();
@@ -502,11 +603,7 @@ impl Root {
 
         // Blue while the files have the keys — decision 54.
         let focused = crate::view::tree::keys_in(&state.file_focus, window, cx);
-        let query = state
-            .speed
-            .as_ref()
-            .map(|s| s.query.clone())
-            .unwrap_or_default();
+
         let count = state
             .files
             .get(&sha)
@@ -521,144 +618,101 @@ impl Root {
             // single-child directories are collapsed —
             // `crates/desktop/tests/all` on one row rather than four rows
             // of nothing but a name.
-            Some(Ok(files)) => div()
-                .id("log-files-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&state.file_scroll)
-                .flex()
-                .flex_col()
-                // The project itself, with everything the commit touched.
-                // The first row: it answers *how big is this commit*
-                // before the eye has read a single path.
-                .child(
-                    div()
-                        .id("log-files-root")
-                        .map(|row| {
-                            crate::view::tree::ground(
-                                row,
-                                theme,
-                                None,
-                                theme::Selected::No,
-                                theme.surface.app,
+            Some(Ok(files)) => {
+                div()
+                    .id("log-files-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&state.file_scroll)
+                    .flex()
+                    .flex_col()
+                    // The project itself, with everything the commit touched.
+                    // The first row: it answers *how big is this commit*
+                    // before the eye has read a single path.
+                    .child(
+                        div()
+                            .id("log-files-root")
+                            .map(|row| {
+                                crate::view::tree::ground(
+                                    row,
+                                    theme,
+                                    None,
+                                    theme::Selected::No,
+                                    theme.surface.app,
+                                )
+                            })
+                            .on_click(cx.listener(|root, _, window, cx| {
+                                cx.stop_propagation();
+                                root.toggle_log_directory(None, window, cx);
+                            }))
+                            .w_full()
+                            .h(theme::space::TREE_ROW)
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(theme::space::TREE_GAP)
+                            .px(theme::space::TREE_PADDING + theme::space::TREE_INSET)
+                            .child(
+                                icons::chevron(!state.file_tree.root_folded)
+                                    .text_color(rgb(theme.text.tertiary)),
                             )
-                        })
-                        .on_click(cx.listener(|root, _, window, cx| {
-                            cx.stop_propagation();
-                            root.toggle_log_directory(None, window, cx);
-                        }))
-                        .w_full()
-                        .h(theme::space::TREE_ROW)
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(theme::space::TREE_GAP)
-                        .px(theme::space::TREE_PADDING + theme::space::TREE_INSET)
-                        .child(
-                            icons::chevron(!state.file_tree.root_folded)
-                                .text_color(rgb(theme.text.tertiary)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(theme::size::UI)
-                                .text_color(rgb(theme.text.primary))
-                                .child(self.active_project_name()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(theme::size::META)
-                                .text_color(rgb(theme.text.faint))
-                                .child(files.len().to_string()),
-                        ),
-                )
-                .children(
-                    state
-                        .file_tree
-                        .visible()
-                        .into_iter()
-                        .cloned()
-                        .enumerate()
-                        .map(|(index, row)| match row {
-                            crate::files_tree::Row::Directory {
-                                path,
-                                files,
-                                depth,
-                                key,
-                            } => div()
-                                .id(("log-directory", index))
-                                .map(|row| {
-                                    crate::view::tree::ground(
-                                        row,
-                                        theme,
-                                        None,
-                                        theme::Selected::No,
-                                        theme.surface.app,
-                                    )
-                                })
-                                .child(
-                                    icons::chevron(!state.file_tree.folded.contains(&key))
-                                        .text_color(rgb(theme.text.tertiary)),
-                                )
-                                .on_click(cx.listener(move |root, _, window, cx| {
-                                    cx.stop_propagation();
-                                    root.toggle_log_directory(Some(&key), window, cx);
-                                }))
-                                .w_full()
-                                .h(theme::space::TREE_ROW)
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(theme::space::TREE_GAP)
-                                .pl(theme::space::TREE_PADDING
-                                    + theme::space::TREE_INSET
-                                    + theme::space::TREE_INDENT * (depth as f32 + 1.0))
-                                .pr(theme::space::TREE_PADDING + theme::space::TREE_INSET)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(theme::size::UI)
-                                        .text_color(rgb(theme.text.secondary))
-                                        .child(path),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(theme::size::META)
-                                        .text_color(rgb(theme.text.faint))
-                                        .child(files.to_string()),
-                                )
-                                .into_any_element(),
-                            crate::files_tree::Row::File {
-                                name,
-                                path,
-                                from,
-                                mark,
-                                depth,
-                            } => {
-                                let stem = icons::for_file(&name, palette);
-                                let sha = sha.clone();
-                                let opens = path.clone();
-                                let selected = state.file_selection.contains(&path);
-                                let beside = from
-                                    .map(|from| format!("\u{2190} {}", from.display()))
-                                    .unwrap_or_default();
+                            .child(
                                 div()
-                                    .id(("log-file", index))
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(theme::size::UI)
+                                    .text_color(rgb(theme.text.primary))
+                                    .child(self.log_text(
+                                        ("log-project", 0),
+                                        self.active_project_name(),
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(theme::size::META)
+                                    .text_color(rgb(theme.text.faint))
+                                    .child(self.log_text(
+                                        ("log-total", 0),
+                                        files.len().to_string(),
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .children(
+                        state
+                            .file_tree
+                            .visible()
+                            .into_iter()
+                            .cloned()
+                            .enumerate()
+                            .map(|(index, row)| match row {
+                                crate::files_tree::Row::Directory {
+                                    path,
+                                    files,
+                                    depth,
+                                    key,
+                                } => div()
+                                    .id(("log-directory", index))
                                     .map(|row| {
                                         crate::view::tree::ground(
                                             row,
                                             theme,
-                                            Some(mark),
-                                            theme::Selected::of(selected, focused),
+                                            None,
+                                            theme::Selected::No,
                                             theme.surface.app,
                                         )
                                     })
+                                    .child(
+                                        icons::chevron(!state.file_tree.folded.contains(&key))
+                                            .text_color(rgb(theme.text.tertiary)),
+                                    )
+                                    .on_click(cx.listener(move |root, _, window, cx| {
+                                        cx.stop_propagation();
+                                        root.toggle_log_directory(Some(&key), window, cx);
+                                    }))
                                     .w_full()
                                     .h(theme::space::TREE_ROW)
                                     .flex_none()
@@ -669,46 +723,108 @@ impl Root {
                                         + theme::space::TREE_INSET
                                         + theme::space::TREE_INDENT * (depth as f32 + 1.0))
                                     .pr(theme::space::TREE_PADDING + theme::space::TREE_INSET)
-                                    .child(icons::icon(&stem).flex_none())
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .whitespace_nowrap()
-                                            .text_size(theme::size::UI)
-                                            .text_color(rgb(theme.text.primary))
-                                            .child(crate::view::speed_search::label(
-                                                name, &query, theme,
-                                            )),
-                                    )
                                     .child(
                                         div()
                                             .flex_1()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .text_size(theme::size::UI)
+                                            .text_color(rgb(theme.text.secondary))
+                                            .child(self.log_text(
+                                                ("log-directory-name", index),
+                                                path,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
                                             .text_size(theme::size::META)
                                             .text_color(rgb(theme.text.faint))
-                                            .child(beside),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |root, event: &gpui::ClickEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            root.log_file_click(
-                                                &sha,
-                                                &opens,
-                                                event.modifiers(),
-                                                window,
+                                            .child(self.log_text(
+                                                ("log-count", index),
+                                                files.to_string(),
                                                 cx,
-                                            );
-                                        },
-                                    ))
-                                    .into_any_element()
-                            }
-                        }),
-                )
-                .into_any_element(),
+                                            )),
+                                    )
+                                    .into_any_element(),
+                                crate::files_tree::Row::File {
+                                    name,
+                                    path,
+                                    from,
+                                    mark,
+                                    depth,
+                                } => {
+                                    let stem = icons::for_file(&name, palette);
+                                    let sha = sha.clone();
+                                    let opens = path.clone();
+                                    let selected = state.file_selection.contains(&path);
+                                    let beside = from
+                                        .map(|from| format!("\u{2190} {}", from.display()))
+                                        .unwrap_or_default();
+                                    let file_name =
+                                        self.log_text(("log-file-name", index), name, cx);
+                                    let previous = self.log_text(("log-from", index), beside, cx);
+                                    div()
+                                        .id(("log-file", index))
+                                        .map(|row| {
+                                            crate::view::tree::ground(
+                                                row,
+                                                theme,
+                                                Some(mark),
+                                                theme::Selected::of(selected, focused),
+                                                theme.surface.app,
+                                            )
+                                        })
+                                        .w_full()
+                                        .h(theme::space::TREE_ROW)
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme::space::TREE_GAP)
+                                        .pl(theme::space::TREE_PADDING
+                                            + theme::space::TREE_INSET
+                                            + theme::space::TREE_INDENT * (depth as f32 + 1.0))
+                                        .pr(theme::space::TREE_PADDING + theme::space::TREE_INSET)
+                                        .child(icons::icon(&stem).flex_none())
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .text_size(theme::size::UI)
+                                                .text_color(rgb(theme.text.primary))
+                                                .child(file_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(theme::size::META)
+                                                .text_color(rgb(theme.text.faint))
+                                                .child(previous),
+                                        )
+                                        .on_click(cx.listener(
+                                            move |root, event: &gpui::ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                root.log_file_click(
+                                                    &sha,
+                                                    &opens,
+                                                    event.modifiers(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .into_any_element()
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            }
         };
 
-        let revision = |date: bool| {
+        let revision = |date: bool, cx: &Context<Self>| {
             let hash = commit.sha.clone();
             div()
                 .flex()
@@ -722,7 +838,7 @@ impl Root {
                             .font_family(self.code_font.clone())
                             .text_size(theme::size::UI)
                             .text_color(rgb(theme.accent.patina))
-                            .child(commit.short().to_owned()),
+                            .child(self.log_text(("log-hash", 0), commit.short().to_owned(), cx)),
                     )
                     .child(
                         div()
@@ -754,12 +870,20 @@ impl Root {
                                 .min_w_0()
                                 .truncate()
                                 .text_color(rgb(theme.text.secondary))
-                                .child(ui.revision_date(commit.time, crate::system::utc_offset())),
+                                .child(self.log_text(
+                                    ("log-timestamp", 0),
+                                    ui.revision_date(commit.time, crate::system::utc_offset()),
+                                    cx,
+                                )),
                         )
                     })
                 })
                 .when(multiple, |bar| {
-                    bar.child(ui.log_commit_count(state.selection.shas.len()))
+                    bar.child(self.log_text(
+                        ("log-commits", 0),
+                        ui.log_commit_count(state.selection.shas.len()),
+                        cx,
+                    ))
                 })
         };
         let width = if layout.wide {
@@ -817,6 +941,7 @@ impl Root {
                 .flex_col()
                 .min_h_0()
                 .min_w_0()
+                .when(layout.wide, |d| d.min_h(px(layout.min_details)))
                 .when(layout.detail_edge(), |d| {
                     d.flex_none().w(px(layout.details))
                 })
@@ -849,12 +974,16 @@ impl Root {
                                     div()
                                         .text_size(theme::size::META)
                                         .text_color(rgb(theme.text.secondary))
-                                        .child(n.to_string())
+                                        .child(self.log_text(
+                                            ("log-files-count", 0),
+                                            n.to_string(),
+                                            cx,
+                                        ))
                                 }))
                                 .when(
                                     !layout.message_up
                                         && width >= space::LOG_FIELD.0 * crate::scale::BASE,
-                                    |bar| bar.child(revision(false)),
+                                    |bar| bar.child(revision(false, cx)),
                                 )
                                 .child(div().flex_1())
                                 .children(tools),
@@ -941,20 +1070,22 @@ impl Root {
                                     .h(space::LOG_TOOLBAR)
                                     .flex()
                                     .items_center()
-                                    .child(revision(true).flex_1().min_w_0()),
+                                    .child(revision(true, cx).flex_1().min_w_0()),
                             )
                             .when(!multiple, |d| {
-                                d.child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(commit.summary.clone()),
-                                )
+                                d.child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(
+                                    self.log_text(("log-subject", 0), commit.summary.clone(), cx),
+                                ))
                                 .when(!commit.body.is_empty(), |d| {
                                     d.child(
                                         div()
                                             .mt(space::TREE_INSET)
-                                            .line_height(theme::size::BODY * 1.45)
-                                            .child(commit.body.clone()),
+                                            .line_height(theme::size::BODY * theme::leading::TEXT)
+                                            .child(self.log_text(
+                                                ("log-body", 0),
+                                                commit.body.clone(),
+                                                cx,
+                                            )),
                                     )
                                 })
                                 .child(
@@ -962,7 +1093,11 @@ impl Root {
                                         .mt(space::TREE_INSET)
                                         .text_size(theme::size::META)
                                         .text_color(rgb(theme.text.secondary))
-                                        .child(format!("{} <{}>", commit.author, commit.email)),
+                                        .child(self.log_text(
+                                            ("log-byline", 0),
+                                            format!("{} <{}>", commit.author, commit.email),
+                                            cx,
+                                        )),
                                 )
                                 .children(
                                     state.contains.get(&sha).filter(|b| !b.is_empty()).map(
@@ -971,7 +1106,11 @@ impl Root {
                                                 .mt(space::TREE_INSET)
                                                 .text_size(theme::size::META)
                                                 .text_color(rgb(theme.text.tertiary))
-                                                .child(ui.in_branches(branches))
+                                                .child(self.log_text(
+                                                    ("log-contains", 0),
+                                                    ui.in_branches(branches),
+                                                    cx,
+                                                ))
                                         },
                                     ),
                                 )
@@ -1075,7 +1214,7 @@ fn graph_row(
 /// row is for. What does not fit is shortened by
 /// [`crate::git::log::refs_label`], which drops a path's prefix before
 /// its tail.
-fn ref_chip(name: &str, opened: bool, theme: crate::theme::Theme) -> gpui::AnyElement {
+fn ref_chip(name: gpui::Div, opened: bool, theme: crate::theme::Theme) -> gpui::AnyElement {
     div()
         .flex_none()
         .max_w(theme::space::LOG_REFS)
@@ -1089,7 +1228,7 @@ fn ref_chip(name: &str, opened: bool, theme: crate::theme::Theme) -> gpui::AnyEl
         }))
         .text_size(theme::size::META)
         .text_color(rgb(theme.accent.patina))
-        .child(name.to_owned())
+        .child(name)
         .into_any_element()
 }
 

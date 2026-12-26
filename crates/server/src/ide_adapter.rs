@@ -22,6 +22,7 @@ pub(crate) struct Adapter {
     child: Child,
     port: Option<u16>,
     applied: Option<Uuid>,
+    waiting: Option<(Uuid, std::sync::mpsc::SyncSender<()>)>,
     queued: VecDeque<Event>,
     parked: Vec<(u64, Value)>,
     answers: VecDeque<Answer>,
@@ -39,6 +40,7 @@ impl Adapter {
                 .spawn()?,
             port: None,
             applied: None,
+            waiting: None,
             queued: VecDeque::new(),
             parked: Vec::new(),
             answers: VecDeque::new(),
@@ -61,7 +63,18 @@ impl Adapter {
         self.applied == Some(attachment)
     }
 
+    pub fn wait_for(&mut self, attachment: Uuid) -> Option<std::sync::mpsc::Receiver<()>> {
+        // Only the interactive peer can launch, with one request in flight.
+        if self.ready(attachment) {
+            return None;
+        }
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        self.waiting = Some((attachment, send));
+        Some(receive)
+    }
+
     pub fn detach(&mut self) {
+        self.waiting = None;
         self.applied = None;
         self.queued.clear();
         self.parked.clear();
@@ -98,6 +111,11 @@ impl Adapter {
         self.applied = request
             .applied
             .filter(|applied| Some(*applied) == attachment);
+        if self.waiting.as_ref().is_some_and(|(id, _)| self.ready(*id))
+            && let Some((_, sender)) = self.waiting.take()
+        {
+            let _ = sender.try_send(());
+        }
         let mut routed = false;
         if let Some(event) = request.event
             && let Some(current) = attachment

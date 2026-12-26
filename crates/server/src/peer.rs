@@ -35,7 +35,7 @@ pub(crate) type ScreenWork = Box<
 
 pub(crate) enum Incoming {
     Rpc(Request),
-    ResumeChecked(Box<crate::Resume>, crate::ResumeProof),
+    LaunchChecked(Box<crate::PendingLaunch>, crate::LaunchProof),
     LiveChecked(
         Box<crate::Live>,
         Result<crate::StartupBoundary, crate::Failure>,
@@ -52,7 +52,7 @@ pub(crate) enum Incoming {
 
 pub(crate) enum Decision {
     Reply(Reply, bool),
-    PrepareResume(Box<crate::Resume>),
+    PrepareLaunch(Box<crate::PendingLaunch>),
     PrepareLive(Box<crate::Live>),
     WaitReceipt(mpsc::Receiver<Reply>),
     Screen(RequestId, ScreenWork),
@@ -157,12 +157,12 @@ impl Peer {
                                     Decision::Reply(reply, close) => {
                                         (serde_json::to_vec(&reply)?, close)
                                     }
-                                    Decision::PrepareResume(resume) => {
-                                        let inspected = resume.inspect(expires - Duration::from_millis(100));
+                                    Decision::PrepareLaunch(launch) => {
+                                        let inspected = launch.inspect(expires - Duration::from_millis(100));
                                         if worker_stop.load(Ordering::Acquire) || Instant::now() >= expires {
                                             break;
                                         }
-                                        let Some(Decision::Reply(reply, close)) = dispatch(&queue, id, Incoming::ResumeChecked(resume, inspected), expires) else {
+                                        let Some(Decision::Reply(reply, close)) = dispatch(&queue, id, Incoming::LaunchChecked(launch, inspected), expires) else {
                                             break;
                                         };
                                         (serde_json::to_vec(&reply)?, close)

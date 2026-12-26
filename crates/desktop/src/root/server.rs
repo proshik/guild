@@ -2909,6 +2909,17 @@ mod tests {
             || {
                 first.update(cx, |root, cx| {
                     root.poll_status(cx);
+                    for body in root.tabs.iter().flat_map(crate::Tab::bodies) {
+                        if let crate::Body::Terminal { view, session, .. } = body {
+                            let snapshot = view.read(cx).server_view().unwrap().snapshot();
+                            assert!(
+                                !snapshot.exited && snapshot.problem.is_none(),
+                                "fixture launch {session}: exited={}, problem={:?}",
+                                snapshot.exited,
+                                snapshot.problem
+                            );
+                        }
+                    }
                     let saved: Vec<_> = root
                         .desk
                         .sessions()

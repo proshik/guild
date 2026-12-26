@@ -28,6 +28,158 @@ fn managed_hello(client: &mut BufReader<UnixStream>) {
 }
 
 #[test]
+fn first_claude_waits_for_the_adapter_to_apply_this_attachment_once() {
+    use std::{fs, io::BufRead, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = dir.path().join("bridge");
+    fs::write(
+        &adapter,
+        r#"#!/usr/bin/python3 -I
+import json, pathlib, socket, sys, time
+state, boot = pathlib.Path(sys.argv[2]), sys.argv[3]
+s = socket.socket(socket.AF_UNIX)
+s.connect((state / 'address').read_text())
+f = s.makefile('rb')
+def rpc(method, **params):
+    body = json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params)).encode()
+    s.sendall(b'Content-Length: %d\r\n\r\n' % len(body) + body)
+    n = int(f.readline().split(b':')[1])
+    assert f.readline() == b'\r\n'
+    return json.loads(f.read(n))['result']
+rpc('hello', generations=[1], build='adapter')
+(state / 'connected').touch()
+while not (state / 'announce').exists(): time.sleep(.005)
+attachment = rpc('ide.bridge', boot=boot, port=45678, applied=None)['attachment']
+(state / 'announced').touch()
+while not (state / 'apply').exists(): time.sleep(.005)
+rpc('ide.bridge', boot=boot, port=45678, applied=attachment)
+f.read(1)
+"#,
+    )
+    .unwrap();
+    let claude = dir.path().join("claude");
+    fs::write(
+        &claude,
+        "#!/bin/sh\nprintf '%s:%s\\n' \"$CLAUDE_CODE_SSE_PORT\" \"$*\" >> launches\nprintf 'ready\\n'\nread line\n",
+    )
+    .unwrap();
+    for binary in [&adapter, &claude] {
+        fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let launches = dir.path().join("launches");
+    let launch = |attachment: &Value| {
+        let session = guild_session::SessionId::new();
+        json!({"attachment":attachment["attachment"],"operation":operation(attachment),
+            "command":{"session":session,"name":"Claude","program":claude,"args":["--session-id",session],"cwd":dir.path(),"geometry":[40,10]},
+            "agent":{"harness":"claude","workspace":Uuid::new_v4(),"conversation":session,"resume":false}})
+    };
+    with_adapter(Some(&adapter), |state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        wait_for_file(&state.path().join("connected"));
+        let params = launch(&attached);
+        let request = json!({"jsonrpc":"2.0","id":3,"method":"agent.open","params":params});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        let mut observer = connect(socket);
+        hello(&mut observer);
+        for phase in ["announce", "apply"] {
+            desktop
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let pending = matches!(desktop.fill_buf(), Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+            assert_eq!(
+                result(call(&mut observer, 2, "session.list", json!({})))["sessions"],
+                json!([]),
+                "Claude launched before {phase}: {:?}",
+                fs::read_to_string(&launches)
+            );
+            assert!(pending, "Claude launch answered before {phase}");
+            assert!(!launches.exists());
+            fs::write(state.path().join(phase), []).unwrap();
+            if phase == "announce" {
+                wait_for_file(&state.path().join("announced"));
+            }
+        }
+        desktop
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let opened =
+            result(serde_json::from_slice(&read_frame(&mut desktop).unwrap().unwrap()).unwrap());
+        assert_eq!(
+            result(call(&mut desktop, 4, "agent.receipt", params.clone())),
+            opened
+        );
+        wait_for_screen(
+            &mut desktop,
+            &json!({"attachment":attached["attachment"], "terminal":opened["terminal"]}),
+            "ready",
+        );
+        let expected = format!(
+            "45678:--ide --session-id {}\n",
+            params["command"]["session"].as_str().unwrap()
+        );
+        assert_eq!(fs::read_to_string(&launches).unwrap(), expected);
+        result(call(&mut desktop, 5, "desktop.detach", json!({})));
+        let mut second = connect(socket);
+        managed_hello(&mut second);
+        let attached = desktop_attachment(&mut second, writer.generation());
+        let stale = launch(&attached);
+        for verb in ["agent.open", "agent.receipt"] {
+            let refused = call(&mut second, 6, verb, stale.clone());
+            assert_eq!(
+                refused["error"]["code"],
+                guild_session::server::rpc::ADMISSION_REFUSED,
+                "{refused}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&launches).unwrap(), expected);
+    });
+    with_adapter(
+        Some(&dir.path().join("absent-adapter")),
+        |state, socket, _| {
+            let writer = state.writer().unwrap();
+            let mut desktop = connect(socket);
+            managed_hello(&mut desktop);
+            let attached = desktop_attachment(&mut desktop, writer.generation());
+            let refused = call(&mut desktop, 3, "agent.open", launch(&attached));
+            assert_eq!(
+                refused["error"]["code"],
+                guild_session::server::rpc::ADMISSION_REFUSED
+            );
+            assert_eq!(
+                result(call(&mut desktop, 4, "session.list", json!({})))["sessions"],
+                json!([])
+            );
+        },
+    );
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let request = launch(&attached);
+        let opened = result(call(&mut desktop, 3, "agent.open", request.clone()));
+        wait_for_screen(
+            &mut desktop,
+            &json!({"attachment":attached["attachment"], "terminal":opened["terminal"]}),
+            "ready",
+        );
+        let log = fs::read_to_string(&launches).unwrap();
+        assert_eq!(
+            log.lines().last().unwrap(),
+            format!(
+                ":--session-id {}",
+                request["command"]["session"].as_str().unwrap()
+            )
+        );
+    });
+}
+
+#[test]
 fn managed_launch_recovers_the_same_runtime_after_a_lost_reply() {
     with_server(|state, socket, _| {
         let writer = state.writer().unwrap();
@@ -4028,6 +4180,13 @@ fn release_cat_and_build_log_throughput() {
 }
 
 fn with_server(test: impl FnOnce(&StateDirectory, &SocketPath, &mpsc::Receiver<()>)) {
+    with_adapter(None, test);
+}
+
+fn with_adapter(
+    adapter: Option<&std::path::Path>,
+    test: impl FnOnce(&StateDirectory, &SocketPath, &mpsc::Receiver<()>),
+) {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let state = StateDirectory::open(&temp.path().join("state")).unwrap();
     let socket = SocketPath::new(&state, temp.path()).unwrap();
@@ -4049,7 +4208,17 @@ fn with_server(test: impl FnOnce(&StateDirectory, &SocketPath, &mpsc::Receiver<(
                 build: "fixture-server".into(),
                 boot: Uuid::new_v4(),
             };
-            serve(listener, state, endpoint, GRACE).unwrap();
+            if let Some(binary) = adapter {
+                std::fs::write(
+                    state.path().join("address"),
+                    socket.path().as_os_str().as_encoded_bytes(),
+                )
+                .unwrap();
+                guild_server::serve_with_local_ide(listener, state, endpoint, GRACE, binary)
+                    .unwrap();
+            } else {
+                serve(listener, state, endpoint, GRACE).unwrap();
+            }
             runtime.retire().unwrap();
             completed.send(()).unwrap();
         });

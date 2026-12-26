@@ -453,18 +453,11 @@ impl Terminals {
         let claude = agent
             .as_ref()
             .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Claude);
-        let claude_ide = ide_port.filter(|_| {
-            claude
-                && command
-                    .program
-                    .file_name()
-                    .is_some_and(|name| name == "claude")
-        });
         let mut builder = CommandBuilder::new(command.program);
         if claude {
             builder.env_remove("CLAUDE_CODE_SSE_PORT");
         }
-        if let Some(port) = claude_ide {
+        if let Some(port) = ide_port {
             builder.arg("--ide");
             builder.env("CLAUDE_CODE_SSE_PORT", port.to_string());
         }

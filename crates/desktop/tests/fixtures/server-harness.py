@@ -53,6 +53,7 @@ def hook(**fields):
 
 
 if kind == "claude":
+    assert args.count("--ide") == 1 and int(os.environ["CLAUDE_CODE_SSE_PORT"]) > 0
     resuming = "--resume" in args
     conversation = option("--resume" if resuming else "--session-id")
     assert pathlib.Path(option("--settings")).is_file()

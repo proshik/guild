@@ -59,10 +59,7 @@ pub fn serve_with_local_ide(
     grace: Duration,
     binary: &std::path::Path,
 ) -> io::Result<()> {
-    let ide = ide_adapter::Adapter::start(binary, state.path(), endpoint.boot)
-        .map_err(|error| eprintln!("session server IDE adapter is unavailable: {error}"))
-        .ok();
-    serve_owned(listener, state, endpoint, grace, ide)
+    serve_owned(listener, state, endpoint, grace, Some(binary))
 }
 
 fn serve_owned(
@@ -70,8 +67,13 @@ fn serve_owned(
     state: &StateDirectory,
     endpoint: Endpoint,
     grace: Duration,
-    ide: Option<ide_adapter::Adapter>,
+    ide_binary: Option<&std::path::Path>,
 ) -> io::Result<()> {
+    let ide = ide_binary.and_then(|binary| {
+        ide_adapter::Adapter::start(binary, state.path(), endpoint.boot)
+            .map_err(|error| eprintln!("session server IDE adapter is unavailable: {error}"))
+            .ok()
+    });
     listener.set_nonblocking(true)?;
     let hook_listener = listener
         .hooks()
@@ -97,6 +99,7 @@ fn serve_owned(
         deadline: listener.published_at() + grace,
         interactive: None,
         terminals: terminals::Terminals::default(),
+        ide_enabled: ide_binary.is_some(),
         ide,
         overlays: overlays::Overlays::default(),
         jobs: jobs::Jobs::load(state.path()),
@@ -205,8 +208,8 @@ fn serve_owned(
             {
                 let decision = match call.request {
                     Incoming::Rpc(request) => owner.dispatch(peer, request, call.expires),
-                    Incoming::ResumeChecked(resume, inspected) => {
-                        Decision::Reply(owner.finish_resume(peer, *resume, inspected), false)
+                    Incoming::LaunchChecked(launch, inspected) => {
+                        Decision::Reply(owner.finish_launch(peer, *launch, inspected), false)
                     }
                     Incoming::LiveChecked(live, inspected) => {
                         owner.finish_live(peer, *live, inspected, call.expires)
@@ -267,6 +270,7 @@ struct Owner<'a> {
     interactive: Option<Attachment>,
     receipts: Receipts,
     terminals: terminals::Terminals,
+    ide_enabled: bool,
     ide: Option<ide_adapter::Adapter>,
     overlays: overlays::Overlays,
     jobs: jobs::Jobs,
@@ -333,18 +337,46 @@ struct Open {
     prompt: Option<String>,
 }
 
-pub(crate) struct Resume {
+impl Open {
+    fn uses_ide(&self) -> bool {
+        self.agent
+            .as_ref()
+            .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Claude)
+            && self
+                .command
+                .program
+                .file_name()
+                .is_some_and(|name| name == "claude")
+    }
+}
+
+const IDE_NOT_READY: Failure = (
+    rpc::ADMISSION_REFUSED,
+    "local IDE adapter is not ready for this Desktop",
+);
+
+pub(crate) struct PendingLaunch {
     id: rpc::RequestId,
     open: Open,
-    stopped: recovery::Stopped,
+    stopped: Option<recovery::Stopped>,
+    ide: Option<mpsc::Receiver<()>>,
 }
 
 type StartupBoundary = guild_session::codex_transcript::SessionStartBoundary;
-type ResumeProof = Result<Option<StartupBoundary>, Failure>;
+type LaunchProof = Result<Option<StartupBoundary>, Failure>;
 
-impl Resume {
-    pub(crate) fn inspect(&self, until: Instant) -> ResumeProof {
-        self.stopped.inspect(
+impl PendingLaunch {
+    pub(crate) fn inspect(&self, until: Instant) -> LaunchProof {
+        if let Some(ready) = &self.ide {
+            let budget = until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1));
+            ready.recv_timeout(budget).map_err(|_| IDE_NOT_READY)?;
+        }
+        let Some(stopped) = &self.stopped else {
+            return Ok(None);
+        };
+        stopped.inspect(
             self.open.previous.as_ref().expect("qualified source"),
             &self.open.command,
             self.open.prompt.is_some(),
@@ -1523,18 +1555,21 @@ impl Owner<'_> {
             .agent
             .as_ref()
             .is_some_and(|agent| agent.resume && agent.harness != guild_session::HarnessKind::Pi);
-        if needs_proof {
-            let admission = self.receipts.admit_from(
-                Pool::Ordinary,
-                attachment.writer,
-                open.operation,
-                &intent,
-                1024,
-                Instant::now(),
-            );
-            if !matches!(admission, Ok(Admission::New)) {
-                return Decision::Reply(recorded(id, admission), false);
-            }
+        if !needs_proof && open.previous.is_some() {
+            return reply(id, Err((-32602, "unexpected stopped agent source")));
+        }
+        let admission = self.receipts.admit_from(
+            Pool::Ordinary,
+            attachment.writer,
+            open.operation,
+            &intent,
+            1024,
+            Instant::now(),
+        );
+        if !matches!(admission, Ok(Admission::New)) {
+            return Decision::Reply(recorded(id, admission), false);
+        }
+        let stopped = if needs_proof {
             let agent = open.agent.as_ref().unwrap();
             let source = open
                 .previous
@@ -1551,38 +1586,52 @@ impl Owner<'_> {
                     }
                     self.terminals.stopped(target)
                 });
-            return match source {
-                Ok(stopped) => Decision::PrepareResume(Box::new(Resume { id, open, stopped })),
+            match source {
+                Ok(stopped) => Some(stopped),
                 Err(error) => {
-                    Decision::Reply(self.finish_mutation(id, open.operation, Err(error)), false)
+                    return Decision::Reply(
+                        self.finish_mutation(id, open.operation, Err(error)),
+                        false,
+                    );
                 }
-            };
-        }
-        if open.previous.is_some() {
-            return reply(id, Err((-32602, "unexpected stopped agent source")));
-        }
-        Decision::Reply(
-            self.mutate(
+            }
+        } else {
+            None
+        };
+        let ide = self
+            .ide
+            .as_mut()
+            .filter(|_| open.uses_ide())
+            .and_then(|adapter| adapter.wait_for(open.attachment));
+        if stopped.is_some() || ide.is_some() {
+            return Decision::PrepareLaunch(Box::new(PendingLaunch {
                 id,
-                attachment.writer,
-                open.operation,
-                &intent,
-                Pool::Ordinary,
-                |owner| owner.launch(open, None, None),
-            ),
-            false,
-        )
+                open,
+                stopped,
+                ide,
+            }));
+        }
+        let operation = open.operation;
+        let result = self.launch(open, None, None);
+        Decision::Reply(self.finish_mutation(id, operation, result), false)
     }
 
-    fn finish_resume(&mut self, peer: &Peer, resume: Resume, inspected: ResumeProof) -> Reply {
-        let Resume { id, open, stopped } = resume;
+    fn finish_launch(
+        &mut self,
+        peer: &Peer,
+        launch: PendingLaunch,
+        inspected: LaunchProof,
+    ) -> Reply {
+        let PendingLaunch {
+            id, open, stopped, ..
+        } = launch;
         let operation = open.operation;
         let result = inspected.and_then(|boundary| {
             self.qualified(peer, open.attachment)?;
             if self.stopping.is_some() {
                 return Err(recovery::UNPROVEN);
             }
-            self.launch(open, Some(&stopped), boundary)
+            self.launch(open, stopped.as_ref(), boundary)
         });
         self.finish_mutation(id, operation, result)
     }
@@ -1596,6 +1645,17 @@ impl Owner<'_> {
         if let Some(prompt) = open.prompt.take() {
             open.command.args.extend(["--".into(), prompt]);
         }
+        let ide_port = if self.ide_enabled && open.uses_ide() {
+            Some(
+                self.ide
+                    .as_ref()
+                    .filter(|adapter| adapter.ready(open.attachment))
+                    .and_then(ide_adapter::Adapter::port)
+                    .ok_or(IDE_NOT_READY)?,
+            )
+        } else {
+            None
+        };
         let terminal = self.terminals.open(
             open.command,
             open.agent,
@@ -1603,7 +1663,7 @@ impl Owner<'_> {
                 hostname: &self.endpoint.machine_label,
                 hook_socket: self.hook_socket.as_deref(),
                 state: self.state.path(),
-                ide_port: self.ide.as_ref().and_then(ide_adapter::Adapter::port),
+                ide_port,
             },
             open.previous.as_ref().zip(stopped),
         )?;

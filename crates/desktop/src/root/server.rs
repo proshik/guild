@@ -3443,6 +3443,20 @@ mod tests {
             ],
         );
         command("overlay", &["hide", "fixture-text"]);
+        let visible_file = dir.join("overlay.txt");
+        let visible_text = "Still here λ\nSecond line";
+        std::fs::write(&visible_file, visible_text).unwrap();
+        command(
+            "overlay",
+            &[
+                "open",
+                "fixture-visible",
+                "--title",
+                "Visible fixture",
+                "--from-file",
+                visible_file.to_str().unwrap(),
+            ],
+        );
         let job_dir = dir.join("job-config");
         std::fs::create_dir(&job_dir).unwrap();
         let spec = job_dir.join("spec.json");
@@ -3466,37 +3480,54 @@ mod tests {
         let hidden = command("terminal", &["hide", job]);
         assert_eq!(hidden["reply"]["receipt"]["presentation"], "hidden");
         assert_eq!(hidden["reply"]["receipt"]["state"], "running");
-        until(
-            || {
-                root.update(cx, |root, cx| {
-                    root.poll_status(cx);
-                    root.overlays
-                        .get("fixture-text")
-                        .filter(|row| !row.visible)
-                        .map(|_| ())
-                })
-            },
-            "Desktop did not project the server's hidden overlay",
-        );
+        let expected_overlays = [
+            ("fixture-text", "Fixture text", live_prompt, false),
+            ("fixture-visible", "Visible fixture", visible_text, true),
+        ];
+        let assert_overlays = |desktop: &gpui::Entity<crate::Root>,
+                               cx: &mut gpui::TestAppContext| {
+            let overlays = until(
+                || {
+                    desktop.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        expected_overlays
+                            .iter()
+                            .map(|(id, _, _, _)| root.overlays.get(id).cloned())
+                            .collect::<Option<Vec<_>>>()
+                    })
+                },
+                "Desktop did not project both text overlays",
+            );
+            for ((id, title, text, visible), overlay) in expected_overlays.iter().zip(overlays) {
+                assert_eq!(overlay.title, *title, "{id}");
+                assert_eq!(overlay.visible, *visible, "{id}");
+                assert_eq!(
+                    overlay.content,
+                    guild_session::overlay::Content::Text {
+                        text: (*text).into()
+                    },
+                    "{id}"
+                );
+            }
+        };
+        assert_overlays(&root, cx);
         root.update(cx, |root, cx| root.stop_every_process(cx));
         drop(root);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
+
+        let desk = guild_session::persist::load(&state.path().join("workspace.json"));
+        let replacement = cx.update(|cx| {
+            DesktopStartup::qualify(state.path()).unwrap().install(cx);
+            cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
+        });
+        replacement.update(cx, |root, cx| root.restore_tab(codex.terminal.session, cx));
+        assert_overlays(&replacement, cx);
+        replacement.update(cx, |root, cx| root.stop_every_process(cx));
+        drop(replacement);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+
         let writer = state.writer().unwrap();
         let mut client = connect(&writer);
-        let overlays = client.overlays(codex.terminal.session).unwrap();
-        assert_eq!(
-            overlays.len(),
-            1,
-            "the public overlay must survive a new attachment"
-        );
-        assert_eq!(overlays[0].title, "Fixture text");
-        assert!(!overlays[0].visible);
-        assert_eq!(
-            overlays[0].content,
-            guild_session::overlay::Content::Text {
-                text: live_prompt.into()
-            }
-        );
         let running = client
             .job_page(None, 0)
             .unwrap()

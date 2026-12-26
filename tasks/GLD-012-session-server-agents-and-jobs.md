@@ -64,7 +64,7 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
       the existing managed-input tests pass against it.
 - [x] WHEN a terminal job runs THEN it belongs to the server, its receipts
       are the server's, and `guild` sees the same job from any client.
-- [ ] WHEN a session opens an overlay with `guild overlay open` and the
+- [x] WHEN a session opens an overlay with `guild overlay open` and the
       window then reloads THEN the overlay is still there with its title,
       content and hidden or shown state, and a terminal overlay still shows
       its job's output. Today the board is window-local and such an overlay
@@ -136,11 +136,14 @@ revision; the earlier real-CLI run below is evidence for `8bdfc9c` only.
    protocol, not window gestures. In an isolated native window, start a fixture
    job, show/hide/reopen it, then open its saved archive and release completed
    output; compare the stream and receipt and confirm no provider starts.
-7. **Overlay retention — partial.** Public `guild overlay open` and hide kept
-   the title, text and hidden state across attachment replacement. Job
-   fixtures retained the same authorized PTY stream without cancelling it on
-   hide. Add a public fixture case that leaves the text overlay shown across
-   replacement and asserts the restored visible flag and content.
+7. **Overlay retention — verified with the follow-up fixture.** Public
+   `guild overlay open` created two text overlays, then `guild overlay hide`
+   hid one. `isolated_managed_server_tabs_reattach_all_four_harnesses` verified
+   the distinct titles, exact text and both visibility flags before detach and
+   on the replacement Desktop, without issuing another overlay command.
+   The pre-existing job fixtures retained the same authorized PTY stream
+   without cancelling it on hide. No production change was needed. Targeted
+   log: `/tmp/g012-suite-diagnosis.IZ9OOxFf/gld012-visible-overlay.QXRx6EhA/test.log` (0).
 8. **Shared overlays — partial.** Server control fixtures verified the
    64-surface and 1 MiB limits, retained board state and same-stream job
    references. One replacement attachment does not prove simultaneous

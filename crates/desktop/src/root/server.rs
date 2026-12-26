@@ -1514,7 +1514,7 @@ struct Attachment {
 }
 
 enum AgentLookup {
-    Admitted(Uuid, TerminalId, Instant),
+    Admitted(Uuid, TerminalId),
     Receipt(Box<AgentReceipt>),
     Reconnect(AgentReconnect),
 }
@@ -1703,7 +1703,7 @@ impl Attachment {
             return Ok(());
         };
         let result = match lookup {
-            AgentLookup::Admitted(boot, terminal, _) => {
+            AgentLookup::Admitted(boot, terminal) => {
                 let (harness, workspace) = self.agent.expect("managed attachment");
                 let inventory = client.inventory()?;
                 let entry = inventory.sessions.iter().find(|e| {
@@ -1715,19 +1715,8 @@ impl Attachment {
                             .as_ref()
                             .is_some_and(|a| a.harness == harness && a.workspace == workspace)
                 });
-                if let Some(entry) = entry
-                    && !entry.agent_bound
-                    && entry.running
-                {
-                    self.lookup = Some(AgentLookup::Admitted(
-                        *boot,
-                        *terminal,
-                        Instant::now() + Duration::from_millis(500),
-                    ));
-                    return Ok(());
-                }
-                if entry.is_some_and(|e| !e.agent_bound && !e.running) {
-                    // Admission proves this final screen, not a conversation to resume.
+                if entry.is_some_and(|e| !e.agent_bound) {
+                    // A CLI can need manual input before it binds. Admission proves only the PTY.
                     Ok(*terminal)
                 } else if let Some(conversation) = entry
                     .filter(|e| e.agent_bound)
@@ -1897,9 +1886,7 @@ impl Actor {
                 self.resolve_jobs(client.as_mut())?;
                 if let Some(client) = client.as_mut() {
                     for view in &mut self.views {
-                        if view.lookup.is_some()
-                            && !matches!(view.lookup,Some(AgentLookup::Admitted(_,_,at)) if Instant::now()<at)
-                        {
+                        if view.lookup.is_some() {
                             // A reconnect can be read-only. Check exit before the first fit or input.
                             heartbeat = Instant::now();
                             view.resolve_agent(client)?;
@@ -2520,8 +2507,7 @@ impl Actor {
                 };
                 match open {
                     ManagedOpen::Admitted(boot, terminal, ..) => {
-                        attachment.lookup =
-                            Some(AgentLookup::Admitted(boot, terminal, Instant::now()));
+                        attachment.lookup = Some(AgentLookup::Admitted(boot, terminal));
                     }
                     ManagedOpen::Reconnect(target) => {
                         attachment.lookup = Some(AgentLookup::Reconnect(target));
@@ -4713,9 +4699,63 @@ mod tests {
             "fixture unexpectedly bound",
         );
         assert!(unbound.record_server_admission(boot, terminal));
+        let waiting_dir = checkout.join("waiting");
+        std::fs::create_dir(&waiting_dir).unwrap();
+        std::fs::write(waiting_dir.join(".owned-gld-012-fixture"), []).unwrap();
+        let waiting = unbound.add_session(guild_session::SessionRecord::new(
+            "Waiting".into(),
+            project,
+            waiting_dir.clone(),
+            Runs::Codex(SessionMode::Terminal),
+        ));
+        let workspace = unbound.active_workspace();
+        let approval = r#"
+            echo once >> starts
+            echo waiting-for-approval
+            read -r answer
+            test "$answer" = approve || exit 1
+            exec /usr/bin/python3 "$1" --no-daemon
+        "#;
+        let live = client
+            .open_agent(
+                Command {
+                    name: "Waiting".into(),
+                    session: Some(waiting),
+                    program: "/bin/sh".into(),
+                    path: None,
+                    args: vec![
+                        "-c".into(),
+                        approval.into(),
+                        "fixture".into(),
+                        dir.join("scripts/codex").to_str().unwrap().into(),
+                    ],
+                    cwd: waiting_dir.clone(),
+                    geometry: [40, 10],
+                    display: Display::default(),
+                    proxy: None,
+                },
+                ManagedAgent {
+                    harness: HarnessKind::Codex,
+                    workspace,
+                    conversation: None,
+                    resume: false,
+                },
+            )
+            .unwrap()
+            .outcome
+            .unwrap();
+        assert!(unbound.record_server_admission(boot, live));
+        let guessed = AgentReconnect {
+            boot,
+            terminal: live,
+            harness: HarnessKind::Codex,
+            workspace,
+            conversation: Uuid::new_v4().to_string(),
+        };
+        assert!(client.reconnect_agent(&guessed).is_err());
         client.detach().unwrap();
         drop(writer);
-        for _ in 0..2 {
+        for opening in 0..2 {
             let restored = cx.update(|cx| {
                 DesktopStartup::qualify(state.path()).unwrap().install(cx);
                 cx.new(|cx| crate::Root::diagnostic(unbound, state.path().into(), cx))
@@ -4768,6 +4808,125 @@ mod tests {
                 },
                 "unbound final screen never arrived",
             );
+            let view = restored.update(cx, |root, cx| {
+                root.restore_tab(waiting, cx);
+                root.tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == waiting => {
+                            Some(view.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            });
+            until(
+                || {
+                    restored.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let remote = view.read(cx).server_view().unwrap();
+                        let screen = remote.snapshot();
+                        assert!(
+                            screen.problem.is_none(),
+                            "waiting restore: {:?}",
+                            screen.problem
+                        );
+                        if !screen.live
+                            || !screen
+                                .screen?
+                                .rows
+                                .iter()
+                                .any(|r| r.plain_text().contains("waiting-for-approval"))
+                        {
+                            return None;
+                        }
+                        assert_eq!(remote.active(), Some((boot, live)));
+                        assert_eq!(remote.admission(), Some((boot, live)));
+                        assert!(!screen.exited && remote.binding().is_none());
+                        let record = root.desk.session(waiting).unwrap();
+                        assert!(
+                            record.server_runtime.is_none() && record.harness_session.is_none()
+                        );
+                        Some(())
+                    })
+                },
+                "live unbound screen never arrived",
+            );
+            if opening == 0 {
+                for (owner, target, harness, space) in [
+                    (Uuid::new_v4(), live, HarnessKind::Codex, workspace),
+                    (
+                        boot,
+                        TerminalId {
+                            generation: Uuid::new_v4(),
+                            ..live
+                        },
+                        HarnessKind::Codex,
+                        workspace,
+                    ),
+                    (boot, live, HarnessKind::Claude, workspace),
+                    (
+                        boot,
+                        live,
+                        HarnessKind::Codex,
+                        guild_session::WorkspaceId::new(),
+                    ),
+                ] {
+                    let wrong = cx.update(|cx| {
+                        super::agent(cx, ManagedOpen::Admitted(owner, target, harness, space))
+                            .unwrap()
+                    });
+                    until(
+                        || wrong.snapshot().problem,
+                        "mismatched admission not refused",
+                    );
+                    assert!(wrong.snapshot().screen.is_none() && wrong.active().is_none());
+                    assert!(wrong.binding().is_none() && !wrong.send(b"no"));
+                }
+            } else {
+                let mut reply = view.read_with(cx, |view, _| {
+                    view.server_view()
+                        .unwrap()
+                        .submit_live(
+                            guessed.clone(),
+                            0,
+                            "automatic".into(),
+                            Instant::now() + Duration::from_secs(4),
+                        )
+                        .unwrap()
+                });
+                assert!(
+                    matches!(until(|| reply.try_recv().ok(), "missing managed refusal"), LiveOutcome::Refused(reason) if reason == LIVE_NOT_READY)
+                );
+                assert!(
+                    view.read_with(cx, |view, _| view.server_view().unwrap().send(b"approve\r"))
+                );
+                let bound = until(
+                    || {
+                        restored.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            root.desk.session(waiting)?.server_runtime.clone()
+                        })
+                    },
+                    "manual approval did not lead to binding",
+                );
+                let marker: serde_json::Value = until(
+                    || {
+                        serde_json::from_slice(
+                            &std::fs::read(waiting_dir.join(".gld012-codex.json")).ok()?,
+                        )
+                        .ok()
+                    },
+                    "missing conversation marker after binding",
+                );
+                assert_eq!(
+                    (bound.boot, bound.terminal, bound.workspace, bound.harness),
+                    (boot, live, workspace, HarnessKind::Codex)
+                );
+                assert_eq!(marker["conversation"], bound.conversation);
+            }
+            drop(view);
             unbound = restored.update(cx, |root, cx| {
                 root.stop_every_process(cx);
                 root.desk.clone()
@@ -4775,6 +4934,10 @@ mod tests {
             drop(restored);
             cx.update(|cx| drop(cx.remove_global::<Backend>()));
         }
+        assert_eq!(
+            std::fs::read_to_string(waiting_dir.join("starts")).unwrap(),
+            "once\n"
+        );
         assert_eq!(
             std::fs::read_to_string(checkout.join("unbound-starts")).unwrap(),
             "once\n"

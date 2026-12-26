@@ -419,14 +419,65 @@ pub enum InputDelivery {
 
 struct InputObservation {
     clock: InputClock,
-    managed: Option<(u64, std::sync::mpsc::Sender<InputDelivery>)>,
+    managed: Option<ManagedWrite>,
+}
+
+struct ManagedWrite {
+    epoch: u64,
+    reply: std::sync::mpsc::Sender<InputDelivery>,
+    surface: Option<ManagedSurface>,
+}
+
+struct ManagedSurface {
+    term: SharedTerm,
+    shell: Arc<Mutex<super::shell_state::ShellState>>,
+    leader: u32,
+    foreground: i32,
+}
+
+impl ManagedSurface {
+    fn ready(&self) -> bool {
+        use guild_session::status::Reported;
+        self.term
+            .try_lock()
+            .is_ok_and(|term| term.mode().contains(TermMode::BRACKETED_PASTE))
+            && self.shell.try_lock().is_ok_and(|shell| {
+                matches!(
+                    shell
+                        .status_records()
+                        .root()
+                        .and_then(|root| root.reported()),
+                    Some(Reported::Idle | Reported::Done)
+                )
+            })
+    }
+
+    fn permits(&self, fd: std::os::fd::RawFd) -> bool {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        (unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.leader as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        }) == 0
+            && unsafe { info.si_pid() } == 0
+            && unsafe { libc::tcgetpgrp(fd) } == self.foreground
+            && unsafe { libc::getsid(self.foreground) } == self.leader as i32
+            && self.ready()
+    }
 }
 
 impl InputObservation {
-    fn is_current(&self) -> bool {
-        self.managed
-            .as_ref()
-            .is_none_or(|(epoch, _)| self.clock.progress().epoch == *epoch)
+    fn is_current(&self, fd: std::os::fd::RawFd) -> bool {
+        self.managed.as_ref().is_none_or(|write| {
+            self.clock.progress().epoch == write.epoch
+                && write
+                    .surface
+                    .as_ref()
+                    .is_none_or(|surface| surface.permits(fd))
+        })
     }
 
     fn started(&self) {
@@ -778,7 +829,7 @@ impl Emulator {
                         let written = pty_writer.write_granted_checked(
                             &operation.bytes,
                             &grant,
-                            || observation.as_ref().is_none_or(InputObservation::is_current),
+                            |fd| observation.as_ref().is_none_or(|observation| observation.is_current(fd)),
                             || {
                                 started = true;
                                 if let Some(observation) = &observation {
@@ -788,7 +839,7 @@ impl Emulator {
                         );
                         let managed = observation.as_mut().and_then(|o| o.managed.take());
                         drop(observation);
-                        if let Some((_, reply)) = managed {
+                        if let Some(ManagedWrite { reply, .. }) = managed {
                             let outcome = match written {
                                 Ok(true) => InputDelivery::Written,
                                 Ok(false) if !started => InputDelivery::Refused,
@@ -1835,6 +1886,7 @@ impl Emulator {
         self.queue_input(bytes, Some(grant), clock.map(InputClock::observe), || {})
     }
 
+    #[cfg(test)]
     pub fn send_managed_input(
         &mut self,
         bytes: &[u8],
@@ -1842,12 +1894,60 @@ impl Emulator {
         clock: &InputClock,
         expected_epoch: u64,
     ) -> Option<std::sync::mpsc::Receiver<InputDelivery>> {
+        self.queue_managed_input(bytes, grant, clock, expected_epoch, None)
+    }
+
+    pub fn send_managed_prompt(
+        &mut self,
+        prompt: &str,
+        grant: Arc<crate::transport::WriteGrant>,
+        clock: &InputClock,
+        expected_epoch: u64,
+        owner: (u32, i32),
+    ) -> Option<std::sync::mpsc::Receiver<InputDelivery>> {
+        let (leader, foreground) = owner;
+        let surface = ManagedSurface {
+            term: self.term.clone(),
+            shell: self.shell_state.clone(),
+            leader,
+            foreground,
+        };
+        if !surface.ready() || self.input_delivery_failed() {
+            return None;
+        }
+        let prompt = prompt.replace('\u{1b}', "");
+        if prompt.trim().is_empty()
+            || prompt
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(prompt.len() + 13);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(prompt.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~\r");
+        self.queue_managed_input(&bytes, grant, clock, expected_epoch, Some(surface))
+    }
+
+    fn queue_managed_input(
+        &mut self,
+        bytes: &[u8],
+        grant: Arc<crate::transport::WriteGrant>,
+        clock: &InputClock,
+        expected_epoch: u64,
+        surface: Option<ManagedSurface>,
+    ) -> Option<std::sync::mpsc::Receiver<InputDelivery>> {
         if bytes.is_empty() || !grant.is_active() {
             return None;
         }
         let (reply, delivery) = std::sync::mpsc::channel();
         let mut observation = clock.observe();
-        observation.managed = Some((expected_epoch, reply));
+        observation.managed = Some(ManagedWrite {
+            epoch: expected_epoch,
+            reply,
+            surface,
+        });
         self.queue_input(bytes, Some(grant), Some(observation), || {})
             .then_some(delivery)
     }

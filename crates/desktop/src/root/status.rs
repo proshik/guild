@@ -264,6 +264,8 @@ impl Root {
     /// watch loop's clock.
     pub(crate) fn poll_status(&mut self, cx: &mut Context<Root>) {
         self.settle_server_startups();
+        self.settle_server_live();
+        let mut server_starts = Vec::new();
         let mut changed = false;
         let mut records_changed = self.capture_server_bindings(cx);
         let fronts = if self.window_focused {
@@ -297,7 +299,22 @@ impl Root {
                     records_changed = true;
                 }
                 remote.acknowledge_agent(&status, seen);
+                if self.continuation_starts.contains_key(session)
+                    && let Some(epoch) = status.input.started_epoch
+                    && let Some(target) = remote.binding()
+                    && target.terminal == status.terminal
+                    && self
+                        .desk
+                        .session(*session)
+                        .and_then(|record| record.server_runtime.as_ref())
+                        == Some(&target)
+                {
+                    server_starts.push((*session, view.entity_id(), epoch));
+                }
             }
+        }
+        for (session, entity, epoch) in server_starts {
+            self.continuation_began(session, entity, epoch);
         }
 
         // A terminal tab whose program resumed a known conversation —

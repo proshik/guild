@@ -2,6 +2,9 @@
 use crate::{PaneId, SessionId};
 use serde::{Deserialize, Serialize};
 
+/// Maximum UTF-8 byte length of one text overlay.
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
 /// The place an overlay covers, never an unrelated split sibling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
@@ -61,7 +64,7 @@ impl Board {
             return Err("Overlay ID or title is invalid".into());
         }
         if let Content::Text { text } = &content
-            && text.len() > 1024 * 1024
+            && text.len() > MAX_TEXT_BYTES
         {
             return Err("Overlay text exceeds 1 MiB".into());
         }
@@ -148,6 +151,14 @@ impl Board {
             .cloned()
             .collect()
     }
+    /// IDs without copying the retained renderer data.
+    pub fn ids_at<'a>(&'a self, target: &'a Target) -> impl Iterator<Item = &'a str> {
+        self.entries
+            .iter()
+            .filter(move |entry| &entry.target == target)
+            .map(|entry| entry.id.as_str())
+    }
+
     /// All presentations at a target, for its native reopen controls.
     pub fn at(&self, target: &Target) -> Vec<Overlay> {
         self.entries

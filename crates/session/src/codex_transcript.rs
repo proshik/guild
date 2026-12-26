@@ -137,6 +137,32 @@ impl SessionStartBoundary {
         })
     }
 
+    /// Take a complete-line boundary on a descriptor already qualified by the caller.
+    #[cfg(unix)]
+    pub fn capture_pinned(file: &std::fs::File) -> Option<Self> {
+        use std::os::unix::fs::FileExt;
+        let meta = file.metadata().ok()?;
+        let end = meta.len().checked_sub(1)?;
+        let mut byte = [0];
+        (meta.is_file() && file.read_at(&mut byte, end).ok()? == 1 && byte[0] == b'\n').then_some(
+            Self {
+                len: meta.len(),
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+        )
+    }
+
+    /// Check the source identity without reading the filesystem on the owner loop.
+    pub fn names_file(self, key: (u64, u64)) -> bool {
+        key == (self.device, self.inode)
+    }
+
+    /// Whether the verified file ends where the lifecycle cursor finished.
+    pub fn ends_at(self, offset: u64) -> bool {
+        self.len == offset
+    }
+
     fn offset_for(self, meta: &std::fs::Metadata) -> Option<u64> {
         (meta.is_file()
             && meta.dev() == self.device
@@ -154,6 +180,7 @@ pub struct Probe {
     path: Option<PathBuf>,
     offset: u64,
     baseline: bool,
+    pinned: bool,
     pending: Vec<(u64, Evidence)>,
     frame: Frame,
     confirm_at: Option<u64>,
@@ -193,6 +220,7 @@ impl Probe {
             path,
             offset,
             baseline,
+            pinned: false,
             pending: Vec::new(),
             frame: Frame::default(),
             confirm_at: None,
@@ -345,10 +373,14 @@ impl Probe {
         }
         let replay = self.replay_turn.as_deref();
         let prefix = self.replay_prefix;
+        let pinned = self.pinned;
         self.pending
             .extend(read.events.into_iter().filter(|(end, event)| {
                 read.gap.is_none_or(|gap| *end > gap)
-                    && (prefix.is_some_and(|prefix| event.record_start >= prefix)
+                    && (pinned
+                        && event.signal == Signal::PromptSubmitted
+                        && event.input_epoch.is_some()
+                        || prefix.is_some_and(|prefix| event.record_start >= prefix)
                         || replay
                             .is_none_or(|turn| event.payload["turn_id"].as_str() == Some(turn)))
             }));
@@ -392,7 +424,18 @@ impl Probe {
                         // Managed start acknowledgement is independent of status
                         // deduplication. Only a fresh start matching the turn
                         // identified by this runtime's hook can be acknowledged.
-                        if let Some(turn) = event.payload["turn_id"].as_str()
+                        let event_turn = event.payload["turn_id"].as_str();
+                        if self.pinned
+                            && event.signal == Signal::PromptSubmitted
+                            && let Some(owned) = self.disk_start.as_ref()
+                            && self.disk_start_epoch.is_some()
+                            && event.input_epoch == self.disk_start_epoch
+                            && event_turn != Some(owned.as_str())
+                        {
+                            self.retired.insert(owned.clone());
+                            self.disk_completed = None;
+                        }
+                        if let Some(turn) = event_turn
                             && !self.retired.contains(turn)
                             && self
                                 .runtime_turn
@@ -447,6 +490,7 @@ impl Probe {
         self.baseline = self.id.is_some();
         self.id = Some(id.to_owned());
         self.path = None;
+        self.pinned = false;
         self.permission_offset = 0;
         self.permission_context = None;
         self.offset = 0;
@@ -716,6 +760,33 @@ impl Probe {
             .filter(|_| self.disk_start_epoch == Some(epoch))
     }
 
+    /// Pair the qualified turn with its complete, reconciled source boundary.
+    pub fn pinned_completion_for(&self, epoch: u64) -> Option<(&str, u64)> {
+        if !self.pinned
+            || self.frame.start.is_some()
+            || self.confirm_at.is_some()
+            || !self.pending.is_empty()
+        {
+            return None;
+        }
+        self.runtime_completion_for(epoch)
+            .map(|turn| (turn, self.offset))
+    }
+
+    /// Establish a baseline verified off-thread on the exact retained rollout.
+    pub fn baseline_pinned(&mut self, id: &str, path: PathBuf, boundary: SessionStartBoundary) {
+        let revision = self.revision + 1;
+        let mut retired = std::mem::take(&mut self.retired);
+        retired.extend(self.turn.take());
+        *self = Self::new(self.home.clone(), None);
+        self.id = Some(id.into());
+        self.path = Some(path);
+        self.pinned = true;
+        self.offset = boundary.len;
+        self.revision = revision;
+        self.retired = retired;
+    }
+
     /// A managed submission retires all previously observed turns. Delayed hooks
     /// from the same launch cannot bind an earlier turn to its new input epoch.
     pub fn baseline_managed(&mut self, id: &str) {
@@ -832,11 +903,11 @@ impl ReadRequest {
                     && current.ino() == metadata.ino()
             })
         };
-        if !same_file(&path) {
+        if metadata.len() < self.offset || !same_file(&path) {
             return None;
         }
         let read = self.read_impl(true, Some((path.clone(), file.try_clone().ok()?)));
-        same_file(&path).then_some(read)
+        (read.len.is_some_and(|len| len >= metadata.len()) && same_file(&path)).then_some(read)
     }
 
     fn read_sync(self) -> ReadResult {

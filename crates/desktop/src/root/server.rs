@@ -6,8 +6,8 @@ use guild_session::{
     HarnessKind, SessionId, SessionRecord, Settings, WorkspaceId,
     server::{
         client::{
-            AgentReceipt, AgentReconnect, AgentSnapshot, AgentStatus, Client, Command, Display,
-            Error, Inventory, ManagedAgent, TerminalId,
+            AgentDelivery, AgentReceipt, AgentReconnect, AgentSnapshot, AgentStatus,
+            AgentSubmission, Client, Command, Display, Error, Inventory, ManagedAgent, TerminalId,
         },
         handshake::Endpoint,
         local::{DesktopWriter, LeaseError, Mode, RuntimeLease, StateDirectory},
@@ -660,6 +660,7 @@ impl Worker {
             connection: connection.clone(),
             child: None,
             views: Vec::new(),
+            live_lookups: Vec::new(),
         };
         std::thread::Builder::new()
             .name("guild-desktop-session-server".into())
@@ -743,12 +744,49 @@ enum Request {
     Restart(Uuid, u64, ResultSender<Restarted>),
     Open(SessionId, Option<Command>, Arc<Slot>),
     Managed(ManagedOpen, Arc<Slot>),
-    Input(Weak<Slot>, u64, Vec<u8>, Option<PastePermit>),
+    Input(Weak<Slot>, u64, Vec<u8>, Option<BusyPermit>),
+    Live(LiveRequest),
 }
 
-struct PastePermit(Arc<AtomicBool>);
+pub(super) enum LiveOutcome {
+    Written,
+    Refused(String),
+    Unknown,
+}
 
-impl Drop for PastePermit {
+pub(super) const LIVE_NOT_READY: &str = "managed live input is not qualified; no input sent";
+
+struct LiveRequest {
+    slot: Weak<Slot>,
+    target: AgentReconnect,
+    epoch: u64,
+    prompt: String,
+    deadline: Instant,
+    answer: oneshot::Sender<LiveOutcome>,
+    permit: BusyPermit,
+}
+
+struct LiveLookup {
+    submission: AgentSubmission,
+    until: Instant,
+    answer: oneshot::Sender<LiveOutcome>,
+    _permit: BusyPermit,
+}
+
+fn live_outcome(result: Result<AgentDelivery, Error>) -> Result<LiveOutcome, Error> {
+    match result {
+        Ok(AgentDelivery::Written) => Ok(LiveOutcome::Written),
+        Ok(AgentDelivery::Uncertain) | Err(Error::AgentRuntimeChanged) => Ok(LiveOutcome::Unknown),
+        Err(Error::Refused(error)) if error.code != rpc::UNKNOWN_OUTCOME => {
+            Ok(LiveOutcome::Refused(error.message))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+struct BusyPermit(Arc<AtomicBool>);
+
+impl Drop for BusyPermit {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
@@ -770,6 +808,7 @@ enum CloseState {
 #[derive(Default)]
 struct Slot {
     agent_status: Mutex<Option<AgentStatus>>,
+    live_input_busy: Arc<AtomicBool>,
     agent_ack: Mutex<Option<AgentAck>>,
     chime: AtomicBool,
     binding: Mutex<Option<AgentReconnect>>,
@@ -916,6 +955,31 @@ impl Remote {
         }
     }
 
+    pub(super) fn submit_live(
+        &self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
+        if self.slot.live_input_busy.swap(true, Ordering::AcqRel) {
+            return Err(LIVE_NOT_READY.into());
+        }
+        let (answer, result) = oneshot::channel();
+        self.requests
+            .try_send(Request::Live(LiveRequest {
+                slot: Arc::downgrade(&self.slot),
+                target,
+                epoch,
+                prompt,
+                deadline,
+                answer,
+                permit: BusyPermit(self.slot.live_input_busy.clone()),
+            }))
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        Ok(result)
+    }
+
     pub fn send(&self, bytes: &[u8]) -> bool {
         if bytes.len() > guild_session::server::handshake::Limits::V1.input_bytes {
             return false;
@@ -923,6 +987,7 @@ impl Remote {
         let state = self.slot.view.lock().unwrap();
         state.live
             && !state.input_suspended
+            && !self.slot.live_input_busy.load(Ordering::Acquire)
             && self
                 .requests
                 .try_send(Request::Input(
@@ -936,7 +1001,7 @@ impl Remote {
 
     pub fn paste(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
         let view = self.slot.view.lock().unwrap();
-        if !view.live || view.input_suspended {
+        if !view.live || view.input_suspended || self.slot.live_input_busy.load(Ordering::Acquire) {
             return Err("Terminal paste was not queued: the connection is not current.");
         }
         if self.paste_busy.swap(true, Ordering::AcqRel) {
@@ -947,7 +1012,7 @@ impl Remote {
                 Arc::downgrade(&self.slot),
                 view.generation,
                 bytes,
-                Some(PastePermit(self.paste_busy.clone())),
+                Some(BusyPermit(self.paste_busy.clone())),
             ))
             .map_err(|_| "Terminal paste was not queued: the request queue is unavailable.")
     }
@@ -1208,6 +1273,7 @@ struct Actor {
     connection: Arc<Mutex<Option<Arc<Stop>>>>,
     child: Option<Child>,
     views: Vec<Attachment>,
+    live_lookups: Vec<LiveLookup>,
 }
 
 impl Actor {
@@ -1299,6 +1365,7 @@ impl Actor {
             }
             let mut inventory = None;
             let checked = (|| {
+                self.resolve_live(client.as_mut())?;
                 if let Some(client) = client.as_mut() {
                     for view in &mut self.views {
                         view.resolve_agent(client)?;
@@ -1418,8 +1485,99 @@ impl Actor {
         }
     }
 
+    fn resolve_live(&mut self, mut client: Option<&mut Client>) -> Result<(), Error> {
+        let mut index = 0;
+        while index < self.live_lookups.len() {
+            let lookup = &self.live_lookups[index];
+            let outcome = if let Some(client) = client.as_deref_mut() {
+                match live_outcome(client.agent_delivery_receipt(&lookup.submission)) {
+                    Ok(outcome) => outcome,
+                    Err(error)
+                        if !error.code(rpc::UNKNOWN_OUTCOME) && Instant::now() < lookup.until =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) if Instant::now() >= lookup.until => LiveOutcome::Unknown,
+                    Err(_) => {
+                        index += 1;
+                        continue;
+                    }
+                }
+            } else if Instant::now() >= lookup.until {
+                LiveOutcome::Unknown
+            } else {
+                index += 1;
+                continue;
+            };
+            let lookup = self.live_lookups.swap_remove(index);
+            let _ = lookup.answer.send(outcome);
+        }
+        Ok(())
+    }
+
+    fn submit_live(
+        &mut self,
+        client: Option<&mut Client>,
+        request: LiveRequest,
+    ) -> Result<(), Error> {
+        let LiveRequest {
+            slot,
+            target,
+            epoch,
+            prompt,
+            deadline,
+            answer,
+            permit,
+        } = request;
+        let Some(client) = client.filter(|client| client.endpoint().boot == target.boot) else {
+            let _ = answer.send(LiveOutcome::Refused(UNAVAILABLE.into()));
+            return Ok(());
+        };
+        if Instant::now() >= deadline
+            || !slot.upgrade().is_some_and(|slot| {
+                slot.close_deadline().is_none()
+                    && slot.view.lock().unwrap().live
+                    && slot.binding.lock().unwrap().as_ref() == Some(&target)
+            })
+        {
+            let _ = answer.send(LiveOutcome::Refused(LIVE_NOT_READY.into()));
+            return Ok(());
+        }
+        let submission = match client.prepare_agent_submission(target, epoch, prompt) {
+            Ok(submission) => submission,
+            Err(error) => {
+                let _ = answer.send(LiveOutcome::Refused(error.to_string()));
+                return if error.definite_refusal() {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        if Instant::now() >= deadline {
+            let _ = answer.send(LiveOutcome::Refused(LIVE_NOT_READY.into()));
+            return Ok(());
+        }
+        match live_outcome(client.submit_agent(&submission)) {
+            Ok(outcome) => {
+                let _ = answer.send(outcome);
+                Ok(())
+            }
+            Err(error) => {
+                self.live_lookups.push(LiveLookup {
+                    submission,
+                    until: Instant::now() + CLOSE_TIMEOUT,
+                    answer,
+                    _permit: permit,
+                });
+                Err(error)
+            }
+        }
+    }
+
     fn handle(&mut self, client: &mut Option<Client>, request: Request) -> Result<(), Error> {
         match request {
+            Request::Live(request) => return self.submit_live(client.as_mut(), request),
             Request::Inventory(answer) => {
                 if let Some(client) = client.as_mut() {
                     match client.inventory() {
@@ -2678,14 +2836,14 @@ mod tests {
         let prompt_file = dir.join("prompt.txt");
         let prompt = "--literal λ $HOME";
         std::fs::write(&prompt_file, prompt).unwrap();
-        let mut invoke = || {
+        let mut invoke = |request_id: &str| {
             let mut child = std::process::Command::new(&cli)
                 .args([
                     "session",
                     "resume",
                     &codex.terminal.session.to_string(),
                     "--request-id",
-                    "server-startup",
+                    request_id,
                     "--from-file",
                 ])
                 .arg(&prompt_file)
@@ -2705,7 +2863,7 @@ mod tests {
             );
             child.wait_with_output().unwrap()
         };
-        let first = invoke();
+        let first = invoke("server-startup");
         assert!(
             first.status.success(),
             "{} {}",
@@ -2725,7 +2883,7 @@ mod tests {
         );
         assert_eq!(witness["prompt"], prompt);
         assert_eq!(witness["conversation"], codex.conversation);
-        let second = invoke();
+        let second = invoke("server-startup");
         assert!(
             second.status.success(),
             "{}",
@@ -2739,6 +2897,50 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&std::fs::read(startup).unwrap()).unwrap(),
             witness
         );
+        std::fs::write(checkout.join(".fixture-startup-turn"), []).unwrap();
+        let live_prompt = "live λ $HOME";
+        std::fs::write(&prompt_file, live_prompt).unwrap();
+        let mut serial = 0;
+        let (key, live_receipt) = until(
+            || {
+                serial += 1;
+                let key = format!("server-live-{serial}");
+                let output = invoke(&key);
+                let response: serde_json::Value = serde_json::from_slice(&output.stdout)
+                    .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+                if !output.status.success() {
+                    assert_eq!(
+                        response["because"], "managed live input is not qualified; no input sent",
+                        "{response}"
+                    );
+                    return None;
+                }
+                Some((key, response))
+            },
+            "qualified live input never reached the task",
+        );
+        assert_eq!(live_receipt["receipt"]["state"], "submitted");
+        assert!(
+            !live_receipt["receipt"]["turn_started"]
+                .as_bool()
+                .unwrap_or_default()
+        );
+        let written = checkout.join(".gld012-codex-live");
+        let expected = format!("\u{1b}[200~{live_prompt}\u{1b}[201~\n");
+        until(
+            || {
+                (std::fs::read_to_string(&written).as_deref().ok() == Some(expected.as_str()))
+                    .then_some(())
+            },
+            "live prompt did not reach its original PTY",
+        );
+        let duplicate = invoke(&key);
+        assert!(duplicate.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&duplicate.stdout).unwrap(),
+            live_receipt
+        );
+        assert_eq!(std::fs::read_to_string(written).unwrap(), expected);
         root.update(cx, |root, cx| root.stop_every_process(cx));
         drop(root);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));

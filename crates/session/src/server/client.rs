@@ -78,6 +78,22 @@ pub struct AgentStatus {
 pub struct AgentInput {
     pub epoch: u64,
     pub pending: usize,
+    #[serde(default)]
+    pub started_epoch: Option<u64>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(tag = "delivery", rename_all = "snake_case")]
+pub enum AgentDelivery {
+    Written,
+    Uncertain,
+}
+
+pub struct AgentSubmission {
+    target: AgentReconnect,
+    operation: OperationId,
+    epoch: u64,
+    prompt: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -238,6 +254,7 @@ pub struct Client {
     terminal_proxy: bool,
     agent_open: bool,
     agent_startup: bool,
+    agent_live: bool,
     agent_reconnect: bool,
     agent_projection: bool,
     refresh_at: Instant,
@@ -337,6 +354,15 @@ impl Client {
                 && ["agent.open", "agent.receipt"]
                     .iter()
                     .all(|method| welcome.methods.iter().any(|m| m == method)),
+            agent_live: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
+                && [
+                    "agent.submit",
+                    "agent.delivery",
+                    "overlay.text.begin",
+                    "overlay.show",
+                ]
+                .iter()
+                .all(|method| welcome.methods.iter().any(|m| m == method)),
             agent_reconnect: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && welcome.methods.iter().any(|m| m == "agent.reconnect"),
             agent_projection: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
@@ -552,6 +578,58 @@ impl Client {
             return Err(Error::Protocol);
         }
         Ok(opened.terminal)
+    }
+
+    pub fn prepare_agent_submission(
+        &mut self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+    ) -> Result<AgentSubmission, Error> {
+        if !self.agent_live {
+            return Err(Error::AgentOpenUnsupported);
+        }
+        if target.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        Ok(AgentSubmission {
+            target,
+            operation: self.operation()?,
+            epoch,
+            prompt,
+        })
+    }
+
+    pub fn submit_agent(&mut self, submission: &AgentSubmission) -> Result<AgentDelivery, Error> {
+        self.agent_delivery("agent.submit", submission)
+    }
+
+    pub fn agent_delivery_receipt(
+        &mut self,
+        submission: &AgentSubmission,
+    ) -> Result<AgentDelivery, Error> {
+        self.agent_delivery("agent.delivery", submission)
+    }
+
+    fn agent_delivery(
+        &mut self,
+        method: &str,
+        submission: &AgentSubmission,
+    ) -> Result<AgentDelivery, Error> {
+        if submission.target.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.wire.call(
+            method,
+            json!({
+                "attachment": self.attached.attachment,
+                "operation": submission.operation,
+                "target": submission.target,
+                "epoch": submission.epoch,
+                "prompt": submission.prompt,
+            }),
+            None,
+        )
     }
 
     pub fn input(&mut self, terminal: TerminalId, bytes: &[u8]) -> Result<(), Error> {
@@ -892,6 +970,7 @@ mod tests {
                 terminal_proxy: false,
                 agent_open: false,
                 agent_startup: false,
+                agent_live: false,
                 agent_reconnect: false,
                 agent_projection: false,
                 refresh_at: Instant::now() + REFRESH_EPOCH,

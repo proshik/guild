@@ -254,6 +254,9 @@ impl Root {
         if !self.terminal_target_exists(&target) {
             return Err("Terminal target no longer exists; reattach using Terminal Jobs".into());
         }
+        if !self.overlay_may_open(&target) {
+            return Err("The terminal is delivering a managed prompt".into());
+        }
         let overlay_id = format!("terminal-{id}");
         let owner = receipt.owner.to_string();
         self.overlays.open(

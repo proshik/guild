@@ -1,5 +1,6 @@
 use crate::{
-    Failure,
+    Failure, StartupBoundary,
+    managed_input::{CodexRuntime, LiveOwner, NOT_READY, RolloutReads},
     recovery::{self, Stopped},
 };
 use guild_session::{
@@ -14,7 +15,9 @@ use guild_session::{
     transport::WriteGrant,
 };
 use guild_terminal::terminal::{
-    emulator::{CleanupReceipt, Emulator, GridSize, InputClock, Launch, TerminalEvent},
+    emulator::{
+        CleanupReceipt, Emulator, GridSize, InputClock, InputDelivery, Launch, TerminalEvent,
+    },
     pi_managed::{BindingAuthority, ManagedPi, PiLaunch, PiSource, prepare_extension},
     reply,
 };
@@ -126,6 +129,7 @@ pub(crate) struct Terminal {
     pub exited: bool,
     pub view: Option<crate::viewing::View>,
     pub display: Display,
+    managed_write: Option<Arc<WriteGrant>>,
     waiting: Vec<reply::Reply>,
     closing: Option<Closing>,
 }
@@ -136,6 +140,7 @@ pub(crate) struct Agent {
     hook_nonce: Uuid,
     cwd: PathBuf,
     codex: Option<CodexRuntime>,
+    pub codex_startup: Option<StartupBoundary>,
     turns: u64,
     completion: u64,
     seen: u64,
@@ -144,13 +149,6 @@ pub(crate) struct Agent {
     input: InputClock,
     published_input: AgentInput,
     pi: Option<PiRuntime>,
-}
-
-struct CodexRuntime {
-    conversation: Uuid,
-    rollout: crate::hooks::Rollout,
-    probe: guild_session::codex_transcript::Probe,
-    latch: guild_session::status::Latch,
 }
 
 impl Agent {
@@ -174,12 +172,93 @@ struct Closing {
 
 impl Terminal {
     pub(crate) fn send_input(&mut self, bytes: &[u8], grant: Arc<WriteGrant>) -> bool {
+        if let Some(active) = &self.managed_write {
+            active.revoke();
+        }
         !self.exited
             && self.emulator.send_client_input(
                 bytes,
                 grant,
                 self.agent.as_ref().map(|agent| &agent.input),
             )
+    }
+
+    pub(crate) fn live_owner(
+        &self,
+        target: &AgentReconnect,
+        epoch: u64,
+    ) -> Result<LiveOwner, Failure> {
+        let agent = self
+            .agent
+            .as_ref()
+            .filter(|agent| agent.bound && matches_agent(&agent.identity, target))
+            .ok_or(NOT_READY)?;
+        let progress = agent.input.progress();
+        let runtime = agent.codex.as_ref().ok_or(NOT_READY)?;
+        let (turn, rollout_end) = runtime
+            .completion(self.id.session, progress)
+            .ok_or(NOT_READY)?;
+        if self.exited
+            || progress.epoch != epoch
+            || self.managed_write.is_some()
+            || agent.lost_reports != 0
+            || !matches!(
+                self.emulator
+                    .status_root()
+                    .and_then(|report| report.reported()),
+                Some(Reported::Idle | Reported::Done)
+            )
+            || self.emulator.input_delivery_failed()
+        {
+            return Err(NOT_READY);
+        }
+        Ok(LiveOwner {
+            rollout: runtime.rollout.clone(),
+            revision: runtime.revision,
+            turn: turn.to_owned(),
+            rollout_end,
+            conversation: runtime.conversation,
+            leader: self.emulator.process_id().ok_or(NOT_READY)?,
+            foreground: self
+                .emulator
+                .foreground_process()
+                .filter(|pid| *pid > 0)
+                .ok_or(NOT_READY)?,
+        })
+    }
+
+    pub(crate) fn write_managed(
+        &mut self,
+        prompt: &str,
+        epoch: u64,
+        owner: &LiveOwner,
+        boundary: StartupBoundary,
+        grant: Arc<WriteGrant>,
+    ) -> Result<Receiver<InputDelivery>, Failure> {
+        let agent = self.agent.as_mut().ok_or(NOT_READY)?;
+        let runtime = agent.codex.as_mut().ok_or(NOT_READY)?;
+        let received = self
+            .emulator
+            .send_managed_prompt(
+                prompt,
+                grant.clone(),
+                &agent.input,
+                epoch,
+                (owner.leader, owner.foreground),
+            )
+            .ok_or(NOT_READY)?;
+        runtime.submitted(epoch + 1, boundary);
+        self.managed_write = Some(grant);
+        Ok(received)
+    }
+
+    pub(crate) fn settle_managed(&mut self, outcome: InputDelivery) {
+        self.managed_write = None;
+        if outcome != InputDelivery::Written
+            && let Some(runtime) = self.agent.as_mut().and_then(|agent| agent.codex.as_mut())
+        {
+            runtime.invalidate();
+        }
     }
 
     pub(crate) fn is_closing(&self) -> bool {
@@ -224,6 +303,7 @@ pub(crate) struct Terminals {
     pub revision: u64,
     agent_revision: u64,
     board: Board,
+    rollout_reads: RolloutReads,
     retired: std::collections::VecDeque<Retired>,
     failed_starts: Vec<CleanupReceipt>,
     unverified_start: bool,
@@ -483,6 +563,7 @@ impl Terminals {
                 hook_nonce,
                 cwd: managed_cwd.expect("managed launch has a checkout"),
                 codex: None,
+                codex_startup: None,
                 turns: 0,
                 completion: 0,
                 seen: 0,
@@ -501,6 +582,7 @@ impl Terminals {
             exited: false,
             view: None,
             display: command.display,
+            managed_write: None,
             waiting: Vec::new(),
             closing: None,
         });
@@ -635,7 +717,8 @@ impl Terminals {
         };
         if agent.cwd != witness.cwd
             || agent.codex.as_ref().is_some_and(|runtime| {
-                runtime.conversation != binding.conversation || runtime.rollout != witness.rollout
+                runtime.conversation != binding.conversation
+                    || runtime.rollout.as_ref() != &witness.rollout
             })
             || agent
                 .identity
@@ -645,19 +728,13 @@ impl Terminals {
         {
             return false;
         }
-        agent.codex.get_or_insert_with(|| {
-            let mut probe = guild_session::codex_transcript::Probe::new(
-                guild_session::harness::CodexHarness::home(),
-                None,
-            );
-            probe.select(&conversation);
-            CodexRuntime {
-                conversation: binding.conversation,
-                rollout: witness.rollout,
-                probe,
-                latch: Default::default(),
-            }
-        });
+        if agent.codex.is_none() {
+            agent.codex = Some(CodexRuntime::new(
+                binding.conversation,
+                witness.rollout,
+                agent.codex_startup.take(),
+            ));
+        }
         true
     }
 
@@ -668,22 +745,22 @@ impl Terminals {
         signal: guild_session::status::Signal,
     ) -> bool {
         let binding = witness.binding;
-        let Some(agent) = self.codex_binding(binding) else {
+        let Some(terminal) = self.codex_terminal(binding) else {
             return false;
         };
+        let agent = terminal.agent.as_mut().unwrap();
         let Some(runtime) = agent.codex.as_mut().filter(|runtime| {
             agent.bound
                 && agent.cwd == witness.cwd
                 && runtime.conversation == binding.conversation
-                && runtime.rollout == witness.rollout
+                && runtime.rollout.as_ref() == &witness.rollout
         }) else {
             return false;
         };
-        if let Some(signal) = runtime.probe.observe_hook(&payload, signal, false) {
-            runtime
-                .latch
-                .apply_payload(binding.session, signal, &payload);
+        if let Some(grant) = &terminal.managed_write {
+            grant.revoke();
         }
+        runtime.hook(binding.session, signal, &payload, agent.input.progress());
         true
     }
 
@@ -707,17 +784,36 @@ impl Terminals {
     }
 
     fn codex_binding(&mut self, binding: crate::hooks::CodexBinding) -> Option<&mut Agent> {
+        self.codex_terminal(binding)?.agent.as_mut()
+    }
+
+    fn codex_terminal(&mut self, binding: crate::hooks::CodexBinding) -> Option<&mut Terminal> {
+        self.entries.iter_mut().find(|entry| {
+            entry.id.session == binding.session
+                && !entry.exited
+                && !entry.is_closing()
+                && entry.agent.as_ref().is_some_and(|agent| {
+                    agent.identity.harness == guild_session::HarnessKind::Codex
+                        && agent.hook_nonce == binding.runtime
+                })
+        })
+    }
+
+    pub(crate) fn active_session(&self, session: guild_session::SessionId) -> Option<TerminalId> {
         self.entries
-            .iter_mut()
-            .find(|entry| {
-                entry.id.session == binding.session && !entry.exited && !entry.is_closing()
-            })?
-            .agent
-            .as_mut()
-            .filter(|agent| {
-                agent.identity.harness == guild_session::HarnessKind::Codex
-                    && agent.hook_nonce == binding.runtime
-            })
+            .iter()
+            .find(|entry| entry.id.session == session && !entry.exited && !entry.is_closing())
+            .map(|entry| entry.id)
+    }
+
+    pub(crate) fn revoke_managed_for(&self, session: guild_session::SessionId) {
+        for entry in &self.entries {
+            if entry.id.session == session
+                && let Some(grant) = &entry.managed_write
+            {
+                grant.revoke();
+            }
+        }
     }
 
     pub(crate) fn agents(&self, boot: Uuid) -> AgentSnapshot {
@@ -800,6 +896,9 @@ impl Terminals {
 
     pub(crate) fn close(&mut self, id: TerminalId) -> Result<(), Failure> {
         let entry = self.get(id)?;
+        if let Some(grant) = &entry.managed_write {
+            grant.revoke();
+        }
         entry.view = None;
         entry.closing = Some(Closing {
             deadline: Instant::now() + CLEANUP_TIMEOUT,
@@ -812,6 +911,9 @@ impl Terminals {
 
     pub(crate) fn clear_views(&mut self) {
         for entry in &mut self.entries {
+            if let Some(grant) = &entry.managed_write {
+                grant.revoke();
+            }
             entry.view = None;
         }
     }
@@ -899,9 +1001,16 @@ impl Terminals {
                     self.agent_revision += 1;
                 }
                 let progress = agent.input.progress();
+                if let Some(runtime) = &mut agent.codex {
+                    runtime.tick(terminal.id.session, progress, &mut self.rollout_reads);
+                }
                 let input = AgentInput {
                     epoch: progress.epoch,
                     pending: progress.pending,
+                    started_epoch: agent
+                        .codex
+                        .as_ref()
+                        .and_then(|runtime| runtime.started_epoch),
                 };
                 if input != agent.published_input {
                     agent.published_input = input;
@@ -909,12 +1018,20 @@ impl Terminals {
                 }
                 let (changes, lost) = terminal.emulator.take_status_changes();
                 if lost != 0 {
+                    if let Some(grant) = &terminal.managed_write {
+                        grant.revoke();
+                    }
                     agent.lost_reports += lost;
                     self.board.report(terminal.id.session, None);
                     self.agent_revision += 1;
                 }
                 for change in changes {
                     let record = change.record.as_ref().and_then(|record| record.reported());
+                    if !matches!(record, Some(Reported::Idle | Reported::Done))
+                        && let Some(grant) = &terminal.managed_write
+                    {
+                        grant.revoke();
+                    }
                     if agent.report(&mut self.board, terminal.id, record) {
                         self.agent_revision += 1;
                     }

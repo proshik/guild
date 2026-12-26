@@ -56,6 +56,57 @@ pub fn inspect_pinned_until(
     )
 }
 
+/// Positively identify the program in the retained PTY's foreground group.
+pub fn inspect_foreground_until(
+    leader: u32,
+    foreground: i32,
+    kind: guild_session::HarnessKind,
+    until: std::time::Instant,
+) -> Result<(), String> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    if foreground <= 0
+        || unsafe {
+            libc::waitid(
+                libc::P_PID,
+                leader as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } != 0
+        || unsafe { info.si_pid() } != 0
+        || unsafe { libc::getsid(foreground) } != leader as i32
+    {
+        return Err("ownership_unqualified: live foreground is not in the retained session".into());
+    }
+    let mut command = std::process::Command::new("/bin/ps");
+    command.args(["-axww", "-o", "pid=,ppid=,args="]);
+    let output = inspect_command(command, until)?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err("ownership_unqualified: live process inspection failed".into());
+    }
+    let ps = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "ownership_unqualified: invalid process snapshot")?;
+    checked_holders(ps, "snapshot-validation")?;
+    let args = ps
+        .lines()
+        .find_map(|line| {
+            let mut words = line.trim_start().splitn(2, char::is_whitespace);
+            if words.next()?.parse::<i32>().ok()? != foreground {
+                return None;
+            }
+            let (_, args) = words.next()?.trim_start().split_once(char::is_whitespace)?;
+            Some(args.trim_start())
+        })
+        .ok_or("ownership_unqualified: foreground process disappeared")?;
+    if !kind.impl_().detect_in_front(args) {
+        return Err(format!(
+            "ownership_unqualified: foreground program is not {}; no input sent",
+            kind.program()
+        ));
+    }
+    Ok(())
+}
+
 fn inspect_before(
     conversation: &str,
     rollout: &std::path::Path,

@@ -16,6 +16,14 @@ pub(crate) struct PendingServerStartup {
     answer: std::sync::mpsc::Sender<Answer>,
 }
 
+pub(crate) struct PendingServerLive {
+    attempt: Attempt,
+    entity: gpui::EntityId,
+    epoch: u64,
+    outcome: tokio::sync::oneshot::Receiver<super::server::LiveOutcome>,
+    answer: std::sync::mpsc::Sender<Answer>,
+}
+
 fn reply(result: Result<Receipt, String>) -> Answer {
     match result {
         Ok(receipt) => Answer::SessionContinuation {
@@ -82,7 +90,7 @@ impl Root {
             self.continuation_receipts.lookup(controller, id, key)
         })())
     }
-    fn continuation_runtime(&self, id: SessionId, cx: &gpui::App) -> Result<Runtime, String> {
+    fn continuation_body(&self, id: SessionId) -> Result<Option<&Body>, String> {
         let record = self.desk.session(id).ok_or("Task is not in this window")?;
         let conversation = resume_handoff::target_conversation(record)?;
         let kind = record.runs.harness().ok_or("Task harness missing")?;
@@ -108,12 +116,12 @@ impl Root {
             if record.open {
                 return Err("ownership_unqualified: saved open task has no reconciled runtime; no tab was restored".into());
             }
-            return Ok(Runtime::Closed);
+            return Ok(None);
         }
         if bodies.len() != 1 {
             return Err("ownership_unqualified: task has multiple native bodies".into());
         }
-        let Body::Terminal { view, facts, .. } = bodies[0] else {
+        let Body::Terminal { facts, .. } = bodies[0] else {
             return Err("ownership_unqualified: task is not a terminal body".into());
         };
         if facts
@@ -122,6 +130,18 @@ impl Root {
         {
             return Err("binding_changed: terminal conversation differs".into());
         }
+        Ok(Some(bodies[0]))
+    }
+
+    fn continuation_runtime(&self, id: SessionId, cx: &gpui::App) -> Result<Runtime, String> {
+        let Some(Body::Terminal { view, .. }) = self.continuation_body(id)? else {
+            return Ok(Runtime::Closed);
+        };
+        let kind = self
+            .desk
+            .session(id)
+            .and_then(|r| r.runs.harness())
+            .expect("qualified body");
         let terminal = view.read(cx);
         if terminal.launched_harness() != Some(kind) {
             return Err(
@@ -312,22 +332,31 @@ impl Root {
         {
             return Some("delivery_unknown: a submission is awaiting its actual turn start".into());
         }
-        if self.tabs.iter().any(|t| {
-            t.panes.bodies().iter().any(|(pane, b)| {
-                b.session() == Some(id)
-                    && (self
-                        .overlays
-                        .visible(&guild_session::overlay::Target::Session(id))
-                        .is_some()
-                        || self
-                            .overlays
-                            .visible(&guild_session::overlay::Target::Pane(*pane))
-                            .is_some())
-            })
-        }) {
+        if self.continuation_is_covered(id) {
             return Some("input_unqualified: the target input surface is covered".into());
         }
         None
+    }
+
+    pub(crate) fn overlay_may_open(&self, target: &guild_session::overlay::Target) -> bool {
+        use guild_session::overlay::Target;
+        !self.pending_server_live.iter().any(|pending| match target {
+            Target::Session(session) => *session == pending.attempt.session,
+            Target::Pane(pane) => self.tabs.iter().any(|tab| {
+                tab.panes.body_of(*pane).and_then(Body::session) == Some(pending.attempt.session)
+            }),
+        })
+    }
+
+    fn continuation_is_covered(&self, id: SessionId) -> bool {
+        use guild_session::overlay::Target;
+        self.overlays.visible(&Target::Session(id)).is_some()
+            || self.tabs.iter().any(|tab| {
+                tab.panes.bodies().iter().any(|(pane, body)| {
+                    body.session() == Some(id)
+                        && self.overlays.visible(&Target::Pane(*pane)).is_some()
+                })
+            })
     }
     /// Nonmutating launch constraints shared by preflight and effect admission.
     fn continuation_launch_admission(
@@ -427,7 +456,20 @@ impl Root {
             == Some(guild_session::server::local::Mode::ExperimentalServer)
         {
             let prepared = self.continuation_attempt(session, key, prompt, caller, front);
-            self.command_server_startup(prepared, prompt, front, answer, cx);
+            if prepared
+                .as_ref()
+                .is_ok_and(|attempt| attempt.path == Some(resume_handoff::DeliveryPath::Live))
+            {
+                self.command_server_live(
+                    prepared.expect("live attempt"),
+                    prompt,
+                    deadline,
+                    answer,
+                    cx,
+                );
+            } else {
+                self.command_server_startup(prepared, prompt, front, answer, cx);
+            }
             return;
         }
         let prepared = (|| {
@@ -544,6 +586,148 @@ impl Root {
         })
         .detach();
     }
+    fn command_server_live(
+        &mut self,
+        attempt: Attempt,
+        prompt: &str,
+        deadline: Option<std::time::Instant>,
+        answer: std::sync::mpsc::Sender<Answer>,
+        cx: &gpui::App,
+    ) {
+        use super::server::{Connection, LIVE_NOT_READY};
+        use guild_session::HarnessKind::Codex;
+        let prepared = (|| -> Result<_, String> {
+            if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
+                return Ok(Err(receipt));
+            }
+            if attempt.kind() != Codex {
+                return Err("Only a qualified Codex task accepts live input on the server".into());
+            }
+            let id = attempt.session;
+            let record = self.desk.session(id).ok_or(LIVE_NOT_READY)?;
+            self.continuation_checkout(record)?;
+            if !record.open || self.continuation_is_covered(id) {
+                return Err(
+                    "input_unqualified: the target input surface is closed or covered".into(),
+                );
+            }
+            if self
+                .pending_settle
+                .iter()
+                .any(|(slot, _, _)| slot.session() == Some(id))
+                || self.continuation_starts.contains_key(&id)
+                || self
+                    .pending_server_live
+                    .iter()
+                    .any(|pending| pending.attempt.session == id)
+            {
+                return Err(LIVE_NOT_READY.into());
+            }
+            let Some(Connection::Running { boot }) = super::server::connection(cx) else {
+                return Err(LIVE_NOT_READY.into());
+            };
+            let target = record
+                .server_runtime
+                .as_ref()
+                .filter(|target| {
+                    target.boot == boot
+                        && target.terminal.session == id
+                        && target.workspace == record.workspace
+                        && target.harness == Codex
+                        && target.conversation == attempt.conversation
+                })
+                .ok_or(LIVE_NOT_READY)?;
+            let Some(Body::Terminal { view, .. }) = self.continuation_body(id)? else {
+                return Err(LIVE_NOT_READY.into());
+            };
+            let terminal = view.read(cx);
+            if terminal.exited() {
+                return Err(LIVE_NOT_READY.into());
+            }
+            let remote = terminal
+                .server_view()
+                .filter(|remote| {
+                    remote.binding().as_ref() == Some(target) && remote.snapshot().live
+                })
+                .ok_or(LIVE_NOT_READY)?;
+            let status = remote
+                .agent_status()
+                .filter(|status| status.terminal == target.terminal && status.input.pending == 0)
+                .ok_or(LIVE_NOT_READY)?;
+            let next = status.input.epoch.checked_add(1).ok_or(LIVE_NOT_READY)?;
+            let view = view.clone();
+            let target = target.clone();
+            let (receipt, fresh) = self.continuation_receipts.reserve(&attempt)?;
+            Ok(if fresh {
+                Ok((view, target, status.input.epoch, next))
+            } else {
+                Err(receipt)
+            })
+        })();
+        let (view, target, epoch, next) = match prepared {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(receipt)) => {
+                let _ = answer.send(reply(Ok(receipt)));
+                return;
+            }
+            Err(error) => {
+                let _ = answer.send(reply(Err(error)));
+                return;
+            }
+        };
+        let deadline = deadline
+            .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
+        match view
+            .read(cx)
+            .server_view()
+            .expect("qualified PTY")
+            .submit_live(target, epoch, prompt.into(), deadline)
+        {
+            Ok(outcome) => self.pending_server_live.push(PendingServerLive {
+                attempt,
+                entity: view.entity_id(),
+                epoch: next,
+                outcome,
+                answer,
+            }),
+            Err(error) => {
+                let result = self
+                    .continuation_receipts
+                    .finish(&attempt, false)
+                    .and(Err(error));
+                let _ = answer.send(reply(result));
+            }
+        }
+    }
+
+    pub(super) fn settle_server_live(&mut self) {
+        use super::server::LiveOutcome;
+        use tokio::sync::oneshot::error::TryRecvError;
+        self.pending_server_live.retain_mut(|pending| {
+            let outcome = match pending.outcome.try_recv() {
+                Ok(outcome) => outcome,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Closed) => LiveOutcome::Unknown,
+            };
+            let result = match outcome {
+                LiveOutcome::Written => {
+                    self.continuation_starts.insert(
+                        pending.attempt.session,
+                        (pending.attempt.clone(), pending.entity, pending.epoch),
+                    );
+                    self.continuation_receipts.finish(&pending.attempt, true)
+                }
+                LiveOutcome::Refused(reason) => self
+                    .continuation_receipts
+                    .finish(&pending.attempt, false)
+                    .and(Err(reason)),
+                LiveOutcome::Unknown => self.continuation_receipts.finish_unknown(&pending.attempt),
+            };
+            let _ = pending.answer.send(reply(result));
+            false
+        });
+    }
+
     fn command_server_startup(
         &mut self,
         prepared: Result<Attempt, String>,
@@ -639,6 +823,24 @@ impl Root {
             };
             let result = match outcome {
                 StartupOutcome::Launched => {
+                    if pending.attempt.kind() == guild_session::HarnessKind::Codex
+                        && let Some(entity) =
+                            self.tabs.iter().flat_map(crate::Tab::bodies).find_map(
+                                |body| match body {
+                                    Body::Terminal { session, view, .. }
+                                        if *session == pending.attempt.session =>
+                                    {
+                                        Some(view.entity_id())
+                                    }
+                                    _ => None,
+                                },
+                            )
+                    {
+                        self.continuation_starts.insert(
+                            pending.attempt.session,
+                            (pending.attempt.clone(), entity, 0),
+                        );
+                    }
                     self.continuation_receipts.finish(&pending.attempt, true)
                 }
                 StartupOutcome::Refused(reason) => self

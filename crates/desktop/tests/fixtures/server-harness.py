@@ -108,6 +108,24 @@ marker = cwd / f".gld012-{kind}{suffix}.json"
 with marker.open("x") as output:
     json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt), output)
 print(f"GLD-012 {kind}: pid={os.getpid()} conversation={conversation}", flush=True)
+if kind == "codex" and prompt is not None:
+    until = time.monotonic() + 10
+    while not (cwd / ".fixture-startup-turn").exists():
+        assert time.monotonic() < until
+        time.sleep(.01)
+    turn = str(uuid.uuid4())
+    hook(session_id=session, hook_event_name="Stop", codex_session=conversation,
+         transcript_path=str(rollout), turn_id=turn)
+    with rollout.open("a") as output:
+        for event in ("task_started", "task_complete"):
+            output.write(json.dumps({"type": "event_msg", "payload": {
+                "type": event, "turn_id": turn,
+            }}) + "\n")
+    os.execve("/bin/sh", ["codex", "-c", r"""
+stty -echo
+printf '\033[?2004h\033]7501;state=done\007'
+while IFS= read -r line; do printf '%s\n' "$line" >> .gld012-codex-live; done
+"""], os.environ)
 for line in sys.stdin:
     if line.strip() == "fixture-status":
         print("\033]7501;state=working\007\033]7501;state=blocked:kind=question\007", end="", flush=True)

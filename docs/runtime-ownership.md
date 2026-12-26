@@ -99,7 +99,10 @@ its control loop. Only the still-qualified Desktop can finish that reservation;
 no unknown process is signaled or replaced. A missing original generation is a
 refusal, not a fallback to transcript-only recovery. OpenCode still refuses a
 separate process holder and rechecks the exact standalone export before launch.
-The automatic continuation and input gates are unchanged.
+For stopped tasks, the server admits a literal argv prompt for Claude Code or
+Codex only after the exact predecessor is proven stopped. In a running task,
+only Codex can qualify for automatic follow-up; other live harnesses still
+refuse.
 
 The managed runtime keeps its status board independently of Desktop and exposes
 its unread and notification positions separately. Desktop mirrors the exact
@@ -122,9 +125,14 @@ For managed terminals, the writer advances the input epoch once per operation
 when its first write succeeds. Queued input and a partially written operation
 remain pending until the writer releases them. Revocation before the first
 write drops the pending operation without advancing the epoch; revocation
-later keeps the epoch already observed. The snapshot is a report, not a grant:
-future managed submission must check the live writer state as well as the
-harness latch. This path does not qualify managed input or task continuation.
+later keeps the epoch already observed. The snapshot is a report, not a grant.
+For an experimental live follow-up, the server checks the exact rollout and
+its current reconciled turn, its private latch, the overlay board, and the
+retained terminal's input epoch. It rechecks process ownership off the control
+loop and writes bracketed paste only if the first-byte grant is still current.
+A later attempt cannot replay an uncertain delivery. The Desktop ledger
+keeps confirmed bytes separate from a source-bound turn start. Standalone
+continues to qualify its own terminal and has no server writer.
 
 The agent menu can open interactive Claude Code, Codex, OpenCode and Pi tabs
 on the server. An unconfirmed launch can inspect its receipt but cannot run
@@ -137,8 +145,7 @@ closing a tab requests cleanup of its verified terminal generation.
 Pi's server-owned binding door uses the existing gate and sealed journal. The
 exec grant and native binding must come from the owned PTY PID. An explicit
 stopped Pi reopen verifies the old owner is gone and stages only the exact
-sealed conversation. The other adapters do not yet admit a stopped process
-replacement. The server-mode launch does not install hooks in the person's
+sealed conversation. The server-mode launch does not install hooks in the person's
 harness configuration: Claude uses scoped settings, and native Codex and
 OpenCode need their existing Guild hook or plugin. Unsupported custom launch
 settings fail closed. Standalone retains its existing behavior.

@@ -195,6 +195,21 @@ fn stopped_managed_agent(codex: bool, startup: bool) {
     let previous = json!({"boot":listed["boot"],"terminal":original,"workspace":workspace,
                          "harness":harness,"conversation": conversation});
     let prompt = "--literal Review: λ $HOME";
+    let codex_script = cwd.join("codex");
+    if codex {
+        std::fs::write(
+            &codex_script,
+            r#"
+[ "$1" = -- ] || exit 23
+printf '%s\n' "$GUILD_RUNTIME" > startup-nonce
+stty -echo
+printf '\033[?2004h\033]7501;state=done\007'
+printf '%s\n' "$2" >> restarts
+while IFS= read -r line; do printf '%s\n' "$line" >> submitted; done
+"#,
+        )
+        .unwrap();
+    }
     let method = if startup {
         "agent.startup"
     } else {
@@ -205,11 +220,15 @@ fn stopped_managed_agent(codex: bool, startup: bool) {
         params["previous"] = previous.clone();
         if startup {
             params["prompt"] = json!(prompt);
-            params["command"]["args"] = json!([
-                "-c",
-                "[ \"$1\" = -- ] || exit 23; printf '%s\\n' \"$2\" >> restarts; read -r line",
-                "fixture"
-            ]);
+            params["command"]["args"] = if codex {
+                json!([codex_script])
+            } else {
+                json!([
+                    "-c",
+                    "[ \"$1\" = -- ] || exit 23; printf '%s\\n' \"$2\" >> restarts; read -r line",
+                    "fixture"
+                ])
+            };
         }
         params
     };
@@ -311,6 +330,144 @@ fn stopped_managed_agent(codex: bool, startup: bool) {
             "resumed\n".into()
         }
     );
+    if codex {
+        let nonce = std::fs::read_to_string(cwd.join("startup-nonce")).unwrap();
+        start["guild_runtime"] = json!(nonce.trim());
+        assert_eq!(post_hook(hook, &start), 204);
+        let mut live = previous;
+        live["terminal"] = resumed["terminal"].clone();
+        let submit = || json!({"attachment":attachment["attachment"],"operation":operation(&attachment),"target":live,"epoch":0,"prompt":"followup λ"});
+        assert_eq!(
+            call(&mut desktop, 10, "agent.submit", submit())["error"]["code"],
+            refused
+        );
+        assert!(!cwd.join("submitted").exists());
+
+        start["hook_event_name"] = json!("Stop");
+        start["turn_id"] = json!("fixture-startup");
+        assert_eq!(post_hook(hook, &start), 204);
+        assert_eq!(
+            call(&mut desktop, 11, "agent.submit", submit())["error"]["code"],
+            refused
+        );
+        let mut permission = start.clone();
+        permission["hook_event_name"] = json!("PermissionRequest");
+        permission["tool_name"] = json!("Bash");
+        permission["tool_use_id"] = json!("permission-1");
+        assert_eq!(post_hook(hook, &permission), 204);
+        let append_event = |kind| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&rollout)
+                .unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"event_msg","payload":{"type":kind,"turn_id":"fixture-startup"}})
+            )
+            .unwrap();
+        };
+        append_event("task_started");
+        append_event("task_complete");
+        let waiting_by = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let status = result(call(&mut desktop, 20, "agent.status", json!({})));
+            if status["agents"].as_array().unwrap().iter().any(|agent| {
+                agent["terminal"] == resumed["terminal"]
+                    && agent["status"] == "done"
+                    && agent["input"]["started_epoch"] == 0
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < waiting_by,
+                "turn never reached the live latch: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            call(&mut desktop, 12, "agent.submit", submit())["error"]["code"],
+            refused
+        );
+        let mut other = permission.clone();
+        other["hook_event_name"] = json!("PostToolUse");
+        other["tool_use_id"] = json!("permission-2");
+        assert_eq!(post_hook(hook, &other), 204);
+        assert_eq!(
+            call(&mut desktop, 13, "agent.submit", submit())["error"]["code"],
+            refused
+        );
+        assert!(!cwd.join("submitted").exists());
+        permission["hook_event_name"] = json!("PostToolUse");
+        assert_eq!(post_hook(hook, &permission), 204);
+
+        append_event("task_complete");
+        let cover = json!({"attachment":attachment["attachment"],"session":session,"id":"cover"});
+        let mut open = cover.clone();
+        open["title"] = json!("Progress");
+        open["total"] = json!(2);
+        let transfer =
+            result(call(&mut desktop, 14, "overlay.text.begin", open))["transfer"].clone();
+        result(call(
+            &mut desktop,
+            15,
+            "overlay.text.part",
+            json!({
+                "attachment":attachment["attachment"],"transfer":transfer,"offset":0,"bytes":"zrs="
+            }),
+        ));
+        let request = submit();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let reply = call(&mut desktop, 16, "agent.submit", request.clone());
+            assert_eq!(reply["error"]["code"], refused, "{reply}");
+            if reply["error"]["message"] == "managed live input is covered by a visible overlay" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "overlay did not block a qualified turn"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!cwd.join("submitted").exists());
+        result(call(&mut desktop, 17, "overlay.hide", cover.clone()));
+        let hidden = result(call(&mut desktop, 18, "overlay.get", cover));
+        assert_eq!(hidden["visible"], false);
+        assert_eq!(hidden["content"]["text"], "λ");
+        let foreign_holder = std::fs::File::open(&rollout).unwrap();
+        assert_eq!(
+            call(&mut desktop, 21, "agent.submit", request.clone())["error"]["code"],
+            refused
+        );
+        drop(foreign_holder);
+        assert!(!cwd.join("submitted").exists());
+        let delivered = loop {
+            let reply = call(&mut desktop, 19, "agent.submit", request.clone());
+            if reply["result"]["delivery"] == "written" {
+                break request;
+            }
+            assert_eq!(reply["error"]["code"], refused, "{reply}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exact startup turn never qualified"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(
+            result(call(&mut desktop, 13, "agent.delivery", delivered))["delivery"],
+            "written"
+        );
+        assert_eq!(
+            call(&mut desktop, 14, "agent.submit", submit())["error"]["code"],
+            refused
+        );
+        wait_for_file(&cwd.join("submitted"));
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("submitted")).unwrap(),
+            "\u{1b}[200~followup λ\u{1b}[201~\n"
+        );
+    }
     result(call(
         &mut desktop,
         5,

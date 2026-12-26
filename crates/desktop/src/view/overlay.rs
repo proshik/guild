@@ -66,6 +66,7 @@ impl Root {
             } else if !matches!(entry.content, Content::Terminal { .. }) {
                 // Terminal Jobs owns recovery for hidden programs; corner chips
                 // would duplicate that list and cover the terminal's output.
+                let target_for_show = target.clone();
                 strip = strip.child(
                     header_control(
                         gpui::ElementId::Name(format!("overlay-chip-{id}").into()),
@@ -74,7 +75,11 @@ impl Root {
                     )
                     .child(entry.title.clone())
                     .on_click(cx.listener(move |root, _, window, cx| {
-                        let _ = root.overlays.show(&id, &owner);
+                        if !root.overlay_may_open(&target_for_show)
+                            || root.overlays.show(&id, &owner).is_err()
+                        {
+                            return;
+                        }
                         if let Some(f) = root.overlay_focus.borrow_mut().get_mut(&id) {
                             f.previous = window.focused(cx);
                             f.handle.focus(window, cx);

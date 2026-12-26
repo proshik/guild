@@ -1,6 +1,8 @@
 //! Local session-server admission and lifetime, independent of Desktop and GPUI.
 
 mod hooks;
+mod managed_input;
+mod overlays;
 mod peer;
 mod recovery;
 mod terminals;
@@ -68,14 +70,18 @@ pub fn serve(
         deadline: listener.published_at() + grace,
         interactive: None,
         terminals: terminals::Terminals::default(),
+        overlays: overlays::Overlays::default(),
         paste: None,
+        managed: Vec::new(),
         stopping: None,
     };
     let run = loop {
         if owner.paste.as_ref().is_some_and(|paste| !paste.active()) {
             owner.paste = None;
         }
+        owner.overlays.expire();
         owner.terminals.tick();
+        owner.settle_live();
         if let Some(attachment) = owner.interactive
             && !state
                 .qualifies_desktop(attachment.pid, attachment.writer)
@@ -160,6 +166,9 @@ pub fn serve(
                     Incoming::ResumeChecked(resume, inspected) => {
                         Decision::Reply(owner.finish_resume(peer, *resume, inspected), false)
                     }
+                    Incoming::LiveChecked(live, inspected) => {
+                        owner.finish_live(peer, *live, inspected, call.expires)
+                    }
                     _ if owner.stopping.is_some() => Decision::Hook(503),
                     Incoming::Hook(hook) => hook_reply(owner.terminals.admit_hook(hook, peer.pid)),
                     Incoming::CodexStart(witness) => {
@@ -206,7 +215,9 @@ struct Owner<'a> {
     interactive: Option<Attachment>,
     receipts: Receipts,
     terminals: terminals::Terminals,
+    overlays: overlays::Overlays,
     paste: Option<Paste>,
+    managed: Vec<PendingDelivery>,
     stopping: Option<(Uuid, Instant)>,
 }
 
@@ -273,14 +284,57 @@ pub(crate) struct Resume {
     stopped: recovery::Stopped,
 }
 
+type StartupBoundary = guild_session::codex_transcript::SessionStartBoundary;
+type ResumeProof = Result<Option<StartupBoundary>, Failure>;
+
 impl Resume {
-    pub(crate) fn inspect(&self, until: Instant) -> Result<(), Failure> {
+    pub(crate) fn inspect(&self, until: Instant) -> ResumeProof {
         self.stopped.inspect(
             self.open.previous.as_ref().expect("qualified source"),
             &self.open.command,
+            self.open.prompt.is_some(),
             until,
         )
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveInput {
+    attachment: Uuid,
+    operation: OperationId,
+    target: AgentReconnect,
+    epoch: u64,
+    prompt: String,
+}
+
+impl LiveInput {
+    fn intent(&self) -> Vec<u8> {
+        let fingerprint = guild_session::resume_handoff::fingerprint(&self.prompt).unwrap();
+        serde_json::to_vec(&("agent.submit", &self.target, self.epoch, fingerprint)).unwrap()
+    }
+}
+
+pub(crate) struct Live {
+    id: rpc::RequestId,
+    input: LiveInput,
+    owner: managed_input::LiveOwner,
+}
+
+impl Live {
+    pub(crate) fn inspect(&self, until: Instant) -> Result<StartupBoundary, Failure> {
+        self.owner.inspect(until)
+    }
+}
+
+struct PendingDelivery {
+    id: rpc::RequestId,
+    operation: OperationId,
+    terminal: TerminalId,
+    grant: std::sync::Arc<guild_session::transport::WriteGrant>,
+    expires: Instant,
+    delivery: mpsc::Receiver<guild_terminal::terminal::emulator::InputDelivery>,
+    reply: mpsc::SyncSender<Reply>,
 }
 
 #[derive(Deserialize)]
@@ -369,6 +423,7 @@ impl Owner<'_> {
         {
             self.interactive = None;
             self.paste = None;
+            self.overlays.detach();
             self.terminals.clear_views();
             self.deadline = Instant::now() + self.grace;
             true
@@ -407,11 +462,20 @@ impl Owner<'_> {
                             "session.list",
                             "agent.open",
                             "agent.startup",
+                            "agent.submit",
+                            "agent.delivery",
                             "agent.receipt",
                             "agent.reconnect",
                             "agent.status",
                             "agent.seen",
                             "agent.notified",
+                            "overlay.text.begin",
+                            "overlay.text.part",
+                            "overlay.list",
+                            "overlay.get",
+                            "overlay.show",
+                            "overlay.hide",
+                            "overlay.close",
                             "desktop.attach",
                             "desktop.detach",
                             "desktop.epoch",
@@ -463,6 +527,9 @@ impl Owner<'_> {
             "terminal.open" | "agent.open" | "agent.startup" | "agent.receipt" => {
                 return self.open(peer, id, params, method);
             }
+            "agent.submit" | "agent.delivery" if peer.agent_runtime => {
+                return self.live(peer, id, params, method == "agent.delivery");
+            }
             "terminal.resize" => return Decision::Reply(self.resize(peer, id, params), false),
             "terminal.close" => {
                 return Decision::Reply(self.close_terminal(peer, id, params), false);
@@ -471,6 +538,12 @@ impl Owner<'_> {
             _ => {}
         }
         let result = match method {
+            "overlay.text.begin" | "overlay.text.part" | "overlay.list" | "overlay.get"
+            | "overlay.show" | "overlay.hide" | "overlay.close" => (|| {
+                let attachment = parse(params["attachment"].clone())?;
+                self.qualified(peer, attachment)?;
+                self.overlays.request(method, params, &mut self.terminals)
+            })(),
             "terminal.attach" => return screen(id, self.subscribe(peer, params)),
             "terminal.next" => return screen(id, self.next(peer, params)),
             "terminal.delta" => return screen(id, self.delta(peer, params)),
@@ -516,6 +589,154 @@ impl Owner<'_> {
             _ => Err((-32601, "method unavailable on this session server")),
         };
         Decision::Reply(answer(id, result), false)
+    }
+
+    fn live(
+        &mut self,
+        peer: &Peer,
+        id: rpc::RequestId,
+        params: Value,
+        receipt_only: bool,
+    ) -> Decision {
+        let reply = |id, result| Decision::Reply(answer(id, result), false);
+        let input: LiveInput = match parse(params) {
+            Ok(input) => input,
+            Err(error) => return reply(id, Err(error)),
+        };
+        let attachment = match self.qualified(peer, input.attachment) {
+            Ok(attachment) => attachment,
+            Err(error) => return reply(id, Err(error)),
+        };
+        if guild_session::resume_handoff::validate("live", &input.prompt).is_err() {
+            return reply(id, Err((-32602, "invalid managed input")));
+        }
+        if input.target.boot != self.endpoint.boot {
+            return reply(id, Err(managed_input::NOT_READY));
+        }
+        let receipt = self.receipts.inspect(
+            attachment.writer,
+            input.operation,
+            &input.intent(),
+            Instant::now(),
+        );
+        if receipt_only || !matches!(receipt, Err(ReceiptError::UnknownOutcome)) {
+            return Decision::Reply(recorded(id, receipt), false);
+        }
+        match self
+            .terminals
+            .get(input.target.terminal)
+            .and_then(|entry| entry.live_owner(&input.target, input.epoch))
+        {
+            Ok(_) if self.overlays.covers(input.target.terminal.session) => {
+                reply(id, Err(overlays::COVERED))
+            }
+            Ok(owner) => Decision::PrepareLive(Box::new(Live { id, input, owner })),
+            Err(error) => reply(id, Err(error)),
+        }
+    }
+
+    fn finish_live(
+        &mut self,
+        peer: &Peer,
+        live: Live,
+        proof: Result<StartupBoundary, Failure>,
+        expires: Instant,
+    ) -> Decision {
+        let Live { id, input, owner } = live;
+        let boundary = match proof {
+            Ok(boundary) => boundary,
+            Err(error) => return Decision::Reply(answer(id, Err(error)), false),
+        };
+        let prepared = (|| {
+            let attachment = self.qualified(peer, input.attachment)?;
+            if self.stopping.is_some() || input.target.boot != self.endpoint.boot {
+                return Err(managed_input::NOT_READY);
+            }
+            if self.overlays.covers(input.target.terminal.session) {
+                return Err(overlays::COVERED);
+            }
+            let entry = self.terminals.get(input.target.terminal)?;
+            if entry.live_owner(&input.target, input.epoch)? != owner {
+                return Err(managed_input::NOT_READY);
+            }
+            let grant = std::sync::Arc::new(
+                guild_session::transport::WriteGrant::new()
+                    .map_err(|_| managed_input::NOT_READY)?,
+            );
+            if !peer.register_grant(&grant) {
+                return Err(managed_input::NOT_READY);
+            }
+            Ok((attachment, grant))
+        })();
+        let (attachment, grant) = match prepared {
+            Ok(value) => value,
+            Err(error) => return Decision::Reply(answer(id, Err(error)), false),
+        };
+        let admission = self.receipts.admit_from(
+            Pool::Input,
+            attachment.writer,
+            input.operation,
+            &input.intent(),
+            1024,
+            Instant::now(),
+        );
+        if !matches!(admission, Ok(Admission::New)) {
+            return Decision::Reply(recorded(id, admission), false);
+        }
+        let delivery = self.terminals.get(input.target.terminal).and_then(|entry| {
+            entry.write_managed(&input.prompt, input.epoch, &owner, boundary, grant.clone())
+        });
+        match delivery {
+            Ok(delivery) => {
+                let (reply, wait) = mpsc::sync_channel(1);
+                self.managed.push(PendingDelivery {
+                    id,
+                    operation: input.operation,
+                    terminal: input.target.terminal,
+                    grant,
+                    expires,
+                    delivery,
+                    reply,
+                });
+                Decision::WaitLive(wait)
+            }
+            Err(error) => {
+                Decision::Reply(self.finish_mutation(id, input.operation, Err(error)), false)
+            }
+        }
+    }
+
+    fn settle_live(&mut self) {
+        use guild_terminal::terminal::emulator::InputDelivery;
+        let mut index = 0;
+        while index < self.managed.len() {
+            let pending = &self.managed[index];
+            let outcome = match pending.delivery.try_recv() {
+                Ok(outcome) => outcome,
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.expires => {
+                    index += 1;
+                    continue;
+                }
+                Err(_) => {
+                    pending.grant.revoke();
+                    pending
+                        .delivery
+                        .try_recv()
+                        .unwrap_or(InputDelivery::Uncertain)
+                }
+            };
+            let pending = self.managed.swap_remove(index);
+            if let Ok(terminal) = self.terminals.get(pending.terminal) {
+                terminal.settle_managed(outcome);
+            }
+            let result = match outcome {
+                InputDelivery::Written => Ok(json!({"delivery":"written"})),
+                InputDelivery::Refused => Err(managed_input::NOT_READY),
+                InputDelivery::Uncertain => Ok(json!({"delivery":"uncertain"})),
+            };
+            let reply = self.finish_mutation(pending.id, pending.operation, result);
+            let _ = pending.reply.try_send(reply);
+        }
     }
 
     fn advance_agent_cursor(
@@ -996,26 +1217,21 @@ impl Owner<'_> {
                 open.operation,
                 &intent,
                 Pool::Ordinary,
-                |owner| owner.launch(open, None),
+                |owner| owner.launch(open, None, None),
             ),
             false,
         )
     }
 
-    fn finish_resume(
-        &mut self,
-        peer: &Peer,
-        resume: Resume,
-        inspected: Result<(), Failure>,
-    ) -> Reply {
+    fn finish_resume(&mut self, peer: &Peer, resume: Resume, inspected: ResumeProof) -> Reply {
         let Resume { id, open, stopped } = resume;
         let operation = open.operation;
-        let result = inspected.and_then(|()| {
+        let result = inspected.and_then(|boundary| {
             self.qualified(peer, open.attachment)?;
             if self.stopping.is_some() {
                 return Err(recovery::UNPROVEN);
             }
-            self.launch(open, Some(&stopped))
+            self.launch(open, Some(&stopped), boundary)
         });
         self.finish_mutation(id, operation, result)
     }
@@ -1024,6 +1240,7 @@ impl Owner<'_> {
         &mut self,
         mut open: Open,
         stopped: Option<&recovery::Stopped>,
+        boundary: Option<StartupBoundary>,
     ) -> Result<Value, Failure> {
         if let Some(prompt) = open.prompt.take() {
             open.command.args.extend(["--".into(), prompt]);
@@ -1036,6 +1253,11 @@ impl Owner<'_> {
             self.state.path(),
             open.previous.as_ref().zip(stopped),
         )?;
+        if let Some(boundary) = boundary
+            && let Some(agent) = self.terminals.get(terminal)?.agent.as_mut()
+        {
+            agent.codex_startup = Some(boundary);
+        }
         Ok(json!({"terminal": terminal}))
     }
 

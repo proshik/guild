@@ -35,7 +35,11 @@ pub(crate) type ScreenWork = Box<
 
 pub(crate) enum Incoming {
     Rpc(Request),
-    ResumeChecked(Box<crate::Resume>, Result<(), crate::Failure>),
+    ResumeChecked(Box<crate::Resume>, crate::ResumeProof),
+    LiveChecked(
+        Box<crate::Live>,
+        Result<crate::StartupBoundary, crate::Failure>,
+    ),
     Hook(crate::hooks::Hook),
     CodexStart(crate::hooks::CodexWitness),
     CodexEvent(
@@ -49,6 +53,8 @@ pub(crate) enum Incoming {
 pub(crate) enum Decision {
     Reply(Reply, bool),
     PrepareResume(Box<crate::Resume>),
+    PrepareLive(Box<crate::Live>),
+    WaitLive(mpsc::Receiver<Reply>),
     Screen(RequestId, ScreenWork),
     Hook(u16),
     PersistCodex(
@@ -160,6 +166,21 @@ impl Peer {
                                         };
                                         (serde_json::to_vec(&reply)?, close)
                                     }
+                                    Decision::PrepareLive(live) => {
+                                        let inspected = live.inspect(expires - Duration::from_millis(100));
+                                        if worker_stop.load(Ordering::Acquire) || Instant::now() >= expires {
+                                            break;
+                                        }
+                                        match dispatch(&queue, id, Incoming::LiveChecked(live, inspected), expires) {
+                                            Some(Decision::Reply(reply, close)) => (serde_json::to_vec(&reply)?, close),
+                                            Some(Decision::WaitLive(wait)) => {
+                                                let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };
+                                                (serde_json::to_vec(&reply)?, false)
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                    Decision::WaitLive(_) => break,
                                     Decision::Screen(id, work) => {
                                         let cancelled = || {
                                             worker_stop.load(Ordering::Acquire)

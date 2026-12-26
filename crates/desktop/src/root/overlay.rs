@@ -54,6 +54,11 @@ impl Root {
             if !record.open {
                 return Err("Calling session is closed".to_owned());
             }
+            if matches!(operation, "open" | "show")
+                && !self.overlay_may_open(&Target::Session(session))
+            {
+                return Err("The terminal is delivering a managed prompt".into());
+            }
             match operation {
                 "open" => self.overlays.open(
                     id,

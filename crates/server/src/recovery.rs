@@ -1,6 +1,7 @@
 use crate::Failure;
 use guild_session::{
     HarnessKind,
+    codex_transcript::SessionStartBoundary,
     server::{
         client::{AgentReconnect, Command},
         rpc,
@@ -32,8 +33,9 @@ impl Stopped {
         &self,
         target: &AgentReconnect,
         command: &Command,
+        startup: bool,
         until: Instant,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<SessionStartBoundary>, Failure> {
         if command.cwd.canonicalize().ok().as_ref() != Some(&self.cwd) {
             return Err(HISTORY);
         }
@@ -41,13 +43,18 @@ impl Stopped {
             ownership::quiescent_session(leader).map_err(|_| UNPROVEN)?;
         }
         if target.harness == HarnessKind::OpenCode {
-            return inspect_opencode(target, &self.cwd, command, until);
+            return inspect_opencode(target, &self.cwd, command, until).map(|()| None);
         }
-        inspect_history(target, &self.cwd, until).map_err(|_| HISTORY)
+        inspect_history(target, &self.cwd, startup, until).map_err(|_| HISTORY)
     }
 }
 
-fn inspect_history(target: &AgentReconnect, cwd: &Path, until: Instant) -> Result<(), ()> {
+fn inspect_history(
+    target: &AgentReconnect,
+    cwd: &Path,
+    startup: bool,
+    until: Instant,
+) -> Result<Option<SessionStartBoundary>, ()> {
     let conversation = &target.conversation;
     match target.harness {
         HarnessKind::Claude => {
@@ -84,7 +91,9 @@ fn inspect_history(target: &AgentReconnect, cwd: &Path, until: Instant) -> Resul
             if saved != cwd {
                 return Err(());
             }
-            continuation::inspect_until(conversation, &file, until).map_err(|_| ())
+            continuation::inspect_until(conversation, &file, until)
+                .map(|()| None)
+                .map_err(|_| ())
         }
         HarnessKind::Codex => {
             uuid::Uuid::parse_str(conversation).map_err(|_| ())?;
@@ -109,7 +118,13 @@ fn inspect_history(target: &AgentReconnect, cwd: &Path, until: Instant) -> Resul
                 return Err(());
             }
             continuation::inspect_pinned_until(conversation, &file, &input, None, until)
-                .map_err(|_| ())
+                .map_err(|_| ())?;
+            if startup {
+                return SessionStartBoundary::capture_pinned(&input)
+                    .map(Some)
+                    .ok_or(());
+            }
+            Ok(None)
         }
         HarnessKind::OpenCode | HarnessKind::Pi => Err(()),
     }

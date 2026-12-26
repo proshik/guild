@@ -10,6 +10,7 @@ would notice adds its line under `Unreleased` in its own branch.
 ### Added
 - In Experimental server mode, open agent tabs from the tab menu and reconnect to their running conversations after restarting Guild. Waiting states and unread completions are restored with the tabs.
 - Reopen a stopped conversation in Experimental server mode when Guild can confirm the previous process is gone and the exact session history is still available.
+- Send a follow-up to a managed Codex task with `guild session resume` in Experimental server mode. Guild refuses the prompt if it cannot verify that the exact terminal is ready.
 
 ## [nightly-2026-12-16-d08fb45c] - 2026-12-16
 

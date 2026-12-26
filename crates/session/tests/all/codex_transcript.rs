@@ -1196,6 +1196,44 @@ fn a_replaced_rollout_cannot_acknowledge_an_input_for_the_bound_file() {
 }
 
 #[test]
+fn newer_unowned_turn_retires_managed_completion_in_pinned_rollout() {
+    let home = tempfile::tempdir().unwrap();
+    let file = rollout(home.path(), ID, "");
+    let mut pinned = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&file)
+        .unwrap();
+    let mut probe = codex_transcript::Probe::new(home.path().into(), None);
+    let boundary = codex_transcript::SessionStartBoundary::capture_pinned(&pinned).unwrap();
+    probe.baseline_pinned(ID, file.clone(), boundary);
+    probe.pin_runtime_turn("owned");
+    write!(
+        pinned,
+        "{}{}",
+        turn_event("task_started", "owned"),
+        turn_event("task_complete", "owned")
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let read = probe
+            .request_for_input(ID, 5, true)
+            .read_pinned(file.clone(), &pinned)
+            .unwrap();
+        probe.apply(read, false);
+    }
+    assert_eq!(probe.runtime_completion_for(5), Some("owned"));
+
+    write!(pinned, "{}", turn_event("task_started", "unowned")).unwrap();
+    let read = probe
+        .request_for_input(ID, 5, true)
+        .read_pinned(file, &pinned)
+        .unwrap();
+    probe.apply(read, false);
+    assert_eq!(probe.runtime_completion_for(5), None);
+}
+
+#[test]
 fn switch_replay_keeps_limits_on_the_correct_side_of_the_observed_prefix() {
     let home = tempfile::tempdir().unwrap();
     let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";

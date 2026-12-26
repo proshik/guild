@@ -49,9 +49,9 @@ pub(crate) struct CodexWitness {
 }
 
 pub(crate) struct Rollout {
-    path: PathBuf,
-    key: (u64, u64),
-    _file: File,
+    pub path: PathBuf,
+    pub key: (u64, u64),
+    pub file: File,
 }
 
 impl PartialEq for Rollout {
@@ -122,7 +122,7 @@ impl Hook {
             rollout: Rollout {
                 path,
                 key: (metadata.dev(), metadata.ino()),
-                _file: file,
+                file,
             },
         })
     }

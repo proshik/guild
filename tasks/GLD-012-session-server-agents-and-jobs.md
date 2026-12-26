@@ -135,6 +135,37 @@ visibility shared, presentation local, and terminal output on its job stream.
 
 ### Implementation checkpoint
 
+- Public `guild session resume` now uses the experimental server's live Codex
+  route for an exact managed task. It reserves before delivery and reconciles
+  uncertain replies by the original read-only receipt. `Submitted` confirms
+  PTY bytes, not a turn start; the Desktop ledger records a start only after
+  the server projects a matching rollout start for that physical epoch.
+  The local fixture checked the original PTY, one bracketed-paste payload and
+  identical receipt on retry, with no model calls or claimed native UI pass.
+  Log: `/tmp/g012-suite-diagnosis.IZ9OOxFf/desktop-live-public-receipt.EGAknnXm/test.log` (0).
+- The same-file regression now retires completion if a newer unowned turn
+  starts; admission compares the reconciled turn and complete byte boundary
+  again after holder inspection. The server fixture checks human permission
+  requests, exact correlation, a covering server text overlay, and delivery
+  after hiding it. Server text records are bounded and retained across a
+  Desktop attachment, but the shared Desktop overlay projection, job
+  ownership, IDE adapter and lost-notification reply reconciliation remain open.
+- The first full run of this slice stopped at Clippy because an existing
+  `Client` fixture lacked the new capability field; the public CLI run above
+  did not build that test target. Full log:
+  `/tmp/g012-suite-diagnosis.IZ9OOxFf/managed-live-full.L2Zj0Tom/test.log` (101).
+  After fixing the initializer, formatting, Clippy and dependency boundaries
+  passed. The Desktop suite's sole failure (1,127 passed) was the previously
+  observed `the_clock_refreshes_the_picture_and_an_older_answer_loses` timeout;
+  the public live fixture passed in that suite. Repeat:
+  `/tmp/g012-suite-diagnosis.IZ9OOxFf/managed-live-full-repeat.PEZCZE31/test.log` (101).
+  The same failure appears in `stopped-full.N4waP5f1/test.log`; 240 isolated
+  trials with clock-order instrumentation did not reproduce it. The exact
+  cause remains unknown and no changes to availability were kept. The
+  extended server regression withheld input after OSC Done and a confirmed
+  rollout start with a permission still pending, then refused an unrelated
+  holder. Log: `/tmp/g012-suite-diagnosis.IZ9OOxFf/managed-live-control-wait.ZEQMT02b/test.log` (0).
+
 - The PTY writer can refuse a managed operation whose expected epoch is stale
   at the first syscall. Real PTY fixtures distinguish zero-byte refusal from
   revocation after a prefix, which leaves delivery uncertain and does not undo

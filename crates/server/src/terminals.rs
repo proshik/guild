@@ -330,6 +330,24 @@ pub(crate) struct LaunchEnvironment<'a> {
 }
 
 impl Terminals {
+    fn check_live_capacity(&self) -> Result<(), Failure> {
+        let live = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                !entry.exited
+                    || !entry
+                        .job_cleanup
+                        .as_ref()
+                        .is_some_and(|cleanup| cleanup.settled() == Some(true))
+            })
+            .count();
+        if live + self.failed_starts.len() >= MAX_TERMINALS {
+            return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn stopped(&mut self, target: &AgentReconnect) -> Result<Stopped, Failure> {
         if let Some(entry) = self
             .entries
@@ -382,9 +400,7 @@ impl Terminals {
             state,
             ide_port,
         } = environment;
-        if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
-            return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
-        }
+        self.check_live_capacity()?;
         let session = command.session.unwrap_or_default();
         let pi = agent
             .as_ref()
@@ -626,9 +642,7 @@ impl Terminals {
         proxy: guild_session::network::Environment,
         hostname: &str,
     ) -> Result<TerminalId, Failure> {
-        if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
-            return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
-        }
+        self.check_live_capacity()?;
         let id = TerminalId {
             session: guild_session::SessionId::new(),
             generation: Uuid::new_v4(),

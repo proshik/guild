@@ -21,6 +21,9 @@ use std::{
 };
 use uuid::Uuid;
 
+// Reserve a retained stream before spawn so completion never has to evict output.
+const MAX_JOB_STREAMS: usize = 32;
+
 const REFUSED: Failure = (
     rpc::ADMISSION_REFUSED,
     "terminal job is not available to this caller",
@@ -286,6 +289,18 @@ impl Jobs {
             .map_err(|_| (-32602, "invalid terminal job proxy"))?;
         if !self.qualified {
             return Err(STORE);
+        }
+        if self.streams.len() >= MAX_JOB_STREAMS
+            && !self
+                .book
+                .receipt_snapshot()
+                .iter()
+                .any(|row| row.owner == scope.owner && row.request_id == request.spec.request_id)
+        {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "terminal job output capacity reached; release saved output first",
+            ));
         }
         let reservation = self
             .book

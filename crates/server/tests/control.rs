@@ -1523,6 +1523,78 @@ fn fixture_job(
 }
 
 #[test]
+fn retained_job_streams_do_not_exhaust_live_terminals_and_release_frees_one_slot() {
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attach = desktop_attachment(&mut desktop, writer.generation());
+        let owner = fixture_shell(&mut desktop, &attach, &cwd, "read line");
+        let start = |n| {
+            fixture_job(
+                &attach,
+                &owner,
+                &cwd,
+                &format!("saved-{n}"),
+                &format!("printf retained-{n}; exit 7"),
+            )
+        };
+        let mut saved = Vec::new();
+        for n in 0..31 {
+            let request = start(n);
+            let job = result(call(&mut desktop, 4, "job.start", request.clone()));
+            assert!(job["terminal"].is_object(), "{job}");
+            saved.push((request, job));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        for (request, job) in &saved {
+            let scope = json!({"attachment":attach["attachment"],"caller":owner,"owner":owner["session"],
+                "project":request["project"],"job":job["receipt"]["id"]});
+            loop {
+                let row = result(call(&mut desktop, 5, "job.status", scope.clone()));
+                if row["receipt"]["exit_code"] == 7 {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "{row}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let shell = fixture_shell(&mut desktop, &attach, &cwd, "printf still-live; read line");
+        let target =
+            |terminal: &Value| json!({"attachment":attach["attachment"],"terminal":terminal});
+        wait_for_screen(&mut desktop, &target(&shell), "still-live");
+        let last = result(call(&mut desktop, 6, "job.start", start(31)));
+        assert!(last["terminal"].is_object(), "{last}");
+        let overflow = fixture_job(&attach, &owner, &cwd, "overflow", "touch unexpected");
+        assert_eq!(
+            call(&mut desktop, 7, "job.start", overflow)["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED
+        );
+        let (original, first) = &saved[0];
+        let mut retry = original.clone();
+        retry["operation"] = operation(&attach);
+        let same = result(call(&mut desktop, 8, "job.start", retry));
+        assert_eq!(same["terminal"], first["terminal"]);
+        wait_for_screen(&mut desktop, &target(&first["terminal"]), "retained-0");
+        let released = result(call(
+            &mut desktop,
+            9,
+            "job.native",
+            json!({"attachment":attach["attachment"],"job":first["receipt"]["id"],"action":"release"}),
+        ));
+        assert_eq!(released["receipt"]["exit_code"], 7);
+        assert_eq!(released["receipt"]["output_deleted"], true);
+        assert!(released["terminal"].is_null());
+        let next = result(call(&mut desktop, 10, "job.start", start(32)));
+        wait_for_screen(&mut desktop, &target(&next["terminal"]), "retained-32");
+        wait_for_screen(&mut desktop, &target(&saved[1].1["terminal"]), "retained-1");
+        assert!(!cwd.join("unexpected").exists());
+    });
+}
+
+#[test]
 fn confirmed_close_releases_only_the_sessions_surfaces_and_keeps_job_output() {
     with_server(|state, socket, _| {
         let fixture = tempfile::tempdir().unwrap();

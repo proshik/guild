@@ -305,6 +305,15 @@ Desktop quit detaches; only the server owns cleanup. Terminal output remains
 until native release or server exit, while durable completion remains after
 release. Ordinary tab PTY ownership continues through its existing path.
 
+The server admits at most 32 live terminals, counting pending cleanup and
+failed starts still awaiting proof. An ordinary tab keeps its slot until
+retirement. A job leaves that count only after reader exit and verified
+supervisor cleanup. Each job also reserves one of 32 output slots before
+spawn, including while it runs. At capacity a new job is refused; existing
+receipts remain inspectable and no output is evicted. Delete saved output
+releases the slot, not the receipt. The shared screen and transfer memory
+budgets still apply to all views.
+
 ## Terminal descriptors and language preferences
 
 The terminal prepares its writer and reader before spawning a child. Its writer

@@ -156,14 +156,8 @@ fn serve_owned(
             if now >= expires || !peers.iter().any(|current| current.id == peer) {
                 break Ok(());
             }
-        } else {
-            if owner.clock.expired(now) {
-                break Ok(());
-            }
-            owner.clock.poll(state, now);
-            if owner.clock.expired(now) {
-                break Ok(());
-            }
+        } else if owner.clock.poll(state, now) {
+            break Ok(());
         }
         if let Some(menu) = &menu
             && owner.stopping.is_none()
@@ -216,13 +210,13 @@ fn serve_owned(
         if let Some(error) = accept_error {
             break Err(error);
         }
-        let wait = if owner.stopping.is_some() {
+        let wait = if owner.stopping.is_some() || owner.clock.expired(now) {
             CONTROL_TICK
         } else {
             CONTROL_TICK.min(owner.clock.remaining(now).unwrap_or(CONTROL_TICK))
         };
         if let Ok(call) = inbox.recv_timeout(wait) {
-            if owner.stopping.is_none() && owner.clock.expired(Instant::now()) {
+            if owner.stopping.is_none() && owner.clock.poll(state, Instant::now()) {
                 break Ok(());
             }
             if Instant::now() >= call.expires {

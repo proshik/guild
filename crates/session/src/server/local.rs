@@ -56,6 +56,20 @@ pub struct StateDirectory {
 }
 
 impl StateDirectory {
+    /// Serialize a deadline decision with publication, not with the Desktop lease.
+    pub fn lifetime_fence(&self) -> io::Result<FileLock> {
+        self.revalidate()?;
+        let lock = FileLock::acquire(&self.path, ".server-lifetime.lock", Duration::from_secs(1))?;
+        self.revalidate()?;
+        validate_lock(lock.file())?;
+        Ok(lock)
+    }
+
+    /// A disconnected writer can still be publishing its final choice.
+    pub fn has_desktop_writer(&self) -> io::Result<bool> {
+        Ok(self.locked_writer_proof()?.is_some())
+    }
+
     /// Read only a bounded regular file owned by this user.
     pub fn lifetime(&self) -> io::Result<Saved> {
         self.revalidate()?;
@@ -421,6 +435,7 @@ impl DesktopWriter {
             revision: Uuid::new_v4(),
             choice,
         };
+        let _publication = self.state.lifetime_fence()?;
         self.persist(LIFETIME_FILE, &serde_json::to_vec(&saved)?)?;
         Ok(saved)
     }

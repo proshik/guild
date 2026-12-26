@@ -290,8 +290,7 @@ fn server_ide_keeps_its_port_and_refuses_a_parked_diff_after_detach() {
         .unwrap();
         serde_json::from_slice(&read_frame(stream).unwrap().unwrap()).unwrap()
     }
-    fn connect(path: &SocketPath) -> BufReader<UnixStream> {
-        let stream = path.connect(PATIENCE).unwrap();
+    fn hello(stream: UnixStream) -> BufReader<UnixStream> {
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         let mut stream = BufReader::new(stream);
         assert!(
@@ -328,8 +327,32 @@ fn server_ide_keeps_its_port_and_refuses_a_parked_diff_after_detach() {
             .spawn()
             .unwrap(),
     );
-    until(|| path.path().exists().then_some(())).expect("server socket");
-    let mut desktop = connect(&path);
+    // The socket path exists between bind and chmod/listen. Only startup may retry.
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let stream = loop {
+        use std::io::ErrorKind;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "server socket not ready");
+        match path.connect(remaining) {
+            Ok(stream) => break stream,
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        ErrorKind::NotFound
+                            | ErrorKind::PermissionDenied
+                            | ErrorKind::ConnectionRefused
+                    ),
+                    "fixture server connect: {error}"
+                );
+                std::thread::sleep(
+                    std::time::Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+            }
+        }
+    };
+    let mut desktop = hello(stream);
     let attached = rpc(
         &mut desktop,
         "desktop.attach",
@@ -355,7 +378,7 @@ fn server_ide_keeps_its_port_and_refuses_a_parked_diff_after_detach() {
     let lock_path = home.join(format!(".claude/ide/{port}.lock"));
     let token: Value = serde_json::from_slice(&std::fs::read(lock_path).unwrap()).unwrap();
     let mut cli = speak(port, token["authToken"].as_str().unwrap()).unwrap();
-    let mut other = connect(&path);
+    let mut other = hello(path.connect(PATIENCE).unwrap());
     assert!(rpc(&mut other, "ide.poll", json!({"attachment":attachment}))["error"].is_object());
     drop(other);
 
@@ -395,7 +418,7 @@ fn server_ide_keeps_its_port_and_refuses_a_parked_diff_after_detach() {
     );
     assert_eq!(refused["result"]["isError"], true);
 
-    let mut replacement = connect(&path);
+    let mut replacement = hello(path.connect(PATIENCE).unwrap());
     let attached = rpc(
         &mut replacement,
         "desktop.attach",

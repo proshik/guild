@@ -910,3 +910,22 @@ here; the comment beside the citation carries the rule it names.
       buffers, providers and disk writes under decision 25. ACP agents are
       a separate server-owned session kind; ACP terminates at the server,
       which projects Guild events and offers no ACP filesystem capability.
+
+62. **A scratch is an editor document, not a checkout path.**
+    [GLD-101](../tasks/GLD-101-scratch-files.md#design) gives each scratch a
+    private ID, including a reserved one for Quick Note. All seats share one
+    live `FileTab` and one sequence of confirmed writes per ID. A tab holds a
+    view, not another copy to save over a newer edit. Closing and quitting wait
+    for outstanding edits; a conflict keeps the buffer open.
+    - Desktop owns the private store outside Git, separately for each state
+      directory. Binding restricts visibility to a local common Git directory
+      and its identity, not a remote, branch or worktree. If Git later encloses
+      the store, stop scratch I/O, not project opening. Never edit Git settings
+      or ignore files to conceal it.
+    - The private reopen list records IDs in seat and area order and the
+      scratch in front. Restore separate tabs, never match pane IDs across
+      stores. Checkout state keeps its ordinary projection (decision 22).
+    - Neither the scratch nor a local comparison is a project file, a Git or
+      IDE change, or input to project indexing, language servers or agents.
+      Save to Project publishes a new, independent file without replacing an
+      existing one. It never changes the editor's source.

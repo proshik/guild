@@ -8,7 +8,7 @@ component: desktop
 depends_on: []
 touches:
   - crates/desktop/src/**
-  - crates/desktop/tests/all/**
+  - CHANGELOG.md
   - docs/decisions.md
   - tasks/GLD-101-scratch-files.md
 harness: any
@@ -32,78 +32,78 @@ specification review and owns branch review and post-merge Penpot promotion.
 
 ## Acceptance
 
-- [ ] When no folder is open in the current workspace, scratch actions are
+- [x] When no folder is open in the current workspace, scratch actions are
   disabled and cannot create a tab. Opening any folder, including a non-Git
   project, gives access to Global and Quick Note.
-- [ ] When I invoke New Scratch File by shortcut, from the tab strip's `+` menu
+- [x] When I invoke New Scratch File by shortcut, from the tab strip's `+` menu
   or through Search Everywhere, I get the same searchable language picker,
   with recent choices. Cancel creates nothing. New Plain Scratch opens a blank
   text editor immediately, without asking for a name, folder or language.
-- [ ] When I choose a language, Plain Text and every current `Language::ALL`
+- [x] When I choose a language, Plain Text and every current `Language::ALL`
   entry are available. Creating three JSON scratches in an empty folder gives
   `scratch.json`, `scratch_1.json`, `scratch_2.json` without replacing a file.
-- [ ] When I edit, find, replace, indent, undo or redo, the usual editor works.
+- [x] When I edit, find, replace, indent, undo or redo, the usual editor works.
   Changing language changes highlighting and indentation without losing text,
   including unsaved changes. Reopening remembers the language.
-- [ ] When I switch project or workspace, a new scratch is available by default.
+- [x] When I switch project or workspace, a new scratch is available by default.
   When I bind it to a repository, all that repository's worktrees see it and
   other repositories do not, including in recents, search, comparisons and
   restored tabs. Removing a checkout does not delete the scratch.
-- [ ] When I expand Scratches in Explorer, I can open Quick Note, organise
+- [x] When I expand Scratches in Explorer, I can open Quick Note, organise
   scratches in folders, pin and unpin, rename, duplicate and delete. Folding
   the section hides its rows. A duplicate starts with the current text but
   edits independently. A name collision or cancelled deletion loses nothing.
-- [ ] When I use the Quick Note shortcut repeatedly, including after switching
+- [x] When I use the Quick Note shortcut repeatedly, including after switching
   workspaces or relaunching, it opens the same permanent global Plain Text
   note. Clearing it and closing the tab does not remove it.
-- [ ] When I type in one worktree and open the same scratch in another, I see
+- [x] When I type in one worktree and open the same scratch in another, I see
   the latest buffer. Editing there and closing the first tab cannot write an
   older copy over it. Autosave preserves the latest committed edits.
-- [ ] When I restart, open scratches return as separate tabs in their original
+- [x] When I restart, open scratches return as separate tabs in their original
   workspace and project, in scratch order and in the same area where possible.
   If a scratch was active in an area that still exists, it is active there again.
   Even a scratch from a split gets its own tab: Guild neither recreates its
   inner split nor replaces an existing pane.
-- [ ] When I close the last view of a newly created untouched empty scratch,
+- [x] When I close the last view of a newly created untouched empty scratch,
   it disappears. A scratch cleared after use, a renamed, pinned, duplicated or
   restored scratch, whitespace, and an unreadable or unsaved buffer are never
   mistaken for a disposable blank.
-- [ ] When persistence fails or another version conflicts, Guild reports it,
+- [x] When persistence fails or another version conflicts, Guild reports it,
   preserves my edits and does not silently overwrite, discard or claim to have
   saved them on close, workspace removal or quit.
-- [ ] When I invoke Show Scratch Files with no query I see recent scratches.
+- [x] When I invoke Show Scratch Files with no query I see recent scratches.
   Searching finds visible names and contents, including unsaved edits. Taking
   a content hit opens the right document at the match; stale results cannot
   open another document with the same name.
-- [ ] When I create from an editor, terminal or Diff selection, the new scratch
+- [x] When I create from an editor, terminal or Diff selection, the new scratch
   contains the selected source text, not surrounding lines, decorations or an
   earlier clipboard value. Creating from clipboard recognises text locally;
   ambiguous text stays usable as Plain Text. Neither action edits the source.
-- [ ] When I save or export, uniform LF or CRLF input keeps its line ending.
+- [x] When I save or export, uniform LF or CRLF input keeps its line ending.
   Mixed LF and CRLF follow the ordinary editor's policy: output uses CRLF,
   not a byte-for-byte reproduction of the original mixture.
-- [ ] When I choose Save to Project, the chosen project receives an independent
+- [x] When I choose Save to Project, the chosen project receives an independent
   copy of the current text. Cancel, an existing destination or a failed write
   cannot replace a file or change which document the scratch editor saves.
-- [ ] When I compare two visible scratches, Diff shows their current texts in
+- [x] When I compare two visible scratches, Diff shows their current texts in
   the chosen order, including unsaved edits, without a Git base or Git actions.
-- [ ] When I explicitly choose JSON Format or Minify, only insignificant
+- [x] When I explicitly choose JSON Format or Minify, only insignificant
   whitespace changes. Large numbers, duplicate keys, order and string escapes
   survive. JSON Validate reports success or a located error without editing.
   Invalid input, including comments in strict JSON, is never silently repaired.
-- [ ] When I explicitly choose SQL Format, supported queries gain clause breaks
+- [x] When I explicitly choose SQL Format, supported queries gain clause breaks
   without changing literals, identifiers, operators, parameters or comments.
   Unsupported or ambiguous input is left intact with an explanation. One Undo
   reverses a successful format or minify; creation and save never format.
-- [ ] When using either English or Russian, the same commands, fields, errors
+- [x] When using either English or Russian, the same commands, fields, errors
   and confirmations work by keyboard and pointer. Cancel returns focus to the
   caller; accepting an open focuses the editor. No picker input reaches the
   terminal or editor behind it.
-- [ ] When the store is outside Git, using scratches without exporting leaves
+- [x] When the store is outside Git, using scratches without exporting leaves
   `git status` unchanged and adds no private data to the project, project search,
   language servers or agent context. A different Guild state directory has a
   separate collection and Quick Note.
-- [ ] When I later create a Git repository around the store, the project still
+- [x] When I later create a Git repository around the store, the project still
   opens. Guild warns me, suspends scratch storage access and writes, leaves
   existing data untouched and keeps unsaved edits in memory. It does not change
   Git settings or ignore rules to hide files from `git status`.
@@ -413,9 +413,8 @@ Implementation notes from the window and regression tests:
 
 ### Task 8: Decisions
 
-- [ ] Record lasting source, privacy and shared-buffer rules in `docs/decisions.md`
-  or state that none arose. Check task schema, links and diff, run `just check`
-  and commit the documented evidence.
+- [x] Recorded the lasting source, privacy and shared-buffer rules in decision
+  62. Checked the task schema, links and diff and ran `just check`.
 
 ## Checks
 
@@ -459,6 +458,59 @@ Implementation notes from the window and regression tests:
   Compare actual output to the approved boards. Record failures and unverified
   cases separately; do not use the person's window, data or live providers.
 
+### Evidence on the task branch
+
+The acceptance boxes describe the implemented behaviours. The checks below
+separate the evidence for them from what was not exercised end to end.
+
+- `cargo test -p guild-desktop --lib scratch`: 16 passed. The tests live in
+  `scratch/tests.rs` and `root/scratches/tests.rs`: the store, seat projection,
+  focus and prompts are private. No public test hooks. A combined selection
+  with speed search, close, picker, fields and Diff passed 40 tests. The
+  earlier Explorer failure was a regression: Down cleared the file selection;
+  both the original speed-search suite and the new section test now pass.
+- Real files and Git: three generated names, exclusive writer, private modes,
+  stale bytes, symlink substitution, Cyrillic export, no overwrite, linked
+  worktree vs clone, unchanged `git status --porcelain` after ordinary Guild
+  state initialisation and no scratch ID or name in checkout state. Initialising
+  Git around the store stopped reads, saves and deletion. The isolated Root
+  still opened the folder, refused quit and retained the edited text.
+- GPUI: no-seat refusal, language count, focus and last-edit dispatch, local
+  Find, shared buffer, Undo during a write, exact pane close, restoration from
+  disk with missing area and unvisited seat, mixed pane projection, folders,
+  rename, pin, duplicate, language change, multiple live hits and selection,
+  binding, unbinding and cancelled/confirmed deletion. Captured editor, Diff
+  and real local PTY selections, not the old clipboard or an unfocused editor.
+  Compared mixed-ending export bytes, checked JSON and SQL token preservation,
+  single Undo and rejection of a formatter answer after a newer edit.
+- Background macOS trial: production Root under diagnostic isolation with a
+  disposable Git fixture. Compared the six supplied boards with EN dark and
+  RU light scenes at 1160 × 900, and checked the language card at 800 × 500.
+  Exercised pointer and keyboard paths, both plus menus, empty results, Escape,
+  Quick Note across processes, filtering, fold, context menu, Minify and Undo,
+  Compare With, and Search Everywhere → New Scratch File → SQL → type, save,
+  close and reopen from recents. This was a visual comparison, not a pixel diff.
+- Final `just check` passed in one run: fmt, Clippy, dependency boundaries,
+  workspace tests and doctests. Top-level results: 3,742 passed, 375 ignored,
+  zero failed, no extra skips. `GUILD_STATE_DIR` and `ZDOTDIR` were disposable,
+  `GUILD_NO_GLOBAL_HOOKS=1`, `GUILD_USER_STATUSLINE` and user sockets unset.
+  With inherited zsh startup the login-shell boundary test failed on both
+  `d3f3a38` and the task branch; both passed with an empty `ZDOTDIR`.
+- Other intermittent failures in earlier runs, all passing in the final run:
+  `isolated_real_harness_failure_and_retry`, `isolated_final_save_failure_live`,
+  `isolated_final_save_failure_startup`, `isolated_literal_startup_handoff`,
+  `isolated_public_cli_recovery_for_all_three_harnesses`,
+  `isolated_managed_server_tabs_reattach_all_four_harnesses` (also reproduced
+  on the base), `isolated_launch_writes_the_door_before_the_agent_starts`,
+  `one_budget_is_shared_by_every_batch_of_a_refresh` and
+  `an_arriving_server_cannot_enter_during_swap_or_failed_launch_rollback`.
+  These tests and their timeouts were not changed.
+- Not verified: system delivery of physical shortcuts or IME composition,
+  native confirmation sheets outside the GPUI test backend, a full mixed-split
+  application relaunch, injected fsync failures or a concurrent last-instant
+  rename by another process. No live provider or language server was used to
+  inspect private text. The preview creates a fresh desk on every launch.
+
 ## Limits / non-goals
 
 No projectless mode or restoration of scratch splits. No automatic context
@@ -471,11 +523,12 @@ not encryption or a sandbox against other processes running as the same user.
 
 ## Context
 
-- Baseline `d3f3a38`; the feature scope was accepted, not these interaction or
-  storage choices. The integration owner supplied the IDEA behaviour comparison.
+- Baseline `d3f3a38` for the source line references above. The integration owner
+  supplied the IDEA behaviour comparison and the approved proposal exports.
+  The v1 behaviour and visual direction were approved, not individual Rust APIs.
 - [Task format](README.md), [Penpot process](../docs/penpot.md),
   [design system](../docs/design-system.md), [isolated desktop](../docs/desktop-dev.md).
-- [Decisions](../docs/decisions.md) 15, 17, 22, 23, 30, 43, 54 and 61;
+- [Decisions](../docs/decisions.md) 15, 17, 22, 23, 30, 43, 54, 61 and 62;
   [traps](../docs/traps.md) on unread seats, modal dispatch, Diff source ranges,
   pending reads, editor history and state isolation.
 - [Ordinary editor](../crates/desktop/src/file_tab.rs),

@@ -2,7 +2,11 @@ use crate::{Failure, overlays::Overlays, terminals::Terminals};
 use guild_session::{
     ProjectId, SessionId,
     overlay::Target,
-    server::{client::TerminalId, receipts::OperationId, rpc},
+    server::{
+        client::{JobArchive, JobPage, JobView, NativeJobAction, TerminalId, TerminalProxy},
+        receipts::OperationId,
+        rpc,
+    },
     store::{Normalise, Store, StoreError},
     terminal_job::{
         Book, JobId, JobReceipt, JobState, LaunchContext, LaunchSpec, Presentation, Reservation,
@@ -28,7 +32,7 @@ const STORE: Failure = (
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) struct Scope {
-    pub caller: TerminalId,
+    pub caller: Option<TerminalId>,
     pub owner: SessionId,
     pub project: ProjectId,
 }
@@ -47,6 +51,15 @@ pub(crate) struct Start {
     pub scope: Scope,
     pub spec: LaunchSpec,
     pub context: Option<LaunchContext>,
+    pub proxy: Option<TerminalProxy>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Archive {
+    pub attachment: Uuid,
+    pub operation: OperationId,
+    #[serde(flatten)]
+    pub request: JobArchive,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +68,15 @@ pub(crate) struct Access {
     #[serde(flatten)]
     pub scope: Scope,
     pub job: JobId,
+    pub target: Option<Target>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NativeAccess {
+    pub attachment: Uuid,
+    pub job: JobId,
+    #[serde(flatten)]
+    pub action: NativeJobAction,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -73,6 +95,7 @@ pub(crate) struct Reserved {
     pub id: JobId,
     pub scope: Scope,
     spec: LaunchSpec,
+    proxy: guild_session::network::Environment,
     pub saved: Receiver<Result<(), StoreError>>,
 }
 
@@ -87,13 +110,20 @@ pub(crate) struct Jobs {
 
 impl Jobs {
     pub fn load(state: &Path) -> Self {
-        let store = Store::<Stored>::new(state.join("server-jobs.json"));
-        let book = store.load_reporting().ok().and_then(|(saved, unreadable)| {
-            unreadable
-                .is_none()
-                .then(|| Book::restore(saved.jobs).ok())
-                .flatten()
-        });
+        let path = state.join("server-jobs.json");
+        let book = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Stored>(&bytes)
+                .ok()
+                .and_then(|saved| Book::restore(saved.jobs).ok()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(state.join("server-jobs.json.bak").try_exists(), Ok(false)) =>
+            {
+                Some(Book::default())
+            }
+            Err(_) => None,
+        };
+        let store = Store::<Stored>::new(path);
         Self {
             qualified: book.is_some(),
             book: book.unwrap_or_default(),
@@ -137,11 +167,16 @@ impl Jobs {
     }
 
     fn authorize(&self, terminals: &mut Terminals, scope: Scope) -> Result<(), Failure> {
-        if self
-            .streams
-            .values()
-            .any(|terminal| *terminal == scope.caller)
-            || terminals.get(scope.caller).is_err()
+        self.authorize_terminal(terminals, scope.caller.ok_or(REFUSED)?)
+    }
+
+    fn authorize_terminal(
+        &self,
+        terminals: &mut Terminals,
+        caller: TerminalId,
+    ) -> Result<(), Failure> {
+        if self.streams.values().any(|terminal| *terminal == caller)
+            || terminals.get(caller).is_err()
         {
             return Err(REFUSED);
         }
@@ -154,22 +189,101 @@ impl Jobs {
         request: Start,
     ) -> Result<Launch, Failure> {
         self.authorize(terminals, request.scope)?;
-        let caller = terminals.get(request.scope.caller)?;
-        let scope = request.scope;
-        let target = &request.spec.target;
-        if caller.exited
-            || matches!(target, Target::Session(session) if *session != caller.id.session)
+        self.reserve_spec(terminals, request)
+    }
+
+    pub fn archive(
+        &mut self,
+        terminals: &mut Terminals,
+        overlays: &mut Overlays,
+        request: Archive,
+    ) -> Result<Launch, Failure> {
+        let source = self
+            .book
+            .archive_source(&request.request.source)
+            .ok_or(REFUSED)?;
+        let scope = Scope {
+            caller: request.request.cover,
+            owner: source.owner,
+            project: source.project,
+        };
+        self.authorize_presentation(terminals, scope.caller, &request.request.target)?;
+        let prefix = format!("archive-view-{}-", source.id);
+        if let Some(viewer) = self.book.receipt_snapshot().iter().find(|row| {
+            scope.permits(row) && row.request_id.starts_with(&prefix) && !row.state.is_terminal()
+        }) {
+            let job = viewer.id;
+            self.native(
+                NativeAccess {
+                    attachment: request.attachment,
+                    job,
+                    action: NativeJobAction::Show {
+                        target: request.request.target,
+                        cover: request.request.cover,
+                    },
+                },
+                terminals,
+                overlays,
+            )?;
+            return Ok(Launch::Existing(job));
+        }
+        let spec = source
+            .archive_view(request.request.target)
+            .map_err(|_| REFUSED)?;
+        let mut context = source.launch_context.as_deref().cloned();
+        if let Some(context) = &mut context {
+            context.program_cwd = spec.cwd.clone();
+        }
+        self.reserve_spec(
+            terminals,
+            Start {
+                attachment: request.attachment,
+                operation: request.operation,
+                scope,
+                spec,
+                context,
+                proxy: request.request.proxy,
+            },
+        )
+    }
+
+    fn authorize_presentation(
+        &self,
+        terminals: &mut Terminals,
+        caller: Option<TerminalId>,
+        target: &Target,
+    ) -> Result<(), Failure> {
+        if let Some(caller) = caller {
+            self.authorize_terminal(terminals, caller)?;
+            if terminals.get(caller)?.exited {
+                return Err(REFUSED);
+            }
+        }
+        if matches!(target, Target::Session(session) if Some(*session) != caller.map(|caller| caller.session))
         {
             return Err(REFUSED);
         }
+        Ok(())
+    }
+
+    fn reserve_spec(
+        &mut self,
+        terminals: &mut Terminals,
+        request: Start,
+    ) -> Result<Launch, Failure> {
+        let scope = request.scope;
+        self.authorize_presentation(terminals, scope.caller, &request.spec.target)?;
         request
             .spec
             .validate()
             .map_err(|_| (-32602, "invalid terminal job"))?;
         let cwd = request.spec.cwd.canonicalize().map_err(|_| REFUSED)?;
-        if !cwd.starts_with(caller.cwd.canonicalize().map_err(|_| REFUSED)?) {
-            return Err(REFUSED);
-        }
+        let proxy = request
+            .proxy
+            .as_ref()
+            .map(TerminalProxy::environment)
+            .transpose()
+            .map_err(|_| (-32602, "invalid terminal job proxy"))?;
         if !self.qualified {
             return Err(STORE);
         }
@@ -199,6 +313,7 @@ impl Jobs {
             id,
             scope,
             spec,
+            proxy: proxy.unwrap_or_default(),
             saved,
         })))
     }
@@ -206,29 +321,55 @@ impl Jobs {
     pub fn settle_launch(
         &mut self,
         terminals: &mut Terminals,
+        overlays: &mut Overlays,
         hostname: &str,
         reserved: Reserved,
         saved: bool,
         admitted: bool,
     ) -> Result<JobId, Failure> {
         let Reserved {
-            id, scope, spec, ..
+            id,
+            scope,
+            spec,
+            proxy,
+            ..
         } = reserved;
         if !saved || !self.qualified {
             self.qualified = false;
             self.failed(id, STORE.1);
             return Err(STORE);
         }
-        if !admitted || self.authorize(terminals, scope).is_err() {
+        if !admitted
+            || self
+                .authorize_presentation(terminals, scope.caller, &spec.target)
+                .is_err()
+        {
             self.failed(id, REFUSED.1);
             return Err(REFUSED);
         }
-        match terminals.open_job(&spec, hostname) {
+        match terminals.open_job(&spec, proxy, hostname) {
             Ok(terminal) => {
                 self.streams.insert(id, terminal);
                 self.book
                     .transition(&id, JobState::Running)
                     .expect("reserved job");
+                let receipt = self.book.get(&id).expect("reserved job");
+                let shown = if !spec.foreground && overlays.terminal_visible(&spec.target) {
+                    Presentation::Hidden
+                } else {
+                    Presentation::Shown
+                };
+                if overlays
+                    .present_job(
+                        receipt,
+                        scope.caller.map(|caller| caller.session),
+                        shown,
+                        terminals,
+                    )
+                    .is_ok()
+                {
+                    self.sync_presentation(overlays);
+                }
             }
             Err(_) => self.failed(id, "Terminal program could not be started"),
         }
@@ -251,7 +392,57 @@ impl Jobs {
     }
 
     pub fn status(&self, id: JobId, scope: Scope) -> Result<Value, Failure> {
-        Ok(json!({"receipt": self.receipt(id, scope)?, "terminal":self.streams.get(&id)}))
+        self.receipt(id, scope)?;
+        self.view(id)
+    }
+
+    pub fn view(&self, id: JobId) -> Result<Value, Failure> {
+        Ok(json!(JobView {
+            revision: self.book.revision(),
+            receipt: self.book.get(&id).ok_or(REFUSED)?.clone(),
+            terminal: self.streams.get(&id).copied()
+        }))
+    }
+
+    pub fn page(&self, since: Option<u64>, offset: usize) -> JobPage {
+        let revision = self.book.revision();
+        if offset == 0 && since == Some(revision) {
+            return JobPage {
+                revision,
+                jobs: Vec::new(),
+                next: None,
+            };
+        }
+        let rows = self.book.receipt_snapshot();
+        let jobs: Vec<_> = rows
+            .iter()
+            .skip(offset)
+            .take(24)
+            .map(|receipt| JobView {
+                revision,
+                receipt: receipt.clone(),
+                terminal: self.streams.get(&receipt.id).copied(),
+            })
+            .collect();
+        let end = offset + jobs.len();
+        JobPage {
+            revision,
+            jobs,
+            next: (end < rows.len()).then_some(end),
+        }
+    }
+
+    pub fn sync_presentation(&mut self, overlays: &Overlays) {
+        let rows = self.book.receipt_snapshot();
+        for row in rows.iter() {
+            let presentation = overlays.job_presentation(row.id);
+            if row.presentation != presentation {
+                self.book
+                    .get_mut(&row.id)
+                    .expect("retained job")
+                    .presentation = presentation;
+            }
+        }
     }
 
     pub fn access(
@@ -261,9 +452,14 @@ impl Jobs {
         terminals: &mut Terminals,
         overlays: &mut Overlays,
     ) -> Result<Value, Failure> {
-        let Access { scope, job, .. } = request;
+        let Access {
+            scope, job, target, ..
+        } = request;
         self.authorize(terminals, scope)?;
         let receipt = self.receipt(job, scope)?;
+        if method == "job.show" && target.as_ref() != receipt.target.as_ref() {
+            return Err(REFUSED);
+        }
         match method {
             "job.status" => return self.status(job, scope),
             "job.show" | "job.hide" | "job.close" => {
@@ -275,38 +471,93 @@ impl Jobs {
                     "job.hide" => Presentation::Hidden,
                     _ => Presentation::Closed,
                 };
-                overlays.present_job(receipt, scope.caller.session, presentation, terminals)?;
-                let affected: Vec<_> = self
-                    .book
-                    .receipt_snapshot()
-                    .iter()
-                    .filter_map(|row| {
-                        let presentation = overlays.job_presentation(row.id);
-                        (row.presentation != presentation).then_some((row.id, presentation))
-                    })
-                    .collect();
-                for (id, presentation) in affected {
-                    self.book.get_mut(&id).unwrap().presentation = presentation;
-                }
+                overlays.present_job(
+                    receipt,
+                    scope.caller.map(|caller| caller.session),
+                    presentation,
+                    terminals,
+                )?;
+                self.sync_presentation(overlays);
             }
-            "job.cancel" => {
-                if receipt.state.is_terminal() || receipt.state == JobState::Cancelling {
-                    return self.status(job, scope);
-                }
-                if let Some(terminal) = self.streams.get(&job) {
-                    terminals.get(*terminal)?.emulator.kill();
-                }
-                let row = self.book.get_mut(&job).unwrap();
-                row.state = JobState::Cancelling;
-                row.cancellation = Some("Caller cancellation".into());
-            }
+            "job.cancel" => self.cancel(job, terminals, "Caller cancellation")?,
             _ => unreachable!(),
         }
         self.persist();
         self.status(job, scope)
     }
 
-    pub fn tick(&mut self, terminals: &mut Terminals) {
+    pub fn native(
+        &mut self,
+        access: NativeAccess,
+        terminals: &mut Terminals,
+        overlays: &mut Overlays,
+    ) -> Result<Value, Failure> {
+        let NativeAccess { job, action, .. } = access;
+        let receipt = self.book.get(&job).ok_or(REFUSED)?;
+        match action {
+            NativeJobAction::Show { target, cover } => {
+                if !self.streams.contains_key(&job) {
+                    return Err(REFUSED);
+                }
+                self.authorize_presentation(terminals, cover, &target)?;
+                let session = cover.map(|terminal| terminal.session);
+                let mut presentation = receipt.clone();
+                if receipt.target.as_ref() != Some(&target) {
+                    overlays.present_job(receipt, None, Presentation::Closed, terminals)?;
+                }
+                presentation.target = Some(target);
+                overlays.present_job(&presentation, session, Presentation::Shown, terminals)?;
+                self.book.get_mut(&job).expect("retained job").target = presentation.target;
+            }
+            NativeJobAction::Hide | NativeJobAction::Close => {
+                if overlays.job_presentation(job) != Presentation::Closed {
+                    let mode = if matches!(action, NativeJobAction::Hide) {
+                        Presentation::Hidden
+                    } else {
+                        Presentation::Closed
+                    };
+                    overlays.present_job(receipt, None, mode, terminals)?;
+                }
+            }
+            NativeJobAction::Cancel => self.cancel(job, terminals, "User cancellation")?,
+            NativeJobAction::Release => {
+                if !receipt.state.is_terminal() {
+                    return Err(REFUSED);
+                }
+                if let Some(terminal) = self.streams.get(&job).copied() {
+                    terminals.release_job(terminal)?;
+                    self.streams.remove(&job);
+                }
+                overlays.present_job(receipt, None, Presentation::Closed, terminals)?;
+                let receipt = self.book.get_mut(&job).expect("retained job");
+                receipt.output_deleted = true;
+                receipt.target = None;
+            }
+        }
+        self.sync_presentation(overlays);
+        self.persist();
+        self.view(job)
+    }
+
+    fn cancel(
+        &mut self,
+        job: JobId,
+        terminals: &mut Terminals,
+        reason: &str,
+    ) -> Result<(), Failure> {
+        let receipt = self.book.get(&job).ok_or(REFUSED)?;
+        if receipt.state.is_terminal() || receipt.state == JobState::Cancelling {
+            return Ok(());
+        }
+        let terminal = self.streams.get(&job).ok_or(REFUSED)?;
+        terminals.get(*terminal)?.emulator.kill();
+        let row = self.book.get_mut(&job).expect("retained job");
+        row.state = JobState::Cancelling;
+        row.cancellation = Some(reason.into());
+        Ok(())
+    }
+
+    pub fn tick(&mut self, terminals: &mut Terminals, overlays: &mut Overlays) {
         for (&id, &terminal) in &self.streams {
             if self
                 .book
@@ -324,6 +575,14 @@ impl Jobs {
                         row.state = JobState::Exited;
                         row.exit_code = Some(status.exit_code());
                         row.signal = status.signal().map(str::to_owned);
+                        if row.is_archive_view()
+                            && row.signal.is_none()
+                            && row.cancellation.is_none()
+                        {
+                            let _ =
+                                overlays.present_job(row, None, Presentation::Closed, terminals);
+                            row.presentation = overlays.job_presentation(id);
+                        }
                     }
                     Err(_) => {
                         row.state = JobState::Interrupted;

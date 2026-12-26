@@ -115,7 +115,7 @@ fn serve_owned(
         }
         owner.overlays.expire();
         owner.terminals.tick();
-        owner.jobs.tick(&mut owner.terminals);
+        owner.jobs.tick(&mut owner.terminals, &mut owner.overlays);
         owner.settle_live();
         if let Some(attachment) = owner.interactive
             && !state
@@ -535,6 +535,10 @@ impl Owner<'_> {
                             "agent.notification",
                             "agent.notification.receipt",
                             "job.start",
+                            "job.list",
+                            "job.native",
+                            "job.archive",
+                            "job.archive.receipt",
                             "job.receipt",
                             "job.status",
                             "job.show",
@@ -603,8 +607,8 @@ impl Owner<'_> {
             "terminal.open" | "agent.open" | "agent.startup" | "agent.receipt" => {
                 return self.open(peer, id, params, method);
             }
-            "job.start" | "job.receipt" => {
-                return self.start_job(peer, id, params, method == "job.receipt", expires);
+            "job.start" | "job.receipt" | "job.archive" | "job.archive.receipt" => {
+                return self.start_job(peer, id, params, method, expires);
             }
             "agent.notification" | "agent.notification.receipt" if peer.agent_runtime => {
                 return Decision::Reply(
@@ -632,7 +636,24 @@ impl Owner<'_> {
             | "overlay.show" | "overlay.hide" | "overlay.close" => (|| {
                 let attachment = parse(params["attachment"].clone())?;
                 self.qualified(peer, attachment)?;
-                self.overlays.request(method, params, &mut self.terminals)
+                let result = self.overlays.request(method, params, &mut self.terminals)?;
+                if matches!(method, "overlay.show" | "overlay.hide" | "overlay.close") {
+                    self.jobs.sync_presentation(&self.overlays);
+                }
+                Ok(result)
+            })(),
+            "job.native" => (|| {
+                let access: jobs::NativeAccess = parse(params)?;
+                self.qualified(peer, access.attachment)?;
+                self.jobs
+                    .native(access, &mut self.terminals, &mut self.overlays)
+            })(),
+            "job.list" => (|| {
+                let proof: AttachmentProof = parse(params.clone())?;
+                self.qualified(peer, proof.attachment)?;
+                let since = parse(params["since"].clone())?;
+                let offset = parse(params["offset"].clone())?;
+                Ok(json!(self.jobs.page(since, offset)))
             })(),
             "job.status" | "job.show" | "job.hide" | "job.close" | "job.cancel" => (|| {
                 let request: jobs::Access = parse(params)?;
@@ -886,27 +907,50 @@ impl Owner<'_> {
         peer: &Peer,
         id: rpc::RequestId,
         params: Value,
-        receipt: bool,
+        method: &str,
         expires: Instant,
     ) -> Decision {
+        enum Launch {
+            Start(Box<jobs::Start>),
+            Archive(jobs::Archive),
+        }
         let reply = |message| Decision::Reply(message, false);
-        let request: jobs::Start = match parse(params) {
+        let parsed = if method.starts_with("job.archive") {
+            parse(params).map(Launch::Archive)
+        } else {
+            parse(params).map(|start| Launch::Start(Box::new(start)))
+        };
+        let request = match parsed {
             Ok(request) => request,
             Err(error) => return reply(answer(id, Err(error))),
         };
-        let writer = match self.qualified(peer, request.attachment) {
+        let (attachment, operation, intent) = match &request {
+            Launch::Start(request) => (
+                request.attachment,
+                request.operation,
+                serde_json::to_vec(&(
+                    "job.start",
+                    request.scope,
+                    &request.spec,
+                    &request.context,
+                    &request.proxy,
+                ))
+                .unwrap(),
+            ),
+            Launch::Archive(request) => (
+                request.attachment,
+                request.operation,
+                serde_json::to_vec(&("job.archive", &request.request)).unwrap(),
+            ),
+        };
+        let writer = match self.qualified(peer, attachment) {
             Ok(attachment) => attachment.writer,
             Err(error) => return reply(answer(id, Err(error))),
         };
-        let intent =
-            serde_json::to_vec(&("job.start", request.scope, &request.spec, &request.context))
-                .unwrap();
-        let scope = request.scope;
-        let operation = request.operation;
         let now = Instant::now();
         let prior = self.receipts.inspect(writer, operation, &intent, now);
-        if receipt || !matches!(prior, Err(ReceiptError::UnknownOutcome)) {
-            return reply(self.job_outcome(recorded(id, prior), scope));
+        if method.ends_with(".receipt") || !matches!(prior, Err(ReceiptError::UnknownOutcome)) {
+            return reply(self.job_outcome(recorded(id, prior)));
         }
         if self.pending_job.is_some() {
             return reply(answer(
@@ -924,11 +968,17 @@ impl Owner<'_> {
             Ok(Admission::New) => {}
             prior => {
                 let recorded = recorded(id, prior);
-                return reply(self.job_outcome(recorded, scope));
+                return reply(self.job_outcome(recorded));
             }
         }
-        let attachment = request.attachment;
-        let result = match self.jobs.reserve(&mut self.terminals, request) {
+        let launch = match request {
+            Launch::Start(start) => self.jobs.reserve(&mut self.terminals, *start),
+            Launch::Archive(archive) => {
+                self.jobs
+                    .archive(&mut self.terminals, &mut self.overlays, archive)
+            }
+        };
+        let result = match launch {
             Ok(jobs::Launch::Reserved(reserved)) => {
                 let (send, receive) = mpsc::sync_channel(1);
                 self.pending_job = Some(PendingJob {
@@ -946,7 +996,7 @@ impl Owner<'_> {
             Err(error) => Err(error),
         };
         let finished = self.finish_mutation(id, operation, result);
-        reply(self.job_outcome(finished, scope))
+        reply(self.job_outcome(finished))
     }
 
     fn settle_job(&mut self, peers: &[Peer]) {
@@ -965,11 +1015,11 @@ impl Owner<'_> {
                 .iter()
                 .find(|peer| peer.id == pending.peer)
                 .is_some_and(|peer| self.qualified(peer, pending.attachment).is_ok());
-        let scope = pending.reserved.scope;
         let result = self
             .jobs
             .settle_launch(
                 &mut self.terminals,
+                &mut self.overlays,
                 &self.endpoint.machine_label,
                 *pending.reserved,
                 saved,
@@ -977,14 +1027,14 @@ impl Owner<'_> {
             )
             .map(|job| json!(job));
         let finished = self.finish_mutation(pending.id, pending.operation, result);
-        let _ = pending.reply.try_send(self.job_outcome(finished, scope));
+        let _ = pending.reply.try_send(self.job_outcome(finished));
     }
 
-    fn job_outcome(&self, reply: Reply, scope: jobs::Scope) -> Reply {
+    fn job_outcome(&self, reply: Reply) -> Reply {
         match reply.outcome {
             Outcome::Success { result } => answer(
                 reply.id.expect("job response has a request ID"),
-                parse(result).and_then(|job| self.jobs.status(job, scope)),
+                parse(result).and_then(|job| self.jobs.view(job)),
             ),
             _ => reply,
         }

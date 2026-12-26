@@ -546,9 +546,17 @@ impl Root {
                                 }))
                                 .child(action_icon("ui/tool-stop.svg"))
                                 .on_click(cx.listener(move |root, _, _, cx| {
-                                    if let Err(error) =
+                                    use guild_session::server::client::NativeJobAction;
+                                    let result = if root.terminal_jobs.server_job(&id).is_some() {
+                                        root.request_native_terminal(
+                                            id,
+                                            NativeJobAction::Cancel,
+                                            cx,
+                                        )
+                                    } else {
                                         root.terminal_jobs.cancel(&id, "User cancellation", cx)
-                                    {
+                                    };
+                                    if let Err(error) = result {
                                         root.fail(error);
                                     }
                                     cx.notify();
@@ -571,6 +579,16 @@ impl Root {
                                 .tooltip(ui.text(Text::TerminalDeleteOutput))
                                 .child(action_icon("ui/menu-remove.svg"))
                                 .on_click(cx.listener(move |root, _, window, cx| {
+                                    if root.terminal_jobs.server_job(&id).is_some() {
+                                        if let Err(error) = root.request_native_terminal(
+                                            id,
+                                            guild_session::server::client::NativeJobAction::Release,
+                                            cx,
+                                        ) {
+                                            root.fail(error);
+                                        }
+                                        return;
+                                    }
                                     if let Some(receipt) = root.terminal_jobs.receipt(&id) {
                                         root.dismiss_overlay(
                                             &format!("terminal-{id}"),

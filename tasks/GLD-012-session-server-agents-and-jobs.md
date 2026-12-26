@@ -76,7 +76,7 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
       authorized job's stream, without copying it. Hiding does not cancel.
       The 64-surface and 1 MiB caps hold on the server. Several observers
       of one terminal arrive in GLD-015; this is the model they draw.
-- [ ] `docs/runtime-ownership.md` and `docs/overlays.md` say what the server
+- [x] `docs/runtime-ownership.md` and `docs/overlays.md` say what the server
       owns and what the
       window still owns.
 
@@ -134,6 +134,44 @@ visibility shared, presentation local, and terminal output on its job stream.
       `docs/decisions.md`, or record that none arose. Commit the verified result.
 
 ### Implementation checkpoint
+
+- After `0db6db6`, a public `guild terminal start` initially refused the
+  experimental backend (`desktop-job-red.Rgbj4Zqs`, 101). The same fixture
+  then proved one literal launch and one job ID across a repeated public start,
+  hiding without cancellation, and the original stream and exit code after
+  replacing Desktop (`desktop-job-wired.fdw5ZLhn`, 0). The cwd is outside the
+  calling checkout, as an authorized workflow review configuration can be.
+- The local control fixture verifies that the qualified Desktop can release
+  verified, completed output without deleting the receipt and can open only
+  the saved archive viewer with literal arguments. Unqualified native access
+  is refused, and an exact archive operation can be inspected without
+  starting it again. The viewer is a local shell fixture, not a provider.
+  `job-native-red.3cLone5U`, `archive-job-red.uq3a6Tpa` (101), and
+  `archive-job-targeted.6M22gzQl` (0, also server/session/Desktop Clippy).
+- Workflow consumes the same server job completion as Terminal Jobs. A late
+  running reply previously hid a newer exit before observation; the regression
+  now requires exactly one observation of the original job and exit code.
+  `workflow-late-job-red.TOigOIEO` (101) and
+  `workflow-late-job-green.ydCVKSPi` (0). The journal, review decision, caller
+  checks and Git still belong to Desktop. This regression does not qualify a
+  new provider run or native UI gesture. No change to decision 61 is needed.
+- The qualified Desktop can move a retained job to its chosen pane. A public
+  show validated before that move now refuses rather than opening the job on
+  the new pane: `stale-job-pane-red` (101) and `stale-job-pane-green.Fkg7ePba`
+  (0). An older server that does not advertise the retained job endpoints
+  cannot admit a public job through this Desktop.
+- Full `just check` on `0db6db6` with the job and workflow diff passed fmt,
+  Clippy, dependency boundaries, Desktop and server tests, and exited 101 at
+  `history::opencode_s_own_exit_does_not_wait_for_what_it_left_running`
+  (4.41 s against the existing 3 s assertion; `guild-session` integration:
+  671 passed, 6 ignored). `merge_requests_glab::an_abort_ends_the_child_in_flight`
+  passed on this run. Log: `jobs-workflow-full.bl9UZIOy/test.log`.
+  No timeout or production change was made in either path. The same OpenCode
+  test passed by itself in `jobs-opencode-timing.jCJdXTyy/test.log` (0,
+  0.86 s for the test binary); that does not explain the full-run failures.
+  The last targeted pass before the checkpoint was
+  `jobs-final-targeted.xCDuo7mF/test.log` (0: fmt check, Clippy, the
+  workflow receipt regression and the public CLI fixture).
 
 - At `b84ea3f`, the next server change gives a completion notification its
   own writer-bound operation receipt. A socket fixture leaves the mutator's

@@ -125,7 +125,6 @@ pub(crate) struct Terminal {
     pub id: TerminalId,
     pub emulator: Emulator,
     pub name: String,
-    pub cwd: PathBuf,
     pub agent: Option<Agent>,
     job_cleanup: Option<CleanupReceipt>,
     pub exited: bool,
@@ -608,7 +607,6 @@ impl Terminals {
             id,
             emulator,
             name: command.name,
-            cwd: command.cwd,
             agent,
             job_cleanup: None,
             exited: false,
@@ -625,6 +623,7 @@ impl Terminals {
     pub(crate) fn open_job(
         &mut self,
         spec: &guild_session::terminal_job::LaunchSpec,
+        proxy: guild_session::network::Environment,
         hostname: &str,
     ) -> Result<TerminalId, Failure> {
         if self.entries.len() + self.failed_starts.len() >= MAX_TERMINALS {
@@ -638,6 +637,13 @@ impl Terminals {
         builder.args(&spec.args);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("GUILD_") {
+                builder.env_remove(key);
+            }
+        }
+        for (key, value) in proxy {
+            if let Some(value) = value {
+                builder.env(key, value);
+            } else {
                 builder.env_remove(key);
             }
         }
@@ -662,7 +668,6 @@ impl Terminals {
         self.entries.push(Terminal {
             id,
             name: spec.title.clone(),
-            cwd: spec.cwd.clone(),
             emulator,
             agent: None,
             job_cleanup: Some(cleanup),
@@ -979,6 +984,20 @@ impl Terminals {
             .iter_mut()
             .find(|entry| entry.id == id && !entry.is_closing())
             .ok_or((rpc::TERMINAL_NOT_FOUND, "terminal runtime is not available"))
+    }
+
+    pub(crate) fn release_job(&mut self, id: TerminalId) -> Result<(), Failure> {
+        let entry = self.get(id)?;
+        if !entry
+            .job_cleanup
+            .as_ref()
+            .is_some_and(|receipt| receipt.settled() == Some(true))
+        {
+            return Err((rpc::ADMISSION_REFUSED, "terminal job cleanup is unverified"));
+        }
+        self.entries.retain(|entry| entry.id != id);
+        self.revision += 1;
+        Ok(())
     }
 
     pub(crate) fn close(&mut self, id: TerminalId) -> Result<(), Failure> {

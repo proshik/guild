@@ -24,7 +24,7 @@ pub(crate) const COVERED: Failure = (
 #[derive(Default)]
 pub(crate) struct Overlays {
     board: Board,
-    job_scopes: std::collections::HashMap<JobId, SessionId>,
+    job_scopes: std::collections::HashMap<JobId, Option<SessionId>>,
     upload: Option<Upload>,
     revision: u64,
 }
@@ -67,14 +67,22 @@ impl Overlays {
     pub(crate) fn covers(&self, session: SessionId) -> bool {
         self.board.visible(&Target::Session(session)).is_some()
             || self.job_scopes.iter().any(|(&job, &scope)| {
-                scope == session && self.job_presentation(job) == Presentation::Shown
+                scope == Some(session) && self.job_presentation(job) == Presentation::Shown
             })
+    }
+
+    pub fn terminal_visible(&self, target: &Target) -> bool {
+        self.board.ids_at(target).any(|id| {
+            self.board.get(id).is_some_and(|entry| {
+                entry.visible && matches!(entry.content, Content::Terminal { .. })
+            })
+        })
     }
 
     pub fn present_job(
         &mut self,
         job: &JobReceipt,
-        session: SessionId,
+        session: Option<SessionId>,
         presentation: Presentation,
         terminals: &mut Terminals,
     ) -> Result<(), Failure> {
@@ -83,10 +91,12 @@ impl Overlays {
         match presentation {
             Presentation::Shown => {
                 let target = job.target.clone().ok_or(REFUSED)?;
-                if matches!(target, Target::Session(target) if target != session) {
+                if matches!(target, Target::Session(target) if Some(target) != session) {
                     return Err(REFUSED);
                 }
-                terminals.revoke_managed_for(session);
+                if let Some(session) = session {
+                    terminals.revoke_managed_for(session);
+                }
                 self.board
                     .open(
                         &id,
@@ -100,9 +110,23 @@ impl Overlays {
                 self.job_scopes.insert(job.id, session);
             }
             Presentation::Hidden => {
-                if self.job_scopes.contains_key(&job.id) {
-                    self.board.hide(&id, &owner).map_err(|_| REFUSED)?;
+                if !self.job_scopes.contains_key(&job.id) {
+                    let target = job.target.clone().ok_or(REFUSED)?;
+                    if matches!(target, Target::Session(target) if Some(target) != session) {
+                        return Err(REFUSED);
+                    }
+                    self.board
+                        .open_hidden(
+                            &id,
+                            &owner,
+                            target,
+                            &job.title,
+                            Content::Terminal { job: job.id },
+                        )
+                        .map_err(|_| REFUSED)?;
+                    self.job_scopes.insert(job.id, session);
                 }
+                self.board.hide(&id, &owner).map_err(|_| REFUSED)?;
             }
             Presentation::Closed => {
                 if self.job_scopes.contains_key(&job.id) {
@@ -214,16 +238,17 @@ impl Overlays {
                     serde_json::from_value(params["session"].clone()).map_err(|_| INVALID)?;
                 let target = Target::Session(session);
                 let text_only = params["text_only"].as_bool().unwrap_or(false);
-                let ids =
-                    self.board
-                        .ids_at(&target)
-                        .filter(|id| {
-                            !text_only
-                                || self.board.get(id).is_some_and(|entry| {
-                                    matches!(entry.content, Content::Text { .. })
-                                })
+                let owner = session.to_string();
+                let ids = self
+                    .board
+                    .ids_at(&target)
+                    .filter(|id| {
+                        self.board.get(id).is_some_and(|entry| {
+                            entry.owner == owner
+                                && (!text_only || matches!(entry.content, Content::Text { .. }))
                         })
-                        .collect::<Vec<_>>();
+                    })
+                    .collect::<Vec<_>>();
                 Ok(json!(ids))
             }
             _ => {
@@ -243,7 +268,19 @@ impl Overlays {
                         self.board.show(&entry.id, &owner)
                     }
                     "overlay.hide" => self.board.hide(&entry.id, &owner),
-                    "overlay.close" => self.board.close(&entry.id, &owner),
+                    "overlay.close" => {
+                        let job = match existing.content {
+                            Content::Terminal { job } => Some(job),
+                            _ => None,
+                        };
+                        let result = self.board.close(&entry.id, &owner);
+                        if result.is_ok()
+                            && let Some(job) = job
+                        {
+                            self.job_scopes.remove(&job);
+                        }
+                        result
+                    }
                     _ => return Err(INVALID),
                 }
                 .map_err(|_| REFUSED)?;

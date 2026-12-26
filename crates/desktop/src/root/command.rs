@@ -53,6 +53,16 @@ impl Root {
                 self.command_workflow(request, caller.as_deref(), answer, cx);
                 return;
             }
+            Command::Terminal { request, caller }
+                if !super::server::embedded(cx)
+                    && !matches!(
+                        request,
+                        guild_session::terminal_job::TerminalCommand::Capabilities
+                    ) =>
+            {
+                self.request_server_terminal(request, caller.as_deref(), answer, cx);
+                return;
+            }
             Command::Terminal { request, caller } => {
                 self.command_terminal(request, caller.as_deref(), cx)
             }

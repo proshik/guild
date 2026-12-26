@@ -75,6 +75,10 @@ impl Root {
                     )
                     .child(entry.title.clone())
                     .on_click(cx.listener(move |root, _, window, cx| {
+                        if root.show_server_text_overlay(&id, &owner, &target_for_show, window, cx)
+                        {
+                            return;
+                        }
                         if !root.overlay_may_open(&target_for_show)
                             || root.overlays.show(&id, &owner).is_err()
                         {

@@ -270,12 +270,24 @@ redirection unchanged. This avoids relying on curl's timeout or a fast machine.
 
 ## Terminal jobs
 
-`desktop::terminal_job::LiveJobs` owns retained terminal entities independently
-of overlays. Its receipt reservation is saved synchronously before spawn; a
-failed write forbids launch. Descriptors and environment overrides stay in
-memory. Unreadable receipts block launches rather than rolling reservations
+In Standalone, `desktop::terminal_job::LiveJobs` owns retained terminal entities
+independently of overlays. Its receipt reservation is saved synchronously before
+spawn; a failed write forbids launch. Descriptors and environment overrides stay
+in memory. Unreadable receipts block launches rather than rolling reservations
 back to a backup. Recovered unfinished entries become interrupted, never a PID
 list to kill or an instruction to relaunch.
+
+In Experimental server mode the Desktop still qualifies CLI ownership, pane
+and project scope, workflow decisions, and the tool proxy policy. The server
+holds the PTY, job board and sanitized receipts. It reserves a start under the
+current writer and boot, waits for the durable reservation off the control
+loop, and checks that the attachment and exact terminal still qualify before
+spawn. A lost reply is reconciled with a read-only lookup of the original
+operation; its stable job ID refers to the current receipt and the same PTY
+stream. Desktop ignores older revisions of that receipt, including a late
+running reply after workflow has seen completion. No argv or environment is
+written to the job ledger. A history viewer starts only the archived viewer
+from the original receipt, never the review command that produced it.
 
 Book owns an immutable ordered receipt snapshot until its metadata changes.
 LiveJobs shares that snapshot and owns a separate revision/error-keyed overlay
@@ -287,10 +299,11 @@ independently of receipt revisions.
 
 The job-specific PTY supervisor installs ownership immediately after spawn,
 keeps its leader unreaped while stopping session groups, and publishes completion
-once. Cancellation is asynchronous; application shutdown first cancels all jobs,
-then joins their supervisors and flushes receipts. Terminal output remains until
-native release, while durable completion remains after release. Ordinary tab
-PTY ownership continues through its existing path.
+once. Cancellation is asynchronous. Standalone shutdown first cancels all jobs,
+then joins their supervisors and flushes receipts. In Experimental server mode,
+Desktop quit detaches; only the server owns cleanup. Terminal output remains
+until native release or server exit, while durable completion remains after
+release. Ordinary tab PTY ownership continues through its existing path.
 
 ## Terminal descriptors and language preferences
 

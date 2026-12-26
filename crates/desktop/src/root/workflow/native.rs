@@ -29,6 +29,23 @@ impl Root {
         origin: &OriginBinding,
         cx: &gpui::App,
     ) -> Result<(), String> {
+        self.workflow_parent_binding_for(origin, cx, false)
+    }
+
+    pub(super) fn workflow_review_parent_binding(
+        &self,
+        origin: &OriginBinding,
+        cx: &gpui::App,
+    ) -> Result<(), String> {
+        self.workflow_parent_binding_for(origin, cx, true)
+    }
+
+    fn workflow_parent_binding_for(
+        &self,
+        origin: &OriginBinding,
+        cx: &gpui::App,
+        allow_server: bool,
+    ) -> Result<(), String> {
         let record = self
             .desk
             .session(origin.session)
@@ -52,17 +69,7 @@ impl Root {
         if conversation.is_none() || conversation != origin.conversation {
             return Err("workflow.origin: exact parent conversation is unqualified".into());
         }
-        let live = self
-            .tabs
-            .iter()
-            .flat_map(crate::Tab::bodies)
-            .any(|body| match body {
-                crate::Body::Terminal { session, view, .. } if *session == origin.session => {
-                    !view.read(cx).exited() && view.read(cx).process_id().is_some()
-                }
-                _ => false,
-            });
-        if !live
+        if !self.workflow_origin_live(origin, cx, allow_server)
             || origin.harness == guild_session::HarnessKind::Pi
                 && self.workflow_pi_owner(origin.session, cx).is_none()
         {

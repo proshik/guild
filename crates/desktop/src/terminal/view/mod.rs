@@ -2330,6 +2330,18 @@ fn server_view(
     })
 }
 
+pub(crate) fn open_server_job(
+    boot: uuid::Uuid,
+    terminal: guild_session::server::client::TerminalId,
+    cwd: &Path,
+    look: Look,
+    start: &StartSize,
+    cx: &mut gpui::App,
+) -> Result<gpui::Entity<TerminalTab>, String> {
+    let remote = crate::root::server::job_screen(cx, boot, terminal)?;
+    Ok(server_view(remote, cwd, look, start, cx))
+}
+
 pub(crate) fn open_server_shell(
     session: guild_session::SessionId,
     cwd: &Path,

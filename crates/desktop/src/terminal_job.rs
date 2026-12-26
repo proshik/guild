@@ -3,6 +3,7 @@ use crate::terminal::view::{self, Look, TerminalTab};
 use gpui::{App, Entity};
 use guild_session::{
     ProjectId, SessionId,
+    server::client::JobView,
     store::{Normalise, Store},
     terminal_job::{
         Book, JobError, JobId, JobReceipt, JobState, LaunchContext, LaunchSpec, Presentation,
@@ -104,8 +105,17 @@ struct ReceiptOverlay {
     rows: std::sync::Arc<Vec<JobReceipt>>,
 }
 
+#[derive(Default)]
+struct ServerJobs {
+    boot: Option<uuid::Uuid>,
+    rows: HashMap<JobId, JobView>,
+    views: HashMap<JobId, Entity<TerminalTab>>,
+    snapshot: Option<std::sync::Arc<Vec<JobReceipt>>>,
+}
+
 /// Retains processes and grids independently of any overlay record.
 pub struct LiveJobs {
+    server: ServerJobs,
     book: Book,
     terminals: HashMap<JobId, Entity<TerminalTab>>,
     store: Store<Receipts>,
@@ -130,6 +140,7 @@ impl LiveJobs {
             Err(error) => (Book::default(), Some(error)),
         };
         Self {
+            server: ServerJobs::default(),
             book,
             terminals: HashMap::new(),
             store: Store::new(path),
@@ -139,8 +150,77 @@ impl LiveJobs {
             overlay_builds: Default::default(),
         }
     }
+    pub(crate) fn server_job(&self, id: &JobId) -> Option<(uuid::Uuid, &JobView)> {
+        Some((self.server.boot?, self.server.rows.get(id)?))
+    }
+
+    pub(crate) fn replace_server_jobs(
+        &mut self,
+        boot: uuid::Uuid,
+        revision: u64,
+        rows: Vec<JobView>,
+    ) {
+        if self.server.boot != Some(boot) {
+            self.server = ServerJobs {
+                boot: Some(boot),
+                ..ServerJobs::default()
+            };
+        }
+        let mut rows: HashMap<_, _> = rows.into_iter().map(|row| (row.receipt.id, row)).collect();
+        for (id, prior) in &self.server.rows {
+            if prior.revision > revision {
+                rows.insert(*id, prior.clone());
+            }
+        }
+        self.server.views.retain(|id, _| {
+            rows.get(id)
+                .zip(self.server.rows.get(id))
+                .is_some_and(|(next, prior)| {
+                    next.terminal.is_some() && next.terminal == prior.terminal
+                })
+        });
+        self.server.rows = rows;
+        self.rebuild_server_receipts();
+    }
+
+    pub(crate) fn observe_server_job(&mut self, boot: uuid::Uuid, row: JobView) {
+        if self.server.boot != Some(boot) {
+            self.server = ServerJobs {
+                boot: Some(boot),
+                ..ServerJobs::default()
+            };
+        }
+        if self
+            .server
+            .rows
+            .get(&row.receipt.id)
+            .is_some_and(|prior| prior.revision >= row.revision)
+        {
+            return;
+        }
+        if row.terminal.is_none() {
+            self.server.views.remove(&row.receipt.id);
+        }
+        self.server.rows.insert(row.receipt.id, row);
+        self.rebuild_server_receipts();
+    }
+
+    fn rebuild_server_receipts(&mut self) {
+        let mut rows = self.book.receipts();
+        rows.extend(self.server.rows.values().map(|row| row.receipt.clone()));
+        rows.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then(a.id.cmp(&b.id)));
+        self.server.snapshot = Some(std::sync::Arc::new(rows));
+    }
+
+    pub(crate) fn set_server_view(&mut self, id: JobId, view: Entity<TerminalTab>) {
+        self.server.views.insert(id, view);
+    }
+
     /// A stable status snapshot; persistence failures are never reported as success.
     pub fn receipt(&self, id: &JobId) -> Option<JobReceipt> {
+        if let Some(row) = self.server.rows.get(id) {
+            return Some(row.receipt.clone());
+        }
         let mut receipt = self.book.get(id)?.clone();
         if let Some(error) = &self.storage_error {
             receipt.error = Some(error.clone());
@@ -153,6 +233,9 @@ impl LiveJobs {
     }
     /// Shared metadata for idle polling/render; overlay only changes on real errors.
     pub fn receipt_snapshot(&self) -> std::sync::Arc<Vec<JobReceipt>> {
+        if let Some(snapshot) = &self.server.snapshot {
+            return snapshot.clone();
+        }
         let Some(error) = &self.storage_error else {
             return self.book.receipt_snapshot();
         };
@@ -224,20 +307,47 @@ impl LiveJobs {
 
     /// Whether this row can recover its own or its linked original archive.
     pub fn can_open_archive(&self, id: &JobId) -> bool {
+        if let Some((_, job)) = self.server_job(id) {
+            let source = job.receipt.archive_source_id().unwrap_or(*id);
+            return self.server_job(&source).is_some_and(|(_, source)| {
+                let source = &source.receipt;
+                source.owner == job.receipt.owner
+                    && source.project == job.receipt.project
+                    && !source.is_archive_view()
+                    && source.state.is_terminal()
+                    && source
+                        .revmux_archive
+                        .as_ref()
+                        .is_some_and(|archive| archive.validate().is_ok())
+            });
+        }
         self.book.archive_source(id).is_some()
     }
 
     /// Retained terminal output, including after process completion.
     pub fn terminal(&self, id: &JobId) -> Option<Entity<TerminalTab>> {
-        self.terminals.get(id).cloned()
+        self.terminals
+            .get(id)
+            .or_else(|| self.server.views.get(id))
+            .cloned()
+    }
+
+    /// Whether a retained output stream can be revealed without starting a process.
+    pub fn has_stream(&self, id: &JobId) -> bool {
+        self.terminals.contains_key(id)
+            || self
+                .server
+                .rows
+                .get(id)
+                .is_some_and(|row| row.terminal.is_some())
     }
 
     /// Explain missing content without guessing a transcript from job metadata.
     pub fn output_state(&self, id: &JobId, cx: &App) -> Option<OutputState> {
-        let receipt = self.book.get(id)?;
+        let receipt = self.receipt(id)?;
         Some(if receipt.output_deleted {
             OutputState::Deleted
-        } else if let Some(terminal) = self.terminals.get(id) {
+        } else if let Some(terminal) = self.terminal(id) {
             if !receipt.state.is_terminal() {
                 OutputState::Live
             } else if terminal.read(cx).has_text() {
@@ -245,13 +355,27 @@ impl LiveJobs {
             } else {
                 OutputState::Empty
             }
+        } else if self
+            .server
+            .rows
+            .get(id)
+            .is_some_and(|row| row.terminal.is_some())
+        {
+            if receipt.state.is_terminal() {
+                OutputState::Retained
+            } else {
+                OutputState::Live
+            }
         } else {
             OutputState::Unavailable
         })
     }
 
     pub(crate) fn views(&self) -> impl Iterator<Item = Entity<TerminalTab>> + '_ {
-        self.terminals.values().cloned()
+        self.terminals
+            .values()
+            .chain(self.server.views.values())
+            .cloned()
     }
     /// The storage issue the window must surface.
     pub fn error(&self) -> Option<&str> {

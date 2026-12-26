@@ -9,7 +9,343 @@ use guild_session::{
     },
 };
 
+pub(crate) struct PendingServerJob {
+    spec: Option<guild_session::terminal_job::LaunchSpec>,
+    result: super::server::JobResult,
+    answer: Option<std::sync::mpsc::Sender<Answer>>,
+    focus: bool,
+}
+
 impl Root {
+    pub(crate) fn request_native_terminal(
+        &mut self,
+        id: JobId,
+        action: guild_session::server::client::NativeJobAction,
+        cx: &mut Context<Self>,
+    ) -> Result<(), JobError> {
+        let (boot, _) = self
+            .terminal_jobs
+            .server_job(&id)
+            .ok_or("No server terminal job has that ID")?;
+        let focus = matches!(
+            action,
+            guild_session::server::client::NativeJobAction::Show { .. }
+        );
+        let result =
+            super::server::request_job(cx, boot, super::server::JobRequest::Native(id, action))?;
+        self.pending_server_jobs.push(PendingServerJob {
+            spec: None,
+            result,
+            answer: None,
+            focus,
+        });
+        Ok(())
+    }
+
+    fn server_overlay_cover(
+        &self,
+        target: &Target,
+        cx: &gpui::App,
+    ) -> Result<Option<guild_session::server::client::TerminalId>, JobError> {
+        let session = match target {
+            Target::Session(session) => Some(*session),
+            Target::Pane(pane) => self
+                .tabs
+                .iter()
+                .find_map(|tab| tab.panes.body_of(*pane).and_then(crate::Body::session)),
+        };
+        session
+            .map(|id| {
+                self.live_server_caller(id, cx)
+                    .map(|(_, id)| id)
+                    .ok_or_else(|| {
+                        "The target terminal is not attached to the session server".into()
+                    })
+            })
+            .transpose()
+    }
+
+    pub(super) fn live_server_caller(
+        &self,
+        session: guild_session::SessionId,
+        cx: &gpui::App,
+    ) -> Option<(uuid::Uuid, guild_session::server::client::TerminalId)> {
+        self.tabs
+            .iter()
+            .flat_map(crate::Tab::bodies)
+            .find_map(|body| match body {
+                crate::Body::Terminal {
+                    session: current,
+                    view,
+                    ..
+                } if *current == session => view.read(cx).server_view()?.active(),
+                _ => None,
+            })
+    }
+
+    pub(super) fn request_server_terminal(
+        &mut self,
+        request: &TerminalCommand,
+        caller: Option<&str>,
+        answer: std::sync::mpsc::Sender<Answer>,
+        cx: &mut Context<Self>,
+    ) {
+        use super::server::{JobLaunch, JobRequest};
+        use guild_session::server::client::{JobScope, JobStart, TerminalProxy};
+        let queued = (|| {
+            let (owner, current) = super::command::terminal_callers(caller, &self.started_as)?;
+            let active_caller = current.to_string();
+            let pane = self.tabs.iter().find_map(|tab| {
+                tab.panes.ids().into_iter().find(|pane| {
+                    tab.panes.body_of(*pane).and_then(crate::Body::session) == Some(current)
+                })
+            });
+            let resolved = super::command::resolved_terminal_request(request, &self.started_as);
+            let target = match &resolved {
+                TerminalCommand::Start { spec } => Some(&spec.target),
+                _ => None,
+            };
+            let (_, project) =
+                crate::terminal_job::authorize(&self.desk, Some(&active_caller), target, pane)?;
+            let (boot, caller) = self
+                .live_server_caller(current, cx)
+                .ok_or("Calling session has no attached server terminal")?;
+            let scope = JobScope {
+                caller,
+                owner,
+                project,
+            };
+            let mut launch = None;
+            let job = match resolved {
+                TerminalCommand::Start { spec } => {
+                    self.workflow_review_terminal_guard(&spec, current, cx)?;
+                    if spec.foreground && !self.overlay_may_open(&spec.target) {
+                        return Err("The terminal is delivering a managed prompt".into());
+                    }
+                    let context = self.terminal_launch_context(current, project, &spec.cwd);
+                    let proxy = crate::network::policy(guild_session::network::Scope::Tools)
+                        .map_err(str::to_owned)?;
+                    launch = Some(spec.clone());
+                    JobRequest::Launch(JobLaunch::Start(Box::new(JobStart {
+                        scope,
+                        spec,
+                        context: Some(context),
+                        proxy: proxy.as_ref().map(TerminalProxy::new),
+                    })))
+                }
+                TerminalCommand::Show { id } => {
+                    let receipt = self
+                        .terminal_jobs
+                        .receipt(&id)
+                        .filter(|row| row.owner == owner && row.project == project)
+                        .ok_or("No terminal job owned by this caller has that ID")?;
+                    crate::terminal_job::authorize(
+                        &self.desk,
+                        Some(&active_caller),
+                        receipt.target.as_ref(),
+                        pane,
+                    )?;
+                    if receipt
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| !self.overlay_may_open(target))
+                    {
+                        return Err("The terminal is delivering a managed prompt".into());
+                    }
+                    JobRequest::Control(scope, id, "show", receipt.target)
+                }
+                TerminalCommand::Status { id } => JobRequest::Control(scope, id, "status", None),
+                TerminalCommand::Hide { id } => JobRequest::Control(scope, id, "hide", None),
+                TerminalCommand::Close { id } => JobRequest::Control(scope, id, "close", None),
+                TerminalCommand::Cancel { id } => JobRequest::Control(scope, id, "cancel", None),
+                TerminalCommand::Capabilities => unreachable!(),
+            };
+            let result = super::server::request_job(cx, boot, job)?;
+            Ok::<_, String>((launch, result))
+        })();
+        match queued {
+            Ok((spec, result)) => self.pending_server_jobs.push(PendingServerJob {
+                spec,
+                result,
+                answer: Some(answer),
+                focus: false,
+            }),
+            Err(because) => {
+                let _ = answer.send(Answer::Refused { because });
+            }
+        }
+    }
+
+    pub(super) fn project_server_jobs(&mut self, cx: &mut Context<Self>) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let mut changed = false;
+        if let Some((boot, revision, jobs)) = super::server::take_jobs(cx) {
+            let previous: Vec<_> = self
+                .terminal_jobs
+                .receipt_snapshot()
+                .iter()
+                .filter(|row| self.terminal_jobs.server_job(&row.id).is_some())
+                .map(|row| (row.id, row.owner))
+                .collect();
+            self.terminal_jobs.replace_server_jobs(boot, revision, jobs);
+            for (id, owner) in previous {
+                if self.terminal_jobs.server_job(&id).is_none() {
+                    let _ = self
+                        .overlays
+                        .close(&format!("terminal-{id}"), &owner.to_string());
+                }
+            }
+            changed = true;
+        }
+        let mut pending = Vec::new();
+        for mut request in std::mem::take(&mut self.pending_server_jobs) {
+            let reply = match request.result.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    pending.push(request);
+                    continue;
+                }
+                Ok(Ok((boot, _))) if matches!(super::server::connection(cx), Some(super::server::Connection::Running { boot: active }) if boot != active) => {
+                    Answer::Refused {
+                        because: "The job reply belongs to the previous session server".into(),
+                    }
+                }
+                Ok(Ok((boot, job))) => {
+                    let id = job.receipt.id;
+                    let new = self.terminal_jobs.server_job(&id).is_none();
+                    self.terminal_jobs.observe_server_job(boot, job);
+                    let receipt = self.terminal_jobs.receipt(&id).expect("projected job");
+                    if receipt.output_deleted {
+                        self.terminal_geometry.remove(&id);
+                    }
+                    if let Some(spec) = request.spec {
+                        self.workflow_review_job_started(&spec, &receipt);
+                        if new {
+                            self.review_activity.launched(receipt.id);
+                        }
+                        self.terminal_geometry
+                            .entry(receipt.id)
+                            .or_insert(spec.geometry);
+                        if new && spec.foreground {
+                            self.terminal_focus = Some(receipt.id);
+                        }
+                    }
+                    if request.focus && receipt.presentation == Presentation::Shown {
+                        if new && receipt.is_archive_view() {
+                            self.terminal_geometry.entry(receipt.id).or_insert(Some(
+                                guild_session::terminal_job::Geometry {
+                                    width_percent: 90,
+                                    height_percent: 90,
+                                },
+                            ));
+                        }
+                        self.terminal_focus = Some(receipt.id);
+                    }
+                    if request.answer.is_none()
+                        && receipt.state == guild_session::terminal_job::JobState::FailedToStart
+                        && let Some(error) = &receipt.error
+                    {
+                        self.warn(error.clone());
+                    }
+                    changed = true;
+                    Answer::Terminal {
+                        reply: TerminalReply::Job {
+                            receipt: Box::new(receipt),
+                        },
+                    }
+                }
+                Ok(Err(because)) => Answer::Refused { because },
+                Err(TryRecvError::Closed) => Answer::Refused {
+                    because: "The session server did not confirm the job request".into(),
+                },
+            };
+            if let Some(answer) = request.answer {
+                let _ = answer.send(reply);
+            } else if let Answer::Refused { because } = reply {
+                self.warn(because);
+            }
+        }
+        self.pending_server_jobs = pending;
+        if changed {
+            for receipt in self.terminal_jobs.receipt_snapshot().iter() {
+                if self.terminal_jobs.server_job(&receipt.id).is_some() {
+                    self.project_job_overlay(receipt, cx);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn project_job_overlay(
+        &mut self,
+        receipt: &guild_session::terminal_job::JobReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        let id = format!("terminal-{}", receipt.id);
+        let owner = receipt.owner.to_string();
+        let Some(target) = receipt
+            .target
+            .as_ref()
+            .filter(|target| self.terminal_target_exists(target))
+        else {
+            let _ = self.overlays.close(&id, &owner);
+            return;
+        };
+        let content = Content::Terminal { job: receipt.id };
+        if self
+            .overlays
+            .get(&id)
+            .is_some_and(|row| &row.target != target)
+        {
+            let _ = self.overlays.close(&id, &owner);
+        }
+        match receipt.presentation {
+            Presentation::Closed => {
+                let _ = self.overlays.close(&id, &owner);
+            }
+            Presentation::Hidden => {
+                let _ =
+                    self.overlays
+                        .open_hidden(&id, &owner, target.clone(), &receipt.title, content);
+                let _ = self.overlays.hide(&id, &owner);
+            }
+            Presentation::Shown => {
+                if self.terminal_jobs.terminal(&receipt.id).is_none()
+                    && let Some((boot, job)) = self.terminal_jobs.server_job(&receipt.id)
+                    && let Some(terminal) = job.terminal
+                {
+                    let cwd = receipt
+                        .launch_context
+                        .as_ref()
+                        .map(|context| context.program_cwd.clone())
+                        .unwrap_or_else(|| {
+                            self.desk
+                                .project(receipt.project)
+                                .map(|p| p.path.clone())
+                                .unwrap_or_default()
+                        });
+                    if let Ok(view) = crate::terminal::view::open_server_job(
+                        boot,
+                        terminal,
+                        &cwd,
+                        Look::of(&self.settings, self.theme),
+                        &self.start_size,
+                        cx,
+                    ) {
+                        Self::hear_terminal_input(&view, cx);
+                        self.terminal_jobs.set_server_view(receipt.id, view);
+                    }
+                }
+                if self.terminal_jobs.terminal(&receipt.id).is_some() {
+                    let _ =
+                        self.overlays
+                            .open(&id, &owner, target.clone(), &receipt.title, content);
+                    let _ = self.overlays.show(&id, &owner);
+                    self.ensure_overlay_focus(&id, cx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn open_revmux_archive(
         &mut self,
         id: &JobId,
@@ -21,6 +357,33 @@ impl Root {
             .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
             .map(|tab| Target::Pane(tab.panes.focused()))
             .ok_or("Select an existing pane first")?;
+        if let Some((boot, _)) = self.terminal_jobs.server_job(id) {
+            use super::server::{JobLaunch, JobRequest};
+            use guild_session::server::client::{JobArchive, TerminalProxy};
+            if !self.overlay_may_open(&target) {
+                return Err("The terminal is delivering a managed prompt".into());
+            }
+            let cover = self.server_overlay_cover(&target, cx)?;
+            let proxy = crate::network::policy(guild_session::network::Scope::Tools)
+                .map_err(str::to_owned)?;
+            let result = super::server::request_job(
+                cx,
+                boot,
+                JobRequest::Launch(JobLaunch::Archive(JobArchive {
+                    source: *id,
+                    target,
+                    cover,
+                    proxy: proxy.as_ref().map(TerminalProxy::new),
+                })),
+            )?;
+            self.pending_server_jobs.push(PendingServerJob {
+                spec: None,
+                result,
+                answer: None,
+                focus: true,
+            });
+            return Ok(());
+        }
         let viewer = self.terminal_jobs.open_archive(
             id,
             target.clone(),
@@ -243,7 +606,7 @@ impl Root {
             .terminal_jobs
             .receipt(id)
             .ok_or("No terminal job has that ID")?;
-        if self.terminal_jobs.terminal(id).is_none() {
+        if !self.terminal_jobs.has_stream(id) {
             return Err(
                 "Terminal output was released or belongs to an earlier Guild lifetime".into(),
             );
@@ -256,6 +619,14 @@ impl Root {
         }
         if !self.overlay_may_open(&target) {
             return Err("The terminal is delivering a managed prompt".into());
+        }
+        if self.terminal_jobs.server_job(id).is_some() {
+            let cover = self.server_overlay_cover(&target, cx)?;
+            return self.request_native_terminal(
+                *id,
+                guild_session::server::client::NativeJobAction::Show { target, cover },
+                cx,
+            );
         }
         let overlay_id = format!("terminal-{id}");
         let owner = receipt.owner.to_string();
@@ -339,6 +710,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         for receipt in self.terminal_jobs.receipt_snapshot().iter() {
+            if self.terminal_jobs.server_job(&receipt.id).is_some() {
+                continue;
+            }
             let id = format!("terminal-{}", receipt.id);
             let finished_view = receipt.is_archive_view()
                 && receipt.presentation == Presentation::Closed
@@ -380,6 +754,17 @@ impl Root {
     ) -> Result<(), JobError> {
         if !self.terminal_target_exists(&target) {
             return Err("Select an existing pane first".into());
+        }
+        if self.terminal_jobs.server_job(id).is_some() {
+            if !self.overlay_may_open(&target) {
+                return Err("The terminal is delivering a managed prompt".into());
+            }
+            let cover = self.server_overlay_cover(&target, cx)?;
+            return self.request_native_terminal(
+                *id,
+                guild_session::server::client::NativeJobAction::Show { target, cover },
+                cx,
+            );
         }
         let receipt = self
             .terminal_jobs

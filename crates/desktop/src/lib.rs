@@ -351,6 +351,7 @@ pub struct Root {
     symbols: root::symbols::Symbols,
     overlays: guild_session::overlay::Board,
     terminal_jobs: terminal_job::LiveJobs,
+    pending_server_jobs: Vec<root::terminal_jobs::PendingServerJob>,
     review_activity: review_activity::Activity,
     pending_server_startups: Vec<root::resume_handoff::PendingServerStartup>,
     pending_server_live: Vec<root::resume_handoff::PendingServerLive>,
@@ -1505,6 +1506,7 @@ impl Root {
             symbols: Default::default(),
             overlays: Default::default(),
             terminal_jobs: terminal_job::LiveJobs::load(state_dir.join("terminal-jobs.json")),
+            pending_server_jobs: Vec::new(),
             review_activity: review_activity::Activity::new(
                 state_dir.join("review-source-pins.json"),
             ),

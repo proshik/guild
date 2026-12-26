@@ -40,6 +40,58 @@ pub struct TerminalId {
     pub generation: Uuid,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct JobScope {
+    pub caller: TerminalId,
+    pub owner: SessionId,
+    pub project: crate::ProjectId,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct JobStart {
+    #[serde(flatten)]
+    pub scope: JobScope,
+    pub spec: crate::terminal_job::LaunchSpec,
+    pub context: Option<crate::terminal_job::LaunchContext>,
+    pub proxy: Option<TerminalProxy>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct JobArchive {
+    pub source: crate::terminal_job::JobId,
+    pub target: crate::overlay::Target,
+    pub cover: Option<TerminalId>,
+    pub proxy: Option<TerminalProxy>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct JobView {
+    #[serde(default)]
+    pub revision: u64,
+    pub receipt: crate::terminal_job::JobReceipt,
+    pub terminal: Option<TerminalId>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum NativeJobAction {
+    Show {
+        target: crate::overlay::Target,
+        cover: Option<TerminalId>,
+    },
+    Hide,
+    Close,
+    Cancel,
+    Release,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct JobPage {
+    pub revision: u64,
+    pub jobs: Vec<JobView>,
+    pub next: Option<usize>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedAgent {
@@ -224,6 +276,10 @@ pub enum Error {
     AgentOpenUnsupported,
     #[error("this session server does not support managed runtime reconnection")]
     AgentReconnectUnsupported,
+    #[error("this session server does not support retained terminal jobs")]
+    JobsUnsupported,
+    #[error("this session server does not support retained overlays")]
+    OverlaysUnsupported,
     #[error("the managed runtime belongs to another server boot")]
     AgentRuntimeChanged,
 }
@@ -239,6 +295,8 @@ impl Error {
                 | Self::ProxyUnsupported
                 | Self::AgentOpenUnsupported
                 | Self::AgentReconnectUnsupported
+                | Self::JobsUnsupported
+                | Self::OverlaysUnsupported
                 | Self::AgentRuntimeChanged
         ) && !self.code(rpc::UNKNOWN_OUTCOME)
     }
@@ -262,6 +320,7 @@ pub struct Client {
     agent_open: bool,
     agent_startup: bool,
     overlays: bool,
+    jobs: bool,
     agent_live: bool,
     agent_reconnect: bool,
     agent_projection: bool,
@@ -368,6 +427,15 @@ impl Client {
                 .methods
                 .iter()
                 .any(|method| method == "overlay.version"),
+            jobs: [
+                "job.start",
+                "job.receipt",
+                "job.list",
+                "job.native",
+                "job.archive.receipt",
+            ]
+            .iter()
+            .all(|method| welcome.methods.iter().any(|m| m == method)),
             agent_live: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && [
                     "agent.submit",
@@ -457,6 +525,9 @@ impl Client {
         title: &str,
         text: &str,
     ) -> Result<(), Error> {
+        if !self.overlays {
+            return Err(Error::OverlaysUnsupported);
+        }
         let attachment = self.attached.attachment;
         match operation {
             "list" => {}
@@ -488,10 +559,18 @@ impl Client {
 
     /// Read the retained text surfaces of one session through the qualified Desktop attachment.
     pub fn overlays(&mut self, session: SessionId) -> Result<Vec<crate::overlay::Overlay>, Error> {
+        self.session_overlays(session, true)
+    }
+
+    pub fn session_overlays(
+        &mut self,
+        session: SessionId,
+        text_only: bool,
+    ) -> Result<Vec<crate::overlay::Overlay>, Error> {
         let attachment = self.attached.attachment;
         let ids: Vec<String> = self.wire.call(
             "overlay.list",
-            json!({"attachment":attachment,"session":session,"text_only":true}),
+            json!({"attachment":attachment,"session":session,"text_only":text_only}),
             None,
         )?;
         if ids.len() > 64 {
@@ -506,6 +585,105 @@ impl Client {
                 )
             })
             .collect()
+    }
+
+    pub fn reserve_job_operation(&mut self) -> Result<OperationId, Error> {
+        self.jobs.then_some(()).ok_or(Error::JobsUnsupported)?;
+        self.operation()
+    }
+
+    pub fn job_start(
+        &mut self,
+        start: &JobStart,
+        operation: OperationId,
+        receipt: bool,
+        by: Instant,
+    ) -> Result<JobView, Error> {
+        self.wire.call(if receipt { "job.receipt" } else { "job.start" }, json!({
+            "attachment": self.attached.attachment, "operation": operation,
+            "caller":start.scope.caller, "owner":start.scope.owner, "project":start.scope.project,
+            "spec":start.spec, "context":start.context, "proxy":start.proxy,
+        }), Some(by))
+    }
+
+    pub fn job_archive(
+        &mut self,
+        archive: &JobArchive,
+        operation: OperationId,
+        receipt: bool,
+        by: Instant,
+    ) -> Result<JobView, Error> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            attachment: Uuid,
+            operation: OperationId,
+            #[serde(flatten)]
+            archive: &'a JobArchive,
+        }
+        self.wire.call(
+            if receipt {
+                "job.archive.receipt"
+            } else {
+                "job.archive"
+            },
+            json!(Request {
+                attachment: self.attached.attachment,
+                operation,
+                archive
+            }),
+            Some(by),
+        )
+    }
+
+    pub fn job_control(
+        &mut self,
+        scope: JobScope,
+        id: crate::terminal_job::JobId,
+        operation: &str,
+        target: Option<&crate::overlay::Target>,
+    ) -> Result<JobView, Error> {
+        self.jobs.then_some(()).ok_or(Error::JobsUnsupported)?;
+        self.wire.call(
+            &format!("job.{operation}"),
+            json!({
+                "attachment": self.attached.attachment, "caller":scope.caller,
+                "owner":scope.owner, "project":scope.project, "job":id, "target": target,
+            }),
+            None,
+        )
+    }
+
+    pub fn native_job_control(
+        &mut self,
+        id: crate::terminal_job::JobId,
+        action: NativeJobAction,
+    ) -> Result<JobView, Error> {
+        self.jobs.then_some(()).ok_or(Error::JobsUnsupported)?;
+        #[derive(Serialize)]
+        struct Access {
+            attachment: Uuid,
+            job: crate::terminal_job::JobId,
+            #[serde(flatten)]
+            action: NativeJobAction,
+        }
+        self.wire.call(
+            "job.native",
+            json!(Access {
+                attachment: self.attached.attachment,
+                job: id,
+                action
+            }),
+            None,
+        )
+    }
+
+    pub fn job_page(&mut self, since: Option<u64>, offset: usize) -> Result<JobPage, Error> {
+        self.jobs.then_some(()).ok_or(Error::JobsUnsupported)?;
+        self.wire.call(
+            "job.list",
+            json!({"attachment":self.attached.attachment,"since":since,"offset":offset}),
+            None,
+        )
     }
 
     pub fn inventory(&mut self) -> Result<Inventory, Error> {
@@ -1136,6 +1314,7 @@ mod tests {
                 agent_open: false,
                 agent_startup: false,
                 overlays: false,
+                jobs: false,
                 agent_live: false,
                 agent_reconnect: false,
                 agent_projection: false,

@@ -11,6 +11,7 @@ pub(crate) struct Focus {
     pub(crate) terminal_geometry_set: bool,
     pub(crate) handle: gpui::FocusHandle,
     pub(crate) previous: Option<gpui::FocusHandle>,
+    pub(crate) pending_show: Option<(std::sync::mpsc::Receiver<Answer>, Option<gpui::FocusHandle>)>,
     pub(crate) presentation: crate::observer::Presentation,
     pub(crate) viewport: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
 }
@@ -20,8 +21,28 @@ impl Root {
     pub(crate) fn settle_overlay_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let live: Vec<_> = self.tabs.iter().flat_map(|t| t.sessions()).collect();
         self.overlays.prune_sessions(&live);
+        let mut error = None;
         self.overlay_focus.borrow_mut().retain(|id, focus| {
             let entry = self.overlays.get(id);
+            if let Some((answer, previous)) = focus.pending_show.take() {
+                match answer.try_recv() {
+                    Ok(Answer::Overlays { .. })
+                        if entry.is_some_and(|entry| entry.visible)
+                            && window.focused(cx) == previous =>
+                    {
+                        focus.previous = previous;
+                        focus.handle.focus(window, cx);
+                    }
+                    Ok(Answer::Refused { because }) => error = Some(because),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        focus.pending_show = Some((answer, previous))
+                    }
+                    _ => {}
+                }
+            }
+            if !entry.is_some_and(|entry| entry.visible) {
+                focus.presentation.gesture = None;
+            }
             if !entry.is_some_and(|entry| entry.visible)
                 && focus.handle.contains_focused(window, cx)
             {
@@ -33,6 +54,29 @@ impl Root {
             }
             entry.is_some()
         });
+        if let Some(error) = error {
+            self.warn(error);
+        }
+    }
+
+    pub(crate) fn show_server_text_overlay(
+        &mut self,
+        id: &str,
+        owner: &str,
+        target: &Target,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if super::server::embedded(cx) || !matches!(target, Target::Session(_)) {
+            return false;
+        }
+        let (answer, result) = std::sync::mpsc::channel();
+        if let Some(focus) = self.overlay_focus.get_mut().get_mut(id) {
+            focus.pending_show = Some((result, window.focused(cx)));
+        }
+        self.request_server_overlay(("show", id, "", ""), Some(owner), answer, cx);
+        cx.notify();
+        true
     }
 
     fn overlay_caller(&self, caller: Option<&str>, operation: &str) -> Result<SessionId, String> {
@@ -156,6 +200,24 @@ impl Root {
         }
         if let Some(entry) = self.overlays.get(id)
             && let Content::Terminal { job } = entry.content
+            && self.terminal_jobs.server_job(&job).is_some()
+        {
+            use guild_session::server::client::NativeJobAction;
+            if let Err(error) = self.request_native_terminal(
+                job,
+                if close {
+                    NativeJobAction::Close
+                } else {
+                    NativeJobAction::Hide
+                },
+                cx,
+            ) {
+                self.warn(error);
+            }
+            return;
+        }
+        if let Some(entry) = self.overlays.get(id)
+            && let Content::Terminal { job } = entry.content
         {
             let _ = self.terminal_jobs.present(
                 &job,
@@ -205,6 +267,7 @@ impl Focus {
             terminal_geometry_set: false,
             handle,
             previous: None,
+            pending_show: None,
             presentation: crate::observer::Presentation::new(
                 crate::observer::Geometry {
                     x: f32::MAX,

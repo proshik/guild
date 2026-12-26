@@ -873,6 +873,37 @@ impl Root {
             cwd: record.cwd.clone(),
         })
     }
+    fn workflow_origin_live(
+        &self,
+        origin: &OriginBinding,
+        cx: &gpui::App,
+        allow_server: bool,
+    ) -> bool {
+        self.tabs.iter().flat_map(crate::Tab::bodies).any(|body| {
+            let crate::Body::Terminal { session, view, .. } = body else {
+                return false;
+            };
+            if *session != origin.session {
+                return false;
+            }
+            let view = view.read(cx);
+            if let Some(remote) = view.server_view() {
+                return allow_server
+                    && remote.active().is_some_and(|(boot, terminal)| {
+                        remote.binding().is_some_and(|binding| {
+                            binding.boot == boot
+                                && binding.terminal == terminal
+                                && binding.harness == origin.harness
+                                && binding.workspace == origin.workspace
+                                && Some(binding.conversation.as_str())
+                                    == origin.conversation.as_deref()
+                        })
+                    });
+            }
+            !view.exited() && view.process_id().is_some()
+        })
+    }
+
     pub(super) fn workflow_review_job_started(
         &mut self,
         spec: &guild_session::terminal_job::LaunchSpec,
@@ -936,7 +967,7 @@ impl Root {
             return Ok(());
         };
         self.reconciliation_native_permit(effect.run, effect.native.as_ref(), cx)?;
-        self.workflow_parent_binding(&effect.origin, cx)?;
+        self.workflow_review_parent_binding(&effect.origin, cx)?;
         let expected = effect
             .round
             .package
@@ -1121,7 +1152,11 @@ impl Root {
                     .desk
                     .session(session)
                     .ok_or("workflow.review: parent unavailable")?;
-                let live=!record.task && record.open && self.tabs.iter().flat_map(crate::Tab::bodies).any(|body|matches!(body,crate::Body::Terminal {session:actual,view,..} if *actual==session && !view.read(cx).exited() && view.read(cx).process_id().is_some()));
+                let live = !record.task
+                    && record.open
+                    && origin
+                        .as_ref()
+                        .is_some_and(|binding| self.workflow_origin_live(binding, cx, true));
                 if !live {
                     return Err("workflow.review: original parent must own a live native runtime; no managed-child review".into());
                 }
@@ -1293,11 +1328,19 @@ impl Root {
                     .filter(|j| j.state == guild_session::terminal_job::JobState::Running)
                     .collect::<Vec<_>>();
                 for job in jobs {
-                    let answer = self.command_terminal(
-                        &guild_session::terminal_job::TerminalCommand::Cancel { id: job.id },
-                        Some(&job.owner.to_string()),
-                        cx,
-                    );
+                    let request =
+                        guild_session::terminal_job::TerminalCommand::Cancel { id: job.id };
+                    if self.terminal_jobs.server_job(&job.id).is_some() {
+                        let (answer, _) = mpsc::channel();
+                        self.request_server_terminal(
+                            &request,
+                            Some(&job.owner.to_string()),
+                            answer,
+                            cx,
+                        );
+                        continue;
+                    }
+                    let answer = self.command_terminal(&request, Some(&job.owner.to_string()), cx);
                     if let Answer::Refused { because } = answer {
                         tracing::warn!(%because,"cancelled workflow review owner could not be stopped; retain lease/history");
                     }
@@ -1335,7 +1378,7 @@ impl Root {
             if let Some(Effect::Review(effect)) = &completion.effect {
                 let permission = self
                     .reconciliation_native_permit(effect.run, effect.native.as_ref(), cx)
-                    .and_then(|_| self.workflow_parent_binding(&effect.origin, cx));
+                    .and_then(|_| self.workflow_review_parent_binding(&effect.origin, cx));
                 if permission.is_ok()
                     && let Some(queue) = self.workflows.as_mut()
                 {
@@ -1417,6 +1460,71 @@ mod tests {
     use crate::Body;
     use gpui::AppContext;
     use guild_session::{Desk, Runs, SessionMode, SessionRecord};
+
+    #[gpui::test]
+    fn a_late_job_reply_cannot_hide_completion_from_the_workflow(cx: &mut gpui::TestAppContext) {
+        use guild_session::{
+            overlay::Target,
+            server::client::JobView,
+            terminal_job::{Book, JobState, LaunchSpec},
+        };
+        let state = tempfile::tempdir().unwrap();
+        let mut desk = Desk::default();
+        desk.normalise();
+        let workspace = desk.active_workspace();
+        let project = desk.open_in(workspace, state.path());
+        let owner = SessionId::new();
+        let spec: LaunchSpec = serde_json::from_value(serde_json::json!({
+            "version":1, "request_id":"review-job", "program":"/bin/true", "cwd":state.path(),
+            "target":Target::Session(owner)
+        }))
+        .unwrap();
+        let mut book = Book::default();
+        let id = *book.reserve(owner, project, &spec).unwrap().job_id();
+        book.transition(&id, JobState::Running).unwrap();
+        let running = book.get(&id).unwrap().clone();
+        let mut exited = running.clone();
+        exited.state = JobState::Exited;
+        exited.exit_code = Some(7);
+        let boot = uuid::Uuid::new_v4();
+        let entity = cx.new(|cx| Root::diagnostic(desk, state.path().into(), cx));
+        entity.update(cx, |root, _| {
+            let mut queue = Queue::new(vec![]).unwrap();
+            queue.in_flight = true;
+            queue.review_jobs.insert(
+                id,
+                store::review::ReviewJob {
+                    run: RunId::new(),
+                    attempt: guild_session::workflow::AttemptId::new(),
+                    round_sha256: "fixture-round".into(),
+                    receipt: running.clone(),
+                },
+            );
+            root.workflows = Some(queue);
+            root.terminal_jobs.observe_server_job(
+                boot,
+                JobView {
+                    revision: 12,
+                    receipt: exited.clone(),
+                    terminal: None,
+                },
+            );
+            root.terminal_jobs.observe_server_job(
+                boot,
+                JobView {
+                    revision: 11,
+                    receipt: running,
+                    terminal: None,
+                },
+            );
+            root.workflow_review_job_changes();
+            root.workflow_review_job_changes();
+            let observations = &root.workflows.as_ref().unwrap().review_observations;
+            assert_eq!(observations.len(), 1);
+            assert_eq!(observations[0].receipt, exited);
+        });
+    }
+
     /// **A turn that begins before the conversation is known waits for it**
     /// — review r1, finding 2. A Codex worker can report its first `working`
     /// before the hook carrying its conversation id is admitted; the start

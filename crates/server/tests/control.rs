@@ -1334,11 +1334,20 @@ fn a_hidden_job_survives_reattach_and_recovers_its_original_receipt() {
         ))["terminal"]
             .clone();
         let project = Uuid::new_v4();
+        let archive_viewer = cwd.join("archive-viewer");
+        std::fs::write(
+            &archive_viewer,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > viewed\nprintf 'archive-view-only\\n'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&archive_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut start = json!({"attachment":attach["attachment"],"operation":operation(&attach),
             "caller":caller,"owner":owner,"project":project,
             "context":{"program_cwd":cwd,"root_path":cwd.join("long-context/".repeat(100))},
             "spec":{"version":1,"request_id":"same-job","program":"/bin/sh","cwd":cwd,
                 "title":"Fixture Job","target":{"kind":"session","id":owner},
+                "archive_viewer":{"directory":cwd,"program":archive_viewer},
                 "args":["-c","printf '%s\\n' \"$$\" >> launches; printf 'retained-job-output\\n'; while [ ! -f release ]; do sleep .01; done; exit 7"]}
         });
         assert_eq!(
@@ -1368,7 +1377,7 @@ fn a_hidden_job_survives_reattach_and_recovers_its_original_receipt() {
             OPERATION_CONFLICT
         );
         let id = recovered["receipt"]["id"].clone();
-        let mut scope = json!({"attachment":attach["attachment"],"caller":caller,"owner":owner,"project":project,"job":id});
+        let mut scope = json!({"attachment":attach["attachment"],"caller":caller,"owner":owner,"project":project,"job":id,"target":{"kind":"session","id":owner}});
         result(call(&mut desktop, 5, "job.show", scope.clone()));
         result(call(&mut desktop, 6, "job.hide", scope.clone()));
         let overlay_id = format!("terminal-{}", id.as_str().unwrap());
@@ -1413,6 +1422,39 @@ fn a_hidden_job_survives_reattach_and_recovers_its_original_receipt() {
         assert_eq!(
             call(&mut desktop, 10, "terminal.close", close)["error"]["code"],
             guild_session::server::rpc::ADMISSION_REFUSED
+        );
+        let moved = json!({"attachment":attach["attachment"],"job":id,"action":"show","target":{"kind":"pane","id":guild_session::PaneId::new()}});
+        result(call(&mut desktop, 11, "job.native", moved));
+        assert_eq!(
+            call(&mut desktop, 12, "job.show", scope)["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED
+        );
+        let native = json!({"attachment":attach["attachment"], "job":id, "action":"release"});
+        let mut observer = connect(socket);
+        managed_hello(&mut observer);
+        assert_eq!(
+            call(&mut observer, 2, "job.native", native.clone())["error"]["code"],
+            guild_session::server::rpc::NOT_QUALIFIED
+        );
+        let deleted = result(call(&mut desktop, 11, "job.native", native));
+        assert_eq!(deleted["receipt"]["output_deleted"], true);
+        assert_eq!(deleted["receipt"]["presentation"], "closed");
+        assert_eq!(deleted["receipt"]["exit_code"], 7);
+        assert!(deleted["terminal"].is_null());
+        let archive = json!({"attachment":attach["attachment"], "operation":operation(&attach), "source":id,
+            "target":{"kind":"pane","id":guild_session::PaneId::new()}});
+        assert_eq!(
+            call(&mut desktop, 12, "job.archive.receipt", archive.clone())["error"]["code"],
+            UNKNOWN_OUTCOME
+        );
+        let viewer = result(call(&mut desktop, 13, "job.archive", archive.clone()));
+        let saved = result(call(&mut desktop, 14, "job.archive.receipt", archive));
+        assert_eq!(viewer["receipt"]["id"], saved["receipt"]["id"]);
+        assert_ne!(viewer["receipt"]["id"], id);
+        wait_for_file(&cwd.join("viewed"));
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("viewed")).unwrap(),
+            format!("view\n--archive\n{}\n", cwd.display())
         );
         assert_eq!(
             std::fs::read_to_string(cwd.join("launches"))

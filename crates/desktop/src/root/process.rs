@@ -114,7 +114,7 @@ impl Root {
         let held = self.terminal_jobs.receipt(&id)?;
         if held.owner != saved.owner
             || held.project != saved.project
-            || self.terminal_jobs.terminal(&id).is_none()
+            || !self.terminal_jobs.has_stream(&id)
         {
             return None;
         }

@@ -60,6 +60,28 @@ impl Board {
         title: &str,
         content: Content,
     ) -> Result<(), String> {
+        self.open_with_visibility(id, owner, target, title, content, true)
+    }
+    /// Add an observation without displacing one already shown at the target.
+    pub fn open_hidden(
+        &mut self,
+        id: &str,
+        owner: &str,
+        target: Target,
+        title: &str,
+        content: Content,
+    ) -> Result<(), String> {
+        self.open_with_visibility(id, owner, target, title, content, false)
+    }
+    fn open_with_visibility(
+        &mut self,
+        id: &str,
+        owner: &str,
+        target: Target,
+        title: &str,
+        content: Content,
+        visible: bool,
+    ) -> Result<(), String> {
         if id.is_empty() || id.len() > 128 || title.len() > 512 {
             return Err("Overlay ID or title is invalid".into());
         }
@@ -82,9 +104,11 @@ impl Board {
         if self.entries.len() >= 64 {
             return Err("Close unused overlays before opening more".into());
         }
-        for e in &mut self.entries {
-            if e.target == target && same_channel(&e.content, &content) {
-                e.visible = false;
+        if visible {
+            for e in &mut self.entries {
+                if e.target == target && same_channel(&e.content, &content) {
+                    e.visible = false;
+                }
             }
         }
         self.entries.push(Overlay {
@@ -93,7 +117,7 @@ impl Board {
             target,
             title: title.into(),
             content,
-            visible: true,
+            visible,
         });
         Ok(())
     }

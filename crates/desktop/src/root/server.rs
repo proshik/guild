@@ -7,12 +7,13 @@ use guild_session::{
     server::{
         client::{
             AgentDelivery, AgentNotification, AgentReceipt, AgentReconnect, AgentSnapshot,
-            AgentStatus, AgentSubmission, Client, Command, Display, Error, Inventory, ManagedAgent,
-            TerminalId,
+            AgentStatus, AgentSubmission, Client, Command, Display, Error, Inventory, JobArchive,
+            JobScope, JobStart, JobView, ManagedAgent, TerminalId,
         },
         handshake::Endpoint,
         ide::Event,
         local::{DesktopWriter, LeaseError, Mode, RuntimeLease, StateDirectory},
+        receipts::OperationId,
         rpc,
         screen::{Effect, Projection, Screen},
         socket::SocketPath,
@@ -638,7 +639,11 @@ impl crate::Root {
     }
 }
 
+type JobSnapshot = (Uuid, u64, Vec<JobView>);
+type JobInventory = Arc<Mutex<Option<JobSnapshot>>>;
+
 struct Worker {
+    jobs: JobInventory,
     status: watch::Receiver<Connection>,
     requests: mpsc::SyncSender<Request>,
     paste_busy: Arc<AtomicBool>,
@@ -654,7 +659,11 @@ impl Worker {
         let connection = Arc::new(Mutex::new(None));
         let (report, status) = watch::channel(Connection::Connecting);
         let ide = Arc::new(Mutex::new(IdeMailbox::default()));
+        let jobs = Arc::new(Mutex::new(None));
         let worker = Actor {
+            jobs: jobs.clone(),
+            jobs_at: None,
+            job_lookups: Vec::new(),
             report,
             restart: false,
             state,
@@ -671,6 +680,7 @@ impl Worker {
             .name("guild-desktop-session-server".into())
             .spawn(move || worker.run())?;
         Ok(Self {
+            jobs,
             status,
             requests,
             paste_busy: Arc::new(AtomicBool::new(false)),
@@ -770,7 +780,75 @@ pub(super) fn text_overlay(
         .map_err(|_| UNAVAILABLE.into())
 }
 
+use guild_session::terminal_job::JobId;
+
+pub(super) enum JobLaunch {
+    Start(Box<JobStart>),
+    Archive(JobArchive),
+}
+
+impl JobLaunch {
+    fn send(
+        &self,
+        client: &mut Client,
+        operation: OperationId,
+        receipt: bool,
+        until: Instant,
+    ) -> Result<JobView, Error> {
+        match self {
+            Self::Start(start) => client.job_start(start, operation, receipt, until),
+            Self::Archive(archive) => client.job_archive(archive, operation, receipt, until),
+        }
+    }
+}
+
+pub(super) enum JobRequest {
+    Launch(JobLaunch),
+    Control(
+        JobScope,
+        JobId,
+        &'static str,
+        Option<guild_session::overlay::Target>,
+    ),
+    Native(JobId, guild_session::server::client::NativeJobAction),
+}
+
+type JobAnswer = ResultSender<(Uuid, JobView)>;
+pub(super) type JobResult = oneshot::Receiver<Result<(Uuid, JobView), String>>;
+
+struct JobLookup {
+    boot: Uuid,
+    operation: OperationId,
+    launch: JobLaunch,
+    until: Instant,
+    answer: JobAnswer,
+}
+
+pub(super) fn request_job(cx: &App, boot: Uuid, job: JobRequest) -> Result<JobResult, String> {
+    request(cx, |answer| Request::Job(boot, job, answer))
+}
+
+pub(super) fn take_jobs(cx: &App) -> Option<JobSnapshot> {
+    cx.try_global::<Backend>()?
+        .worker
+        .as_ref()?
+        .jobs
+        .lock()
+        .unwrap()
+        .take()
+}
+
+pub(crate) fn job_screen(cx: &App, boot: Uuid, terminal: TerminalId) -> Result<Remote, String> {
+    let worker = cx
+        .try_global::<Backend>()
+        .and_then(|backend| backend.worker.as_ref())
+        .ok_or(UNAVAILABLE)?;
+    worker.open_view(|slot| Request::JobScreen(boot, terminal, slot))
+}
+
 enum Request {
+    Job(Uuid, JobRequest, JobAnswer),
+    JobScreen(Uuid, TerminalId, Arc<Slot>),
     Overlay(TextOverlay, CommandAnswer),
     Inventory(ResultSender<Inventory>),
     Restart(Uuid, u64, ResultSender<Restarted>),
@@ -887,6 +965,7 @@ enum CloseState {
 
 #[derive(Default)]
 struct Slot {
+    active: Mutex<Option<(Uuid, TerminalId)>>,
     overlays: Mutex<Option<Vec<guild_session::overlay::Overlay>>>,
     agent_status: Mutex<Option<AgentStatus>>,
     live_input_busy: Arc<AtomicBool>,
@@ -934,6 +1013,9 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    pub(super) fn active(&self) -> Option<(Uuid, TerminalId)> {
+        *self.slot.active.lock().unwrap()
+    }
     pub(super) fn take_overlays(&self) -> Option<Vec<guild_session::overlay::Overlay>> {
         self.slot.overlays.lock().unwrap().take()
     }
@@ -1315,6 +1397,13 @@ impl Attachment {
     }
 
     fn record_binding(&self, inventory: &Inventory) {
+        *self.slot.active.lock().unwrap() = self.terminal.filter(|(boot, terminal)| {
+            *boot == inventory.boot
+                && inventory
+                    .sessions
+                    .iter()
+                    .any(|entry| entry.terminal == *terminal && entry.running && !entry.closing)
+        });
         let Some((harness, workspace)) = self.agent else {
             return;
         };
@@ -1382,6 +1471,9 @@ impl Attachment {
 }
 
 struct Actor {
+    jobs: JobInventory,
+    jobs_at: Option<(Uuid, u64)>,
+    job_lookups: Vec<JobLookup>,
     report: watch::Sender<Connection>,
     restart: bool,
     state: StateDirectory,
@@ -1486,6 +1578,7 @@ impl Actor {
             let mut inventory = None;
             let checked = (|| {
                 self.resolve_live(client.as_mut())?;
+                self.resolve_jobs(client.as_mut())?;
                 if let Some(client) = client.as_mut() {
                     for view in &mut self.views {
                         view.resolve_agent(client)?;
@@ -1514,6 +1607,7 @@ impl Actor {
                     if Instant::now() >= heartbeat {
                         let inventory = connected.inventory()?;
                         self.refresh_overlays(connected)?;
+                        self.refresh_jobs(connected)?;
                         for view in &self.views {
                             view.record_binding(&inventory);
                         }
@@ -1580,6 +1674,7 @@ impl Actor {
     fn stale(&mut self, diagnostic: Option<String>) {
         self.ide.lock().unwrap().disconnect();
         for view in &mut self.views {
+            *view.slot.active.lock().unwrap() = None;
             view.projection.invalidate();
             view.fit = None;
             if view.slot.close_deadline().is_none() {
@@ -1717,8 +1812,155 @@ impl Actor {
         }
     }
 
+    fn run_job_request(
+        &mut self,
+        client: Option<&mut Client>,
+        boot: Uuid,
+        job: JobRequest,
+        answer: JobAnswer,
+    ) -> Result<(), Error> {
+        let Some(client) = client.filter(|client| client.endpoint().boot == boot) else {
+            let _ = answer.send(Err(UNAVAILABLE.into()));
+            return Ok(());
+        };
+        let result = match job {
+            JobRequest::Control(scope, id, action, target) => {
+                client.job_control(scope, id, action, target.as_ref())
+            }
+            JobRequest::Native(id, action) => client.native_job_control(id, action),
+            JobRequest::Launch(launch) => {
+                let operation = match client.reserve_job_operation() {
+                    Ok(operation) => operation,
+                    Err(error) => {
+                        let _ = answer.send(Err(error.to_string()));
+                        return if error.definite_refusal() {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        };
+                    }
+                };
+                let sent = Instant::now();
+                match launch.send(client, operation, false, sent + Duration::from_secs(4)) {
+                    Err(error) if !error.definite_refusal() || error.code(rpc::UNKNOWN_OUTCOME) => {
+                        self.job_lookups.push(JobLookup {
+                            boot,
+                            operation,
+                            launch,
+                            until: sent + Duration::from_secs(8),
+                            answer,
+                        });
+                        return if error.definite_refusal() {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        };
+                    }
+                    result => result,
+                }
+            }
+        };
+        match result {
+            Ok(job) => {
+                let _ = answer.send(Ok((boot, job)));
+                Ok(())
+            }
+            Err(error) => {
+                let _ = answer.send(Err(error.to_string()));
+                if error.definite_refusal() {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    fn resolve_jobs(&mut self, mut client: Option<&mut Client>) -> Result<(), Error> {
+        let mut index = 0;
+        while index < self.job_lookups.len() {
+            let lookup = &self.job_lookups[index];
+            let result = if Instant::now() >= lookup.until
+                || client
+                    .as_ref()
+                    .is_some_and(|c| c.endpoint().boot != lookup.boot)
+            {
+                Err("The original job outcome is unknown; inspect Terminal Jobs before starting another".into())
+            } else if let Some(client) = client.as_deref_mut() {
+                match lookup
+                    .launch
+                    .send(client, lookup.operation, true, lookup.until)
+                {
+                    Ok(job) => Ok((lookup.boot, job)),
+                    Err(error) if error.code(rpc::UNKNOWN_OUTCOME) => {
+                        index += 1;
+                        continue;
+                    }
+                    Err(error) if error.definite_refusal() => Err(error.to_string()),
+                    Err(error) => return Err(error),
+                }
+            } else {
+                index += 1;
+                continue;
+            };
+            let lookup = self.job_lookups.swap_remove(index);
+            let _ = lookup.answer.send(result);
+        }
+        Ok(())
+    }
+
+    fn refresh_jobs(&mut self, client: &mut Client) -> Result<(), Error> {
+        let boot = client.endpoint().boot;
+        let since = self
+            .jobs_at
+            .filter(|(known, _)| *known == boot)
+            .map(|(_, revision)| revision);
+        let first = match client.job_page(since, 0) {
+            Ok(first) => first,
+            Err(Error::JobsUnsupported) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if since == Some(first.revision) {
+            return Ok(());
+        }
+        let mut rows = first.jobs;
+        let mut next = first.next;
+        while let Some(offset) = next {
+            let page = client.job_page(None, offset)?;
+            if page.revision != first.revision {
+                return Ok(());
+            }
+            if offset != rows.len() || page.next.is_some_and(|end| end <= offset) {
+                return Err(Error::Protocol);
+            }
+            rows.extend(page.jobs);
+            next = page.next;
+        }
+        self.jobs_at = Some((boot, first.revision));
+        *self.jobs.lock().unwrap() = Some((boot, first.revision, rows));
+        Ok(())
+    }
+
     fn handle(&mut self, client: &mut Option<Client>, request: Request) -> Result<(), Error> {
         match request {
+            Request::Job(boot, job, answer) => {
+                return self.run_job_request(client.as_mut(), boot, job, answer);
+            }
+            Request::JobScreen(boot, terminal, slot) => {
+                self.views.push(Attachment {
+                    session: terminal.session,
+                    terminal: Some((boot, terminal)),
+                    open_boot: None,
+                    agent: None,
+                    lookup: None,
+                    startup: None,
+                    notification: None,
+                    overlays_at: None,
+                    slot,
+                    projection: Projection::default(),
+                    fit: None,
+                });
+            }
             Request::Overlay(action, answer) => {
                 use guild_session::command::Answer;
                 let Some(client) = client.as_mut() else {
@@ -1736,7 +1978,7 @@ impl Actor {
                 } = action;
                 let result = client
                     .change_text_overlay(session, &operation, &id, &title, &text)
-                    .and_then(|()| client.overlays(session));
+                    .and_then(|()| client.session_overlays(session, false));
                 match result {
                     Ok(overlays) => {
                         for view in &self.views {
@@ -3162,9 +3404,9 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(written).unwrap(), expected);
         let caller = codex.terminal.session.to_string();
-        let mut overlay = |args: &[&str]| {
+        let mut command = |kind: &str, args: &[&str]| -> serde_json::Value {
             let mut child = std::process::Command::new(&cli)
-                .arg("overlay")
+                .arg(kind)
                 .args(args)
                 .arg("--json")
                 .env("GUILD_SOCKET", hook_dir.join("h.sock"))
@@ -3178,7 +3420,7 @@ mod tests {
                     root.update(cx, |root, cx| root.poll_status(cx));
                     child.try_wait().unwrap()
                 },
-                "public overlay command did not answer",
+                "public command did not answer",
             );
             let output = child.wait_with_output().unwrap();
             assert!(
@@ -3187,16 +3429,43 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            serde_json::from_slice(&output.stdout).unwrap()
         };
-        overlay(&[
-            "open",
-            "fixture-text",
-            "--title",
-            "Fixture text",
-            "--from-file",
-            prompt_file.to_str().unwrap(),
-        ]);
-        overlay(&["hide", "fixture-text"]);
+        command(
+            "overlay",
+            &[
+                "open",
+                "fixture-text",
+                "--title",
+                "Fixture text",
+                "--from-file",
+                prompt_file.to_str().unwrap(),
+            ],
+        );
+        command("overlay", &["hide", "fixture-text"]);
+        let job_dir = dir.join("job-config");
+        std::fs::create_dir(&job_dir).unwrap();
+        let spec = job_dir.join("spec.json");
+        std::fs::write(&spec, serde_json::to_vec(&serde_json::json!({
+            "version":1,"request_id":"public-job","program":"/bin/sh","cwd":job_dir,
+            "target":{"kind":"session","id":caller},"title":"Retained fixture job",
+            "args":["-c","printf '%s\\n' \"$$\" >> launches; printf 'public-job-output\\n'; while [ ! -f release ]; do sleep .01; done; exit 7"]
+        })).unwrap()).unwrap();
+        let started = command(
+            "terminal",
+            &["start", "--from-file", spec.to_str().unwrap()],
+        );
+        let receipt = &started["reply"]["receipt"];
+        assert_eq!(receipt["state"], "running", "{started}");
+        let job = receipt["id"].as_str().unwrap();
+        let duplicate = command(
+            "terminal",
+            &["start", "--from-file", spec.to_str().unwrap()],
+        );
+        assert_eq!(duplicate["reply"]["receipt"]["id"], job);
+        let hidden = command("terminal", &["hide", job]);
+        assert_eq!(hidden["reply"]["receipt"]["presentation"], "hidden");
+        assert_eq!(hidden["reply"]["receipt"]["state"], "running");
         until(
             || {
                 root.update(cx, |root, cx| {
@@ -3227,6 +3496,44 @@ mod tests {
             guild_session::overlay::Content::Text {
                 text: live_prompt.into()
             }
+        );
+        let running = client
+            .job_page(None, 0)
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|row| row.receipt.id.to_string() == job)
+            .unwrap();
+        assert_eq!(
+            running.receipt.state,
+            guild_session::terminal_job::JobState::Running
+        );
+        assert_eq!(
+            running.receipt.presentation,
+            guild_session::terminal_job::Presentation::Hidden
+        );
+        std::fs::write(job_dir.join("release"), []).unwrap();
+        let exited = until(
+            || {
+                client
+                    .job_page(None, 0)
+                    .unwrap()
+                    .jobs
+                    .into_iter()
+                    .find(|row| {
+                        row.receipt.id == running.receipt.id && row.receipt.state.is_terminal()
+                    })
+            },
+            "detached job did not settle",
+        );
+        assert_eq!(exited.terminal, running.terminal);
+        assert_eq!(exited.receipt.exit_code, Some(7));
+        assert_eq!(
+            std::fs::read_to_string(job_dir.join("launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
         );
         let inventory = client.inventory().unwrap();
         client

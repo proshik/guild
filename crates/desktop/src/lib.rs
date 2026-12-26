@@ -1120,6 +1120,10 @@ impl Tab {
 /// Terminal and Broken carry session identity; other content has none.
 /// Asking a pane for its session can therefore honestly answer `None`.
 pub(crate) enum Body {
+    ScratchDiff {
+        ids: [scratch::ScratchId; 2],
+        tab: gpui::Entity<diff_tab::DiffTab>,
+    },
     Scratch {
         id: scratch::ScratchId,
         tab: gpui::Entity<file_tab::FileTab>,

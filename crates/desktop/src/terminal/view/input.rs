@@ -190,6 +190,9 @@ impl TerminalTab {
     }
 
     /// Copy the selection.
+    pub(crate) fn selected_source(&self) -> Option<String> {
+        self.emulator.selected_text()
+    }
     pub fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.emulator.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));

@@ -123,12 +123,20 @@ impl Root {
         };
         let mut rows = Vec::new();
         if id == NOTE {
-            rows.push(action(QuickNote));
+            rows.extend([
+                action(QuickNote),
+                action(ScratchCompare),
+                action(ScratchExport),
+            ]);
         } else if let Some(item) = self.visible_scratch(id) {
             if item.folder {
                 rows.push(action(ScratchFolder));
             } else {
-                rows.push(action(ScratchChange));
+                rows.extend([
+                    action(ScratchChange),
+                    action(ScratchCompare),
+                    action(ScratchExport),
+                ]);
             }
             rows.push(Entry::Separator);
             rows.push(action(if item.pinned {
@@ -206,9 +214,8 @@ impl Root {
                     self.open_scratch(id, None, w, cx)
                 }
             }
-            ShowScratchFiles | ScratchMove | ScratchChange | ScratchFolder | ScratchRename => {
-                self.scratch_popup(node, key, w, cx)
-            }
+            ScratchExport | ScratchCompare | ShowScratchFiles | ScratchMove | ScratchChange
+            | ScratchFolder | ScratchRename => self.scratch_popup(node, key, w, cx),
             ScratchDelete | ScratchBind | ScratchGlobalize | ScratchDiscard => {
                 let Some(id) = id else { return };
                 let Some(item) = self.visible_scratch(id).cloned() else {
@@ -466,7 +473,9 @@ impl Root {
                     && repository != self.scratches.repositories.get(&t.seat.project))
             {
                 for (pane, b) in t.panes.bodies() {
-                    if matches!(b, Body::Scratch{id:k,..} if *k==id) {
+                    if matches!(b, Body::Scratch{id:k,..} if *k==id)
+                        || matches!(b,Body::ScratchDiff{ids,..} if ids.contains(&id))
+                    {
                         close.push((t.id, pane));
                     }
                 }

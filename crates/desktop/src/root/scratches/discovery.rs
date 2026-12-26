@@ -49,7 +49,8 @@ impl Root {
         let (placeholder, hint) = match title {
             NewScratchFile => (ScratchLanguage, ScratchCreateHint),
             ScratchChange => (ScratchLanguage, ScratchApplyHint),
-            ShowScratchFiles => (ScratchQuery, ScratchOpenHint),
+            ShowScratchFiles | ScratchCompare => (ScratchQuery, ScratchOpenHint),
+            ScratchExport => (ScratchDestination, ScratchApplyHint),
             _ => (ScratchName, ScratchApplyHint),
         };
         let popup = Popup {
@@ -69,7 +70,7 @@ impl Root {
             w,
             cx,
         );
-        if title == ScratchRename
+        if matches!(title, ScratchRename | ScratchExport)
             && let Some(item) = node.id().and_then(|id| self.visible_scratch(id)).cloned()
         {
             self.picker.as_mut().unwrap().picker.prefill(item.name);
@@ -121,8 +122,8 @@ impl Root {
                     ));
                 }
             }
-            ShowScratchFiles => {
-                let ids = if query.is_empty() {
+            ShowScratchFiles | ScratchCompare => {
+                let ids = if query.is_empty() && title == ShowScratchFiles {
                     self.scratches.catalog.recent.clone()
                 } else {
                     self.scratches.catalog.items.keys().copied().collect()
@@ -333,6 +334,16 @@ impl Root {
             }
             Choice::Language(lang) => self.mutate_scratch(node, key, lang.into(), None, w, cx),
             Choice::Folder(parent) => self.mutate_scratch(node, key, String::new(), parent, w, cx),
+            Choice::Input if key == ScratchExport => {
+                if let Some(id) = node.id() {
+                    self.export_scratch(id, row.title.into(), w, cx)
+                }
+            }
+            Choice::Document(id, _) if key == ScratchCompare => {
+                if let Some(left) = node.id() {
+                    self.compare_scratches(left, id, w, cx)
+                }
+            }
             Choice::Input => self.mutate_scratch(node, key, row.title, None, w, cx),
             Choice::Document(id, hit) => self.open_scratch(id, hit, w, cx),
         }

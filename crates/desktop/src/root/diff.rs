@@ -36,7 +36,8 @@ impl Root {
     /// `f7` and `shift-f7`: the diff in front steps to its next or its
     /// previous hunk.
     pub(crate) fn step_diff_change(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(Body::Diff { tab, .. }) = self.active_body() else {
+        let Some(Body::Diff { tab, .. } | Body::ScratchDiff { tab, .. }) = self.active_body()
+        else {
             return;
         };
         let tab = tab.clone();
@@ -298,7 +299,7 @@ impl Root {
             .collect();
         for view in views {
             // A Staged diff shows no working text: a batch reads none for it.
-            let shows_working = !matches!(view.read(cx).base(), Base::Index);
+            let shows_working = !matches!(view.read(cx).base(), Some(Base::Index));
             for path in view.read(cx).paths() {
                 if shows_working && batch.files().contains(&path) && !view.read(cx).follows(&path) {
                     let from_disk = crate::file_operations::read_regular_file(&root.join(&path));
@@ -543,7 +544,7 @@ impl Root {
         let look = self.file_look();
         let ui = self.ui();
         for body in self.tabs.iter().flat_map(Tab::bodies) {
-            if let Body::Diff { tab: view, .. } = body {
+            if let Body::Diff { tab: view, .. } | Body::ScratchDiff { tab: view, .. } = body {
                 let look = look.clone();
                 view.update(cx, |diff, cx| diff.restyle(look, ui, cx));
             }

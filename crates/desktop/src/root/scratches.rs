@@ -11,6 +11,7 @@ use gpui::{Context, Entity, Window, prelude::*};
 use guild_session::Seat;
 use std::io;
 
+mod capture;
 mod discovery;
 mod lifecycle;
 mod organise;
@@ -100,7 +101,18 @@ impl Root {
         if self.active_seat().is_none() || self.asking {
             return root;
         }
-        root.on_action(cx.listener(|r, _: &actions::ShowScratchFiles, w, cx| {
+        root.on_action(cx.listener(|r, _: &actions::ScratchFromClipboard, w, cx| {
+            let text = cx.read_from_clipboard().and_then(|c| c.text());
+            r.import_scratch(text, None, w, cx);
+        }))
+        .on_action(cx.listener(|r, _: &actions::ScratchFromSelection, w, cx| {
+            let (text, lang) = r
+                .active_body()
+                .and_then(|b| b.scratch_selection(cx))
+                .unzip();
+            r.import_scratch(text, lang.flatten(), w, cx);
+        }))
+        .on_action(cx.listener(|r, _: &actions::ShowScratchFiles, w, cx| {
             r.scratch_popup(Node::Header, Text::ShowScratchFiles, w, cx)
         }))
         .on_action(

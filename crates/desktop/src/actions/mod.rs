@@ -168,6 +168,8 @@ actions!(
         SelectOpenApp,
         /// Create a project: a new directory, then open it.
         NewProject,
+        ScratchFromClipboard,
+        ScratchFromSelection,
         ShowScratchFiles,
         NewScratchFile,
         NewPlainScratch,
@@ -1518,6 +1520,8 @@ mod tests {
             // The picker and Quick Note have shortcuts; other scratch commands are menu actions.
             keymap::Named::NewPlainScratch,
             keymap::Named::ShowScratchFiles,
+            keymap::Named::ScratchFromClipboard,
+            keymap::Named::ScratchFromSelection,
             keymap::Named::IncludeSelectedChanges, // Customizable; Space retains the list toggle convention.
             keymap::Named::StageHunk, // GLD-026: the person chose no default stroke; the keymap can bind it.
             keymap::Named::UnstageHunk, // The same choice as StageHunk.

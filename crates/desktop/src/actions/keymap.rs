@@ -146,6 +146,8 @@ named_actions! {
     OpenSelectedApp,
     SelectOpenApp,
     NewProject,
+    ScratchFromClipboard,
+    ScratchFromSelection,
     ShowScratchFiles,
     NewScratchFile,
     NewPlainScratch,

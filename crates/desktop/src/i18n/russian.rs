@@ -44,6 +44,16 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::ScratchConfirm => "Для всех открытых копий",
         Text::ScratchDiscard => "Отменить локальные правки…",
         Text::ScratchLoading => "Поиск…",
+        Text::ScratchFromClipboard => "Черновик из буфера обмена",
+        Text::ScratchFromSelection => "Черновик из выделения",
+        Text::ScratchImportError => "Выделите или скопируйте непустой текст до 20 МБ.",
+        Text::ScratchCompare => "Сравнить с…",
+        Text::ScratchExport => "Сохранить в проект…",
+        Text::ScratchDestination => "Путь от корня текущего проекта",
+        Text::ScratchExportFailed => {
+            "Не удалось создать копию. Проверьте папку и выберите свободное имя."
+        }
+        Text::ScratchExported => "Копия сохранена в проект",
         Text::CommitSelectionChanged => "Выбор изменился. Откройте меню заново для текущей группы.",
         Text::CommitRollbackMixed => {
             "Выберите только отслеживаемые файлы без конфликтов. Ничего не изменено."

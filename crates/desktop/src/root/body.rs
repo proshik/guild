@@ -121,7 +121,9 @@ impl Body {
                 |p| p.view.read(cx).focus_handle(cx),
             )),
             Self::Scratch { tab, .. } => Some(tab.read(cx).focus_handle(cx)),
-            Self::Diff { tab, .. } => Some(tab.read(cx).focus_handle(cx)),
+            Self::ScratchDiff { tab, .. } | Self::Diff { tab, .. } => {
+                Some(tab.read(cx).focus_handle(cx))
+            }
             Self::Annotate { tab, .. } => Some(tab.read(cx).focus_handle(cx)),
             Self::PendingPi { focus, .. } => Some(focus.clone()),
             Self::Broken { .. } | Self::Settings { .. } | Self::Process { .. } => None,
@@ -136,6 +138,7 @@ impl Body {
             | Self::PendingPi { session, .. } => Some(*session),
             Self::Settings { .. }
             | Self::Process { .. }
+            | Self::ScratchDiff { .. }
             | Self::Scratch { .. }
             | Self::File { .. }
             | Self::Diff { .. }

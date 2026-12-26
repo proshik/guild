@@ -53,6 +53,10 @@ pub(super) fn append_scratches(entries: &mut Vec<Entry>) {
         Entry::Separator,
         Entry::Item(Text::NewScratchFile, Deed::Action(Named::NewScratchFile)),
         Entry::Item(Text::NewPlainScratch, Deed::Action(Named::NewPlainScratch)),
+        Entry::Item(
+            Text::ScratchFromClipboard,
+            Deed::Action(Named::ScratchFromClipboard),
+        ),
         Entry::Item(Text::QuickNote, Deed::Action(Named::QuickNote)),
     ]);
 }

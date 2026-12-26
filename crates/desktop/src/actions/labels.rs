@@ -93,6 +93,8 @@ pub fn label(action: Named, ui: Ui) -> String {
         N::NewPlainScratch => text(Text::NewPlainScratch),
         N::QuickNote => text(Text::QuickNote),
         N::ShowScratchFiles => text(Text::ShowScratchFiles),
+        N::ScratchFromClipboard => text(Text::ScratchFromClipboard),
+        N::ScratchFromSelection => text(Text::ScratchFromSelection),
         N::NewProject => text(Text::ActionNewProject),
         N::CloseProject => text(Text::MenuCloseProject),
         N::CopyWorktreePath => text(Text::ActionCopyWorktreePath),

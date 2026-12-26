@@ -238,6 +238,7 @@ pub enum Subject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     Scratch(crate::root::scratches::Node),
+    DiffSelection(crate::TabId, guild_session::PaneId),
     ProjectSort {
         workspace: guild_session::WorkspaceId,
     },
@@ -434,7 +435,7 @@ impl Target {
     /// target's own data, which `strip`'s builders read instead. M12.7.
     pub(crate) fn subject(&self) -> Option<Subject> {
         Some(match self {
-            Target::Scratch(_) => return None,
+            Target::Scratch(_) | Target::DiffSelection(..) => return None,
             Target::TreeRow {
                 path,
                 is_dir: true,
@@ -528,7 +529,7 @@ impl Target {
     /// The path this target is about, when it has one.
     pub(crate) fn path(&self) -> Option<&PathBuf> {
         match self {
-            Target::Scratch(_) => None,
+            Target::Scratch(_) | Target::DiffSelection(..) => None,
             Target::TreeRow { path, .. } | Target::LibraryRow { path, .. } => Some(path),
             Target::Tab { path, .. } => path.as_ref(),
             Target::Change { path, .. } => Some(path),
@@ -1193,6 +1194,15 @@ impl crate::Root {
         }
         let mut found = match target {
             Target::Scratch(node) => return self.scratch_menu(*node, cx),
+            Target::DiffSelection(..) => {
+                return vec![
+                    Entry::Item(Text::MenuCopy, Deed::Scratch(Text::MenuCopy)),
+                    Entry::Item(
+                        Text::ScratchFromSelection,
+                        Deed::Scratch(Text::ScratchFromSelection),
+                    ),
+                ];
+            }
             Target::ProjectSort { workspace } => {
                 return self
                     .desk
@@ -1293,6 +1303,15 @@ impl crate::Root {
             }
             Target::Terminal { at, selection } => {
                 let mut entries = terminal::entries_for_terminal(*selection);
+                if *selection && self.active_seat().is_some() {
+                    entries.insert(
+                        1,
+                        Entry::Item(
+                            Text::ScratchFromSelection,
+                            Deed::Scratch(Text::ScratchFromSelection),
+                        ),
+                    );
+                }
                 let (previous, next, output, status) = self
                     .terminal_at(*at)
                     .map(|v| v.read(cx).command_status())
@@ -1344,6 +1363,29 @@ impl crate::Root {
             }
             _ => target.subject().map(entries).unwrap_or_default(),
         };
+        if let Target::Tab { id, .. } = target
+            && let Some(b) = self
+                .tabs
+                .iter()
+                .find(|t| t.id == *id)
+                .and_then(crate::Tab::body)
+            && matches!(
+                b,
+                crate::Body::File { .. }
+                    | crate::Body::Scratch { .. }
+                    | crate::Body::Diff { .. }
+                    | crate::Body::ScratchDiff { .. }
+            )
+            && b.scratch_selection(cx).is_some()
+        {
+            found.insert(
+                0,
+                Entry::Item(
+                    Text::ScratchFromSelection,
+                    Deed::Scratch(Text::ScratchFromSelection),
+                ),
+            );
+        }
         let Target::Repository {
             workspace,
             projects,
@@ -2421,6 +2463,35 @@ impl crate::Root {
             // The menu is closed and the focus given back before a deed
             // runs, so the action reaches the thing in front and not the
             // window's own handle the menu held.
+            Deed::Scratch(key @ (Text::ScratchFromSelection | Text::MenuCopy)) => {
+                let selection = match target {
+                    Target::DiffSelection(tab, pane) => self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == *tab)
+                        .and_then(|t| t.panes.body_of(*pane))
+                        .and_then(|b| b.scratch_selection(cx)),
+                    Target::Terminal { at, .. } => self
+                        .terminal_at(*at)
+                        .and_then(|v| v.read(cx).selected_source())
+                        .map(|s| (s, None)),
+                    Target::Tab { id, .. } => self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == *id)
+                        .and_then(crate::Tab::body)
+                        .and_then(|b| b.scratch_selection(cx)),
+                    _ => None,
+                };
+                let (text, lang) = selection.unzip();
+                if key == Text::MenuCopy {
+                    if let Some(text) = text {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                } else {
+                    self.import_scratch(text, lang.flatten(), window, cx);
+                }
+            }
             Deed::Scratch(key) => {
                 if let Target::Scratch(node) = target {
                     self.scratch_command(*node, key, window, cx);

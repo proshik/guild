@@ -374,7 +374,7 @@ scope key would require filesystem access on the UI thread. The store uses
 
 ### Task 5: Capture, copy and Diff
 
-- [ ] Extract focused selections from editor, `terminal/view` and
+- [x] Extract focused selections from editor, `terminal/view` and
   `diff_tab/interaction.rs`; recognise clipboard text locally. Add exclusive
   export in `file_operations.rs` and immutable pairs in `diff_tab.rs`. Verify
   CRLF, source ranges, collision and symlink races, dirty pairs and no Git deeds.

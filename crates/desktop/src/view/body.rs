@@ -262,7 +262,20 @@ impl Root {
                 .min_h_0()
                 .child(view.clone())
                 .into_any_element(),
-            Body::Diff { tab: view, .. } => div()
+            Body::ScratchDiff { tab: view, .. } | Body::Diff { tab: view, .. } => div()
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener({
+                        let view = view.clone();
+                        move |r, _, _, cx| {
+                            if view.read(cx).selected_source().is_some() {
+                                r.note_menu_target(crate::view::menu::Target::DiffSelection(
+                                    tab, pane,
+                                ));
+                            }
+                        }
+                    }),
+                )
                 .flex_1()
                 .min_h_0()
                 .child(view.clone())

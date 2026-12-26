@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 type Side = Option<Result<Option<Arc<[u8]>>, GitError>>;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Input {
-    pub identity: (PathBuf, Base, Option<String>),
+    pub identity: (PathBuf, Option<Base>, Option<String>),
     pub old: Side,
     pub new: Side,
     oversized: [bool; 2],
@@ -15,7 +15,7 @@ pub(super) struct Input {
 impl Input {
     pub fn matches(
         &self,
-        identity: (&Path, &Base, &Option<String>),
+        identity: (&Path, &Option<Base>, &Option<String>),
         old: Option<&Result<Option<Vec<u8>>, GitError>>,
         new: Option<Result<Option<&[u8]>, &GitError>>,
     ) -> bool {
@@ -45,7 +45,7 @@ impl Input {
             && side(&self.new, self.oversized[1], new)
     }
     pub fn capture(
-        identity: (PathBuf, Base, Option<String>),
+        identity: (PathBuf, Option<Base>, Option<String>),
         old: Option<&Result<Option<Vec<u8>>, GitError>>,
         new: Option<Result<Option<&[u8]>, &GitError>>,
     ) -> Self {

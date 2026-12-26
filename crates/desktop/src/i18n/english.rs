@@ -46,6 +46,16 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::ScratchConfirm => "Applies to all open copies",
         Text::ScratchDiscard => "Discard Local Edits…",
         Text::ScratchLoading => "Searching…",
+        Text::ScratchFromClipboard => "Scratch from Clipboard",
+        Text::ScratchFromSelection => "New Scratch from Selection",
+        Text::ScratchImportError => "Select or copy nonempty text up to 20 MB.",
+        Text::ScratchCompare => "Compare With…",
+        Text::ScratchExport => "Save to Project…",
+        Text::ScratchDestination => "Path relative to the current project",
+        Text::ScratchExportFailed => {
+            "Cannot create this copy. Check the folder and choose an unused name."
+        }
+        Text::ScratchExported => "Copy saved to project",
         Text::CommitSelectionChanged => {
             "Selection changed. Reopen the menu to act on the current group."
         }

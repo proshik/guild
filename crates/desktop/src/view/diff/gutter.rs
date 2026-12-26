@@ -418,6 +418,9 @@ impl DiffTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.base().is_none() {
+            return;
+        }
         self.file_picker = None;
         self.viewer.selecting = false;
         self.viewer.resizing = false;

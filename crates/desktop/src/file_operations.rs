@@ -744,6 +744,51 @@ fn remove_owned(parent: &File, name: &OsStr) -> std::io::Result<()> {
         )
     })
 }
+pub(crate) fn export_scratch(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    valid_relative(path, false)?;
+    if path.components().any(|p| {
+        p.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git")
+            || p.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".guild")
+    }) {
+        return Err(invalid("Private destination"));
+    }
+    let target = path.file_name().ok_or_else(|| invalid("Missing name"))?;
+    let parent = path.parent().unwrap();
+    let folder = root.join(parent);
+    if crate::scratch::private_path(&folder)
+        || crate::paths::state_dir()
+            .canonicalize()
+            .is_ok_and(|s| folder.canonicalize().is_ok_and(|f| f.starts_with(s)))
+    {
+        return Err(invalid("Private destination"));
+    }
+    let opened = File::open(root)?;
+    let dest = directory(&opened, parent)?;
+    let name = OsString::from(format!("{STAGING}{}", uuid::Uuid::new_v4()));
+    let _live = LiveStage::hold(name.clone());
+    let mut file = open_at(
+        &dest,
+        &name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if fstat(&dest)? != fstat(&directory(&File::open(root)?, parent)?)? {
+            return Err(invalid("Destination changed"));
+        }
+        rename(&dest, &name, &dest, target)
+    })();
+    if result.is_err() {
+        let _ = remove_owned(&dest, &name);
+    }
+    result?;
+    dest.sync_all()
+}
 fn copy_staged(
     from: &File,
     name: &OsStr,

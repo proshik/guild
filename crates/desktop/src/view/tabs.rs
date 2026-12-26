@@ -71,6 +71,16 @@ impl Root {
                 view.read(cx).mark(),
             ));
         }
+        if let Body::ScratchDiff { tab, .. } = face {
+            let names = tab.read(cx).revision_labels(0);
+            return Some((
+                Kind::Diff,
+                Status::Idle,
+                Some(names.join(" ↔ ")),
+                None,
+                None,
+            ));
+        }
         if let Body::Scratch { id, tab: view } = face {
             let file = view.read(cx);
             let name = if *id == crate::scratch::NOTE {

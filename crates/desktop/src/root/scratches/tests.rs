@@ -350,3 +350,93 @@ fn scratch_organise_and_search_live_text(cx: &mut TestAppContext) {
     assert_eq!(root.read_with(cx, |r, _| r.scratch_rows().len()), 1);
     guild_session::flush();
 }
+
+#[gpui::test]
+fn scratch_clipboard_selection_export_and_local_comparison(cx: &mut TestAppContext) {
+    if !crate::root::isolation::isolated_test(concat!(
+        module_path!(),
+        "::scratch_clipboard_selection_export_and_local_comparison"
+    )) {
+        return;
+    }
+    cx.executor().allow_parking();
+    let fixture = tempfile::tempdir().unwrap();
+    let mut made = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        crate::editor::init(cx);
+        crate::actions::install(cx);
+        let root = cx.new(|cx| {
+            let mut desk = guild_session::Desk::default();
+            let project = desk.open_in(desk.active_workspace(), fixture.path());
+            desk.look_at(Some(project), None);
+            let mut root = Root::diagnostic(desk, crate::paths::state_dir(), cx);
+            root.active_project = Some(project);
+            root.isolated_render = true;
+            root
+        });
+        made = Some(root.clone());
+        gpui_component::Root::new(root, window, cx)
+    });
+    let root = made.unwrap();
+    cx.simulate_resize(gpui::size(px(1180.), px(760.)));
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.simulate_next_frame(cx);
+    });
+    cx.run_until_parked();
+
+    let input = "[1,\r\n2,\n3]";
+    cx.update(|w, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(input.to_owned()));
+        w.dispatch_action(Box::new(crate::actions::ScratchFromClipboard), cx);
+    });
+    cx.run_until_parked();
+    let first = root.read_with(cx, |r, cx| {
+        let Some(crate::Body::Scratch { id, tab }) = r.active_body() else {
+            panic!()
+        };
+        assert_eq!(tab.read(cx).language().unwrap().name, "json");
+        *id
+    });
+    cx.update(|w, cx| {
+        root.update(cx, |r, cx| {
+            let v = r.scratch_view(first).unwrap();
+            let e = v.read(cx).editor().unwrap().clone();
+            e.update(cx, |e, cx| e.set_selected_range(1..5, cx));
+            w.dispatch_action(Box::new(crate::actions::ScratchFromSelection), cx);
+        })
+    });
+    cx.run_until_parked();
+    let second = root.read_with(cx, |r, cx| {
+        let Some(crate::Body::Scratch { id, tab }) = r.active_body() else {
+            panic!()
+        };
+        assert_ne!(*id, first);
+        assert_eq!(tab.read(cx).scratch_text(cx), "1,\n2");
+        *id
+    });
+    cx.simulate_keystrokes("cmd-a x");
+    cx.update(|w, cx| root.update(cx, |r, cx| r.compare_scratches(first, second, w, cx)));
+    cx.run_until_parked();
+    root.read_with(cx, |r, cx| {
+        let Some(crate::Body::ScratchDiff { tab, .. }) = r.active_body() else {
+            panic!("expected snapshot pair")
+        };
+        assert!(tab.read(cx).base().is_none());
+        assert_eq!(
+            tab.read(cx).revision_labels(0),
+            ["scratch.json", "scratch_1.json"]
+        );
+    });
+    cx.update(|w, cx| {
+        root.update(cx, |r, cx| {
+            r.export_scratch(first, "copy.json".into(), w, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read(fixture.path().join("copy.json")).unwrap(),
+        b"[1,\r\n2,\r\n3]"
+    );
+    guild_session::flush();
+}

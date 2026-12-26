@@ -1486,7 +1486,7 @@ impl DiffTab {
     /// The toolbar's button for the current change — GLD-026. Absent where
     /// this diff stages nothing.
     fn render_stage_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        crate::diff_tab::hunk_view_of(self.base()).filter(|_| self.inspection_key().is_none())?;
+        crate::diff_tab::hunk_view_of(self.base()?).filter(|_| self.inspection_key().is_none())?;
         let t = self.look().theme;
         let ui = self.ui();
         let current = self.current_hunk();

@@ -395,12 +395,14 @@ impl DiffTab {
             self.scroll_to_row(row, cx);
         }
     }
+    pub(crate) fn selected_source(&self) -> Option<(&str, &std::path::Path)> {
+        let sel = self.viewer.selection.as_ref()?;
+        let doc = self.documents.get(&sel.path)?;
+        let text = doc.sources[sel.side].text.get(sel.range())?;
+        (!text.is_empty()).then_some((text, &sel.path))
+    }
     pub(crate) fn copy_text(&self, cx: &mut Context<Self>) {
-        if let Some(sel) = &self.viewer.selection
-            && let Some(doc) = self.documents.get(&sel.path)
-            && let Some(text) = doc.sources[sel.side].text.get(sel.range())
-            && !text.is_empty()
-        {
+        if let Some((text, _)) = self.selected_source() {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
         }
     }

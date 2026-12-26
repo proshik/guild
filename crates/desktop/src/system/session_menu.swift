@@ -6,10 +6,16 @@ private let args = CommandLine.arguments
 guard args.count == 4, UUID(uuidString: args[1]) != nil,
       let parent = Int32(args[3]), parent == getppid(),
       fcntl(0, F_SETFD, FD_CLOEXEC) == 0 else { exit(1) }
+#if !MENU_PREVIEW
 guard let session = CGSessionCopyCurrentDictionary() as? Object,
       session[kCGSessionLoginDoneKey as String] as? Bool == true else { exit(77) }
+#endif
 private let boot = args[1]
+#if MENU_PREVIEW
+private let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+#else
 private let state = URL(fileURLWithPath: args[2], isDirectory: true)
+#endif
 private let control = DispatchQueue(label: "guild.menu.control")
 private let owner = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .main)
 private let stream = FileHandle(fileDescriptor: 0, closeOnDealloc: false)
@@ -87,26 +93,39 @@ private final class Card: NSPanel {
 
 private final class Canvas: NSView { override var isFlipped: Bool { true } }
 
-// The native accessory does not load GPUI. These are theme::palettes and
-// theme::worktree_confirmation, in AppKit points.
-private struct Palette {
+// The bundle compiles the same theme tokens and local SVGs into MenuAssets.swift.
+struct Palette {
     let dark: Bool
-    let width: CGFloat = 400, inset: CGFloat = 20, gap: CGFloat = 16, row: CGFloat = 40, button: CGFloat = 34
     func color(_ light: Int, _ night: Int) -> NSColor {
         let rgb = dark ? night : light
         return NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
                        blue: CGFloat(rgb & 255) / 255, alpha: 1)
     }
-    var card: NSColor { color(0xffffff, 0x26282c) }
-    var raised: NSColor { color(0xdbe3ec, 0x313337) }
-    var primary: NSColor { color(0x172337, 0xbcbec4) }
-    var secondary: NSColor { color(0x33465d, 0x9fa2a8) }
-    var accent: NSColor { color(0x286493, 0x548af7) }
-    var danger: NSColor { color(0xc4452a, 0xf75464) }
-    var contrast: NSColor { color(0xffffff, 0x131416) }
+    func mark(agent: String?, job: Bool, kind: String) -> NSImage? {
+        if job { return NSImage(systemSymbolName: "square", accessibilityDescription: kind) }
+        guard let data = svg(agent ?? "shell"), let image = NSImage(data: data) else { return nil }
+        image.size = NSSize(width: iconSize, height: iconSize)
+        image.accessibilityDescription = kind
+        return image
+    }
 }
 
-private final class Accessory: NSObject, NSMenuDelegate {
+private func workLabels(_ rows: [Object]) -> [String] {
+    let prefixes = rows.map { ($0["id"] as? String ?? "").prefix(8) }
+    return rows.enumerated().map { index, row in
+        let agent = (row["kind"] as? Object)?["agent"] as? String
+        let job = row["kind"] as? String == "job"
+        let kind = agent.map { $0 == "open_code" ? "OpenCode" : $0.capitalized } ?? (job ? tr("Job", "Задание") : tr("Shell", "Терминал"))
+        let name = row["name"] as? String ?? ""
+        let generic = name.isEmpty || name.lowercased() == (agent ?? (job ? "job" : "shell")).replacingOccurrences(of: "_", with: "")
+        let title = generic ? kind : "\(kind) · \(name)"
+        let short = prefixes[index]
+        let suffix = prefixes.firstIndex(of: short) == prefixes.lastIndex(of: short) ? "" : " #\(index + 1)"
+        return "\(title) · \(short)\(suffix)"
+    }
+}
+
+private final class Accessory: NSObject {
     private var item: NSStatusItem!
     private var card: Card?
     private var revision: NSNumber?
@@ -121,11 +140,9 @@ private final class Accessory: NSObject, NSMenuDelegate {
         image?.isTemplate = true
         item.button?.image = image
         item.button?.toolTip = "Guild Server · \(boot.prefix(8))"
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.delegate = self
-        item.menu = menu
-        refresh()
+        item.button?.target = self
+        item.button?.action = #selector(presentMenu)
+        item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
     }
 
     func finish() {
@@ -134,22 +151,53 @@ private final class Accessory: NSObject, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
-    private func refresh() {
-        control.async {
-            let url = state.appendingPathComponent("settings.json")
-            guard let data = try? Data(contentsOf: url), let settings = try? JSONSerialization.jsonObject(with: data) as? Object else { return }
-            let language = settings["language"] as? String
-            let mode = settings["theme_mode"] as? String
+    private var presenting = false
+
+    @objc private func presentMenu() {
+        guard !presenting, let button = item.button else { return }
+        presenting = true
+        prepareMenu { menu in
+            button.highlight(true)
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.isFlipped ? button.bounds.height : 0), in: button)
+            button.highlight(false)
+            self.presenting = false
+        }
+    }
+
+    private struct Preferences: Decodable {
+        let language: String?
+        let theme_mode: String?
+
+        static func read() -> Preferences? {
+            let fd = Darwin.open(state.appendingPathComponent("settings.json").path,
+                                 O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_size > 0, info.st_size <= 1024 * 1024,
+                  let data = try? file.read(upToCount: Int(info.st_size)) else { return nil }
+            return try? JSONDecoder().decode(Preferences.self, from: data)
+        }
+    }
+
+    func prepareMenu(_ ready: @escaping (NSMenu) -> Void) {
+        // Never present the previous language or queue behind a pending Open request.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let preferences = Preferences.read()
             DispatchQueue.main.async {
-                russian = language == "russian"
-                self.appearance = mode
+                if let preferences {
+                    russian = preferences.language == "russian"
+                    self.appearance = preferences.theme_mode
+                }
+                ready(self.makeMenu())
             }
         }
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        refresh()
-        menu.removeAllItems()
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.addItem(withTitle: tr("Guild Server · Running", "Сервер Guild · Работает"), action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
         for (text, action) in [(tr("Open Guild", "Открыть Guild"), #selector(openWindow)),
@@ -158,6 +206,7 @@ private final class Accessory: NSObject, NSMenuDelegate {
             entry.target = self
             entry.isEnabled = !busy && !submitted
         }
+        return menu
     }
 
     @objc private func openWindow() {
@@ -260,17 +309,17 @@ private final class Accessory: NSObject, NSMenuDelegate {
             view.layer?.borderWidth = 1
             view.layer?.borderColor = p.primary.withAlphaComponent(0.17).cgColor
         }
-        surface(body, p.card, 14)
+        surface(body, p.card, p.cardRadius)
         var y = p.inset
         for (text, heading) in [(title, true), (message, false)] {
             let field = NSTextField(wrappingLabelWithString: text)
-            field.font = heading ? .boldSystemFont(ofSize: 14) : .systemFont(ofSize: 13)
+            field.font = heading ? .boldSystemFont(ofSize: p.titleSize) : .systemFont(ofSize: p.bodySize)
             field.textColor = heading ? p.primary : p.secondary
             field.preferredMaxLayoutWidth = width
-            let height = ceil(field.fittingSize.height / 18) * 18
+            let height = ceil(field.fittingSize.height / p.lineHeight) * p.lineHeight
             field.frame = NSRect(x: p.inset, y: y, width: width, height: height)
             body.addSubview(field)
-            y += height + (heading ? 4 : p.gap)
+            y += height + (heading ? p.titleGap : p.gap)
         }
         if !rows.isEmpty {
             let scroll = NSScrollView()
@@ -282,20 +331,16 @@ private final class Accessory: NSObject, NSMenuDelegate {
             let height = min(full, max(p.row, (NSScreen.main?.visibleFrame.height ?? 640) - y - 140))
             scroll.frame = NSRect(x: p.inset, y: y, width: width, height: height)
             let list = Canvas(frame: NSRect(x: 0, y: 0, width: width, height: full))
+            let titles = workLabels(rows)
             for (index, row) in rows.enumerated() {
                 let line = NSView(frame: NSRect(x: 0, y: CGFloat(index) * (p.row + p.gap), width: width, height: p.row))
-                surface(line, p.raised, 8)
+                surface(line, p.raised, p.rowRadius)
                 let agent = (row["kind"] as? Object)?["agent"] as? String
                 let job = row["kind"] as? String == "job"
-                let kind = agent.map { ["open_code":"OpenCode", "opencode":"OpenCode"][$0] ?? $0.capitalized } ?? (job ? tr("Job", "Задание") : tr("Shell", "Терминал"))
-                let name = row["name"] as? String ?? ""
-                let short = (row["id"] as? String ?? "").prefix(8)
-                let generic = name.isEmpty || name.lowercased() == (agent ?? "shell").replacingOccurrences(of: "_", with: "")
-                let text = generic ? "\(kind) · \(short)" : "\(kind) · \(name) · \(short)"
-                let symbol = agent == nil ? (job ? "square" : "terminal") : "sparkle"
-                let icon = NSImageView(frame: NSRect(x: 9, y: 12, width: 16, height: 16))
-                icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: kind)
-                icon.contentTintColor = agent == nil ? p.secondary : p.accent
+                let text = titles[index]
+                let icon = NSImageView(frame: NSRect(x: 9, y: (p.row - p.iconSize) / 2, width: p.iconSize, height: p.iconSize))
+                icon.image = p.mark(agent: agent, job: job, kind: text)
+                if job { icon.contentTintColor = p.secondary }
                 line.addSubview(icon)
                 let value = row["state"] as? String ?? "unverified"
                 let labels = ["working":"Работает", "running":"Запущено", "idle":"Простой", "starting":"Запуск", "waiting":"Ожидает", "closing":"Завершение", "failed":"Ошибка", "unverified":"Не проверено"]
@@ -306,7 +351,7 @@ private final class Accessory: NSObject, NSMenuDelegate {
                 let label = NSTextField(labelWithString: text)
                 label.lineBreakMode = .byTruncatingMiddle
                 label.textColor = p.primary
-                label.frame = NSRect(x: 32, y: 11, width: status.frame.minX - 40, height: 18)
+                label.frame = NSRect(x: 32, y: (p.row - p.lineHeight) / 2, width: status.frame.minX - 40, height: p.lineHeight)
                 label.toolTip = text
                 line.addSubview(label)
                 line.addSubview(status)
@@ -320,7 +365,7 @@ private final class Accessory: NSObject, NSMenuDelegate {
         func button(_ text: String, _ danger: Bool, _ action: Selector) -> NSButton {
             let button = NSButton(title: text, target: self, action: action)
             button.isBordered = false
-            button.attributedTitle = NSAttributedString(string: text, attributes: [.foregroundColor: danger ? p.contrast : p.primary, .font: NSFont.systemFont(ofSize: 13)])
+            button.attributedTitle = NSAttributedString(string: text, attributes: [.foregroundColor: danger ? p.contrast : p.primary, .font: NSFont.systemFont(ofSize: p.bodySize)])
             let w = ceil(button.attributedTitle.size().width) + 34
             right -= w
             button.frame = NSRect(x: right, y: y, width: w, height: p.button)
@@ -351,9 +396,40 @@ private final class Accessory: NSObject, NSMenuDelegate {
     }
 }
 
+private let accessory = Accessory()
+#if MENU_PREVIEW
+private func checkPresentation() throws -> Bool {
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let labels = workLabels(["12345678-a", "12345678-b", "abcdef01-c"].map {
+        ["id": $0, "kind": ["agent": "open_code"], "name": "same"]
+    })
+    var valid = Set(labels).count == 3 && labels.allSatisfy { $0.hasPrefix("OpenCode · same · ") }
+    print("distinct labels=\(Set(labels).count)")
+    for dark in [false, true] {
+        let palette = Palette(dark: dark)
+        let marks = ["claude", "codex", "open_code", "pi"].compactMap {
+            palette.mark(agent: $0, job: false, kind: $0)?.tiffRepresentation
+        }
+        print("dark=\(dark) distinct marks=\(Set(marks).count)")
+        if Set(marks).count != 4 { valid = false }
+    }
+    for (language, title) in [("english", "Open Guild"), ("russian", "Открыть Guild"), ("english", "Open Guild")] {
+        let data = try JSONSerialization.data(withJSONObject: ["language": language])
+        try data.write(to: state.appendingPathComponent("settings.json"), options: .atomic)
+        var observed: String?
+        accessory.prepareMenu { observed = $0.item(at: 2)?.title }
+        let until = Date().addingTimeInterval(2)
+        while observed == nil && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        print("\(language): \(observed ?? "missing")")
+        if observed != title { valid = false }
+    }
+    return valid
+}
+exit(try checkPresentation() ? 0 : 1)
+#else
 private let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-private let accessory = Accessory()
 accessory.start()
 owner.setEventHandler { accessory.finish() }
 owner.resume()
@@ -369,3 +445,4 @@ disconnect.setEventHandler {
 disconnect.resume()
 if getppid() != parent { exit(0) }
 app.run()
+#endif

@@ -40,8 +40,10 @@ cp "$bin/guild-desktop" "$app/Contents/MacOS/"
 # window puts this folder on every session's PATH (M13).
 cp "$bin/guild" "$bin/guild-server" "$bin/guild-ide" "$app/Contents/MacOS/"
 printf '1\n' > "$app/Contents/Resources/session-server"
+python3 -I scripts/penpot-tokens.py . | python3 -I scripts/session-menu-assets.py > "$stage/MenuAssets.swift"
+cp crates/desktop/src/system/session_menu.swift "$stage/main.swift"
 xcrun --no-cache swiftc -O -target arm64-apple-macos13.0 \
-    crates/desktop/src/system/session_menu.swift -o "$app/Contents/MacOS/guild-menu"
+    "$stage/main.swift" "$stage/MenuAssets.swift" -o "$app/Contents/MacOS/guild-menu"
 printf '1\n' > "$app/Contents/Resources/session-menu"
 cp assets/update-keys.json "$app/Contents/Resources/"
 if [ "${GITHUB_ACTIONS:-false}" = true ] || [ "${GUILD_PRODUCTION_BUNDLE:-0}" = 1 ]; then

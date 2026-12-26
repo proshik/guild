@@ -765,8 +765,15 @@ pub(crate) fn export_scratch(root: &Path, path: &Path, bytes: &[u8]) -> std::io:
     {
         return Err(invalid("Private destination"));
     }
-    let opened = File::open(root)?;
-    let dest = directory(&opened, parent)?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let destination = || {
+        let opened = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)?;
+        directory(&opened, parent)
+    };
+    let dest = destination()?;
     let name = OsString::from(format!("{STAGING}{}", uuid::Uuid::new_v4()));
     let _live = LiveStage::hold(name.clone());
     let mut file = open_at(
@@ -775,16 +782,22 @@ pub(crate) fn export_scratch(root: &Path, path: &Path, bytes: &[u8]) -> std::io:
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         0o600,
     )?;
+    let owned = |file: &File| -> std::io::Result<bool> {
+        let current = stat(&dest, &name)?;
+        Ok(fstat(file)? == (current.st_dev as u64, current.st_ino as u64))
+    };
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        if fstat(&dest)? != fstat(&directory(&File::open(root)?, parent)?)? {
+        if fstat(&dest)? != fstat(&destination()?)? || !owned(&file)? {
             return Err(invalid("Destination changed"));
         }
         rename(&dest, &name, &dest, target)
     })();
-    if result.is_err() {
-        let _ = remove_owned(&dest, &name);
+    if result.is_err() && owned(&file).unwrap_or(false) {
+        let name = c(&name)?;
+        // SAFETY: only the staged leaf in this pinned directory, never a replacement directory.
+        checked(unsafe { libc::unlinkat(dest.as_raw_fd(), name.as_ptr(), 0) })?;
     }
     result?;
     dest.sync_all()

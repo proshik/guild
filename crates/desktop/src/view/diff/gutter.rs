@@ -285,21 +285,23 @@ impl DiffTab {
             .border_color(rgb(t.surface.divider))
             .text_color(rgb(theme::diff_center::of(t).number))
             .child(line.map(|line| (line + 1).to_string()).unwrap_or_default())
-            .hint(
-                self.viewer_label(
-                    "Right-click: Annotate with Git Blame",
-                    "Правая кнопка: Аннотировать с помощью Git Blame",
-                ),
-                t,
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.open_authors_menu(side, event.position, window, cx);
-                }),
-            )
-            .when(line.is_some(), |cell| {
+            .when(self.base().is_some(), |cell| {
+                cell.hint(
+                    self.viewer_label(
+                        "Right-click: Annotate with Git Blame",
+                        "Правая кнопка: Аннотировать с помощью Git Blame",
+                    ),
+                    t,
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_authors_menu(side, event.position, window, cx);
+                    }),
+                )
+            })
+            .when(self.base().is_some() && line.is_some(), |cell| {
                 cell.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |_, event: &gpui::MouseDownEvent, _, cx| {

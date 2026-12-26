@@ -290,7 +290,7 @@ impl Root {
         if self.flush_scratches(
             window,
             cx,
-            |t| t.seat == Seat { workspace, project },
+            |t, _, _| t.seat == Seat { workspace, project },
             move |root, w, cx| {
                 if root.active_workspace == workspace {
                     root.ask_to_close_project(project, w, cx);
@@ -485,6 +485,7 @@ impl Root {
             .filter(|tab| tab.seat == seat)
             .flat_map(crate::Tab::sessions)
             .collect();
+        let mut blanks = Vec::new();
         let mut removed_terminals = Vec::new();
         self.tabs.retain(|tab| {
             if tab.seat != seat {
@@ -492,12 +493,19 @@ impl Root {
             }
             removed_terminals.extend(tab.bodies().filter_map(|body| match body {
                 crate::Body::Terminal { view, .. } => Some(view.clone()),
+                crate::Body::Scratch { tab, .. } => {
+                    blanks.push(tab.clone());
+                    None
+                }
                 _ => None,
             }));
             false
         });
         for view in removed_terminals {
             self.close_remote_terminal(&view, cx);
+        }
+        for view in blanks {
+            self.remove_blank(&view, cx);
         }
         self.trees.remove(&seat);
         self.closed.forget_seat(seat);

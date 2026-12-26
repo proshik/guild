@@ -2204,10 +2204,16 @@ impl Root {
 
     /// Close what `target` names, with no question — the walk has asked.
     pub(crate) fn close_target(&mut self, target: CloseTarget, cx: &mut Context<Root>) {
-        let blanks=self.tabs.iter().filter(|t|t.id==target.tab()).flat_map(|t|t.panes.bodies()).filter_map(|(pane,body)|match body {
-            Body::Scratch {tab,..} if !matches!(target,CloseTarget::Pane(_,other) if other!=pane)=>Some(tab.clone()),
-            _=>None,
-        }).collect::<Vec<_>>();
+        let blanks = self
+            .tabs
+            .iter()
+            .filter(|t| t.id == target.tab())
+            .flat_map(|t| t.panes.bodies())
+            .filter_map(|(pane, body)| match body {
+                Body::Scratch { tab, .. } if target.includes_pane(pane) => Some(tab.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         match target {
             CloseTarget::Tab(tab) => self.close_tab(tab, cx),
             CloseTarget::Pane(tab, pane) => self.close_pane(tab, pane, cx),

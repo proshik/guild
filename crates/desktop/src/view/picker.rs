@@ -460,6 +460,9 @@ impl Root {
                 }),
             )
             .placeholder(placeholder)
+            .when(matches!(open.holds, Holds::Scratch(_)), |field| {
+                field.keep_hint()
+            })
             .focus(&open.focus)
             .selected(open.picker.is_prefilled())
             .list()

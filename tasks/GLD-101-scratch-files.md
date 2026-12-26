@@ -387,9 +387,29 @@ scope key would require filesystem access on the UI thread. The store uses
 
 ### Task 7: Window and release evidence
 
-- [ ] Exercise the isolated background native Root and compare against the six
+- [x] Exercise the isolated background native Root and compare against the six
   approved exports. Check the scenarios below; record actual coverage. Add the
   Unreleased line to `CHANGELOG.md`. Penpot remains with the integration owner.
+
+Implementation notes from the window and regression tests:
+
+- Restore on the first activation of a seat, after the ordinary arrangement is
+  known. Save changed placements and drain at shutdown, not on every frame.
+  Unvisited placements are checked against the common directory on binding;
+  project IDs alone would discard a linked worktree's tabs.
+- Tab and Shift+Tab switch Explorer sections. Arrow keys stop at the last
+  project file as before; taking Down there broke Explorer speed search. In
+  Scratches use the arrows, Enter and F10. Selection capture is on the editor
+  tab's menu rather than replacing the component's own editing menu. The
+  command follows focus, including a terminal in a dock.
+- A list field synchronises the last edit before a host key: in a single input
+  dispatch Enter could accept the previous results. While a search is pending
+  there is no selectable row. A local Diff omits the workspace-source button,
+  Git attribution and revision paths; a display name is not a workspace path.
+- The background window was occluded. After checking Accessibility and Screen
+  Recording, the trial used PID-guarded GPUI events and native scene capture
+  in a temporary instrumented `tree-occurrences-preview`, not foreground
+  activation. The preview source was restored before the checks.
 
 ### Task 8: Decisions
 

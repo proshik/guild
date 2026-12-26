@@ -107,11 +107,20 @@ impl Root {
             r.import_scratch(text, None, w, cx);
         }))
         .on_action(cx.listener(|r, _: &actions::ScratchFromSelection, w, cx| {
-            let (text, lang) = r
-                .active_body()
-                .and_then(|b| b.scratch_selection(cx))
-                .unzip();
-            r.import_scratch(text, lang.flatten(), w, cx);
+            use gpui::Focusable;
+            let (text, lang) = if let Some(terminal) = r
+                .terminals()
+                .into_iter()
+                .find(|view| view.read(cx).focus_handle(cx).is_focused(w))
+            {
+                (terminal.read(cx).selected_source(), None)
+            } else {
+                r.active_body()
+                    .filter(|body| body.focus_handle(cx).is_some_and(|f| f.is_focused(w)))
+                    .and_then(|b| b.scratch_selection(cx))
+                    .map_or((None, None), |(text, lang)| (Some(text), lang))
+            };
+            r.import_scratch(text, lang, w, cx);
         }))
         .on_action(cx.listener(|r, _: &actions::ShowScratchFiles, w, cx| {
             r.scratch_popup(Node::Header, Text::ShowScratchFiles, w, cx)
@@ -145,7 +154,7 @@ impl Root {
         {
             return;
         }
-        let Some(item) = self.visible_scratch(id).cloned() else {
+        let Some(item) = self.scratches.catalog.items.get(&id).cloned() else {
             return;
         };
         self.scratches.issued += 1;
@@ -274,6 +283,12 @@ impl Root {
             let made = self.adopt(seat, seat.project, Body::Scratch { id, tab }, cx);
             self.show_tab(made, cx);
         }
+        if let Some(tree) = self.tree_mut() {
+            tree.selected = None;
+            tree.files = Default::default();
+            tree.library_selected = None;
+        }
+        self.scratches.selected = Some(Node::Doc(id));
         self.refocus(window, cx);
     }
     fn scratch_editor(

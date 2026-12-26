@@ -599,20 +599,29 @@ impl Render for Root {
                     root.shift_heard(event, window, cx)
                 },
             ))
-            .map(|root| self.bind_tabs(root, cx))
-            .map(|root| self.bind_files(root, cx))
-            .map(|root| self.bind_git(root, cx))
-            .map(|root| self.bind_push(root, cx))
-            .map(|root| self.bind_run(root, cx))
-            .map(|root| self.bind_navigation(root, cx))
-            .map(|root| self.bind_recent_files(root, cx))
-            .map(|root| self.bind_scratches(root, cx))
-            .map(|root| self.bind_everywhere(root, cx))
-            .map(|root| self.bind_find_in_files(root, cx))
-            .map(|root| self.bind_panels(root, cx))
-            .map(|root| self.bind_projects(root, cx))
-            .map(|root| self.bind_workspaces(root, cx))
-            .map(|root| self.bind_window(root, cx))
+            // Bound actions run before key capture; the field must be the only editor.
+            .when(
+                !matches!(
+                    self.picker.as_ref().map(|p| &p.holds),
+                    Some(crate::root::picker::Holds::Scratch(_))
+                ),
+                |root| {
+                    root.map(|root| self.bind_tabs(root, cx))
+                        .map(|root| self.bind_files(root, cx))
+                        .map(|root| self.bind_git(root, cx))
+                        .map(|root| self.bind_push(root, cx))
+                        .map(|root| self.bind_run(root, cx))
+                        .map(|root| self.bind_navigation(root, cx))
+                        .map(|root| self.bind_recent_files(root, cx))
+                        .map(|root| self.bind_scratches(root, cx))
+                        .map(|root| self.bind_everywhere(root, cx))
+                        .map(|root| self.bind_find_in_files(root, cx))
+                        .map(|root| self.bind_panels(root, cx))
+                        .map(|root| self.bind_projects(root, cx))
+                        .map(|root| self.bind_workspaces(root, cx))
+                        .map(|root| self.bind_window(root, cx))
+                },
+            )
             .flex()
             .flex_col()
             .size_full()

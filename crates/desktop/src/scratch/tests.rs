@@ -35,6 +35,27 @@ fn scratch_store_numbers_names_and_refuses_stale_writers_even_after_reopen() {
 }
 
 #[test]
+fn scratch_global_names_cannot_prevent_quick_note_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::open(dir.path()).unwrap();
+    let (id, _) = db.create("text", b"separate", false).unwrap();
+    db.update(|catalog| {
+        catalog.items.get_mut(&id).unwrap().name = "Quick Note".into();
+        Ok(())
+    })
+    .unwrap();
+    let (note, _) = db.create("text", b"permanent", true).unwrap();
+    assert_eq!(note, NOTE);
+    assert_eq!(db.read(id).unwrap().bytes.as_ref(), b"separate");
+    db.create("sql", b"select 1", false).unwrap();
+    assert_eq!(
+        db.create("text", b"", true).unwrap().1.bytes.as_ref(),
+        b"permanent"
+    );
+    assert_eq!(db.catalog.recent.first(), Some(&NOTE));
+}
+
+#[test]
 fn scratch_rechecks_enclosing_repository_and_never_follows_a_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Store::open(dir.path()).unwrap();
@@ -103,6 +124,7 @@ fn scratch_export_cannot_replace_escape_or_publish_through_a_link() {
     let root = dest.path();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), root.join("alias")).unwrap();
+    assert!(export_scratch(&root.join("alias"), "leak".as_ref(), b"test").is_err());
     for path in [
         "../leak",
         "alias/leak",

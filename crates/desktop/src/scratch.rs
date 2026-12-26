@@ -95,12 +95,14 @@ impl Default for Catalog {
 }
 impl Catalog {
     pub fn available(&self, id: ScratchId, item: &Item) -> bool {
-        !self.items.iter().any(|(key, other)| {
-            *key != id
-                && other.repository == item.repository
-                && other.parent == item.parent
-                && other.name == item.name
-        })
+        id == NOTE
+            || !self.items.iter().any(|(key, other)| {
+                *key != NOTE
+                    && *key != id
+                    && other.repository == item.repository
+                    && other.parent == item.parent
+                    && other.name == item.name
+            })
     }
     fn valid(&self) -> bool {
         self.version == 1

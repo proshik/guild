@@ -332,6 +332,11 @@ impl RenderOnce for TextField {
                     return;
                 }
                 if host_key(event, self.list) {
+                    // A list can receive Enter in the same dispatch as the last
+                    // edit, before its change subscription has run.
+                    if self.list {
+                        state.update(cx, |state, cx| state.sync_value(window, cx));
+                    }
                     if let Some(key) = &keys {
                         key(event, window, cx);
                     } else if event.keystroke.key == "tab" {

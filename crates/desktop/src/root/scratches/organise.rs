@@ -240,10 +240,7 @@ impl Root {
                     && self.flush_scratches(
                         w,
                         cx,
-                        |t| {
-                            t.bodies()
-                                .any(|b| matches!(b,Body::Scratch{id:k,..} if *k==id))
-                        },
+                        |_, _, key| key == id,
                         move |r, w, cx| {
                             if r.active_seat() == Some(seat) {
                                 r.scratch_command(node, key, w, cx);
@@ -337,6 +334,12 @@ impl Root {
                 }
             });
         }
+        let linked = (key == ScratchBind).then(|| {
+            self.desk
+                .projects()
+                .map(|p| (p.id, p.path.clone()))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
         let expected = old.clone();
         self.scratches.issued += 1;
         let ticket = self.scratches.issued;
@@ -423,8 +426,17 @@ impl Root {
                         ScratchBind | ScratchGlobalize => {
                             item.parent = None;
                             item.repository = if key == ScratchBind { repo } else { None };
-                            if key == ScratchBind {
-                                c.open.retain(|p| p.id != id || p.project == seat.project);
+                            if let Some(projects) = linked {
+                                c.open.retain(|p| {
+                                    p.id != id
+                                        || p.project == seat.project
+                                        || projects.get(&p.project).is_some_and(|path| {
+                                            crate::repository_settings::resolve_repository(path)
+                                                .ok()
+                                                .and_then(|i| Repository::of(&i))
+                                                == item.repository
+                                        })
+                                });
                             }
                         }
                         _ => return Err(denied()),
@@ -531,8 +543,16 @@ impl Root {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let key = &event.keystroke;
+        let switch = key.key == "tab"
+            && !key.modifiers.platform
+            && !key.modifiers.control
+            && !key.modifiers.alt;
         let Some(node) = self.scratches.selected else {
-            return false;
+            if switch {
+                self.select_scratch_row(Header, w, cx);
+            }
+            return switch;
         };
         let rows = self.scratch_rows();
         let Some(index) = rows.iter().position(|r| r.node == node) else {
@@ -542,7 +562,7 @@ impl Root {
         let row = &rows[index];
         let folded = self.scratches.folded.contains(&node);
         match event.keystroke.key.as_str() {
-            "up" if index == 0 => {
+            "tab" | "up" if switch || (key.key == "up" && index == 0) => {
                 self.scratches.selected = None;
                 let last = self
                     .tree()

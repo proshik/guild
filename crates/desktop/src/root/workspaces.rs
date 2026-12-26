@@ -63,7 +63,7 @@ impl Root {
         if self.flush_scratches(
             window,
             cx,
-            |t| t.seat.workspace == id,
+            |t, _, _| t.seat.workspace == id,
             move |root, w, cx| root.delete_workspace_asking(id, w, cx),
         ) {
             return;

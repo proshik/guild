@@ -243,7 +243,12 @@ impl Store {
         note: bool,
     ) -> io::Result<(ScratchId, Snapshot)> {
         if note && self.catalog.items.contains_key(&NOTE) {
-            return self.read(NOTE).map(|s| (NOTE, s));
+            let snapshot = self.read(NOTE)?;
+            self.update(|catalog| {
+                catalog.touch(NOTE);
+                Ok(())
+            })?;
+            return Ok((NOTE, snapshot));
         }
         let id = if note { NOTE } else { ScratchId::new_v4() };
         let mut item = Item {

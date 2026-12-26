@@ -53,7 +53,8 @@ impl Root {
                         })
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(size::UI)
                                 .text_color(rgb(theme.text.primary))
                                 .child(crate::view::speed_search::label(
@@ -96,7 +97,9 @@ impl Root {
                     div()
                         .px(space::CARD_PADDING)
                         .py(space::CARD_GAP)
-                        .text_size(size::CARD_TITLE)
+                        .bg(rgb(theme.surface.sunken))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(size::UI)
                         .text_color(rgb(theme.text.primary))
                         .child(ui.text(popup.title).trim_end_matches('…')),
                 )
@@ -123,6 +126,7 @@ impl Root {
                 div()
                     .px(space::CARD_PADDING)
                     .py(space::CARD_GAP)
+                    .bg(rgb(theme.surface.sunken))
                     .text_size(size::META)
                     .text_color(rgb(theme.text.secondary))
                     .child(ui.text(if popup.partial {
@@ -152,9 +156,11 @@ impl Root {
         let node = row.node;
         let folder = row.folder;
         let open = !self.scratches.folded.contains(&node);
-        let selected = self.scratches.selected == Some(node)
-            || (!focused
-                && matches!(self.active_body(),Some(crate::Body::Scratch{id,..}) if Some(*id)==node.id()));
+        let selected = if focused || self.menu_over(|t| matches!(t, Target::Scratch(_))) {
+            self.scratches.selected == Some(node)
+        } else {
+            matches!(self.active_body(),Some(crate::Body::Scratch{id,..}) if Some(*id)==node.id())
+        };
         let palette = icons::Palette::from(theme.kind);
         let base = div()
             .id(format!("scratch-{node:?}"))

@@ -83,6 +83,13 @@ pub(crate) enum CloseTarget {
 }
 
 impl CloseTarget {
+    pub(crate) fn includes_pane(self, pane: PaneId) -> bool {
+        match self {
+            Self::Tab(_) => true,
+            Self::Pane(_, leaf) => leaf == pane,
+        }
+    }
+
     /// The tab it is, or is in.
     pub(crate) fn tab(self) -> TabId {
         match self {
@@ -526,7 +533,10 @@ impl Root {
         if self.flush_scratches(
             window,
             cx,
-            |t| tabs.iter().any(|target| target.tab() == t.id),
+            |t, pane, _| {
+                tabs.iter()
+                    .any(|target| target.tab() == t.id && target.includes_pane(pane))
+            },
             move |root, w, cx| root.close_asking(targets, w, cx),
         ) {
             return;
@@ -652,7 +662,7 @@ impl Root {
             self.flush_scratches(
                 window,
                 cx,
-                |_| true,
+                |_, _, _| true,
                 move |root, w, cx| {
                     root.checked_quit(w, cx, then, true);
                 },

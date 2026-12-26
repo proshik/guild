@@ -2015,7 +2015,16 @@ impl crate::Root {
                 let content = crate::view::popup::Row {
                     label,
                     mark,
-                    icons,
+                    icons: icons
+                        && !matches!(
+                            deed,
+                            Deed::Action(
+                                Named::NewScratchFile
+                                    | Named::NewPlainScratch
+                                    | Named::ScratchFromClipboard
+                                    | Named::QuickNote
+                            )
+                        ),
                     check,
                     stroke,
                     loses: loses(deed),

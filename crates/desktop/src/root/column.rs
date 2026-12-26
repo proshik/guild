@@ -1771,6 +1771,18 @@ impl Root {
             return;
         }
         self.autosave_files(crate::autosave::Trigger::Close, cx);
+        if self.dirty_scratches(cx, |t| {
+            t.seat.workspace == workspace && roots.contains(&t.seat.project)
+        }) {
+            let key = key.to_owned();
+            self.flush_scratches(
+                window,
+                cx,
+                |t, _, _| t.seat.workspace == workspace && roots.contains(&t.seat.project),
+                move |root, w, cx| root.remove_project_asking(workspace, &key, name, w, cx),
+            );
+            return;
+        }
         let unsaved = roots.iter().any(|root| {
             !self
                 .dirty_seat_tabs(
@@ -1841,6 +1853,20 @@ impl Root {
         window: &mut gpui::Window,
         cx: &mut Context<Root>,
     ) {
+        if self.asking {
+            return;
+        }
+        if let Some(id) = project
+            && self.dirty_scratches(cx, |t| t.seat.project == id)
+        {
+            self.flush_scratches(
+                window,
+                cx,
+                |t, _, _| t.seat.project == id,
+                move |root, w, cx| root.remove_worktree_asking(path, project, primary, w, cx),
+            );
+            return;
+        }
         // Already taken off the disk from outside: git has nothing left to
         // remove, and what is left is the root — closed as a project is,
         // asking about unsaved text and a turn in progress. 2026-09-22.

@@ -21,27 +21,25 @@ impl Root {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        include: impl Fn(&Tab) -> bool,
+        include: impl Fn(&Tab, guild_session::PaneId, ScratchId) -> bool,
         resume: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> bool {
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
-        for body in self
-            .tabs
-            .iter()
-            .filter(|t| include(t))
-            .flat_map(Tab::bodies)
-        {
-            if let Body::Scratch { id, tab } = body
-                && seen.insert(*id)
-                && tab.read(cx).is_dirty()
-            {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                tab.update(cx, |file, cx| {
-                    file.scratch.as_mut().unwrap().waiters.push(tx);
-                    file.save_scratch(cx);
-                });
-                pending.push(rx);
+        for holder in &self.tabs {
+            for (pane, body) in holder.panes.bodies() {
+                if let Body::Scratch { id, tab } = body
+                    && include(holder, pane, *id)
+                    && seen.insert(*id)
+                    && tab.read(cx).is_dirty()
+                {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    tab.update(cx, |file, cx| {
+                        file.scratch.as_mut().unwrap().waiters.push(tx);
+                        file.save_scratch(cx);
+                    });
+                    pending.push(rx);
+                }
             }
         }
         if pending.is_empty() {

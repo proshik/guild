@@ -228,7 +228,7 @@ impl Root {
                 text: query,
                 ..Default::default()
             };
-            for mut row in docs {
+            for row in docs {
                 if token.load(Ordering::Relaxed) {
                     break;
                 }
@@ -276,9 +276,15 @@ impl Root {
                     partial = true;
                     continue;
                 };
-                if let Some(m) = found.first() {
-                    let prefix = &text[..m.range.start];
-                    let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+                let (mut offset, mut line) = (0, 1);
+                for m in found {
+                    if rows.len() >= 200 {
+                        partial = true;
+                        break;
+                    }
+                    let prefix = &text[offset..m.range.start];
+                    line += prefix.bytes().filter(|b| *b == b'\n').count();
+                    offset = m.range.start;
                     let start = prefix.rsplit_once('\n').map_or(prefix, |(_, s)| s);
                     let before = &start[start.char_indices().rev().nth(23).map_or(0, |(a, _)| a)..];
                     let snippet = text[m.range.start..]
@@ -286,12 +292,13 @@ impl Root {
                         .take_while(|c| *c != '\n')
                         .take(90)
                         .collect::<String>();
+                    let mut row = row.clone();
                     row.detail = format!("{}  ·  {line}: {before}{snippet}", row.detail);
                     row.choice = Choice::Document(
                         id,
                         Some(Hit {
                             range: m.range.clone(),
-                            version,
+                            version: version.clone(),
                         }),
                     );
                     rows.push(row);

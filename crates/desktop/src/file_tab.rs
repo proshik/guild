@@ -1155,7 +1155,6 @@ impl FileTab {
         Ok(())
     }
 
-    /// The editor, when there is text.
     pub(crate) fn apply_edits(
         &mut self,
         editor: Entity<EditorState>,
@@ -1175,6 +1174,8 @@ impl FileTab {
         }
         self.changed(&editor, cx);
     }
+
+    /// The editor, when there is text.
     pub fn editor(&self) -> Option<&Entity<EditorState>> {
         self.editor.as_ref()
     }

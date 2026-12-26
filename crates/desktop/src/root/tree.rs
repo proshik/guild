@@ -685,11 +685,6 @@ impl Root {
             )
         });
 
-        if event.keystroke.key == "down" && current == Some(last) {
-            drop(rows);
-            self.select_scratch_row(crate::root::scratches::Node::Header, window, cx);
-            return true;
-        }
         let step = step_for(event.keystroke.key.as_str(), row, current, last);
         if step == Step::NotTheTrees {
             return false;

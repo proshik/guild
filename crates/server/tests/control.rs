@@ -1215,9 +1215,9 @@ fn only_working_agents_hold_one_assertion_even_while_detached() {
     ] {
         let session = guild_session::SessionId::new();
         let script = format!(
-            r"printf '\033]7501;state=working\007'; while [ ! -f {end} ]; do sleep .02; done; {action}"
+            r"printf ready; read line; printf accepted; while [ ! -f start ]; do sleep .02; done; printf '\033]7501;state=working\007'; while [ ! -f {end} ]; do sleep .02; done; {action}"
         );
-        result(call(
+        let opened = result(call(
             &mut desktop,
             3,
             "agent.open",
@@ -1227,7 +1227,13 @@ fn only_working_agents_hold_one_assertion_even_while_detached() {
                 "agent":{"harness":"claude","conversation":session.to_string(),"workspace":Uuid::new_v4(),"resume":false}
             }),
         ));
+        let target = json!({"attachment":attached["attachment"],"terminal":opened["terminal"]});
+        wait_for_screen(&mut desktop, &target, "ready");
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_screen(&mut desktop, &target, "accepted");
     }
+    observe(0);
+    std::fs::write(state.path().join("start"), []).unwrap();
     let snapshot = |desktop: &mut BufReader<UnixStream>, id: &Value| {
         result(call(
             desktop,
@@ -4026,6 +4032,112 @@ fn burst_delta(
 #[test]
 fn disconnect_revokes_server_input_even_while_the_pty_writer_is_full() {
     blocked_writer(false);
+}
+
+#[test]
+fn stop_after_manual_enter_requires_new_consent_before_working() {
+    stop_after_manual_input(false);
+}
+
+#[test]
+fn stop_after_staged_paste_requires_new_consent_only_once_complete() {
+    stop_after_manual_input(true);
+}
+
+fn stop_after_manual_input(paste: bool) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use guild_session::server::{handshake::PASTE_PART_BYTES, rpc};
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        result(call(
+            &mut desktop,
+            1,
+            "hello",
+            json!({"generations":[1],"build":"fixture",
+            "capabilities":["agent.runtime.v1","terminal.paste.parts.v1"]}),
+        ));
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let attachment = &attached["attachment"];
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment":attachment,"operation":operation(&attached),
+                "command":{"session":guild_session::SessionId::new(),"name":"Waiting","program":"/bin/sh",
+                    "cwd":state.path(),"geometry":[80,24],"args":["-c","stty -echo; printf ready; while read -r line; do :; done"]},
+                "agent":{"harness":"codex","workspace":Uuid::new_v4(),"resume":false}
+            }),
+        ));
+        let terminal = &opened["terminal"];
+        let target = json!({"attachment":attachment,"terminal":terminal});
+        let work = |desktop: &mut BufReader<UnixStream>| {
+            result(call(
+                desktop,
+                4,
+                "server.work",
+                json!({"attachment":attachment}),
+            ))
+        };
+        let stop = |desktop: &mut BufReader<UnixStream>, snapshot: &Value| {
+            call(
+                desktop,
+                5,
+                "server.stop",
+                json!({
+                    "attachment":attachment,"operation":operation(&attached),"boot":snapshot["boot"],"inventory_revision":snapshot["inventory_revision"]
+                }),
+            )
+        };
+        let before = work(&mut desktop);
+        let enter = || json!({"attachment":attachment,"terminal":terminal,"operation":operation(&attached),"bytes":STANDARD.encode(b"\r")});
+        assert!(call(&mut desktop, 6, "terminal.input", enter())["error"].is_object());
+        wait_for_screen(&mut desktop, &target, "ready");
+        let (method, request) = if paste {
+            let begun = result(call(
+                &mut desktop,
+                7,
+                "terminal.paste.begin",
+                json!({"attachment":attachment,"terminal":terminal,"total":PASTE_PART_BYTES+1}),
+            ));
+            let part = |offset, bytes: &[u8]| json!({"attachment":attachment,"transfer":begun["transfer"],"offset":offset,"bytes":STANDARD.encode(bytes)});
+            assert_eq!(
+                result(call(
+                    &mut desktop,
+                    8,
+                    "terminal.paste.part",
+                    part(0, &vec![b'x'; PASTE_PART_BYTES])
+                ))["accepted"],
+                false
+            );
+            ("terminal.paste.part", part(PASTE_PART_BYTES, b"\r"))
+        } else {
+            ("terminal.input", enter())
+        };
+        assert_eq!(
+            work(&mut desktop),
+            before,
+            "refusal or staging changed the inventory"
+        );
+        assert_eq!(
+            result(call(&mut desktop, 9, method, request.clone()))["accepted"],
+            true
+        );
+        let stale = stop(&mut desktop, &before);
+        assert_eq!(stale["error"]["code"], rpc::INVENTORY_CHANGED, "{stale}");
+        let after = work(&mut desktop);
+        assert_eq!(after["affected_work"], before["affected_work"]);
+        assert_ne!(after["inventory_revision"], before["inventory_revision"]);
+        let replay = call(&mut desktop, 10, method, request);
+        if paste {
+            assert!(replay["error"].is_object());
+        } else {
+            assert_eq!(result(replay)["accepted"], true);
+        }
+        assert_eq!(result(stop(&mut desktop, &after))["stopping"], true);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
 }
 
 #[test]

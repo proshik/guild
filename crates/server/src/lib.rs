@@ -1488,6 +1488,8 @@ impl Owner<'_> {
             self.paste = Some(paste);
         } else if !entry.send_input(&paste.bytes, grant) {
             return Err((rpc::ADMISSION_REFUSED, "terminal paste was not queued"));
+        } else {
+            self.terminals.revision += 1;
         }
         Ok(json!({"accepted": complete}))
     }
@@ -1532,6 +1534,7 @@ impl Owner<'_> {
                 if !entry.send_input(&bytes, grant) {
                     return Err((rpc::ADMISSION_REFUSED, "terminal input was not queued"));
                 }
+                owner.terminals.revision += 1;
                 Ok(json!({"accepted": true}))
             },
         )

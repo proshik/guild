@@ -144,11 +144,18 @@ fn a_private_menu_launches_once_then_activates_and_rechecks_stop() {
             call(json!({"op":"check","token":token}))["status"],
             "opened"
         );
-        client.open(&serde_json::from_value(json!({"program":"/bin/sh","args":["-c","read line"],"name":"Shell","cwd":dir.path(),"geometry":[40,10]})).unwrap()).unwrap();
+        let terminal = client.open(&serde_json::from_value(json!({"program":"/bin/sh","args":["-c","while read -r line; do :; done"],"name":"Shell","cwd":dir.path(),"geometry":[40,10]})).unwrap()).unwrap();
         let changed = call(json!({"op":"stop","revision":empty["revision"]}));
         assert_eq!(changed["status"], "changed");
         assert_eq!(changed["rows"].as_array().unwrap().len(), 1);
         assert_eq!(client.work().unwrap().affected_work.len(), 1);
+        client.baseline(terminal, &mut Default::default()).unwrap();
+        client.paste(terminal, b"hello\r").unwrap();
+        let changed = call(json!({"op":"stop","revision":changed["revision"]}));
+        assert_eq!(changed["status"], "changed");
+        client.paste(terminal, &vec![b'x'; 32 * 1024]).unwrap();
+        let changed = call(json!({"op":"stop","revision":changed["revision"]}));
+        assert_eq!(changed["status"], "changed");
         drop(client);
         assert!(attach(boot).is_err());
         assert_eq!(

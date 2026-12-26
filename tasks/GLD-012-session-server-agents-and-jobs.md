@@ -52,17 +52,17 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
       owns the exact session and conversation through the existing launch,
       permission and positive-quiescence guards. A retry after losing the
       reply inspects the original outcome; it cannot spawn a duplicate.
-- [ ] WHEN `GUILD_HOOK_SOCKET` is set on a managed launch THEN the hook
+- [x] WHEN `GUILD_HOOK_SOCKET` is set on a managed launch THEN the hook
       reaches the server. Unknown, stale or misbound provenance is refused;
       the person's hook settings are not modified.
 - [ ] WHEN Desktop detaches or reloads THEN the Claude IDE adapter retains
       the exact port set at agent launch. With no eligible local window it
       refuses, including a parked diff from the old window lifetime. No
       remote IDE routing, no server TCP listener and no write by Guild.
-- [ ] WHEN managed live input is asked for THEN its gate reads the server's
+- [x] WHEN managed live input is asked for THEN its gate reads the server's
       latch and the server's input epochs, and is never looser than today —
       the existing managed-input tests pass against it.
-- [ ] WHEN a terminal job runs THEN it belongs to the server, its receipts
+- [x] WHEN a terminal job runs THEN it belongs to the server, its receipts
       are the server's, and `guild` sees the same job from any client.
 - [ ] WHEN a session opens an overlay with `guild overlay open` and the
       window then reloads THEN the overlay is still there with its title,
@@ -79,6 +79,86 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 - [x] `docs/runtime-ownership.md` and `docs/overlays.md` say what the server
       owns and what the
       window still owns.
+
+### Acceptance evidence at `aca33dc`
+
+The parent ran an isolated native window in `/private/tmp/gld012-final.JmKiv0te`.
+Claude Code, Codex, OpenCode and Pi stand-ins launched separately from the
+native menu and answered `1`. After confirmed Cmd+Q and reopening, all four
+retained their output and answered `2`. The same four PTY child PIDs and
+server PID survived; the server boot, terminal generations and conversation
+identities matched. Evidence: `identity-before.json`, `processes-on-detach.txt`
+and `after-{claude,codex,opencode,pi}.png` in that directory. The isolated
+window and fixture tabs were closed. No live provider calls were made on this
+revision; the earlier real-CLI run below is evidence for `8bdfc9c` only.
+
+1. **Status and chimes — partial.** The socket/PTY fixture verified the
+   projected question kind, completion while detached, saved turn, unread
+   state, one notification and explicit Seen after writer replacement. It
+   verified draining a confirmed notification at orderly quit through a sound
+   callback. `notification_reply_can_be_recovered_without_advancing_unread_state`
+   verified recovery of the original notification receipt without advancing
+   either cursor again. For native acceptance, complete one fixture turn while
+   Desktop is detached, reopen and compare status, kind, turn count and unread
+   state, then observe exactly one native chime and no repeat on a second
+   reopen. A receipt and orderly quit do not prove crash-atomic sound; neither
+   server crash recovery nor playback after receipt expiry is promised.
+2. **Managed launch and resume — partial.** The native run proved fresh menu
+   launches and reattachment, not stopped resume. Socket/PTY and public CLI
+   fixtures proved protected stopped Claude/Codex recovery, sealed Pi recovery,
+   refusal without exact identity and positive quiescence, and original receipt
+   lookup rather than another spawn. OpenCode foreign-holder refusal passed.
+   Run `cargo test -p guild-desktop --lib isolated_server_resumes_stopped_opencode_without_other_holders -- --ignored`
+   with private state on an isolated host with no external OpenCode holder;
+   verify the original conversation resumes exactly once. Do not change the
+   holder or its guard on the current host.
+3. **Hooks — verified.** Managed stand-ins exercised the server hook endpoint;
+   control fixtures rejected unknown, stale and mismatched provenance. Launch
+   uses Guild-owned settings under private state, not the person's hook files.
+4. **Claude IDE — partial.** `server_ide_keeps_its_port_and_refuses_a_parked_diff_after_detach`
+   used real loopback WebSocket traffic and a replacement qualified Desktop on
+   the same port; it rejected an unqualified peer and the old parked diff.
+   Accepting a new diff did not write the file. The listener is in the local
+   adapter, not `guild-server`. Build and verify a signed app bundle without
+   installing it, then use an isolated window and local IDE fixture to open a
+   native diff, detach with it parked, and verify same-port reconnect, refusal
+   of the old diff and `FILE_SAVED` without a Guild write on a new diff.
+5. **Managed live input — verified.** The guarded-input and socket fixtures
+   covered stale epochs, unresolved permission despite OSC Done, foreign
+   holders and overlay coverage. The public Codex CLI fixture verified exact
+   bracketed paste bytes and no turn-start evidence until a fresh launch-bound
+   hook and matching rollout record appeared. No real model was needed.
+6. **Terminal jobs — verified through the APIs.** The private RPC and real
+   `guild` fixtures saw the same job ID, one launch, the original receipt and
+   the retained stream through hide, detach and exit. The workflow regression
+   observed the original completion once even with an older running reply.
+   Native release and archive-only launch were verified through the qualified
+   protocol, not window gestures. In an isolated native window, start a fixture
+   job, show/hide/reopen it, then open its saved archive and release completed
+   output; compare the stream and receipt and confirm no provider starts.
+7. **Overlay retention — partial.** Public `guild overlay open` and hide kept
+   the title, text and hidden state across attachment replacement. Job
+   fixtures retained the same authorized PTY stream without cancelling it on
+   hide. Add a public fixture case that leaves the text overlay shown across
+   replacement and asserts the restored visible flag and content.
+8. **Shared overlays — partial.** Server control fixtures verified the
+   64-surface and 1 MiB limits, retained board state and same-stream job
+   references. One replacement attachment does not prove simultaneous
+   subscribers. With the GLD-015 observer path, subscribe two clients to the
+   same fixture session, verify updates and show/hide on both, and move focus,
+   resize and scroll one without changing the other or interrupting the job.
+9. **Ownership documentation — verified.** `docs/runtime-ownership.md` and
+   `docs/overlays.md` describe the server and Desktop split. Unreleased records
+   the user-visible behavior change. No new lasting decision beyond decision
+   61 or visual design change arose.
+
+The full isolated `just check` on clean
+`aca33dc05b17c4b9d3758f8b6e57174f59e39645` exited 0: formatting, Clippy,
+crate boundaries and all workspace suites. Desktop library: 1,129 passed;
+Desktop integration: 1,563; server control: 44; session integration: 672;
+terminal: 110. Log:
+`/tmp/g012-suite-diagnosis.IZ9OOxFf/gld012-final-head.GpwhiNGf/test.log`.
+The successful run does not explain the earlier full-suite timing failures.
 
 ## Design
 
@@ -116,7 +196,7 @@ visibility shared, presentation local, and terminal output on its job stream.
       unread restoration, no lost or duplicate chime, and an input epoch
       changing before a queued write. Run red, implement, run the existing
       status and guarded-input fixtures against the server, then commit.
-- [ ] **IDE adapter.** Use `ide/`, the bundle tooling and a headless adapter to
+- [x] **IDE adapter.** Use `ide/`, the bundle tooling and a headless adapter to
       preserve the Claude port across Desktop reload. First demonstrate a
       parked diff refusing after detach and unqualified clients failing; then
       implement and verify with a real loopback connection, the same port and
@@ -126,7 +206,7 @@ visibility shared, presentation local, and terminal output on its job stream.
       First pin receipt recovery, hide without cancel, shared visibility,
       per-client presentation and both overlay limits. Implement, rerun these
       cases and the job/workflow fixtures, then commit.
-- [ ] **Integration and lasting decisions.** Update `docs/runtime-ownership.md`,
+- [x] **Integration and lasting decisions.** Update `docs/runtime-ownership.md`,
       `docs/overlays.md` and the Unreleased changelog. Follow the Penpot approval
       requirement before changing any visible presentation. Run `just check`
       with a private `GUILD_STATE_DIR` and verify reattach with stand-ins in an

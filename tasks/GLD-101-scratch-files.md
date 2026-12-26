@@ -23,16 +23,19 @@ Keep a query, a payload or a thought across checkouts without adding a file to
 any of them. Use IDEA as the behaviour reference and Guild's own editor, Diff,
 Explorer and pickers as the interface.
 
-**Agreed:** the v1 scope below and files outside repositories as a distinct
+**Agreed:** the v1 feature set and files outside repositories as a distinct
 source in the ordinary editor. **Design and mockups: pending approval.** The
-integration owner draws and presents **Proposals / GLD-101 — Scratch Files**
-in Penpot and arranges the single independent specification review. The board
-name is a target, not evidence of approval. No product code or tests until the
-user approves both the design and the boards. Design details and the single
-plan below are reversible proposals, not further decisions by the user.
+integration owner completed the one independent specification review and owns
+the Penpot proposal **Proposals / GLD-101 — Scratch Files**. Neither review nor
+the board name implies user approval. The proposed acceptance details, design
+and single plan remain reversible. No product code or tests until the user
+approves both the design and the boards.
 
 ## Acceptance
 
+- [ ] When no folder is open in the current workspace, scratch actions are
+  disabled and cannot create a tab. Opening any folder, including a non-Git
+  project, gives access to Global and Quick Note.
 - [ ] When I invoke New Scratch File by shortcut, from the tab strip's `+` menu
   or through Search Everywhere, I get the same searchable language picker,
   with recent choices. Cancel creates nothing. New Plain Scratch opens a blank
@@ -56,8 +59,12 @@ plan below are reversible proposals, not further decisions by the user.
   note. Clearing it and closing the tab does not remove it.
 - [ ] When I type in one worktree and open the same scratch in another, I see
   the latest buffer. Editing there and closing the first tab cannot write an
-  older copy over it. Autosave and restart restore the text and open scratch
-  tabs in their owning workspaces without replacing ordinary tabs.
+  older copy over it. Autosave preserves the latest committed edits.
+- [ ] When I restart, open scratches return as separate tabs in their original
+  workspace and project, in scratch order and in the same area where possible.
+  If a scratch was active in an area that still exists, it is active there again.
+  Even a scratch from a split gets its own tab: Guild neither recreates its
+  inner split nor replaces an existing pane.
 - [ ] When I close the last view of a newly created untouched empty scratch,
   it disappears. A scratch cleared after use, a renamed, pinned, duplicated or
   restored scratch, whitespace, and an unreadable or unsaved buffer are never
@@ -73,6 +80,9 @@ plan below are reversible proposals, not further decisions by the user.
   contains the selected source text, not surrounding lines, decorations or an
   earlier clipboard value. Creating from clipboard recognises text locally;
   ambiguous text stays usable as Plain Text. Neither action edits the source.
+- [ ] When I save or export, uniform LF or CRLF input keeps its line ending.
+  Mixed LF and CRLF follow the ordinary editor's policy: output uses CRLF,
+  not a byte-for-byte reproduction of the original mixture.
 - [ ] When I choose Save to Project, the chosen project receives an independent
   copy of the current text. Cancel, an existing destination or a failed write
   cannot replace a file or change which document the scratch editor saves.
@@ -90,9 +100,14 @@ plan below are reversible proposals, not further decisions by the user.
   and confirmations work by keyboard and pointer. Cancel returns focus to the
   caller; accepting an open focuses the editor. No picker input reaches the
   terminal or editor behind it.
-- [ ] When I use scratches without exporting, no scratch file or private data is
-  added to a repository, Git, project search, language servers or agent context.
-  A different Guild state directory has a separate collection and Quick Note.
+- [ ] When the store is outside Git, using scratches without exporting leaves
+  `git status` unchanged and adds no private data to the project, project search,
+  language servers or agent context. A different Guild state directory has a
+  separate collection and Quick Note.
+- [ ] When I later create a Git repository around the store, the project still
+  opens. Guild warns me, suspends scratch storage access and writes, leaves
+  existing data untouched and keeps unsaved edits in memory. It does not change
+  Git settings or ignore rules to hide files from `git status`.
 
 ## Design
 
@@ -127,7 +142,13 @@ All choices in this section are proposed. Source references are relative to
   Check the resolved location before creation, pin directories, refuse symlinks,
   special files and unexpected hard links, and limit access to the owner
   (directories 0700, files 0600). Use generated IDs only as disk components.
-  Keep the store out of project walks even if a newly opened folder encloses it.
+- Recheck the store's location on project open and before storage operations,
+  including queued saves and automatic removal. If an enclosing directory has
+  become a Git repository, block scratch I/O, not project opening. Warn, cancel
+  queued operations, retain dirty buffers under the close/quit guards and do not
+  move, delete or rewrite stored data. Keep the store out of Guild's own project
+  walks. External Git can now report those files; do not modify ignore rules,
+  the index or Git configuration.
 - Prefer one UTF-8 file per ID plus metadata over a monolithic text database:
   renaming never moves text, and typing need not rewrite every note. One Desktop
   owner serialises operations off GPUI; refuse a second writer for the same store
@@ -164,11 +185,13 @@ All choices in this section are proposed. Source references are relative to
 - A Root registry keyed only by ID shares one live buffer and write sequence
   across worktrees and workspaces. Focus the existing pane in the current seat
   on repeat open. Other seats may hold that same editor; never mount it twice
-  in one visible arrangement. Adopt through `root/areas.rs:25,38`. Require a
-  current seat for tab actions, not a Git project. Without one, disable them
-  rather than inventing a project. Closing one holder cannot discard another's
-  changes. Quick Note is created once on first use; no rename, rebind, delete
-  or language change. Its duplicate is an ordinary scratch.
+  in one visible arrangement. Adopt through `root/areas.rs:25,38`. Closing one
+  holder cannot discard another's changes.
+- Gate scratch actions on `active_seat()` (`root/workspaces.rs:157`), not Git
+  detection. Without an open folder there is no seat for a tab, so disable the
+  actions, including shortcuts. Any project supports Global and Quick Note;
+  only repository scope needs Git. Quick Note is created once on first use;
+  no rename, rebind, delete or language change. Its duplicate is an ordinary scratch.
 - Debounce committed edits, flush on blur, explicit Save/Save All and before
   last-holder close or quit. Track edit generation, last confirmed snapshot and
   one in-flight save per ID; queue the latest edits behind it. An older completion
@@ -186,32 +209,39 @@ All choices in this section are proposed. Source references are relative to
   if undone), Save, metadata change or restoration. Never sweep blanks on startup
   or quit. Explicit delete confirms the target and affected holders; fence edits,
   revalidate before removal and invalidate pending saves so nothing resurrects it.
-- Save placement privately by `Seat` (workspace and project), area, order, front
-  and pane ID. Do not add a new `Shows` tag to checkout state or let a checkout
-  supply a scratch ID (`root/tabs.rs:86,755,1181`, `crates/session/src/project_state.rs:96,168`).
-  For mixed tabs preserve empty slots in the ordinary projection: `Panes::map`
-  drops leaves, so use `emptied` and `fill` (`crates/session/src/panes.rs:222,254`).
-  Reattach only to matching empty pane IDs. Keep scratch-only layouts privately;
-  if placement no longer matches, reopen permitted documents as separate tabs in
-  the same seat, never overwrite another pane or replay a session. Preserve lazy,
-  unread seats, migrate placement with committed seat moves, forget placement
-  rather than content on removal. Ignore stale IDs; defer unresolved scopes.
-  Leave ordinary compact single panes and retained job targets unchanged.
+- Keep the existing ordinary tab projection (`root/tabs.rs:86,734,780`):
+  `shows_of` returns `None` for scratches, so `Panes::map` drops those leaves
+  and omits tabs with nothing left (`crates/session/src/panes.rs:222`). No new
+  checkout `Shows` tag, placeholder or change to compact panes or job targets.
+  Two independently saved layouts could disagree about which pane is empty.
+- Save only the ordered open `ScratchId`s per `Seat` (workspace and project)
+  and area, marking which scratch, if any, was in front. Keep this private;
+  no `PaneId`, split tree or position among ordinary tabs. After ordinary restore
+  (`root/tabs.rs:1181`), reopen each permitted ID once as a separate tab in its
+  seat, in the saved area or that seat's focused area if missing. Restore the
+  marked scratch front where possible; otherwise preserve the ordinary front.
+  Never fill or replace a pane or replay a session. Preserve unvisited seats,
+  migrate the list with committed seat moves and forget only placement on seat
+  removal. Skip stale IDs and defer unresolved scopes without stealing focus.
 
 ### Commands, languages and discovery
 
 - Route named actions through `actions/`, `root/everywhere.rs:188` and the same
   handlers as the menu. Propose `cmd-alt-shift-n` for New Scratch File and
   `ctrl-cmd-n` for Quick Note, subject to keymap and native checks. Leave
-  `cmd-shift-n` and `cmd-alt-n` alone (`actions/mod.rs:512,684`). Add creation
-  rows to the clicked `+` menu without changing the default launch, harness order
-  or momentary digit shortcuts (`view/menu/strip.rs:33`, `root/tab_launcher.rs:29`).
-- Propose Change Language from the editor language indicator, formatting and
-  Save to Project from scratch actions, and New Scratch from Selection from the
-  source menu. Offer New Scratch from Clipboard and Show Scratch Files as named
-  actions. Compare With opens the same scratch picker for the right side, omitting
-  the left ID. Include empty, loading, collision, confirmation, conflict and
-  error states in the design review. Use `i18n/` for EN/RU, not translated IDs.
+  `cmd-shift-n` and `cmd-alt-n` alone (`actions/mod.rs:512,684`).
+- **Proposed menu layout, pending approval.** In the tab strip's clicked `+`
+  menu, add a separate unnumbered group after the numbered entries: New Scratch
+  File…, New Plain Scratch, Scratch from Clipboard, Quick Note. Keep the default
+  launch, harness order and momentary digit shortcuts unchanged
+  (`view/menu/strip.rs:33`, `root/tab_launcher.rs:29`).
+- The proposed scratch file menu offers explicit JSON Format, JSON Minify,
+  JSON Validate or SQL Format as applicable, Change Language, Save to Project,
+  Compare With, bind to repository or return to Global, pin/unpin, move to folder,
+  rename, duplicate and delete. Offer New Scratch from Selection on the source
+  menu. Compare With uses the Show Scratch Files picker for the right side,
+  excluding the left ID. Cover empty, loading, collision, confirmation, conflict
+  and error states. Use `i18n/` for EN/RU, not translated IDs.
 - Use the one picker slot (`root/picker.rs:67,223`) and real `TextField`s for
   single-line input. Match language names and suffixes; promote recent successful
   choices once, never on cancel. Arrows navigate, Enter accepts a valid row,
@@ -224,11 +254,14 @@ All choices in this section are proposed. Source references are relative to
   on language change, keep custom names. Apply the live highlighter and tab size
   as in `file_tab.rs:968` without path retargeting, reload or resetting undo.
   Use the editor's plain fallback for missing languages and highlighting limit.
-- Give Explorer a separate row source, not project path selections
-  (`view/tree.rs:82,97`). Propose Quick Note first, then visible scopes, pinned
-  items first within folders. Use Guild's existing row, menu and picker tokens.
-  Keep scratch commands distinct from project drag, transfer and Git operations.
-  Show Scratch Files ranks names via `fuzzy.rs:95` and searches literal content
+- **Proposed Explorer layout.** The collapsible Scratches header has an inline
+  `+` for New Scratch File. Below it show Quick Note, Global, then a group named
+  after the current repository only when it has bound scratches. Put pinned
+  items first in each group. Use Guild's row, menu and picker tokens and a
+  distinct row source (`view/tree.rs:82,97`), not project path selections,
+  drag, transfer or Git operations.
+- Show Scratch Files lists visible recents when the field is empty. With a
+  query it ranks names via `fuzzy.rs:95` and searches literal content
   via `document_search.rs:23` on cancellable, bounded snapshots. Prefer live
   buffers, even empty, over saved bytes. Invalidate by query, scope and revision;
   report partial reads and limits, not a false empty list. Keep recents private.
@@ -237,10 +270,16 @@ All choices in this section are proposed. Source references are relative to
   Diff's original side and range (`diff_tab/interaction.rs:398`), never rendered
   rows or simulated Copy. Read clipboard once only on request. Inherit a known
   source language; otherwise suggest strict JSON objects/arrays, a recognised
-  shebang or unambiguous parsed SQL, else Plain Text. Allow correction. Preserve
-  source text and line endings; refuse empty, non-text or oversized imports with
-  a reason, never truncate. Respect `file_tab.rs:33,36` size limits; if an edit
-  exceeds the reopen limit retain the buffer and report the save refusal.
+  shebang or unambiguous parsed SQL, else Plain Text. Allow correction. Refuse
+  empty, non-text or oversized imports with a reason, never truncate. Respect
+  `file_tab.rs:33,36` size limits; if an edit exceeds the reopen limit retain
+  the buffer and report the save refusal.
+- Follow the ordinary editor's `Text::of` and `LineEnding::apply`
+  (`highlight.rs:973,944`). For raw input remember CRLF if any CRLF occurs,
+  otherwise LF, and normalise CRLF to LF in memory. For an already normalised
+  editor selection carry its source ending. Save and export using the remembered
+  ending throughout, including for mixed input. Keep the actual last saved bytes
+  for conflict checks, not a reconstruction from normalised text.
 
 ### Export, comparison and explicit transformations
 
@@ -291,16 +330,19 @@ checks to green and commit that step. Record any departure here before proceedin
 
 - [ ] **Storage and scope.** In `scratch.rs` and `scratch/store.rs`, prove real
   linked-worktree identity versus a separate clone, concurrent naming, private
-  paths, atomic create/save/delete, lock contention and failed publication. Add
-  the ID, catalog, scope checks and ordered file owner.
-- [ ] **Editing and creation.** Exercise Plain Text, the full language table,
-  cancelled picker, Quick Note and two seats editing one buffer. Connect `lib.rs`,
-  `file_tab.rs`, `root/scratches.rs`, actions, `+`, picker and EN/RU strings;
-  verify ordinary editing, autosave, Save All and project-service exclusion.
+  paths, an enclosing repository created later, atomic create/save/delete, lock
+  contention and failed publication. Add the ID, catalog, scope checks and ordered
+  file owner.
+- [ ] **Editing and creation.** Exercise no folder, a non-Git folder, Plain Text,
+  the full language table, cancelled picker, Quick Note and two seats editing one
+  buffer. Connect `lib.rs`, `file_tab.rs`, `root/scratches.rs`, actions, `+`,
+  picker and EN/RU strings; verify ordinary editing, autosave, Save All and
+  project-service exclusion.
 - [ ] **Lifecycle.** Force a delayed save, competing disk change, cancelled close,
-  quit and restart with mixed panes and unvisited workspaces. Implement the
-  last-holder rules and private placement alongside `root/files.rs`, `root/tabs.rs`,
-  `root/workspaces.rs` and `root/quit.rs`. Check compact and retained panes.
+  quit and restart with mixed panes and unvisited workspaces. Implement last-holder
+  rules and private lists of open scratches alongside `root/files.rs`, `root/tabs.rs`,
+  `root/workspaces.rs` and `root/quit.rs`. Restore separate tabs without changing
+  ordinary pane persistence.
 - [ ] **Explorer and discovery.** Cover folding, folder operations, pinning,
   duplication, delete confirmation, rebinding with hidden holders and stale hits.
   Connect `view/tree.rs`, `root/tree.rs`, menus and Show Scratch Files to the
@@ -331,24 +373,42 @@ checks to green and commit that step. Record any departure here before proceedin
   isolate Root fixtures as in `docs/traps.md:1141`. Register public cases in
   `crates/desktop/tests/all/main.rs` under `scratch_files`, not the existing
   `scratch` fixture helper. Keep private state-machine checks beside their owner.
-- Use real temporary directories and Git worktrees. Inspect bytes after flush
-  and restart, permissions, unchanged project status and project state for leaks.
+- Use real temporary directories and Git worktrees. With storage outside Git,
+  verify unchanged `git status`, private permissions and no scratch data in
+  checkout state, IDE listings, LSP or Git actions. Then initialise Git around
+  an existing fixture store with a dirty buffer. Check that opening the project
+  succeeds, a warning appears, reads and writes stop, stored bytes and unsaved
+  edits survive, and Git settings and ignore files remain untouched. External
+  `git status` need not be clean in this case.
+- Restart with ordinary and scratch-only tabs, a mixed split, an empty pane,
+  a missing area and an unvisited workspace. Verify separate scratch tabs, seat,
+  area fallback, order and front, no split reconstruction or pane replacement,
+  unchanged compact ordinary tabs and retained job targets. Check that the
+  private reopen list contains no pane IDs and that only the last explicit
+  close of a new untouched blank removes it, never closing after edit and Undo.
+- Check LF, CRLF and mixed input through import, save, reopen and export. Compare
+  bytes against the editor policy and rule out false conflicts after normalisation.
   Exercise read-only storage, missing files, symlink swaps, publication races,
   failed sync, corrupt catalog, stale generation, empty vs pending and removal of
-  a hidden holder. Verify no scratch traffic in IDE listings, LSP or Git actions.
+  a hidden holder.
 - In an isolated native window, try the first complete create/edit/reopen path
   early and all acceptance paths at the end. Check both palettes and languages,
   narrow and wide layouts, pointer press/move/release, keyboard overrides, IME,
   no results, errors, focus after cancellation and the next key over a terminal.
-  Include Cyrillic, CRLF, unified Diff context, duplicate JSON keys, huge exponents,
+  Verify disabled commands without a folder, Global and Quick Note in a non-Git
+  project, the Explorer `+` button, the tab strip's `+` menu and numbering,
+  the scratch file menu, pin order and the repository group appearing on first
+  binding and hiding on last unbinding.
+  Include Cyrillic, unified Diff context, duplicate JSON keys, huge exponents,
   escaped quotes, SQL comments, dollar quotes and an edit during formatting.
   Compare actual output to the approved boards. Record failures and unverified
   cases separately; do not use the person's window, data or live providers.
 
 ## Limits / non-goals
 
-No automatic context sharing, agent or CLI integration, code or SQL execution,
-version history, converters, specialised viewers or other transforms. No network
+No projectless mode or restoration of scratch splits. No automatic context
+sharing, agent or CLI integration, code or SQL execution, version history,
+converters, specialised viewers or other transforms. No network
 formatter, project indexing of scratches, repository LSP, Run, Markdown remote
 loads or automatic language-dependent actions. Save to Project is the explicit
 boundary: the resulting copy is an ordinary project file. Scope is local visibility,

@@ -8,7 +8,7 @@ use guild_session::{
         client::{
             AgentDelivery, AgentNotification, AgentReceipt, AgentReconnect, AgentSnapshot,
             AgentStatus, AgentSubmission, Client, Command, Display, Error, Inventory, JobArchive,
-            JobScope, JobStart, JobView, ManagedAgent, TerminalId,
+            JobScope, JobStart, JobView, ManagedAgent, TerminalId, WorkSnapshot,
         },
         handshake::Endpoint,
         ide::Event,
@@ -790,18 +790,18 @@ type ResultSender<T> = oneshot::Sender<Result<T, String>>;
 
 pub(crate) enum Restarted {
     Replacing,
-    Changed(Inventory),
+    Changed(WorkSnapshot),
 }
 
 pub(crate) fn request_inventory(
     cx: &App,
-) -> Result<oneshot::Receiver<Result<Inventory, String>>, String> {
+) -> Result<oneshot::Receiver<Result<WorkSnapshot, String>>, String> {
     request(cx, Request::Inventory)
 }
 
 pub(crate) fn request_restart(
     cx: &App,
-    inventory: &Inventory,
+    inventory: &WorkSnapshot,
 ) -> Result<oneshot::Receiver<Result<Restarted, String>>, String> {
     request(cx, |answer| {
         Request::Restart(inventory.boot, inventory.inventory_revision, answer)
@@ -926,7 +926,7 @@ enum Request {
     Job(Uuid, JobRequest, JobAnswer),
     JobScreen(Uuid, TerminalId, Arc<Slot>),
     Overlay(TextOverlay, CommandAnswer),
-    Inventory(ResultSender<Inventory>),
+    Inventory(ResultSender<WorkSnapshot>),
     Restart(Uuid, u64, ResultSender<Restarted>),
     Open(SessionId, Option<Command>, Arc<Slot>),
     Managed(ManagedOpen, Arc<Slot>),
@@ -2190,7 +2190,7 @@ impl Actor {
             }
             Request::Inventory(answer) => {
                 if let Some(client) = client.as_mut() {
-                    match client.inventory() {
+                    match client.work() {
                         Ok(inventory) => {
                             let _ = answer.send(Ok(inventory));
                         }
@@ -2510,13 +2510,13 @@ impl Actor {
         revision: u64,
     ) -> Result<Restarted, Error> {
         if client.endpoint().boot != boot {
-            return client.inventory().map(Restarted::Changed);
+            return client.work().map(Restarted::Changed);
         }
         let exit = ProcessExit::observe(client.peer_pid())?;
         match client.guarded_stop(boot, revision) {
             Ok(()) => {}
             Err(error) if error.code(rpc::INVENTORY_CHANGED) => {
-                return client.inventory().map(Restarted::Changed);
+                return client.work().map(Restarted::Changed);
             }
             Err(error) => return Err(error),
         }
@@ -4278,7 +4278,7 @@ mod tests {
                 .count(),
             1
         );
-        let inventory = client.inventory().unwrap();
+        let inventory = client.work().unwrap();
         client
             .guarded_stop(inventory.boot, inventory.inventory_revision)
             .unwrap();

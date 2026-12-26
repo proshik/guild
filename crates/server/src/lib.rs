@@ -10,6 +10,7 @@ mod peer;
 mod recovery;
 mod terminals;
 mod viewing;
+mod work;
 
 use base64::Engine as _;
 use guild_session::server::{
@@ -104,6 +105,7 @@ fn serve_owned(
         overlays: overlays::Overlays::default(),
         jobs: jobs::Jobs::load(state.path()),
         pending_job: None,
+        preparing: None,
         paste: None,
         managed: Vec::new(),
         stopping: None,
@@ -117,11 +119,7 @@ fn serve_owned(
             owner.paste = None;
         }
         owner.overlays.expire();
-        owner.terminals.tick(|session| {
-            owner.overlays.close_session(session);
-            owner.jobs.sync_presentation(&owner.overlays);
-        });
-        owner.jobs.tick(&mut owner.terminals, &mut owner.overlays);
+        owner.observe_work();
         owner.settle_live();
         if let Some(attachment) = owner.interactive
             && !state
@@ -242,13 +240,25 @@ fn serve_owned(
                         hook_reply(owner.terminals.bind_codex(binding))
                     }
                 };
-                if call.response.try_send(decision).is_err() {
+                if let Some((ack, _)) = owner.stopping {
+                    for peer in &peers {
+                        peer.revoke_input();
+                        if peer.id != ack {
+                            peer.cancel();
+                        }
+                    }
+                }
+                if call.response.try_send(decision).is_err()
+                    && let Some(peer) = peers.iter().find(|p| p.id == call.peer)
+                {
                     owner.detach(peer.id);
                     peer.cancel();
                 }
             }
         }
     };
+    owner.cancel_preparation();
+    owner.terminals.clear_views();
     drop(inbox);
     for peer in &peers {
         peer.cancel();
@@ -256,7 +266,7 @@ fn serve_owned(
     drop(peers);
     let closed = listener.close();
     let hooks_closed = hook_listener.map_or(Ok(()), LocalListener::close);
-    let cleanup = owner.terminals.stop();
+    let cleanup = owner.jobs.shutdown(&mut owner.terminals);
     run.and(closed).and(hooks_closed).and(cleanup)
 }
 
@@ -283,6 +293,7 @@ struct Owner<'a> {
     overlays: overlays::Overlays,
     jobs: jobs::Jobs,
     pending_job: Option<PendingJob>,
+    preparing: Option<work::Preparing>,
     paste: Option<Paste>,
     managed: Vec<PendingDelivery>,
     stopping: Option<(Uuid, Instant)>,
@@ -323,6 +334,7 @@ struct Attachment {
     peer: Uuid,
     pid: u32,
     writer: Uuid,
+    work_revision: Option<u64>,
     id: Uuid,
 }
 
@@ -525,6 +537,7 @@ impl Owner<'_> {
             .is_some_and(|attachment| attachment.peer == peer)
         {
             self.interactive = None;
+            self.cancel_preparation();
             self.paste = None;
             self.overlays.detach();
             if let Some(ide) = self.ide.as_mut() {
@@ -614,6 +627,7 @@ impl Owner<'_> {
                             "terminal.delta",
                             "terminal.detach",
                             "terminal.effects",
+                            "server.work",
                             "server.stop",
                             "server.lifetime",
                             "server.applyLifetime",
@@ -772,6 +786,13 @@ impl Owner<'_> {
             "agent.seen" | "agent.notified" if peer.agent_runtime => {
                 self.advance_agent_cursor(peer, params, method == "agent.notified")
             }
+            "server.work" => (|| {
+                let proof: AttachmentProof = parse(params)?;
+                self.qualified(peer, proof.attachment)?;
+                let cut = self.work()?;
+                self.interactive.as_mut().unwrap().work_revision = Some(cut.inventory_revision);
+                Ok(json!(cut))
+            })(),
             "session.list" => Ok(json!({
                 "boot": self.endpoint.boot,
                 "inventory_revision": self.terminals.revision,
@@ -1493,19 +1514,7 @@ impl Owner<'_> {
             stop.operation,
             &intent,
             Pool::Control,
-            |owner| {
-                if stop.boot != owner.endpoint.boot
-                    || stop.inventory_revision != owner.terminals.revision
-                {
-                    return Err((
-                        rpc::INVENTORY_CHANGED,
-                        "session server or terminal inventory changed",
-                    ));
-                }
-                owner.stopping = Some((peer.id, Instant::now() + peer::IO_TIMEOUT));
-                owner.terminals.clear_views();
-                Ok(json!({"stopping": true}))
-            },
+            |owner| owner.begin_stop(peer.id, stop.boot, stop.inventory_revision),
         )
     }
 
@@ -1656,6 +1665,7 @@ impl Owner<'_> {
             .filter(|_| open.uses_ide())
             .and_then(|adapter| adapter.wait_for(open.attachment));
         if stopped.is_some() || ide.is_some() {
+            self.prepare(&open, &id);
             return Decision::PrepareLaunch(Box::new(PendingLaunch {
                 id,
                 open,
@@ -1678,6 +1688,9 @@ impl Owner<'_> {
             id, open, stopped, ..
         } = launch;
         let operation = open.operation;
+        if !self.finish_preparation(operation) {
+            return answer(id, Err(recovery::UNPROVEN));
+        }
         let result = inspected.and_then(|boundary| {
             self.qualified(peer, open.attachment)?;
             if self.stopping.is_some() {
@@ -1798,6 +1811,7 @@ impl Owner<'_> {
             peer: peer.id,
             pid: peer.pid,
             writer: proof.writer,
+            work_revision: None,
             id,
         });
         peer.mark_attached();

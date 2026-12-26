@@ -330,6 +330,46 @@ pub(crate) struct LaunchEnvironment<'a> {
 }
 
 impl Terminals {
+    pub(super) fn work(&self) -> Result<Vec<guild_session::server::client::Work>, Failure> {
+        use guild_session::server::client::{Work, WorkKind, WorkState};
+        if !self.failed_starts.is_empty() || self.unverified_start {
+            return Err((rpc::ADMISSION_REFUSED, "launch cleanup is unverified"));
+        }
+        Ok(self
+            .entries
+            .iter()
+            .filter(|t| t.job_cleanup.is_none() && (!t.exited || t.is_closing()))
+            .map(|t| {
+                let state = if t.cleanup_unverified() {
+                    WorkState::Unverified
+                } else if t.is_closing() {
+                    WorkState::Closing
+                } else if let Some(agent) = &t.agent {
+                    match self.board.reported(t.id.session) {
+                        Some(Reported::Working) => WorkState::Working,
+                        Some(Reported::Blocked(_)) => WorkState::Waiting,
+                        Some(Reported::Error) => WorkState::Failed,
+                        Some(Reported::Idle | Reported::Done) => WorkState::Idle,
+                        None if !agent.bound => WorkState::Starting,
+                        None => WorkState::Running,
+                    }
+                } else {
+                    WorkState::Running
+                };
+                Work {
+                    id: t.id.generation,
+                    session: Some(t.id.session),
+                    kind: t
+                        .agent
+                        .as_ref()
+                        .map_or(WorkKind::Shell, |a| WorkKind::Agent(a.identity.harness)),
+                    name: t.name.clone(),
+                    state,
+                }
+            })
+            .collect())
+    }
+
     fn check_live_capacity(&self) -> Result<(), Failure> {
         let live = self
             .entries
@@ -732,6 +772,7 @@ impl Terminals {
                 Witness::Ignored => return false,
                 Witness::Pending => {}
                 Witness::Bound(identity) => {
+                    self.revision += 1;
                     agent.identity.conversation = Some(identity.id);
                     agent.bound = true;
                     self.board.forget(terminal.id.session);
@@ -742,11 +783,14 @@ impl Terminals {
                     }
                 }
                 Witness::Unbound => {
+                    self.revision += 1;
                     agent.bound = false;
                     self.board.forget(terminal.id.session);
                 }
                 Witness::Report(record) => {
-                    agent.report(&mut self.board, terminal.id, Some(record));
+                    if agent.report(&mut self.board, terminal.id, Some(record)) {
+                        self.revision += 1;
+                    }
                 }
             }
             self.agent_revision += 1;
@@ -762,6 +806,7 @@ impl Terminals {
                     && hook.session_id == agent.identity.conversation;
                 if accepted && event == Some("SessionStart") && !agent.bound {
                     self.entries[index].agent.as_mut().unwrap().bound = true;
+                    self.revision += 1;
                     self.agent_revision += 1;
                 }
                 accepted
@@ -790,6 +835,7 @@ impl Terminals {
                     }
                     if !agent.bound {
                         self.entries[index].agent.as_mut().unwrap().bound = true;
+                        self.revision += 1;
                         self.agent_revision += 1;
                     }
                     return true;
@@ -805,6 +851,7 @@ impl Terminals {
                 let agent = self.entries[index].agent.as_mut().unwrap();
                 agent.identity.conversation = Some(conversation);
                 agent.bound = true;
+                self.revision += 1;
                 self.agent_revision += 1;
                 true
             }
@@ -899,6 +946,7 @@ impl Terminals {
         if !agent.bound {
             agent.identity.conversation = Some(binding.conversation.to_string());
             agent.bound = true;
+            self.revision += 1;
             self.agent_revision += 1;
         }
         true
@@ -1153,6 +1201,7 @@ impl Terminals {
                     }
                     agent.lost_reports += lost;
                     self.board.report(terminal.id.session, None);
+                    self.revision += 1;
                     self.agent_revision += 1;
                     if let Some(pi) = &mut agent.pi {
                         pi.tracker.discontinuity();
@@ -1175,6 +1224,7 @@ impl Terminals {
                         grant.revoke();
                     }
                     if agent.report(&mut self.board, terminal.id, record) {
+                        self.revision += 1;
                         self.agent_revision += 1;
                     }
                 }

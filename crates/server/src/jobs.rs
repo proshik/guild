@@ -316,6 +316,7 @@ impl Jobs {
         if reservation == Reservation::Existing(id) {
             return Ok(Launch::Existing(id));
         }
+        terminals.revision += 1;
         let saved = match self.queue_save() {
             Ok(saved) => saved,
             Err(error) => {
@@ -350,6 +351,7 @@ impl Jobs {
             proxy,
             ..
         } = reserved;
+        terminals.revision += 1;
         if !saved || !self.qualified {
             self.qualified = false;
             self.failed(id, STORE.1);
@@ -572,9 +574,83 @@ impl Jobs {
         let terminal = self.streams.get(&job).ok_or(REFUSED)?;
         terminals.get(*terminal)?.emulator.kill();
         let row = self.book.get_mut(&job).expect("retained job");
+        terminals.revision += 1;
         row.state = JobState::Cancelling;
         row.cancellation = Some(reason.into());
         Ok(())
+    }
+
+    pub(super) fn append_work(&self, rows: &mut Vec<guild_session::server::client::Work>) {
+        use guild_session::server::client::{Work, WorkKind, WorkState};
+        for job in self.book.receipt_snapshot().iter() {
+            let state = match job.state {
+                JobState::Starting => WorkState::Starting,
+                JobState::Running => WorkState::Running,
+                JobState::Cancelling => WorkState::Closing,
+                _ => continue,
+            };
+            let name = job.title.chars().filter(|c| !c.is_control()).collect();
+            rows.push(Work {
+                id: job.id,
+                session: None,
+                kind: WorkKind::Job,
+                name,
+                state,
+            });
+        }
+    }
+
+    pub(super) fn shutdown(&mut self, terminals: &mut Terminals) -> std::io::Result<()> {
+        let completions = self
+            .streams
+            .iter()
+            .filter_map(|(&id, &terminal)| {
+                let receipt = self.book.get(&id)?;
+                if receipt.state.is_terminal() {
+                    return None;
+                }
+                Some((
+                    id,
+                    terminals
+                        .get(terminal)
+                        .ok()?
+                        .emulator
+                        .job_completion_handle()?,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let cleanup = terminals.stop();
+        for (id, done) in completions {
+            let row = self.book.get_mut(&id).expect("running job");
+            if let Some(Ok(status)) = done.lock().unwrap().as_ref() {
+                row.state = JobState::Exited;
+                row.exit_code = Some(status.exit_code());
+                row.signal = status.signal().map(str::to_owned);
+            } else {
+                row.state = JobState::Interrupted;
+            }
+        }
+        for job in self
+            .book
+            .receipt_snapshot()
+            .iter()
+            .filter(|row| !row.state.is_terminal())
+        {
+            self.book.get_mut(&job.id).unwrap().state = JobState::Interrupted;
+        }
+        if self.qualified && (self.saving.is_some() || self.book.revision() != self.queued_revision)
+        {
+            let saved = self
+                .queue_save()
+                .map_err(|_| std::io::Error::other(STORE.1))?;
+            saved
+                .recv_timeout(crate::peer::IO_TIMEOUT)
+                .map_err(|_| std::io::Error::other(STORE.1))?
+                .map_err(std::io::Error::other)?;
+        } else if !self.qualified && self.queued_revision != 0 {
+            return Err(std::io::Error::other(STORE.1));
+        }
+        cleanup
     }
 
     pub fn tick(&mut self, terminals: &mut Terminals, overlays: &mut Overlays) {
@@ -589,6 +665,7 @@ impl Jobs {
             if let Ok(terminal) = terminals.get(terminal)
                 && let Some(result) = terminal.emulator.job_completion()
             {
+                terminals.revision += 1;
                 let row = self.book.get_mut(&id).unwrap();
                 match result {
                     Ok(status) => {

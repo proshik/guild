@@ -258,8 +258,12 @@ impl Peer {
         true
     }
 
-    pub fn cancel(&self) {
+    pub fn revoke_input(&self) {
         self.grants.close();
+    }
+
+    pub fn cancel(&self) {
+        self.revoke_input();
         self.stop.store(true, Ordering::Release);
     }
 }

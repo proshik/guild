@@ -234,6 +234,54 @@ pub struct Display {
     pub colours: Vec<[u8; 3]>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    Shell,
+    Agent(crate::HarnessKind),
+    Job,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkState {
+    Starting,
+    Running,
+    Working,
+    Waiting,
+    Idle,
+    Failed,
+    Closing,
+    Unverified,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Work {
+    pub id: Uuid,
+    pub session: Option<SessionId>,
+    pub name: String,
+    pub kind: WorkKind,
+    pub state: WorkState,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkSnapshot {
+    pub boot: Uuid,
+    pub inventory_revision: u64,
+    pub affected_work: Vec<Work>,
+}
+impl WorkSnapshot {
+    pub fn valid(&self) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        self.affected_work.len() <= 66
+            && self.affected_work.iter().all(|row| {
+                row.name.len() <= 512
+                    && !row.name.chars().any(char::is_control)
+                    && ids.insert(row.id)
+            })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Inventory {
     pub boot: Uuid,
@@ -691,6 +739,18 @@ impl Client {
             json!({"attachment":self.attached.attachment,"since":since,"offset":offset}),
             None,
         )
+    }
+
+    pub fn work(&mut self) -> Result<WorkSnapshot, Error> {
+        let list: WorkSnapshot = self.wire.call(
+            "server.work",
+            json!({"attachment":self.attached.attachment}),
+            None,
+        )?;
+        if list.boot != self.endpoint.boot || !list.valid() {
+            return Err(Error::Protocol);
+        }
+        Ok(list)
     }
 
     pub fn inventory(&mut self) -> Result<Inventory, Error> {

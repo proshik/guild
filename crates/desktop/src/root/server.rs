@@ -1679,7 +1679,10 @@ impl Attachment {
                     ));
                     return Ok(());
                 }
-                if let Some(conversation) = entry
+                if entry.is_some_and(|e| !e.agent_bound && !e.running) {
+                    // Admission proves this final screen, not a conversation to resume.
+                    Ok(*terminal)
+                } else if let Some(conversation) = entry
                     .filter(|e| e.agent_bound)
                     .and_then(|e| e.agent.as_ref()?.conversation.clone())
                 {
@@ -4468,6 +4471,126 @@ mod tests {
             );
             assert!(client.reconnect_agent(target).is_err());
         }
+        let mut unbound = Desk::default();
+        let project = unbound.open_in(unbound.active_workspace(), &checkout);
+        unbound.look_at(Some(project), None);
+        let id = unbound.add_session(guild_session::SessionRecord::new(
+            "Codex".into(),
+            project,
+            checkout.clone(),
+            Runs::Codex(SessionMode::Terminal),
+        ));
+        let terminal = client
+            .open_agent(
+                Command {
+                    name: "Codex".into(),
+                    session: Some(id),
+                    program: "/bin/sh".into(),
+                    path: None,
+                    args: vec![
+                        "-c".into(),
+                        "echo once >> unbound-starts; echo unbound-final; exit 7".into(),
+                    ],
+                    cwd: checkout.clone(),
+                    geometry: [40, 10],
+                    display: Display::default(),
+                    proxy: None,
+                },
+                ManagedAgent {
+                    harness: HarnessKind::Codex,
+                    workspace: unbound.active_workspace(),
+                    conversation: None,
+                    resume: false,
+                },
+            )
+            .unwrap()
+            .outcome
+            .unwrap();
+        until(
+            || {
+                client
+                    .inventory()
+                    .unwrap()
+                    .sessions
+                    .into_iter()
+                    .find(|e| e.terminal == terminal && !e.running && !e.agent_bound)
+            },
+            "fixture unexpectedly bound",
+        );
+        assert!(unbound.record_server_admission(boot, terminal));
+        client.detach().unwrap();
+        drop(writer);
+        for _ in 0..2 {
+            let restored = cx.update(|cx| {
+                DesktopStartup::qualify(state.path()).unwrap().install(cx);
+                cx.new(|cx| crate::Root::diagnostic(unbound, state.path().into(), cx))
+            });
+            restored.update(cx, |root, cx| root.restore_tab(id, cx));
+            until(
+                || {
+                    restored.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let remote = root
+                            .tabs
+                            .iter()
+                            .flat_map(crate::Tab::bodies)
+                            .find_map(|body| match body {
+                                crate::Body::Terminal { session, view, .. } if *session == id => {
+                                    view.read(cx).server_view()
+                                }
+                                _ => None,
+                            })
+                            .expect("managed tab did not restore");
+                        let screen = remote.snapshot();
+                        assert!(
+                            screen.problem.is_none(),
+                            "unbound restore: {:?}",
+                            screen.problem
+                        );
+                        if !screen.live
+                            || !screen
+                                .screen?
+                                .rows
+                                .iter()
+                                .any(|r| r.plain_text().contains("unbound-final"))
+                        {
+                            return None;
+                        }
+                        assert!(
+                            screen.exited
+                                && remote.binding().is_none()
+                                && remote.active().is_none()
+                        );
+                        assert_eq!(remote.admission(), Some((boot, terminal)));
+                        assert!(!remote.send(b"no"));
+                        assert!(remote.paste(b"no".to_vec()).is_err());
+                        let record = root.desk.session(id).unwrap();
+                        assert!(
+                            record.harness_session.is_none() && record.server_runtime.is_none()
+                        );
+                        Some(())
+                    })
+                },
+                "unbound final screen never arrived",
+            );
+            unbound = restored.update(cx, |root, cx| {
+                root.stop_every_process(cx);
+                root.desk.clone()
+            });
+            drop(restored);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        }
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("unbound-starts")).unwrap(),
+            "once\n"
+        );
+        let writer = state.writer().unwrap();
+        let mut client = connect(&writer);
+        assert!(
+            client
+                .resize(terminal, [2, 1], &Display::default())
+                .is_err()
+        );
         let running = client
             .job_page(None, 0)
             .unwrap()

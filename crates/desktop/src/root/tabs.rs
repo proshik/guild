@@ -776,7 +776,15 @@ impl Root {
                             _ => None,
                         })
                         .collect();
-                    let written = OpenTab::from_panes_with_modes(tab.panes.map(shows_of)?, modes)?;
+                    let mut written =
+                        OpenTab::from_panes_with_modes(tab.panes.map(shows_of)?, modes)?;
+                    if !self.retain_single_pane_ids
+                        && written.panes.as_ref().is_some_and(|panes| {
+                            matches!(panes.tree(), guild_session::layout::Tree::Leaf(_))
+                        })
+                    {
+                        written.panes = None;
+                    }
                     // A tab whose area the seat no longer has — which
                     // nothing should make — is written into the focused
                     // one rather than lost.

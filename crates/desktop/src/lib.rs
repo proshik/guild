@@ -350,6 +350,8 @@ pub struct Root {
     #[allow(dead_code, reason = "filled by M8.9 group B")]
     symbols: root::symbols::Symbols,
     overlays: guild_session::overlay::Board,
+    // A server job can target a pane before the first job inventory reaches the window.
+    retain_single_pane_ids: bool,
     terminal_jobs: terminal_job::LiveJobs,
     pending_server_jobs: Vec<root::terminal_jobs::PendingServerJob>,
     review_activity: review_activity::Activity,
@@ -1505,6 +1507,8 @@ impl Root {
             file_indexes: Default::default(),
             symbols: Default::default(),
             overlays: Default::default(),
+            retain_single_pane_ids: root::server::modes(cx).0
+                == Some(guild_session::server::local::Mode::ExperimentalServer),
             terminal_jobs: terminal_job::LiveJobs::load(state_dir.join("terminal-jobs.json")),
             pending_server_jobs: Vec::new(),
             review_activity: review_activity::Activity::new(

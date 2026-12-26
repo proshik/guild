@@ -113,7 +113,11 @@ These are reproduction evidence, not a native rerun of the fixes.
   with one launch and unchanged owner and stream. A delayed native Show used
   to move the job again; it now checks the previous target before any change.
   The CLI's stale-target refusal still holds. Legacy `shows`-only records and
-  Markdown presentation round trips remain covered.
+  Markdown presentation round trips remain covered. The full run on `d5152ac`
+  caught eight Desktop regressions: seven background-launch cases and a group
+  move wrote extra pane data in Standalone. Only Experimental server now keeps
+  singleton IDs on disk, based on startup mode rather than the arrival of the
+  first job inventory. The Standalone assertions are unchanged.
 
 **Stopped OpenCode verified.** With the external holder gone, the parent ran
 `isolated_server_resumes_stopped_opencode_without_other_holders` on clean

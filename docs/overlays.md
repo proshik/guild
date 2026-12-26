@@ -47,7 +47,8 @@ renderers without introducing operation lifecycles into the board. The common
 GPUI host owns frame, visibility, scrolling and focus. Each surface has its own
 focus handle, including surfaces simultaneously visible in split panes.
 
-A saved tab keeps its pane IDs even when it has only one pane. The `shows`
+In Experimental server mode a saved tab keeps its pane IDs even when it has
+only one pane. Standalone keeps the compact single-pane format. The `shows`
 mirror remains for older readers. A legacy tab with no pane ID still opens,
 but cannot claim an unmatched stream by position or focus. Restoring a shown
 or hidden job uses the exact saved target, not another Show command. A native

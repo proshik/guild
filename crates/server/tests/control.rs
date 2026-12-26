@@ -1606,8 +1606,19 @@ fn a_hidden_job_survives_reattach_and_recovers_its_original_receipt() {
             call(&mut desktop, 10, "terminal.close", close)["error"]["code"],
             guild_session::server::rpc::ADMISSION_REFUSED
         );
-        let moved = json!({"attachment":attach["attachment"],"job":id,"action":"show","target":{"kind":"pane","id":guild_session::PaneId::new()}});
-        result(call(&mut desktop, 11, "job.native", moved));
+        let moved = json!({"attachment":attach["attachment"],"job":id,"action":"show","expected_target":scope["target"],"target":{"kind":"pane","id":guild_session::PaneId::new()}});
+        let after = result(call(&mut desktop, 11, "job.native", moved.clone()));
+        let mut stale = moved.clone();
+        stale["target"]["id"] = json!(guild_session::PaneId::new());
+        assert_eq!(
+            call(&mut desktop, 12, "job.native", stale)["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED,
+            "a stale native Show moved the job"
+        );
+        let retained = result(call(&mut desktop, 13, "job.status", scope.clone()));
+        assert_eq!(retained["receipt"]["target"], moved["target"]);
+        assert_eq!(retained["receipt"]["owner"], json!(owner));
+        assert_eq!(retained["terminal"], after["terminal"]);
         assert_eq!(
             call(&mut desktop, 12, "job.show", scope)["error"]["code"],
             guild_session::server::rpc::ADMISSION_REFUSED

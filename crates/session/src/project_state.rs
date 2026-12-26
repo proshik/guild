@@ -169,8 +169,8 @@ pub struct OpenTab {
     /// What it was showing — the focused pane's, when it was divided, so
     /// that a build from before M12.8 opens the same thing (decision 5).
     pub shows: Shows,
-    /// Its panes — M12.8. Absent from every file written before it and
-    /// from every tab of one pane; read back through `panes_or_one`.
+    /// Its panes, including the identity targeted by a retained job on an
+    /// undivided tab. Older records have only `shows`; read through `panes_or_one`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panes: Option<crate::panes::Panes<Shows>>,
     /// The single pane's mode, or the focused file's mirror for older readers.
@@ -193,18 +193,16 @@ impl OpenTab {
     }
 
     /// A tab to write from its panes. `shows` mirrors the focused pane,
-    /// or the first that shows something; `panes` is kept only when there
-    /// is a division. `None` when no pane shows anything: such a tab has
-    /// nothing to reopen.
+    /// or the first that shows something. `None` when no pane shows anything:
+    /// such a tab has nothing to reopen.
     pub fn from_panes(panes: crate::panes::Panes<Shows>) -> Option<Self> {
         let shows = panes
             .body()
             .or_else(|| panes.bodies().first().map(|(_, body)| *body))?
             .clone();
-        let divided = panes.ids().len() > 1;
         Some(Self {
             shows,
-            panes: divided.then_some(panes),
+            panes: Some(panes),
             markdown_mode: None,
             markdown_modes: Default::default(),
         })
@@ -231,6 +229,9 @@ impl OpenTab {
     /// The tab with the panes `keep` refuses dropped, and the tab with
     /// them when nothing is left: `restorable`'s rule, per pane.
     pub fn keeping(&self, keep: impl Fn(&Shows) -> bool) -> Option<Self> {
+        if self.panes.is_none() {
+            return keep(&self.shows).then(|| self.clone());
+        }
         let panes = self
             .panes_or_one()
             .map(|shows| keep(shows).then(|| shows.clone()))?;
@@ -271,7 +272,11 @@ impl OpenTab {
 
     /// Read presentation for a pane, including a single-pane legacy mirror.
     pub fn markdown_mode_for(&self, pane: crate::PaneId) -> Option<crate::markdown::Mode> {
-        if self.panes.is_some() {
+        if self
+            .panes
+            .as_ref()
+            .is_some_and(|panes| matches!(panes.tree(), crate::layout::Tree::Split { .. }))
+        {
             self.markdown_modes.get(&pane).copied()
         } else {
             self.markdown_mode
@@ -289,9 +294,10 @@ impl OpenTab {
             .map(|_| panes.focused())
             .or_else(|| panes.bodies().first().map(|(id, _)| *id));
         let mode = mirrored.and_then(|id| modes.get(&id).copied());
+        let divided = panes.ids().len() > 1;
         let mut tab = Self::from_panes(panes)?;
         tab.markdown_mode = mode;
-        if tab.panes.is_some() {
+        if divided {
             tab.markdown_modes = modes;
         }
         Some(tab)

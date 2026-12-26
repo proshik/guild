@@ -1205,10 +1205,10 @@ impl Root {
             let mode = tab.markdown_mode;
             let modes = tab.markdown_modes.clone();
             let divided = panes.ids().len() > 1;
-            let made = if !divided {
-                self.restore_shows(seat, path, tab.shows, cx)
+            let made = if tab.panes.is_some() {
+                self.restore_panes(seat, path, &panes, cx)
             } else {
-                self.restore_divided(seat, path, &panes, cx)
+                self.restore_shows(seat, path, tab.shows, cx)
             };
             // `adopt` landed it in the area the stage has focused — this
             // one — unless a tab of this seat was already in front; the
@@ -1290,8 +1290,8 @@ impl Root {
         self.tabs.get(before).map(|made| made.id)
     }
 
-    /// Bring back a divided tab — M12.8: its division, fractions and
-    /// focus as written, each pane's body brought back by the same
+    /// Restore the saved pane IDs even in a tab with no division: a retained
+    /// job may still target its only pane. Each pane's body is brought back by the same
     /// `restore_*` a tab of one pane is and moved into its pane. A pane
     /// whose body cannot come back stays empty (decision 13), and a tab
     /// none of whose panes came back is not made at all (invariant 3).
@@ -1301,7 +1301,7 @@ impl Root {
     /// and a save in the middle of a restore writes every project not yet
     /// restored back with no tabs. Nor does a tab showing nothing ever
     /// stand in `Root.tabs`, even for a moment.
-    fn restore_divided(
+    fn restore_panes(
         &mut self,
         seat: Seat,
         path: &Path,

@@ -624,7 +624,11 @@ impl Root {
             let cover = self.server_overlay_cover(&target, cx)?;
             return self.request_native_terminal(
                 *id,
-                guild_session::server::client::NativeJobAction::Show { target, cover },
+                guild_session::server::client::NativeJobAction::Show {
+                    expected_target: Some(target.clone()),
+                    target,
+                    cover,
+                },
                 cx,
             );
         }
@@ -755,14 +759,18 @@ impl Root {
         if !self.terminal_target_exists(&target) {
             return Err("Select an existing pane first".into());
         }
-        if self.terminal_jobs.server_job(id).is_some() {
+        if let Some((_, job)) = self.terminal_jobs.server_job(id) {
             if !self.overlay_may_open(&target) {
                 return Err("The terminal is delivering a managed prompt".into());
             }
             let cover = self.server_overlay_cover(&target, cx)?;
             return self.request_native_terminal(
                 *id,
-                guild_session::server::client::NativeJobAction::Show { target, cover },
+                guild_session::server::client::NativeJobAction::Show {
+                    expected_target: job.receipt.target.clone(),
+                    target,
+                    cover,
+                },
                 cx,
             );
         }

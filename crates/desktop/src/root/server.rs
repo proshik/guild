@@ -3880,9 +3880,88 @@ mod tests {
         );
         assert!(replacement.read_with(cx, |root, _| root.active_groups.since(&group).is_none()));
         drop(pi_view);
-        replacement.update(cx, |root, cx| root.restore_tab(codex.terminal.session, cx));
+        replacement.update(cx, |root, cx| {
+            root.restore_tab(codex.terminal.session, cx);
+            root.restore_tab(reporting, cx);
+        });
         assert_overlays(&replacement, cx);
-        replacement.update(cx, |root, cx| root.stop_every_process(cx));
+        use guild_session::{overlay::Target, server::client::NativeJobAction};
+        let job_id = Uuid::parse_str(job).unwrap();
+        let owner = serde_json::from_value::<SessionId>(receipt["owner"].clone()).unwrap();
+        let (pane, stream) = until(
+            || {
+                replacement.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    let tab = root
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.session() == Some(codex.terminal.session))?;
+                    root.live_server_caller(codex.terminal.session, cx)?;
+                    let (_, job) = root.terminal_jobs.server_job(&job_id)?;
+                    Some((tab.panes.focused(), job.terminal?))
+                })
+            },
+            "Codex pane or retained stream not attached",
+        );
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, cx| {
+                replacement.update(cx, |root, cx| {
+                    root.reattach_terminal_job(&job_id, Target::Pane(pane), window, cx)
+                        .unwrap();
+                });
+            })
+            .unwrap();
+        let check_pane = |desktop: &gpui::Entity<crate::Root>,
+                          visible: bool,
+                          cx: &mut gpui::TestAppContext| {
+            until(
+                || {
+                    desktop.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let (_, row) = root.terminal_jobs.server_job(&job_id)?;
+                        assert_eq!((row.receipt.owner, row.terminal), (owner, Some(stream)));
+                        if row.receipt.target != Some(Target::Pane(pane)) {
+                            return None;
+                        }
+                        let holders: Vec<_> = root
+                            .tabs
+                            .iter()
+                            .filter(|tab| tab.panes.ids().contains(&pane))
+                            .collect();
+                        assert_eq!(holders.len(), 1, "retained job lost its single-pane target");
+                        assert_eq!(
+                            holders[0].panes.body_of(pane)?.session(),
+                            Some(codex.terminal.session)
+                        );
+                        let overlay = root.overlays.get(&format!("terminal-{job_id}"))?;
+                        assert_eq!(overlay.target, Target::Pane(pane));
+                        assert_eq!(overlay.owner, owner.to_string());
+                        if overlay.visible != visible {
+                            return None;
+                        }
+                        if visible {
+                            let view = root.terminal_jobs.terminal(&job_id)?.read(cx);
+                            let screen = view.server_view()?.snapshot().screen?;
+                            if !screen
+                                .rows
+                                .iter()
+                                .any(|row| row.plain_text().contains("public-job-output"))
+                            {
+                                return None;
+                            }
+                        }
+                        Some(())
+                    })
+                },
+                "native job was not projected onto its saved pane",
+            );
+        };
+        check_pane(&replacement, true, cx);
+        replacement.update(cx, |root, cx| {
+            root.store_tabs();
+            root.stop_every_process(cx);
+        });
         drop(replacement);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
 
@@ -3924,9 +4003,16 @@ mod tests {
                 root.window_focused = false;
                 root.set_sound_player(sound);
                 root.attach_test_hooks(&hooks);
-                root.restore_tab(pi_id, cx);
-                root.restore_tab(reporting, cx);
+                root.restore_tabs(cx);
             });
+            check_pane(&restored, pass == 0, cx);
+            if pass == 0 {
+                restored.update(cx, |root, cx| {
+                    root.request_native_terminal(job_id, NativeJobAction::Hide, cx)
+                        .unwrap()
+                });
+                check_pane(&restored, false, cx);
+            }
             for (target, text, turns) in [
                 (pi, "pi-final-output", 3),
                 (&claude, "claude-final-output", 1),

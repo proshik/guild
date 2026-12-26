@@ -1312,6 +1312,16 @@ fn a_tab_of_one_pane_is_written_as_m12_5_wrote_it() {
 }
 
 #[test]
+fn a_saved_single_pane_keeps_its_identity_through_filtering_and_reload() {
+    let panes = Panes::one(Shows::Settings);
+    let tab = OpenTab::from_panes(panes.clone()).unwrap();
+    let wire = serde_json::to_value(&tab).unwrap();
+    assert_eq!(wire["shows"], "settings");
+    let back: OpenTab = serde_json::from_value(wire).unwrap();
+    assert_eq!(back.keeping(|_| true).unwrap().panes_or_one(), panes);
+}
+
+#[test]
 fn a_divided_tab_mirrors_its_focused_pane_for_an_older_build() {
     let mut panes = Panes::one(Shows::Settings);
     let second = panes.split(panes.focused(), Axis::Vertical).unwrap();

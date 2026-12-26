@@ -221,6 +221,7 @@ impl Jobs {
                     attachment: request.attachment,
                     job,
                     action: NativeJobAction::Show {
+                        expected_target: viewer.target.clone(),
                         target: request.request.target,
                         cover: request.request.cover,
                     },
@@ -510,8 +511,12 @@ impl Jobs {
         let NativeAccess { job, action, .. } = access;
         let receipt = self.book.get(&job).ok_or(REFUSED)?;
         match action {
-            NativeJobAction::Show { target, cover } => {
-                if !self.streams.contains_key(&job) {
+            NativeJobAction::Show {
+                expected_target,
+                target,
+                cover,
+            } => {
+                if !self.streams.contains_key(&job) || receipt.target != expected_target {
                     return Err(REFUSED);
                 }
                 self.authorize_presentation(terminals, cover, &target)?;

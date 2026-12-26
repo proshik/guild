@@ -76,6 +76,7 @@ pub struct JobView {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum NativeJobAction {
     Show {
+        expected_target: Option<crate::overlay::Target>,
         target: crate::overlay::Target,
         cover: Option<TerminalId>,
     },

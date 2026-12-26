@@ -6,8 +6,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod queue;
 mod store;
-pub(crate) use store::Store;
+pub(crate) use queue::Queue;
+pub(crate) use store::{Snapshot, Store};
 #[cfg(test)]
 mod tests;
 

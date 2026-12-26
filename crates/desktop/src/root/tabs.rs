@@ -85,6 +85,7 @@ pub(crate) enum Lost {
 /// not written down at all.
 fn shows_of(body: &Body) -> Option<Shows> {
     Some(match body {
+        Body::Scratch { .. } => return None,
         Body::Settings { .. } => Shows::Settings,
         Body::Process { run } => Shows::Process { run: *run },
         // **A tab under a dependency's root is not written down.**
@@ -2203,9 +2204,16 @@ impl Root {
 
     /// Close what `target` names, with no question — the walk has asked.
     pub(crate) fn close_target(&mut self, target: CloseTarget, cx: &mut Context<Root>) {
+        let blanks=self.tabs.iter().filter(|t|t.id==target.tab()).flat_map(|t|t.panes.bodies()).filter_map(|(pane,body)|match body {
+            Body::Scratch {tab,..} if !matches!(target,CloseTarget::Pane(_,other) if other!=pane)=>Some(tab.clone()),
+            _=>None,
+        }).collect::<Vec<_>>();
         match target {
             CloseTarget::Tab(tab) => self.close_tab(tab, cx),
             CloseTarget::Pane(tab, pane) => self.close_pane(tab, pane, cx),
+        }
+        for view in blanks {
+            self.remove_blank(&view, cx);
         }
     }
 

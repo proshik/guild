@@ -347,11 +347,16 @@ formats. Private tests exercise real files and Root; no test-only public API.
 
 ### Task 2: Editing and creation
 
-- [ ] Route `Named` actions, `view/menu/strip.rs` and `Holds::Scratch` through
+- [x] Route `Named` actions, `view/menu/strip.rs` and `Holds::Scratch` through
   `root/scratches.rs`. Open `Body::Scratch` with `FileTab` from a `Snapshot`;
   share by ID. Connect ordered storage jobs, debounce, Save All, editor focus,
   EN/RU and `view/scratches.rs`. Verify no-seat refusal, Plain Text, language
   picker, Quick Note, cancellation, two seats, local Find and service isolation.
+
+The untouched-blank guard and background identity capture land with creation:
+otherwise the first usable editor would leave disposable files behind and the
+scope key would require filesystem access on the UI thread. The store uses
+`flock` through the existing libc dependency for the workspace Rust version.
 
 ### Task 3: Lifecycle
 

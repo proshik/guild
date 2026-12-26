@@ -93,7 +93,6 @@ mod review_activity;
 pub mod root;
 pub mod run;
 pub mod scale;
-#[cfg(test)]
 mod scratch;
 pub mod search;
 pub mod search_tree;
@@ -276,6 +275,7 @@ pub struct Root {
     /// with nothing typed" are different states, and a flag lets a query
     /// outlive the popup and filter a list the person did not filter.
     picker: Option<root::picker::Open>,
+    scratches: root::scratches::State,
     /// The Settings page's right column, which scrolls.
     ///
     /// Until M5.11 it did not, and the Keymap — one row per action — ran
@@ -1120,6 +1120,10 @@ impl Tab {
 /// Terminal and Broken carry session identity; other content has none.
 /// Asking a pane for its session can therefore honestly answer `None`.
 pub(crate) enum Body {
+    Scratch {
+        id: scratch::ScratchId,
+        tab: gpui::Entity<file_tab::FileTab>,
+    },
     /// The real Claude Code in a pseudo-terminal.
     Terminal {
         session: SessionId,
@@ -1353,6 +1357,7 @@ impl Root {
             main_window: None,
             start_size,
             picker: None,
+            scratches: Default::default(),
             settings_group_positions: Default::default(),
             network_check: Default::default(),
             settings_query: String::new(),

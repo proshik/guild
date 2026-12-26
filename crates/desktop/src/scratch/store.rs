@@ -26,7 +26,8 @@ pub(crate) struct Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        let _ = self.directory.unlock();
+        // SAFETY: the descriptor is held by this store until after unlock.
+        unsafe { libc::flock(self.directory.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -131,6 +132,14 @@ impl Store {
         if !state.is_absolute() {
             return Err(unsafe_path());
         }
+        if !state.try_exists()? {
+            let existing = state
+                .ancestors()
+                .find(|p| p.exists())
+                .ok_or_else(unsafe_path)?;
+            outside_git(&existing.canonicalize()?)?;
+            fs::create_dir_all(state)?;
+        }
         let parent = state.canonicalize()?;
         outside_git(&parent)?;
         let path = parent.join("scratches");
@@ -165,7 +174,8 @@ impl Store {
             return Err(unsafe_path());
         }
         outside_git(&path)?;
-        directory.try_lock().map_err(io::Error::from)?;
+        // SAFETY: the open directory pins this lock across catalog replacements.
+        checked(unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })?;
         let index = read_at(&directory, INDEX)?;
         let catalog: Catalog = serde_json::from_slice(&index.bytes)?;
         if !catalog.valid() {

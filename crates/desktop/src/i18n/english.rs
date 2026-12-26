@@ -10,6 +10,18 @@ use super::Text;
 
 pub(super) fn english(text: Text) -> &'static str {
     match text {
+        Text::NewScratchFile => "New Scratch File…",
+        Text::NewPlainScratch => "New Plain Scratch",
+        Text::QuickNote => "Quick Note",
+        Text::ScratchFailure => "Scratch not saved. Check storage and retry, or duplicate the text",
+        Text::ScratchUnavailable => {
+            "Scratch storage is unavailable. Check access and keep it outside Git"
+        }
+        Text::ScratchLanguage => "Search languages or extensions",
+        Text::ScratchPlain => "Plain Text",
+        Text::ScratchRecent => "Recent",
+        Text::ScratchCreateHint => "↑ ↓  Select language     ↵  Create     Esc  Cancel",
+        Text::ScratchNothing => "No matches",
         Text::CommitSelectionChanged => {
             "Selection changed. Reopen the menu to act on the current group."
         }

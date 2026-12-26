@@ -127,6 +127,7 @@ pub mod release_notes;
 pub(crate) mod resize;
 pub mod run;
 pub mod satellite;
+mod scratches;
 pub mod search;
 pub mod servers;
 pub(crate) mod session_server;

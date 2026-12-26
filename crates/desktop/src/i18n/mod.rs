@@ -58,6 +58,16 @@ macro_rules! labels {
 }
 
 labels! {
+    NewScratchFile,
+    NewPlainScratch,
+    QuickNote,
+    ScratchFailure,
+    ScratchUnavailable,
+    ScratchLanguage,
+    ScratchPlain,
+    ScratchRecent,
+    ScratchCreateHint,
+    ScratchNothing,
     CommitSelectionChanged,
     CommitRollbackMixed,
     CommitAddMixed,

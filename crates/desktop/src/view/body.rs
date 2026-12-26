@@ -257,6 +257,11 @@ impl Root {
                     ))
                     .into_any_element()
             }
+            Body::Scratch { tab: view, .. } => div()
+                .flex_1()
+                .min_h_0()
+                .child(view.clone())
+                .into_any_element(),
             Body::Diff { tab: view, .. } => div()
                 .flex_1()
                 .min_h_0()

@@ -50,6 +50,7 @@ pub mod recent_files;
 pub mod render;
 pub mod run;
 pub mod satellites;
+pub(crate) mod scratches;
 pub mod search;
 pub(crate) mod server;
 pub(crate) mod session_page;

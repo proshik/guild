@@ -99,14 +99,25 @@ impl Root {
             return;
         };
         cx.spawn(async move |root, cx| {
-            let answer = cx
+            let (answer, key) = cx
                 .background_executor()
-                .spawn(async move { crate::repository_settings::resolve_repository(&path) })
+                .spawn(async move {
+                    let answer = crate::repository_settings::resolve_repository(&path);
+                    let key = answer
+                        .as_ref()
+                        .ok()
+                        .and_then(crate::scratch::Repository::of);
+                    (answer, key)
+                })
                 .await;
             let _ = root.update(cx, |root, cx| {
                 root.scoped_settings.loading.remove(&project);
                 if root.scoped_settings.stopped || root.desk.project(project).is_none() {
                     return;
+                }
+                root.scratches.repositories.remove(&project);
+                if let Some(key) = key {
+                    root.scratches.repositories.insert(project, key);
                 }
                 root.scoped_settings
                     .identities

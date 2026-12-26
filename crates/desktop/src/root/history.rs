@@ -548,7 +548,7 @@ impl Root {
                 let at = editor.read(cx).cursor_position();
                 Front::File(Place::new(path.clone(), at.line, at.character))
             }
-            Some(Body::File { .. }) => return None,
+            Some(Body::File { .. } | Body::Scratch { .. }) => return None,
             Some(
                 Body::Terminal { session, .. }
                 | Body::Broken { session, .. }

@@ -48,6 +48,15 @@ pub fn ordered_new_tab(available: &[HarnessKind], order: &[DefaultTab]) -> Vec<E
         .collect()
 }
 
+pub(super) fn append_scratches(entries: &mut Vec<Entry>) {
+    entries.extend([
+        Entry::Separator,
+        Entry::Item(Text::NewScratchFile, Deed::Action(Named::NewScratchFile)),
+        Entry::Item(Text::NewPlainScratch, Deed::Action(Named::NewPlainScratch)),
+        Entry::Item(Text::QuickNote, Deed::Action(Named::QuickNote)),
+    ]);
+}
+
 /// The chevron over the tabs: each tab the strip cannot show, by its name
 /// and its file's icon when a file stands behind it.
 ///

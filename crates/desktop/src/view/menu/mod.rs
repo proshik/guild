@@ -1223,7 +1223,12 @@ impl crate::Root {
                 return sessions::filter_entries(&self.session_filter, projects);
             }
             Target::NewTab { available } => {
-                return strip::ordered_new_tab(available, &self.settings.tab_launcher_order());
+                let mut entries =
+                    strip::ordered_new_tab(available, &self.settings.tab_launcher_order());
+                if !self.tab_launcher.visible && self.active_seat().is_some() {
+                    strip::append_scratches(&mut entries);
+                }
+                return entries;
             }
             Target::HiddenTabs(tabs) => return strip::hidden_tabs(tabs),
             Target::DockHead { dock, folded } => return dock::dock_head(*dock, folded),
@@ -1972,6 +1977,7 @@ impl crate::Root {
                     trailing,
                 };
                 let row = if !sub
+                    && matches!(deed, Deed::NewTab(_))
                     && self
                         .context_menu
                         .as_ref()

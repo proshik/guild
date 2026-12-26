@@ -283,13 +283,22 @@ impl Root {
 
     /// `cmd-s`: the tab in front, when it is a file.
     pub(crate) fn save_active_file(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab {
+        if let Some(Body::Scratch { tab, .. }) = self.active_body() {
+            tab.update(cx, |file, cx| file.save_scratch(cx));
+        } else if let Some(tab) = self.active_tab {
             let _ = self.save_file(tab, cx);
         }
     }
 
     /// `cmd-alt-s`: every dirty file, each failure its own notice.
     pub(crate) fn save_all_files(&mut self, cx: &mut Context<Self>) {
+        for body in self.tabs.iter().flat_map(Tab::bodies) {
+            if let Body::Scratch { tab, .. } = body
+                && tab.read(cx).is_dirty()
+            {
+                tab.update(cx, |file, cx| file.save_scratch(cx));
+            }
+        }
         for tab in self.dirty_file_tabs(None, cx) {
             for view in self.file_views(tab) {
                 if view.read(cx).is_dirty() {
@@ -1147,7 +1156,7 @@ impl Root {
         let look = self.file_look();
         let ui = self.ui();
         for body in self.tabs.iter().flat_map(Tab::bodies) {
-            if let Body::File { tab: view, .. } = body {
+            if let Body::File { tab: view, .. } | Body::Scratch { tab: view, .. } = body {
                 let look = look.clone();
                 view.update(cx, |file, cx| file.restyle(look, ui, cx));
             }

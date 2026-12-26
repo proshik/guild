@@ -71,6 +71,28 @@ impl Root {
                 view.read(cx).mark(),
             ));
         }
+        if let Body::Scratch { id, tab: view } = face {
+            let file = view.read(cx);
+            let name = if *id == crate::scratch::NOTE {
+                ui.text(Text::QuickNote).to_owned()
+            } else {
+                file.name()
+            };
+            let stem = crate::icons::for_file(
+                &format!(
+                    "scratch.{}",
+                    crate::scratch::suffix(file.language().map_or("text", |l| l.name))
+                ),
+                crate::icons::Palette::from(theme.kind),
+            );
+            return Some((
+                Kind::File,
+                Status::Idle,
+                Some(name),
+                Some(stem),
+                file.mark(),
+            ));
+        }
         if let Body::Annotate { path, .. } = face {
             let name = path
                 .file_name()

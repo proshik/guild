@@ -726,7 +726,7 @@ impl Root {
     fn render_file_facts(&self, cx: &mut Context<Root>) -> Option<gpui::AnyElement> {
         let theme = self.theme;
         let ui = self.ui();
-        let Some(Body::File { tab, .. }) = self.active_body() else {
+        let Some(Body::File { tab, .. } | Body::Scratch { tab, .. }) = self.active_body() else {
             return None;
         };
         // **An ordinary read.** What took the window down for the diff

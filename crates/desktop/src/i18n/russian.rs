@@ -6,6 +6,20 @@ use super::Text;
 
 pub(super) fn russian(text: Text) -> &'static str {
     match text {
+        Text::NewScratchFile => "Новый черновик…",
+        Text::NewPlainScratch => "Новый текстовый черновик",
+        Text::QuickNote => "Быстрая заметка",
+        Text::ScratchFailure => {
+            "Черновик не сохранён. Проверьте хранилище и повторите или создайте копию"
+        }
+        Text::ScratchUnavailable => {
+            "Хранилище черновиков недоступно. Проверьте доступ и расположение вне Git"
+        }
+        Text::ScratchLanguage => "Поиск языка или расширения",
+        Text::ScratchPlain => "Обычный текст",
+        Text::ScratchRecent => "Недавние",
+        Text::ScratchCreateHint => "↑ ↓  Выбрать язык     ↵  Создать     Esc  Отмена",
+        Text::ScratchNothing => "Нет совпадений",
         Text::CommitSelectionChanged => "Выбор изменился. Откройте меню заново для текущей группы.",
         Text::CommitRollbackMixed => {
             "Выберите только отслеживаемые файлы без конфликтов. Ничего не изменено."

@@ -168,6 +168,9 @@ actions!(
         SelectOpenApp,
         /// Create a project: a new directory, then open it.
         NewProject,
+        NewScratchFile,
+        NewPlainScratch,
+        QuickNote,
         GetFromVersionControl,
         /// Close the active project.
         CloseProject,
@@ -510,6 +513,8 @@ fn defaults() -> Vec<(&'static str, keymap::Named)> {
         ("ctrl-cmd-shift-w", Named::CloseArea),
         ("cmd-o", Named::OpenSelectedApp),
         ("cmd-shift-n", Named::NewProject),
+        ("cmd-alt-shift-n", Named::NewScratchFile),
+        ("ctrl-cmd-n", Named::QuickNote),
         // The approved Open In pair; AddProject and GoToFile remain remappable.
         ("cmd-shift-o", Named::SelectOpenApp),
         ("cmd-alt-shift-o", Named::RecentProjects),
@@ -1509,6 +1514,8 @@ mod tests {
         // a person who wanted a tab by keyboard has `cmd-1`…`cmd-9`.
         //
         const STROKELESS: &[keymap::Named] = &[
+            // The picker and Quick Note have shortcuts; other scratch commands are menu actions.
+            keymap::Named::NewPlainScratch,
             keymap::Named::IncludeSelectedChanges, // Customizable; Space retains the list toggle convention.
             keymap::Named::StageHunk, // GLD-026: the person chose no default stroke; the keymap can bind it.
             keymap::Named::UnstageHunk, // The same choice as StageHunk.

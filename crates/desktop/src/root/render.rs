@@ -605,6 +605,7 @@ impl Render for Root {
             .map(|root| self.bind_run(root, cx))
             .map(|root| self.bind_navigation(root, cx))
             .map(|root| self.bind_recent_files(root, cx))
+            .map(|root| self.bind_scratches(root, cx))
             .map(|root| self.bind_everywhere(root, cx))
             .map(|root| self.bind_find_in_files(root, cx))
             .map(|root| self.bind_panels(root, cx))

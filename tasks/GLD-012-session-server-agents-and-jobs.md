@@ -45,7 +45,7 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 
 ## Acceptance
 
-- [ ] WHEN the window reloads while the server runs THEN every agent's
+- [x] WHEN the window reloads while the server runs THEN every agent's
       status, kind, unread state, turn count and conversation identity are
       as before, and no completion is chimed twice or lost.
 - [ ] WHEN a supported managed harness starts or resumes THEN the server
@@ -55,7 +55,7 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 - [x] WHEN `GUILD_HOOK_SOCKET` is set on a managed launch THEN the hook
       reaches the server. Unknown, stale or misbound provenance is refused;
       the person's hook settings are not modified.
-- [ ] WHEN Desktop detaches or reloads THEN the Claude IDE adapter retains
+- [x] WHEN Desktop detaches or reloads THEN the Claude IDE adapter retains
       the exact port set at agent launch. With no eligible local window it
       refuses, including a parked diff from the old window lifetime. No
       remote IDE routing, no server TCP listener and no write by Guild.
@@ -67,18 +67,18 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 - [x] WHEN a session opens an overlay with `guild overlay open` and the
       window then reloads THEN the overlay is still there with its title,
       content and hidden or shown state, and a terminal overlay still shows
-      its job's output. Today the board is window-local and such an overlay
-      is lost (`docs/overlays.md`).
-- [ ] WHEN more than one client is subscribed to a session THEN each sees
-      its overlays and an update from the session reaches all of them;
-      showing or hiding in one is seen in the others. Focus, geometry and
-      scrolling are per client. A terminal overlay references its
-      authorized job's stream, without copying it. Hiding does not cancel.
-      The 64-surface and 1 MiB caps hold on the server. Several observers
-      of one terminal arrive in GLD-015; this is the model they draw.
+      its job's output.
+- [x] The server holds one overlay board with session-scoped updates and
+      shared visibility. Focus, geometry and scrolling stay local. A terminal
+      overlay references its authorized job's stream, without copying it.
+      Hiding does not cancel. The 64-surface and 1 MiB caps hold on the server.
 - [x] `docs/runtime-ownership.md` and `docs/overlays.md` say what the server
-      owns and what the
-      window still owns.
+      owns and what the window still owns.
+
+**GLD-015 cross-check, not exercised here:** WHEN more than one client is
+subscribed to a session THEN each sees its overlays and an update from the
+session reaches all of them; showing or hiding in one is seen in the others.
+Focus, geometry and scrolling are independent on the two clients.
 
 ### Acceptance evidence at `aca33dc`
 
@@ -92,64 +92,80 @@ and `after-{claude,codex,opencode,pi}.png` in that directory. The isolated
 window and fixture tabs were closed. No live provider calls were made on this
 revision; the earlier real-CLI run below is evidence for `8bdfc9c` only.
 
-1. **Status and chimes — partial.** The socket/PTY fixture verified the
-   projected question kind, completion while detached, saved turn, unread
-   state, one notification and explicit Seen after writer replacement. It
-   verified draining a confirmed notification at orderly quit through a sound
-   callback. `notification_reply_can_be_recovered_without_advancing_unread_state`
-   verified recovery of the original notification receipt without advancing
-   either cursor again. For native acceptance, complete one fixture turn while
-   Desktop is detached, reopen and compare status, kind, turn count and unread
-   state, then observe exactly one native chime and no repeat on a second
-   reopen. A receipt and orderly quit do not prove crash-atomic sound; neither
-   server crash recovery nor playback after receipt expiry is promised.
+For the native IDE, audio and Terminal Jobs checks, the parent built an
+isolated, ad-hoc signed debug bundle with `scripts/bundle.sh`, ran
+`codesign --verify --deep --strict` and verified the `guild-ide` signature.
+Build info reported `01f9b3d` with the overlay test change still uncommitted.
+The production code matched `aca33dc`; this was not a clean release build.
+The IDE fixture was in `/private/tmp/gld012-ide.BTa8PKMY`; audio and job
+artifacts are in `/private/tmp/gld012-panel.bDjbG6a5`. The managed Claude
+stand-in used its own `GUILD_SESSION` and the explicit socket of the test
+Desktop. Neither fixture called a provider. Both were closed after the checks.
+
+1. **Status and chimes — verified across orderly reloads.** The socket/PTY
+   fixture covered question kind, detached completion, turn count, unread
+   state, explicit Seen and draining a confirmed chime at quit.
+   `notification_reply_can_be_recovered_without_advancing_unread_state`
+   recovered the original RPC receipt without advancing either cursor again.
+   In the native window, Claude showed a question in the background with Codex
+   in front, then finished its turn after Cmd+Q. `pmset` recorded one distinct
+   `audio-out` assertion for the first replacement Desktop (PID 42788) and
+   none for the second (PID 43712) after another Cmd+Q. The green unread mark
+   remained on both restores. See `audio-first.txt`, `audio-second.txt`,
+   `first-audio-restore.png` and `second-audio-restore.png`. This does not
+   guarantee atomic playback across a crash or after receipt expiry.
 2. **Managed launch and resume — partial.** The native run proved fresh menu
    launches and reattachment, not stopped resume. Socket/PTY and public CLI
    fixtures proved protected stopped Claude/Codex recovery, sealed Pi recovery,
    refusal without exact identity and positive quiescence, and original receipt
    lookup rather than another spawn. OpenCode foreign-holder refusal passed.
-   Run `cargo test -p guild-desktop --lib isolated_server_resumes_stopped_opencode_without_other_holders -- --ignored`
-   with private state on an isolated host with no external OpenCode holder;
-   verify the original conversation resumes exactly once. Do not change the
-   holder or its guard on the current host.
+   **Only remaining GLD-012 check:** positive stopped OpenCode resume. The
+   unrelated holder was still running at acceptance. The user will close it;
+   leave it and the guard alone. Once no external holder remains, run
+   `cargo test -p guild-desktop --lib isolated_server_resumes_stopped_opencode_without_other_holders -- --ignored`
+   in a fresh private test environment and verify that the original
+   conversation resumes exactly once. `just check` skips this opt-in case.
 3. **Hooks — verified.** Managed stand-ins exercised the server hook endpoint;
    control fixtures rejected unknown, stale and mismatched provenance. Launch
    uses Guild-owned settings under private state, not the person's hook files.
-4. **Claude IDE — partial.** `server_ide_keeps_its_port_and_refuses_a_parked_diff_after_detach`
-   used real loopback WebSocket traffic and a replacement qualified Desktop on
-   the same port; it rejected an unqualified peer and the old parked diff.
-   Accepting a new diff did not write the file. The listener is in the local
-   adapter, not `guild-server`. Build and verify a signed app bundle without
-   installing it, then use an isolated window and local IDE fixture to open a
-   native diff, detach with it parked, and verify same-port reconnect, refusal
-   of the old diff and `FILE_SAVED` without a Guild write on a new diff.
+4. **Claude IDE — verified.** The parent connected a real WebSocket using the
+   isolated IDE lock. Cmd+Q returned `DIFF_REJECTED` for the parked proposal.
+   The replacement window used the same port, `57559`. Apply on a fresh
+   proposal returned `FILE_SAVED`, while `project/original.txt` still contained
+   `before` (see `parked.png` and `fresh.png`). The loopback test
+   `server_ide_keeps_its_port_and_refuses_a_parked_diff_after_detach` also
+   rejected an unqualified peer. Only the local adapter listens on TCP;
+   `guild-server` uses Unix IPC and does not route IDE calls remotely.
 5. **Managed live input — verified.** The guarded-input and socket fixtures
    covered stale epochs, unresolved permission despite OSC Done, foreign
    holders and overlay coverage. The public Codex CLI fixture verified exact
    bracketed paste bytes and no turn-start evidence until a fresh launch-bound
    hook and matching rollout record appeared. No real model was needed.
-6. **Terminal jobs — verified through the APIs.** The private RPC and real
-   `guild` fixtures saw the same job ID, one launch, the original receipt and
-   the retained stream through hide, detach and exit. The workflow regression
-   observed the original completion once even with an older running reply.
-   Native release and archive-only launch were verified through the qualified
-   protocol, not window gestures. In an isolated native window, start a fixture
-   job, show/hide/reopen it, then open its saved archive and release completed
-   output; compare the stream and receipt and confirm no provider starts.
-7. **Overlay retention — verified with the follow-up fixture.** Public
-   `guild overlay open` created two text overlays, then `guild overlay hide`
-   hid one. `isolated_managed_server_tabs_reattach_all_four_harnesses` verified
+6. **Terminal jobs — verified through the APIs and native panel.** The private
+   RPC and `guild` fixtures recovered one job ID, receipt and stream across
+   detach. Workflow observed the completion once despite an older running
+   reply. In Terminal Jobs the CLI-started job stayed Running while hidden.
+   Show output restored `native-job-output`; the job reached `Exited (7)`.
+   Open run launched only `fixture-viewer (archive)`, which exited with 0.
+   The original launch count stayed at one. After two restarts, This worktree
+   showed both exit codes and Show output returned the retained output.
+   Delete saved output kept `Exited (7)` with `Saved output deleted`. See
+   `panel.png`, `panel-exit.png`, `worktree-jobs.png`, `release-menu-all.png`
+   and `released-final.png`.
+7. **Overlay retention — verified with the follow-up fixture.** The public
+   CLI opened a text overlay, hid it and opened a second one.
+   `isolated_managed_server_tabs_reattach_all_four_harnesses` verified
    the distinct titles, exact text and both visibility flags before detach and
    on the replacement Desktop, without issuing another overlay command.
    The pre-existing job fixtures retained the same authorized PTY stream
    without cancelling it on hide. No production change was needed. Targeted
    log: `/tmp/g012-suite-diagnosis.IZ9OOxFf/gld012-visible-overlay.QXRx6EhA/test.log` (0).
-8. **Shared overlays — partial.** Server control fixtures verified the
-   64-surface and 1 MiB limits, retained board state and same-stream job
-   references. One replacement attachment does not prove simultaneous
-   subscribers. With the GLD-015 observer path, subscribe two clients to the
-   same fixture session, verify updates and show/hide on both, and move focus,
-   resize and scroll one without changing the other or interrupting the job.
+8. **Shared overlay model — verified for GLD-012.** Server control fixtures
+   verified the 64-surface and 1 MiB limits, session ownership, retained
+   visibility and job stream identity. `guild_session::overlay::Overlay`
+   carries text or a job ID, not focus, geometry or scroll state. Those belong
+   to the Desktop view. Replacement attachments test the same board in
+   sequence, not the simultaneous observers in GLD-015.
 9. **Ownership documentation — verified.** `docs/runtime-ownership.md` and
    `docs/overlays.md` describe the server and Desktop split. Unreleased records
    the user-visible behavior change. No new lasting decision beyond decision
@@ -161,7 +177,9 @@ crate boundaries and all workspace suites. Desktop library: 1,129 passed;
 Desktop integration: 1,563; server control: 44; session integration: 672;
 terminal: 110. Log:
 `/tmp/g012-suite-diagnosis.IZ9OOxFf/gld012-final-head.GpwhiNGf/test.log`.
-The successful run does not explain the earlier full-suite timing failures.
+The isolated full suite also passed on clean `43c84f7` with the expanded
+public overlay fixture (`/tmp/g012-suite-diagnosis.IZ9OOxFf/gld012-visible-overlay-head.zFeuBKZ4/test.log`, exit 0).
+These runs do not explain the earlier full-suite timing failures.
 
 ## Design
 
@@ -193,7 +211,7 @@ visibility shared, presentation local, and terminal output on its job stream.
       quiescence is unproven, and one process after a lost reply with real
       disposable sockets and PTYs. Run the new cases red before implementing;
       rerun GLD-011 terminal and existing managed-launch tests, then commit.
-- [ ] **Hooks, status and managed input.** Move admission from `hooks/` and
+- [x] **Hooks, status and managed input.** Move admission from `hooks/` and
       status ownership from `root/status.rs` to the server; Desktop consumes
       the projection. First pin stale/misbound hook rejection, status/turn and
       unread restoration, no lost or duplicate chime, and an input epoch
@@ -204,7 +222,7 @@ visibility shared, presentation local, and terminal output on its job stream.
       parked diff refusing after detach and unqualified clients failing; then
       implement and verify with a real loopback connection, the same port and
       a replacement Desktop. Check that Guild does not write the file; commit.
-- [ ] **Terminal jobs and overlays.** Route the existing Desktop entry points
+- [x] **Terminal jobs and overlays.** Route the existing Desktop entry points
       in `root/terminal_jobs.rs` and `root/overlay.rs` to server-owned records.
       First pin receipt recovery, hide without cancel, shared visibility,
       per-client presentation and both overlay limits. Implement, rerun these
@@ -216,7 +234,10 @@ visibility shared, presentation local, and terminal output on its job stream.
       isolated dev window. Record any change to decision 61 in
       `docs/decisions.md`, or record that none arose. Commit the verified result.
 
-### Implementation checkpoint
+### Historical implementation checkpoints
+
+Open items below describe the revision at that checkpoint. The acceptance
+record above reflects the later checks.
 
 - After `0db6db6`, a public `guild terminal start` initially refused the
   experimental backend (`desktop-job-red.Rgbj4Zqs`, 101). The same fixture

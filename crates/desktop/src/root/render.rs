@@ -215,6 +215,7 @@ impl Render for Root {
             || self.panel_terminal_find_takes_focus(window, cx)
             || crate::text_field::focused(window, cx)
             || gpui_component::WindowExt::has_focused_input(window, cx)
+            || self.lifetime.focus.as_ref().is_some_and(|f| f.is_focused(window))
             || self.action_bar_holds_focus(window, cx)
             || self.update_branch_focus.is_focused(window)
             || self.update_settings.holds_focus(window, cx)

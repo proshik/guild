@@ -618,6 +618,11 @@ impl Root {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut gpui::App) + 'static,
     ) -> bool {
+        if super::server::writing_lifetime(cx) {
+            self.warn(self.ui().text(Text::LifetimeSaving).into());
+            cx.notify();
+            return false;
+        }
         if self.pending_workspace_move.is_some()
             || !self.desk.recovering_workspace_receipt().is_empty()
         {

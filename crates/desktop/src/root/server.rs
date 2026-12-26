@@ -261,6 +261,9 @@ pub(crate) fn quit_after_backend_cleanup(cx: &mut App) -> bool {
     if !needs_quit_cleanup(cx) {
         return false;
     }
+    if writing_lifetime(cx) {
+        return true;
+    }
     let backend = cx.global_mut::<Backend>();
     if !backend.draining {
         backend.draining = true;
@@ -675,9 +678,6 @@ impl crate::Root {
                     .update(cx, |root, cx| {
                         if matches!(connection(cx), Some(Connection::Running { .. })) {
                             root.session_server_recovery = false;
-                            if effective_lifetime(cx).is_some() {
-                                root.lifetime.pending = false;
-                            }
                         }
                         cx.notify();
                     })
@@ -731,34 +731,78 @@ pub(crate) fn initial_lifetime(cx: &App) -> LifetimeChoice {
         .unwrap_or_default()
 }
 
-type EffectiveLifetime = Arc<Mutex<Option<(Uuid, Saved)>>>;
+#[derive(Default)]
+struct LifetimeState {
+    writing: bool,
+    pending: Option<Saved>,
+    effective: Option<(Uuid, Saved)>,
+}
+
+impl LifetimeState {
+    fn observe(&mut self, effective: Option<(Uuid, Saved)>) {
+        self.effective = effective;
+        if effective.is_some_and(|(_, saved)| self.pending == Some(saved)) {
+            self.pending = None;
+        }
+    }
+}
+
+type EffectiveLifetime = Arc<Mutex<LifetimeState>>;
+
+fn lifetime_state(cx: &App) -> Option<std::sync::MutexGuard<'_, LifetimeState>> {
+    Some(
+        cx.try_global::<Backend>()?
+            .worker
+            .as_ref()?
+            .lifetime
+            .lock()
+            .unwrap(),
+    )
+}
+
+pub(super) fn writing_lifetime(cx: &App) -> bool {
+    lifetime_state(cx).is_some_and(|state| state.writing)
+}
+
+pub(crate) fn pending_lifetime(cx: &App) -> Option<Saved> {
+    lifetime_state(cx)?.pending
+}
 
 pub(crate) fn effective_lifetime(cx: &App) -> Option<(Uuid, Saved)> {
-    let worker = cx.try_global::<Backend>()?.worker.as_ref()?;
-    let value = *worker.lifetime.lock().unwrap();
-    value.filter(|(boot,_)|matches!(connection(cx),Some(Connection::Running{boot:current}) if current==*boot))
+    let (boot, saved) = lifetime_state(cx)?.effective?;
+    matches!(connection(cx), Some(Connection::Running { boot: current }) if current == boot)
+        .then_some((boot, saved))
 }
 
 pub(crate) fn save_lifetime(
     cx: &App,
     choice: LifetimeChoice,
-) -> Result<oneshot::Receiver<Result<Saved, String>>, String> {
-    let (boot, _) = effective_lifetime(cx).ok_or(UNAVAILABLE)?;
+) -> Result<gpui::Task<Result<Saved, String>>, String> {
+    effective_lifetime(cx).ok_or(UNAVAILABLE)?;
     let backend = cx.global::<Backend>();
-    let worker = backend.worker.as_ref().ok_or(UNAVAILABLE)?;
-    let permit = worker
-        .notifications
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or(UNAVAILABLE)?;
-    request(cx, |answer| Request::Lifetime {
-        boot,
-        writer: backend.startup.writer.clone(),
-        choice,
-        answer,
-        _permit: permit,
-    })
+    let lifetime = backend.worker.as_ref().ok_or(UNAVAILABLE)?.lifetime.clone();
+    let mut state = lifetime.lock().unwrap();
+    if backend.draining || state.writing || state.pending.is_some() {
+        return Err(UNAVAILABLE.into());
+    }
+    state.writing = true;
+    drop(state);
+    let writer = backend.startup.writer.clone();
+    let directory = backend.startup.state.clone();
+    Ok(cx.background_executor().spawn(async move {
+        let result = writer.set_lifetime(choice);
+        // A directory sync can fail after rename. Never repeat the write.
+        let published = result
+            .as_ref()
+            .ok()
+            .copied()
+            .or_else(|| directory.lifetime().ok().filter(|s| s.choice == choice));
+        let mut state = lifetime.lock().unwrap();
+        state.writing = false;
+        state.pending =
+            published.filter(|s| !state.effective.is_some_and(|(_, current)| current == *s));
+        result.map_err(|e| e.to_string())
+    }))
 }
 
 struct Activation {
@@ -809,6 +853,18 @@ impl Worker {
         writer: Uuid,
         connected: Option<InitialConnection>,
     ) -> io::Result<Self> {
+        let (worker, actor) = Self::pair(state, writer, connected);
+        std::thread::Builder::new()
+            .name("guild-desktop-session-server".into())
+            .spawn(move || actor.run())?;
+        Ok(worker)
+    }
+
+    fn pair(
+        state: StateDirectory,
+        writer: Uuid,
+        connected: Option<InitialConnection>,
+    ) -> (Self, Actor) {
         let (requests, inbox) = mpsc::sync_channel(128);
         let stopping = Arc::new(AtomicBool::new(false));
         let connection = Arc::new(Mutex::new(None));
@@ -840,10 +896,7 @@ impl Worker {
             live_lookups: Vec::new(),
             ide: ide.clone(),
         };
-        std::thread::Builder::new()
-            .name("guild-desktop-session-server".into())
-            .spawn(move || worker.run())?;
-        Ok(Self {
+        let handle = Self {
             activation,
             lifetime,
             notifications,
@@ -855,7 +908,8 @@ impl Worker {
             ide,
             stopping,
             connection,
-        })
+        };
+        (handle, worker)
     }
 
     fn open(&self, session: SessionId, command: Option<Command>) -> Result<Remote, String> {
@@ -1015,13 +1069,6 @@ pub(crate) fn job_screen(cx: &App, boot: Uuid, terminal: TerminalId) -> Result<R
 }
 
 enum Request {
-    Lifetime {
-        boot: Uuid,
-        writer: Arc<DesktopWriter>,
-        choice: LifetimeChoice,
-        answer: ResultSender<Saved>,
-        _permit: NotificationPermit,
-    },
     Job(Uuid, JobRequest, JobAnswer),
     JobScreen(Uuid, TerminalId, Arc<Slot>),
     Overlay(TextOverlay, CommandAnswer),
@@ -1879,6 +1926,18 @@ impl Actor {
             }
             if let Some(connected) = client.as_mut() {
                 let checked = (|| {
+                    let pending = {
+                        let state = self.lifetime.lock().unwrap();
+                        state.effective.and(state.pending)
+                    };
+                    if let Some(saved) = pending {
+                        connected.apply_lifetime(saved)?;
+                        self.lifetime
+                            .lock()
+                            .unwrap()
+                            .observe(Some((connected.endpoint().boot, saved)));
+                        self.report.send_modify(|_| {});
+                    }
                     if Instant::now() >= heartbeat {
                         let ack = self
                             .activation
@@ -1968,7 +2027,7 @@ impl Actor {
 
     fn stale(&mut self, diagnostic: Option<String>) {
         *self.activation.lock().unwrap() = None;
-        *self.lifetime.lock().unwrap() = None;
+        self.lifetime.lock().unwrap().observe(None);
         self.ide.lock().unwrap().disconnect();
         for view in &mut self.views {
             *view.slot.active.lock().unwrap() = None;
@@ -2026,7 +2085,7 @@ impl Actor {
                     } else {
                         None
                     };
-                    *self.lifetime.lock().unwrap() = effective;
+                    self.lifetime.lock().unwrap().observe(effective);
                     return Ok(client);
                 }
                 Err(Error::Io(error))
@@ -2275,40 +2334,6 @@ impl Actor {
 
     fn handle(&mut self, client: &mut Option<Client>, request: Request) -> Result<(), Error> {
         match request {
-            Request::Lifetime {
-                boot,
-                writer,
-                choice,
-                answer,
-                _permit,
-            } => {
-                let Some(client) = client.as_mut().filter(|c| {
-                    c.endpoint().boot == boot
-                        && self
-                            .lifetime
-                            .lock()
-                            .unwrap()
-                            .is_some_and(|(id, _)| id == boot)
-                }) else {
-                    let _ = answer.send(Err(UNAVAILABLE.into()));
-                    return Ok(());
-                };
-                let saved = match writer.set_lifetime(choice) {
-                    Ok(saved) => saved,
-                    Err(e) => {
-                        let _ = answer.send(Err(e.to_string()));
-                        // The directory sync can fail after rename. Reconcile by read on reconnect.
-                        if self.state.lifetime().is_ok_and(|s| s.choice == choice) {
-                            return Err(e.into());
-                        }
-                        return Ok(());
-                    }
-                };
-                let applied = client.apply_lifetime(saved);
-                *self.lifetime.lock().unwrap() = applied.is_ok().then_some((boot, saved));
-                let _ = answer.send(Ok(saved));
-                applied?;
-            }
             Request::Job(boot, job, answer) => {
                 return self.run_job_request(client.as_mut(), boot, job, answer);
             }
@@ -2948,6 +2973,191 @@ mod tests {
     use crate::terminal::view::{self, Look};
     use portable_pty::CommandBuilder;
 
+    #[gpui::test]
+    fn custom_lifetime_keys_and_quit_with_a_stalled_connection(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, px};
+        use guild_session::server::lifetime::Unit;
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::custom_lifetime_keys_and_quit_with_a_stalled_connection"
+        )) {
+            return;
+        }
+        let state = StateDirectory::open(&crate::paths::state_dir()).unwrap();
+        state
+            .writer()
+            .unwrap()
+            .set_mode(Mode::ExperimentalServer)
+            .unwrap();
+        let startup = DesktopStartup::qualify(state.path()).unwrap();
+        let (worker, actor) = Worker::pair(state.clone(), startup.writer.generation(), None);
+        let boot = Uuid::new_v4();
+        actor.report.send_replace(Connection::Running { boot });
+        actor
+            .lifetime
+            .lock()
+            .unwrap()
+            .observe(Some((boot, Saved::default())));
+        let mut root = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            crate::editor::init(cx);
+            crate::actions::install(cx);
+            cx.set_global(Backend {
+                startup,
+                next_mode: Some(Mode::ExperimentalServer),
+                writing_mode: false,
+                checking_runtime: false,
+                worker: Some(worker),
+                error: None,
+                runtime: None,
+                receipts: vec![],
+                views: vec![],
+                draining: false,
+            });
+            let entity =
+                cx.new(|cx| crate::Root::diagnostic(Default::default(), state.path().into(), cx));
+            entity.update(cx, |root, cx| {
+                root.isolated_render = true;
+                root.open_settings_at(crate::view::settings::Section::Terminal, cx);
+            });
+            root = Some(entity.clone());
+            gpui_component::Root::new(entity, window, cx)
+        });
+        let root = root.unwrap();
+        cx.simulate_resize(gpui::size(px(1160.), px(900.)));
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            cx.run_until_parked();
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        };
+        let draft = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| root.read(cx).lifetime.draft.clone())
+        };
+        use crate::view::settings::choices::Value as Setting;
+        cx.update(|_, cx| {
+            root.update(cx, |root, cx| {
+                assert_eq!(root.settings_choices(Setting::Lifetime(None)).len(), 5);
+                root.take_setting(Setting::Lifetime(None), cx);
+                root.take_setting(Setting::LifetimeUnit(Unit::Hours), cx);
+                assert_eq!(root.lifetime.draft, Some(("1".into(), Unit::Hours)));
+                assert_eq!(
+                    state.lifetime().unwrap(),
+                    Saved::default(),
+                    "editing is not Apply"
+                );
+                root.take_setting(Setting::Lifetime(Some(LifetimeChoice::Hour)), cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(draft(cx), None);
+        let hour = state.lifetime().unwrap();
+        assert_eq!(hour.choice, LifetimeChoice::Hour);
+        actor.lifetime.lock().unwrap().observe(Some((boot, hour)));
+        actor.report.send_modify(|_| {});
+        click(cx, "setting-lifetime");
+        click(cx, "menu-item-3");
+        cx.simulate_keystrokes("cmd-a 0 enter");
+        assert_eq!(draft(cx), Some(("0".into(), Unit::Hours)));
+        cx.simulate_keystrokes("cmd-a 1 2 escape");
+        assert_eq!(draft(cx), None);
+        click(cx, "setting-lifetime");
+        click(cx, "menu-item-3");
+        cx.simulate_keystrokes("cmd-a 2 4");
+        click(cx, "lifetime-unit");
+        click(cx, "menu-item-2");
+        assert_eq!(draft(cx), Some(("24".into(), Unit::Days)));
+        assert_eq!(state.lifetime().unwrap(), hour);
+        assert!(
+            cx.update(|window, cx| crate::text_field::focused(window, cx)),
+            "field lost focus"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let saved = state.lifetime().unwrap();
+        assert_eq!(Some(saved.choice), LifetimeChoice::custom("24", Unit::Days));
+        assert_eq!(draft(cx), None);
+        assert_eq!(cx.update(|_, cx| pending_lifetime(cx)), Some(saved));
+        let observe = |observed: Option<Saved>| {
+            actor
+                .lifetime
+                .lock()
+                .unwrap()
+                .observe(observed.map(|saved| (boot, saved)));
+            actor.report.send_replace(if observed.is_some() {
+                Connection::Running { boot }
+            } else {
+                Connection::Connecting
+            });
+        };
+        observe(Some(saved));
+        observe(None);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| pending_lifetime(cx)),
+            None,
+            "an ACK followed by disconnect is not pending"
+        );
+        observe(Some(saved));
+        let file = state.path().join("server-lifetime.json");
+        let previous = file.with_extension("previous");
+        std::fs::rename(&file, &previous).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let never = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                root.update(cx, |root, cx| {
+                    root.take_setting(
+                        crate::view::settings::choices::Value::Lifetime(Some(
+                            LifetimeChoice::Never,
+                        )),
+                        cx,
+                    );
+                    assert!(writing_lifetime(cx));
+                    assert!(
+                        !root.may_close_window(window, cx),
+                        "quit accepted an unsaved timeout"
+                    );
+                    assert!(quit_after_backend_cleanup(cx));
+                    assert!(!cx.global::<Backend>().draining);
+                })
+            });
+            cx.run_until_parked();
+            assert!(!cx.update(|_, cx| writing_lifetime(cx)));
+        };
+        never(cx);
+        assert_eq!(cx.update(|_, cx| pending_lifetime(cx)), None);
+        assert_eq!(
+            cx.update(|_, cx| effective_lifetime(cx)),
+            Some((boot, saved))
+        );
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&previous, &file).unwrap();
+        assert_eq!(state.lifetime().unwrap(), saved);
+        never(cx);
+        let committed = state.lifetime().unwrap();
+        assert_eq!(committed.choice, LifetimeChoice::Never);
+        observe(None);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| pending_lifetime(cx)), Some(committed));
+        assert!(
+            cx.update(|window, cx| root.update(cx, |root, cx| root.may_close_window(window, cx)))
+        );
+        observe(Some(committed));
+        assert_eq!(cx.update(|_, cx| pending_lifetime(cx)), None);
+        assert_eq!(state.lifetime().unwrap(), committed);
+        cx.run_until_parked();
+        click(cx, "setting-lifetime");
+        click(cx, "menu-item-3");
+        cx.simulate_keystrokes("cmd-a 4 2");
+        click(cx, "apply-lifetime");
+        assert_eq!(
+            Some(state.lifetime().unwrap().choice),
+            LifetimeChoice::custom("42", Unit::Minutes)
+        );
+    }
+
     #[test]
     fn an_unconfirmed_open_reconciles_only_its_own_session_on_the_original_boot() {
         use guild_session::server::client::Entry;
@@ -3205,10 +3415,7 @@ mod tests {
         let mut desk = Desk::default();
         let project = desk.open_in(desk.active_workspace(), &checkout);
         desk.look_at(Some(project), None);
-        let first = cx.update(|cx| {
-            DesktopStartup::qualify(state.path()).unwrap().install(cx);
-            cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
-        });
+        cx.update(|cx| DesktopStartup::qualify(state.path()).unwrap().install(cx));
         let boot = until(
             || {
                 cx.update(|cx| match connection(cx) {
@@ -3218,34 +3425,22 @@ mod tests {
             },
             "Desktop did not attach to the fixture server",
         );
-        use crate::view::settings::choices::Value as Setting;
-        use guild_session::server::lifetime::Unit;
-        first.update(cx, |root, cx| {
-            assert_eq!(root.settings_choices(Setting::Lifetime(None)).len(), 5);
-            root.take_setting(Setting::Lifetime(None), cx);
-            root.take_setting(Setting::LifetimeUnit(Unit::Hours), cx);
-            assert_eq!(root.lifetime.draft, Some(("1".into(), Unit::Hours)));
-            assert_eq!(
-                state.lifetime().unwrap(),
-                Saved::default(),
-                "editing is not Apply"
-            );
-            root.take_setting(Setting::Lifetime(Some(LifetimeChoice::Hour)), cx);
-        });
+        // Run the deterministic disk task before Root subscribes to the OS worker's watch.
+        let write = cx.update(|cx| save_lifetime(cx, LifetimeChoice::Hour).unwrap());
+        cx.run_until_parked();
         let saved = until(
             || {
-                first.update(cx, |root, cx| {
-                    effective_lifetime(cx).filter(|(id, saved)| {
-                        *id == boot
-                            && saved.choice == LifetimeChoice::Hour
-                            && root.lifetime.draft.is_none()
-                    })
+                cx.update(|cx| {
+                    effective_lifetime(cx)
+                        .filter(|(id, saved)| *id == boot && saved.choice == LifetimeChoice::Hour)
                 })
             },
             "lifetime not acknowledged",
         )
         .1;
+        drop(write);
         assert_eq!(state.lifetime().unwrap(), saved);
+        let first = cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx));
         let runs = [
             Runs::Claude(SessionMode::Terminal),
             Runs::Codex(SessionMode::Terminal),

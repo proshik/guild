@@ -9,21 +9,23 @@ use guild_session::server::{
 #[derive(Default)]
 pub(crate) struct Lifetime {
     pub draft: Option<(String, Unit)>,
+    pub(crate) focus: Option<gpui::FocusHandle>,
     saving: Option<Choice>,
     saved: Option<Saved>,
-    pub(crate) pending: bool,
 }
 
 impl Root {
     fn lifetime_choice(&self, cx: &gpui::App) -> Choice {
         self.lifetime
             .saving
+            .or_else(|| server::pending_lifetime(cx).map(|s| s.choice))
             .or_else(|| server::effective_lifetime(cx).map(|(_, s)| s.choice))
             .or_else(|| self.lifetime.saved.map(|s| s.choice))
             .unwrap_or_else(|| server::initial_lifetime(cx))
     }
     fn lifetime_editable(&self, cx: &gpui::App) -> bool {
         self.lifetime.saving.is_none()
+            && server::pending_lifetime(cx).is_none()
             && server::effective_lifetime(cx).is_some()
             && !server::changing_backend(cx)
     }
@@ -34,12 +36,11 @@ impl Root {
         if server::modes(cx).0 != Some(Mode::ExperimentalServer) {
             return Text::LifetimeNext;
         }
+        if server::pending_lifetime(cx).is_some() {
+            return Text::LifetimePending;
+        }
         if server::effective_lifetime(cx).is_none() {
-            return if self.lifetime.pending {
-                Text::LifetimePending
-            } else {
-                Text::LifetimeOffline
-            };
+            return Text::LifetimeOffline;
         }
         if let Some((ref value, unit)) = self.lifetime.draft {
             return if Choice::custom(value, unit).is_some() {
@@ -93,13 +94,11 @@ impl Root {
             let _ = root.update(cx, |root, cx| {
                 root.lifetime.saving = None;
                 match result {
-                    Ok(Ok(saved)) => {
-                        root.lifetime.pending = server::effective_lifetime(cx).is_none();
+                    Ok(saved) => {
                         root.lifetime.saved = Some(saved);
                         root.lifetime.draft = None;
                     }
-                    Ok(Err(e)) => root.fail(e),
-                    Err(_) => root.fail(root.ui().text(Text::LifetimeOffline).into()),
+                    Err(e) => root.fail(e),
                 }
                 cx.notify();
             });
@@ -150,6 +149,9 @@ impl Root {
                     }
                 }),
             )
+            .when_some(self.lifetime.focus.as_ref(), |field, focus| {
+                field.focus(focus)
+            })
             .disabled(!enabled)
             .on_key(cx.listener(|r, event: &gpui::KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
@@ -190,6 +192,7 @@ impl Root {
                         self.ui().text(Text::PushTargetApply).into(),
                         true,
                     )
+                    .debug_selector(|| "apply-lifetime".into())
                     .when(!valid || !enabled, |b| b.opacity(0.5))
                     .when(valid && enabled, |b| {
                         b.on_click(cx.listener(|r, _, _, cx| r.apply_lifetime_draft(cx)))

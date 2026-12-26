@@ -2807,6 +2807,39 @@ fn a_saved_lifetime_applies_to_this_boot_and_survives_desktop_loss() {
         );
         let mut desktop = connect(socket);
         assert_eq!(hello(&mut desktop)["endpoint"]["boot"], *boot);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        // Lose the response to a different durable choice, then detach again
+        // immediately after rename, before the owner has received Never.
+        let hour = writer
+            .set_lifetime(guild_session::server::lifetime::Choice::Hour)
+            .unwrap();
+        let request = json!({"jsonrpc":"2.0","id":6,"method":"server.applyLifetime","params":{
+            "attachment":attached["attachment"],"boot":boot,"operation":operation(&attached),"saved":hour
+        }});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        assert!(!std::io::BufRead::fill_buf(&mut desktop).unwrap().is_empty());
+        drop(desktop);
+        let mut desktop = connect(socket);
+        assert_eq!(hello(&mut desktop)["endpoint"]["boot"], *boot);
+        let again = desktop_attachment(&mut desktop, writer.generation());
+        let observed = result(call(
+            &mut desktop,
+            7,
+            "server.lifetime",
+            json!({"attachment":again["attachment"],"boot":boot}),
+        ));
+        assert_eq!(observed, json!(hour));
+        let committed = writer
+            .set_lifetime(guild_session::server::lifetime::Choice::Never)
+            .unwrap();
+        drop(desktop);
+        assert_eq!(
+            ended.recv_timeout(GRACE * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let mut desktop = connect(socket);
+        assert_eq!(hello(&mut desktop)["endpoint"]["boot"], *boot);
+        assert_eq!(state.lifetime().unwrap(), committed);
         let attached = call(
             &mut desktop,
             2,
@@ -2814,6 +2847,15 @@ fn a_saved_lifetime_applies_to_this_boot_and_survives_desktop_loss() {
             json!({"writer": writer.generation()}),
         )["result"]
             .clone();
+        assert_eq!(
+            result(call(
+                &mut desktop,
+                8,
+                "server.lifetime",
+                json!({"attachment":attached["attachment"], "boot":boot})
+            )),
+            json!(committed)
+        );
         let inventory = result(call(
             &mut desktop,
             3,

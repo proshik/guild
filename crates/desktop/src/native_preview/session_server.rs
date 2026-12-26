@@ -121,6 +121,7 @@ pub fn run(from_menu: bool) -> anyhow::Result<()> {
                     },
                     |window, cx| {
                         if manual {
+                            root.update(cx, |root, cx| root.watch_manual_server(window, cx));
                             let asking = root.clone();
                             window.on_window_should_close(cx, move |window, cx| {
                                 asking.update(cx, |root, cx| root.may_close_window(window, cx))

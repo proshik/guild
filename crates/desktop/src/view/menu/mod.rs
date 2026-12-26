@@ -2422,7 +2422,16 @@ impl crate::Root {
             Deed::Setting(crate::view::settings::choices::Value::TerminalMode(Some(mode))) => {
                 self.choose_terminal_mode(mode, window, cx);
             }
-            Deed::Setting(value) => self.take_setting(value, cx),
+            Deed::Setting(value) => {
+                use crate::view::settings::choices::Value;
+                self.take_setting(value, cx);
+                if matches!(value, Value::LifetimeUnit(_) | Value::Lifetime(None))
+                    && self.lifetime.draft.is_some()
+                {
+                    let focus = self.lifetime.focus.get_or_insert_with(|| cx.focus_handle());
+                    window.focus(focus, cx);
+                }
+            }
             Deed::ProjectSort(mode) => {
                 if let Target::ProjectSort { workspace } = target
                     && self.desk.set_project_sort(*workspace, mode)

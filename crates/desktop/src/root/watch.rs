@@ -14,6 +14,15 @@ impl Root {
     /// Start asking the watchers, on the window's clock. Once, from the
     /// first render: applying a batch to a file tab needs the window.
     pub(crate) fn start_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_window(window, cx, false);
+    }
+
+    #[cfg(any(test, feature = "native-policy-probe"))]
+    pub(crate) fn watch_manual_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_window(window, cx, true);
+    }
+
+    fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>, manual: bool) {
         if self.watching {
             return;
         }
@@ -23,8 +32,14 @@ impl Root {
             .spawn(cx, async move |cx| {
                 loop {
                     let alive = cx.update(|window, cx| {
-                        root.update(cx, |root, cx| root.apply_batches(window, cx))
-                            .is_ok()
+                        root.update(cx, |root, cx| {
+                            root.apply_batches(window, cx);
+                            // Diagnostic roots skip the production integration loop, including quit.
+                            if manual {
+                                root.settle_quit(window, cx);
+                            }
+                        })
+                        .is_ok()
                     });
                     if !matches!(alive, Ok(true)) {
                         return;

@@ -28,7 +28,7 @@ impl Clock {
             default,
             idle: Some(published),
             read: None,
-            next_read: Some(published),
+            next_read: None,
         }
     }
     fn read(state: &StateDirectory) -> Option<Saved> {
@@ -209,6 +209,13 @@ mod tests {
         writer.set_lifetime(Choice::Never).unwrap();
         let start = Instant::now();
         let mut clock = Clock::new(&state, super::super::GRACE_PERIOD, start);
+        assert!(!clock.poll(&state, start));
+        assert!(
+            clock.read.is_none(),
+            "do not probe the first writer's lease at publication"
+        );
+        clock.attach();
+        clock.detach(start);
         clock.poll(&state, start);
         await_read(&clock);
         clock.attach();

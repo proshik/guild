@@ -472,8 +472,31 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::TerminalModeNext => "При следующем запуске",
         Text::TerminalModeUnknown => "Недоступен",
         Text::TerminalModeLimit => {
-            "В серверном режиме агенты продолжают работать после перезапуска окна. Автоматический ввод агентам, задания терминала и зависящие от них шаги недоступны."
+            "В серверном режиме агенты и терминалы могут работать после выхода из Guild. Для запуска команд и панели терминала нужен автономный режим."
         }
+        Text::Lifetime => "Остановить сервер через",
+        Text::LifetimeHint => {
+            "Отсчёт начинается после отключения последнего клиента. Повторное подключение отменяет таймер."
+        }
+        Text::LifetimeNext => "Чтобы изменить срок, откройте Guild заново в серверном режиме.",
+        Text::LifetimeIndefinite => {
+            "Агенты и терминалы работают, пока вы не остановите сервер из строки меню."
+        }
+        Text::LifetimeEdit => "Enter — сохранить, Escape — отменить.",
+        Text::LifetimeInvalid => "Введите целое число больше нуля.",
+        Text::LifetimeSaving => "Сохраняем новый срок…",
+        Text::LifetimeOffline => "Чтобы изменить срок, подключитесь к серверу сессий.",
+        Text::LifetimePending => {
+            "Сохранено, но сервер ещё не подтвердил изменение. Может действовать прежний срок."
+        }
+        Text::LifetimeMinute => "1 минута",
+        Text::LifetimeHour => "1 час",
+        Text::LifetimeDay => "1 день",
+        Text::LifetimeCustom => "Свой срок",
+        Text::LifetimeNever => "Никогда",
+        Text::LifetimeMinutes => "Минуты",
+        Text::LifetimeHours => "Часы",
+        Text::LifetimeDays => "Дни",
         Text::TerminalSwitchServer => "Перейти на экспериментальный сервер?",
         Text::TerminalSwitchStandalone => "Перейти в автономный режим?",
         Text::TerminalSwitchEmbeddedHint => {

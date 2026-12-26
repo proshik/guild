@@ -90,6 +90,7 @@ impl Root {
             Setting::UiSize => Text::UiFontSizeHint,
             Setting::CodeFont => Text::CodeFontHint,
             Setting::TerminalMode => Text::TerminalModeHint,
+            Setting::Lifetime => Text::LifetimeHint,
             Setting::TerminalFont => Text::TerminalFontHint,
             Setting::TerminalSize => Text::FontSizeHint,
             Setting::DevelopmentWorkflows => Text::DevelopmentWorkflowsHint,
@@ -142,6 +143,14 @@ impl Root {
         let theme = self.theme;
         let mut groups: Vec<(Section, Text, Vec<gpui::AnyElement>)> = Vec::new();
         for setting in self.visible_settings(chosen) {
+            if setting == Setting::Lifetime {
+                let (active, next) = crate::root::server::modes(cx);
+                if ![active, next].contains(&Some(
+                    guild_session::server::local::Mode::ExperimentalServer,
+                )) {
+                    continue;
+                }
+            }
             let (section, group, title, key) = setting.info();
             if groups
                 .last()
@@ -192,9 +201,19 @@ impl Root {
                             .child(
                                 div()
                                     .text_size(theme::size::META)
-                                    .text_color(rgb(theme.text.tertiary))
+                                    .text_color(rgb(
+                                        if setting == Setting::Lifetime
+                                            && self.lifetime_hint(cx) == Text::LifetimeInvalid
+                                        {
+                                            theme.accent.rust
+                                        } else {
+                                            theme.text.tertiary
+                                        },
+                                    ))
                                     .child(if setting == Setting::TerminalMode {
                                         self.terminal_mode_hint(cx)
+                                    } else if setting == Setting::Lifetime {
+                                        self.ui().text(self.lifetime_hint(cx)).into()
                                     } else {
                                         self.setting_hint(setting)
                                     }),
@@ -527,6 +546,7 @@ impl Root {
             }
             Setting::UiFont => self.render_font_button(crate::fonts::Which::Ui, cx),
             Setting::CodeFont => self.render_font_choice(crate::fonts::Which::Code, cx),
+            Setting::Lifetime => self.lifetime_control(cx),
             Setting::TerminalMode => self.settings_choice(
                 "setting-terminal-mode",
                 super::choices::Value::TerminalMode(crate::root::server::modes(cx).1),

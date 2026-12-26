@@ -46,6 +46,7 @@ const BUNDLE_REPLACEMENT_WAIT: Duration = Duration::from_secs(75);
 
 /// State qualification takes place before reading any writable preferences.
 pub struct DesktopStartup {
+    initial_lifetime: LifetimeChoice,
     state: StateDirectory,
     writer: Arc<DesktopWriter>,
     mode: Result<Mode, io::Error>,
@@ -58,9 +59,11 @@ impl DesktopStartup {
         let state = StateDirectory::open(path)?;
         let writer = state.writer()?;
         let mode = writer.mode();
+        let initial_lifetime = state.lifetime().unwrap_or_default().choice;
         let runtime = matches!(mode, Ok(Mode::Standalone)).then(|| state.runtime());
         Ok(Self {
             state,
+            initial_lifetime,
             writer: Arc::new(writer),
             mode,
             runtime,
@@ -660,6 +663,12 @@ type JobInventory = Arc<Mutex<Option<JobSnapshot>>>;
 
 type NotificationPermit = mpsc::Sender<std::convert::Infallible>;
 type NotificationGate = Arc<Mutex<Option<NotificationPermit>>>;
+
+pub(crate) fn initial_lifetime(cx: &App) -> LifetimeChoice {
+    cx.try_global::<Backend>()
+        .map(|b| b.startup.initial_lifetime)
+        .unwrap_or_default()
+}
 
 type EffectiveLifetime = Arc<Mutex<Option<(Uuid, Saved)>>>;
 
@@ -2990,12 +2999,34 @@ mod tests {
             },
             "Desktop did not attach to the fixture server",
         );
-        let choice = guild_session::server::lifetime::Choice::Hour;
-        let mut changed = cx.update(|cx| save_lifetime(cx, choice).unwrap());
-        let saved = until(|| changed.try_recv().ok(), "lifetime not acknowledged").unwrap();
-        assert_eq!(saved.choice, choice);
+        use crate::view::settings::choices::Value as Setting;
+        use guild_session::server::lifetime::Unit;
+        first.update(cx, |root, cx| {
+            assert_eq!(root.settings_choices(Setting::Lifetime(None)).len(), 5);
+            root.take_setting(Setting::Lifetime(None), cx);
+            root.take_setting(Setting::LifetimeUnit(Unit::Hours), cx);
+            assert_eq!(root.lifetime.draft, Some(("1".into(), Unit::Hours)));
+            assert_eq!(
+                state.lifetime().unwrap(),
+                Saved::default(),
+                "editing is not Apply"
+            );
+            root.take_setting(Setting::Lifetime(Some(LifetimeChoice::Hour)), cx);
+        });
+        let saved = until(
+            || {
+                first.update(cx, |root, cx| {
+                    effective_lifetime(cx).filter(|(id, saved)| {
+                        *id == boot
+                            && saved.choice == LifetimeChoice::Hour
+                            && root.lifetime.draft.is_none()
+                    })
+                })
+            },
+            "lifetime not acknowledged",
+        )
+        .1;
         assert_eq!(state.lifetime().unwrap(), saved);
-        assert_eq!(cx.update(|cx| effective_lifetime(cx)), Some((boot, saved)));
         let runs = [
             Runs::Claude(SessionMode::Terminal),
             Runs::Codex(SessionMode::Terminal),

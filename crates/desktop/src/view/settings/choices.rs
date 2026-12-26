@@ -5,6 +5,7 @@ use crate::view::menu::{Anchor, Choice, Deed, Entry, Label, Mark, Target};
 use crate::{Root, theme};
 use gpui::prelude::*;
 use gpui::{Context, div, rgb};
+use guild_session::server::lifetime::{Choice as Lifetime, Unit};
 use guild_session::{DefaultTab, DiffView, Language, PermissionMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum Value {
     Permission(PermissionMode),
     Diff(DiffView),
     Markdown(guild_session::markdown::Mode),
+    Lifetime(Option<Lifetime>),
+    LifetimeUnit(Unit),
     TerminalMode(Option<guild_session::server::local::Mode>),
     UpdateSource(guild_session::update::Source),
     UpdateChannel(guild_session::update::Channel),
@@ -65,6 +68,20 @@ impl Value {
             .into_iter()
             .map(Self::Permission)
             .collect(),
+            Self::Lifetime(_) => [
+                Some(Lifetime::Minute),
+                Some(Lifetime::Hour),
+                Some(Lifetime::Day),
+                None,
+                Some(Lifetime::Never),
+            ]
+            .into_iter()
+            .map(Self::Lifetime)
+            .collect(),
+            Self::LifetimeUnit(_) => [Unit::Minutes, Unit::Hours, Unit::Days]
+                .into_iter()
+                .map(Self::LifetimeUnit)
+                .collect(),
             Self::TerminalMode(_) => [
                 guild_session::server::local::Mode::Standalone,
                 guild_session::server::local::Mode::ExperimentalServer,
@@ -86,7 +103,7 @@ impl Value {
                 .collect(),
         }
     }
-    fn label(self, ui: crate::i18n::Ui) -> &'static str {
+    pub(super) fn label(self, ui: crate::i18n::Ui) -> &'static str {
         match self {
             Self::HarnessNetwork(_, route) => ui.text(match route {
                 guild_session::network::AgentRoute::Follow => Text::NetworkFollow,
@@ -110,6 +127,18 @@ impl Value {
             Self::Language(value) => value.endonym(),
             Self::Tab(value) => default_tab_label(ui, value),
             Self::Permission(value) => value.as_cli_value(),
+            Self::Lifetime(choice) => ui.text(match choice {
+                Some(Lifetime::Minute) => Text::LifetimeMinute,
+                Some(Lifetime::Hour) => Text::LifetimeHour,
+                Some(Lifetime::Day) => Text::LifetimeDay,
+                Some(Lifetime::Never) => Text::LifetimeNever,
+                _ => Text::LifetimeCustom,
+            }),
+            Self::LifetimeUnit(unit) => ui.text(match unit {
+                Unit::Minutes => Text::LifetimeMinutes,
+                Unit::Hours => Text::LifetimeHours,
+                Unit::Days => Text::LifetimeDays,
+            }),
             Self::TerminalMode(mode) => crate::view::session_server::mode_label(mode, ui),
             Self::Markdown(value) => ui.text(match value {
                 guild_session::markdown::Mode::Editor => Text::MarkdownEditor,
@@ -130,7 +159,11 @@ impl Root {
             .into_iter()
             .map(|value| {
                 Entry::Choice(Choice {
-                    label: Label::Named(value.label(self.ui()).to_owned()),
+                    label: Label::Named(if value == Value::Lifetime(None) {
+                        format!("{}…", value.label(self.ui()))
+                    } else {
+                        value.label(self.ui()).to_owned()
+                    }),
                     mark: match value {
                         Value::Tab(tab) => Mark::Harness(tab),
                         Value::TerminalMode(Some(
@@ -153,6 +186,8 @@ impl Root {
     }
     pub(crate) fn take_setting(&mut self, value: Value, cx: &mut Context<Self>) {
         match value {
+            Value::Lifetime(choice) => return self.choose_lifetime(choice, cx),
+            Value::LifetimeUnit(unit) => return self.choose_lifetime_unit(unit, cx),
             Value::TerminalMode(_) => return,
             Value::Network(value) => self.settings.network.mode = value,
             Value::HarnessNetwork(harness, route) => {

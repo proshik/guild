@@ -114,7 +114,10 @@ fn serve_owned(
             owner.paste = None;
         }
         owner.overlays.expire();
-        owner.terminals.tick();
+        owner.terminals.tick(|session| {
+            owner.overlays.close_session(session);
+            owner.jobs.sync_presentation(&owner.overlays);
+        });
         owner.jobs.tick(&mut owner.terminals, &mut owner.overlays);
         owner.settle_live();
         if let Some(attachment) = owner.interactive

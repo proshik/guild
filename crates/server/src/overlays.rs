@@ -149,6 +149,28 @@ impl Overlays {
         }
     }
 
+    pub(crate) fn close_session(&mut self, session: SessionId) {
+        if self
+            .upload
+            .as_ref()
+            .is_some_and(|upload| upload.terminal.session == session)
+        {
+            self.upload = None;
+        }
+        self.board.project_text(session, Vec::new());
+        self.job_scopes.retain(|job, scope| {
+            if *scope != Some(session) {
+                return true;
+            }
+            let id = format!("terminal-{job}");
+            if let Some(owner) = self.board.get(&id).map(|entry| entry.owner.clone()) {
+                self.board.close(&id, &owner).expect("current job overlay");
+            }
+            false
+        });
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub(crate) fn detach(&mut self) {
         self.upload = None;
     }

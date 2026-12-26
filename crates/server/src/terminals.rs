@@ -1064,7 +1064,7 @@ impl Terminals {
             });
     }
 
-    pub(crate) fn tick(&mut self) {
+    pub(crate) fn tick(&mut self, mut closed: impl FnMut(guild_session::SessionId)) {
         self.settle_failed_starts();
         let mut i = 0;
         while i < self.entries.len() {
@@ -1089,6 +1089,7 @@ impl Terminals {
                             self.board.forget(terminal.id.session);
                             self.agent_revision += 1;
                         }
+                        closed(terminal.id.session);
                         self.entries.remove(i);
                         self.revision += 1;
                         continue;
@@ -1277,7 +1278,7 @@ mod tests {
         failed.send(false).unwrap();
         terminals.entries[0].closing.as_mut().unwrap().receipt = Some(receipt);
         let closing_revision = terminals.revision;
-        terminals.tick();
+        terminals.tick(|_| panic!("unverified close retired session overlays"));
         assert!(terminals.entries[0].is_closing());
         assert!(terminals.entries[0].cleanup_unverified());
         assert_eq!(terminals.revision, closing_revision + 1);

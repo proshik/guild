@@ -1497,6 +1497,199 @@ fn a_hidden_job_survives_reattach_and_recovers_its_original_receipt() {
     });
 }
 
+fn fixture_shell(
+    desktop: &mut BufReader<UnixStream>,
+    attach: &Value,
+    cwd: &std::path::Path,
+    script: &str,
+) -> Value {
+    result(call(desktop, 3, "terminal.open", json!({
+        "attachment":attach["attachment"],"operation":operation(attach),
+        "command":{"name":"Owner","program":"/bin/sh","cwd":cwd,"geometry":[40,10],"args":["-c", script]}
+    })))["terminal"].clone()
+}
+
+fn fixture_job(
+    attach: &Value,
+    caller: &Value,
+    cwd: &std::path::Path,
+    id: &str,
+    script: &str,
+) -> Value {
+    json!({"attachment":attach["attachment"],"operation":operation(attach),
+        "caller":caller,"owner":caller["session"],"project":Uuid::new_v4(),
+        "spec":{"version":1,"request_id":id,"program":"/bin/sh","cwd":cwd,
+            "title":id,"target":{"kind":"session","id":caller["session"]},"args":["-c",script]}})
+}
+
+#[test]
+fn confirmed_close_releases_only_the_sessions_surfaces_and_keeps_job_output() {
+    with_server(|state, socket, _| {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attach = desktop_attachment(&mut desktop, writer.generation());
+        let owner = fixture_shell(
+            &mut desktop,
+            &attach,
+            &cwd,
+            "while [ ! -f end ]; do sleep .01; done",
+        );
+        let neighbor = fixture_shell(&mut desktop, &attach, &cwd, "read line");
+        let surface = |terminal: &Value, id: &str, total: usize| {
+            json!({"attachment":attach["attachment"],
+            "session":terminal["session"],"id":id,"title":"Text","total":total})
+        };
+        let keep = surface(&neighbor, "keep", 0);
+        result(call(&mut desktop, 4, "overlay.text.begin", keep.clone()));
+        let running = result(call(
+            &mut desktop,
+            5,
+            "job.start",
+            fixture_job(
+                &attach,
+                &owner,
+                &cwd,
+                "running",
+                "printf live-output; read line",
+            ),
+        ));
+        let saved = result(call(
+            &mut desktop,
+            6,
+            "job.start",
+            fixture_job(
+                &attach,
+                &owner,
+                &cwd,
+                "saved",
+                "printf saved-output; exit 7",
+            ),
+        ));
+        let jobs = || json!({"attachment":attach["attachment"],"offset":0});
+        let by = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let page = result(call(&mut desktop, 7, "job.list", jobs()));
+            if page["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["receipt"]["exit_code"] == 7)
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < by, "{page}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let build = surface(&owner, "build", 0);
+        result(call(&mut desktop, 8, "overlay.text.begin", build.clone()));
+        result(call(&mut desktop, 9, "overlay.hide", build.clone()));
+        for i in 0..60 {
+            result(call(
+                &mut desktop,
+                10,
+                "overlay.text.begin",
+                surface(&owner, &format!("owner-{i}"), 0),
+            ));
+        }
+        let refused = guild_session::server::rpc::ADMISSION_REFUSED;
+        assert_eq!(
+            call(
+                &mut desktop,
+                11,
+                "overlay.text.begin",
+                surface(&neighbor, "extra", 0)
+            )["error"]["code"],
+            refused
+        );
+        let pending = result(call(
+            &mut desktop,
+            12,
+            "overlay.text.begin",
+            surface(&owner, "pending", 1),
+        ));
+        std::fs::write(cwd.join("end"), []).unwrap();
+        let wait_owner = |desktop: &mut BufReader<UnixStream>, expected: Option<bool>| {
+            let by = std::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                let list = result(call(desktop, 13, "session.list", json!({})));
+                let row = list["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["terminal"] == owner);
+                if row.map(|entry| entry["running"].as_bool().unwrap()) == expected {
+                    break;
+                }
+                assert!(std::time::Instant::now() < by, "{list}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_owner(&mut desktop, Some(false));
+        assert_eq!(
+            result(call(&mut desktop, 14, "overlay.get", build.clone()))["visible"],
+            false
+        );
+        result(call(
+            &mut desktop,
+            15,
+            "terminal.close",
+            json!({"attachment":attach["attachment"],"operation":operation(&attach),"terminal":owner}),
+        ));
+        wait_owner(&mut desktop, None);
+        assert_eq!(
+            call(&mut desktop, 16, "overlay.get", build)["error"]["code"],
+            refused,
+            "closed owner retained build"
+        );
+        result(call(
+            &mut desktop,
+            17,
+            "overlay.text.begin",
+            surface(&neighbor, "build", 0),
+        ));
+        assert_eq!(
+            call(
+                &mut desktop,
+                18,
+                "overlay.text.part",
+                json!({"attachment":attach["attachment"],"transfer":pending["transfer"],"offset":0,"bytes":"WA=="})
+            )["error"]["code"],
+            refused
+        );
+        result(call(&mut desktop, 19, "overlay.get", keep));
+        let page = result(call(&mut desktop, 20, "job.list", jobs()));
+        for (job, state, text) in [
+            (running, "running", "live-output"),
+            (saved, "exited", "saved-output"),
+        ] {
+            let row = page["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["terminal"] == job["terminal"])
+                .unwrap();
+            assert_eq!(row["receipt"]["state"], state);
+            assert_eq!(row["receipt"]["presentation"], "closed");
+            wait_for_screen(
+                &mut desktop,
+                &json!({"attachment":attach["attachment"], "terminal":row["terminal"]}),
+                text,
+            );
+        }
+        for i in 0..62 {
+            result(call(
+                &mut desktop,
+                21,
+                "overlay.text.begin",
+                surface(&neighbor, &format!("free-{i}"), 0),
+            ));
+        }
+    });
+}
+
 #[test]
 fn overlay_limits_are_shared_and_text_survives_reconnecting() {
     use base64::Engine as _;

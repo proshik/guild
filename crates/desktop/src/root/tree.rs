@@ -554,6 +554,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.scratches.selected = None;
         if !is_dir || ((modifiers.platform || modifiers.shift) && writable_row(path)) {
             self.tree_file_click(crate::Origin::Project, path, modifiers, window, cx);
             return;
@@ -619,6 +620,9 @@ impl Root {
         if crate::text_field::focused(window, cx) {
             return false;
         }
+        if self.scratch_tree_key(event, window, cx) {
+            return true;
+        }
         if self.tree_files_key(event, window, cx) {
             return true;
         }
@@ -681,6 +685,11 @@ impl Root {
             )
         });
 
+        if event.keystroke.key == "down" && current == Some(last) {
+            drop(rows);
+            self.select_scratch_row(crate::root::scratches::Node::Header, window, cx);
+            return true;
+        }
         let step = step_for(event.keystroke.key.as_str(), row, current, last);
         if step == Step::NotTheTrees {
             return false;
@@ -785,6 +794,7 @@ impl Root {
     /// the one selection, nothing opened. Speed search's match and the
     /// right button's row both arrive here — decision 54.
     pub(crate) fn select_tree_path(&mut self, origin: crate::Origin, path: &Path) {
+        self.scratches.selected = None;
         let Some(state) = self.tree_mut() else {
             return;
         };
@@ -814,6 +824,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.scratches.selected = None;
         let Some(state) = self.tree_mut() else {
             return;
         };
@@ -835,7 +846,8 @@ impl Root {
     /// `scroll_to_item` is applied during prepaint, so it can be asked
     /// here, before the rows of the new list exist — the popup's list
     /// learned that in M5.8.
-    fn select_tree_row(&mut self, origin: crate::Origin, index: usize) {
+    pub(crate) fn select_tree_row(&mut self, origin: crate::Origin, index: usize) {
+        self.scratches.selected = None;
         let Some(state) = self.tree_mut() else {
             return;
         };
@@ -1425,6 +1437,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.scratches.selected = None;
         if is_dir {
             if path.as_os_str().is_empty() {
                 // The root exists as a row before its tree has been read.
@@ -1656,6 +1669,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.scratches.selected = None;
         let order: Vec<_> = self
             .tree_file_rows()
             .into_iter()
@@ -1694,6 +1708,7 @@ impl Root {
     }
 
     pub(crate) fn select_all_tree_files(&mut self, cx: &mut Context<Self>) {
+        self.scratches.selected = None;
         let order: Vec<_> = self
             .tree_file_rows()
             .into_iter()

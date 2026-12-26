@@ -237,6 +237,7 @@ pub enum Subject {
 /// — the path, and which tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
+    Scratch(crate::root::scratches::Node),
     ProjectSort {
         workspace: guild_session::WorkspaceId,
     },
@@ -433,6 +434,7 @@ impl Target {
     /// target's own data, which `strip`'s builders read instead. M12.7.
     pub(crate) fn subject(&self) -> Option<Subject> {
         Some(match self {
+            Target::Scratch(_) => return None,
             Target::TreeRow {
                 path,
                 is_dir: true,
@@ -526,6 +528,7 @@ impl Target {
     /// The path this target is about, when it has one.
     pub(crate) fn path(&self) -> Option<&PathBuf> {
         match self {
+            Target::Scratch(_) => None,
             Target::TreeRow { path, .. } | Target::LibraryRow { path, .. } => Some(path),
             Target::Tab { path, .. } => path.as_ref(),
             Target::Change { path, .. } => Some(path),
@@ -590,6 +593,7 @@ pub enum PathDeed {
 /// this enum has arms rather than twenty-two variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deed {
+    Scratch(Text),
     ActionBarAdd(guild_session::action_bar::Item),
     SessionServerRestart,
     SessionServerRecovery,
@@ -933,7 +937,8 @@ pub fn step(entries: &[Entry], from: Option<usize>, down: bool) -> Option<usize>
 pub fn loses(deed: Deed) -> bool {
     matches!(
         deed,
-        Deed::Tree(TreeDeed::Delete)
+        Deed::Scratch(Text::ScratchDelete)
+            | Deed::Tree(TreeDeed::Delete)
             | Deed::Change(ChangeDeed::Rollback)
             | Deed::Change(ChangeDeed::Delete)
             | Deed::Column(WorktreeDeed::Remove)
@@ -1187,6 +1192,7 @@ impl crate::Root {
             return self.changes_selection_entries();
         }
         let mut found = match target {
+            Target::Scratch(node) => return self.scratch_menu(*node, cx),
             Target::ProjectSort { workspace } => {
                 return self
                     .desk
@@ -2415,6 +2421,11 @@ impl crate::Root {
             // The menu is closed and the focus given back before a deed
             // runs, so the action reaches the thing in front and not the
             // window's own handle the menu held.
+            Deed::Scratch(key) => {
+                if let Target::Scratch(node) = target {
+                    self.scratch_command(*node, key, window, cx);
+                }
+            }
             Deed::Action(named) => window.dispatch_action(named.action(), cx),
             Deed::ActionBarAdd(item) => {
                 if let Target::ActionBarAdd { source, .. } = target

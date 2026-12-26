@@ -152,6 +152,9 @@ fn walk_from(
     let mut entered: HashSet<PathBuf> = HashSet::new();
     let mut yielded: HashSet<PathBuf> = HashSet::new();
 
+    if crate::scratch::private_path(from) {
+        return entries;
+    }
     // The first pass: the search's own rules.
     let mut first = crate::search::walker(from);
     first.max_depth(depth);

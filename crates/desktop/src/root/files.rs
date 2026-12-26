@@ -928,6 +928,9 @@ impl Root {
         let Some(root) = self.root_of(project, origin) else {
             return;
         };
+        if crate::scratch::private_path(&root.join(relative)) {
+            return;
+        }
         // Import watches must exist for editor controls even when Output has
         // never been opened. External library files do not own project tasks.
         if origin == crate::Origin::Project && crate::run::source::Runner::of(relative).is_some() {

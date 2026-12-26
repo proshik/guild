@@ -146,6 +146,7 @@ named_actions! {
     OpenSelectedApp,
     SelectOpenApp,
     NewProject,
+    ShowScratchFiles,
     NewScratchFile,
     NewPlainScratch,
     QuickNote,

@@ -45,7 +45,7 @@ pub(crate) fn restorable(
     let mut kept = Vec::with_capacity(tabs.len());
     let mut dropped = Vec::new();
     let mut front = None;
-    let gone = |shows: &Shows| matches!(shows, Shows::File(path) if !root.join(path).is_file());
+    let gone = |shows: &Shows| matches!(shows, Shows::File(path) if !root.join(path).is_file() || crate::scratch::private_path(&root.join(path)));
     for (index, tab) in tabs.iter().enumerate() {
         let files: Vec<PathBuf> = tab
             .panes_or_one()

@@ -93,7 +93,7 @@ impl Default for Catalog {
     }
 }
 impl Catalog {
-    fn available(&self, id: ScratchId, item: &Item) -> bool {
+    pub fn available(&self, id: ScratchId, item: &Item) -> bool {
         !self.items.iter().any(|(key, other)| {
             *key != id
                 && other.repository == item.repository
@@ -134,7 +134,7 @@ impl Catalog {
                 parent.is_none()
             })
     }
-    fn number(&self, id: ScratchId, item: &mut Item) {
+    pub fn number(&self, id: ScratchId, item: &mut Item) {
         let ext = suffix(&item.language);
         item.name = format!("scratch.{ext}");
         for n in 1.. {
@@ -144,14 +144,24 @@ impl Catalog {
             item.name = format!("scratch_{n}.{ext}");
         }
     }
-    fn touch(&mut self, id: ScratchId) {
+    pub fn touch(&mut self, id: ScratchId) {
         self.recent.retain(|old| *old != id);
         self.recent.insert(0, id);
         self.recent.truncate(50);
     }
-    fn remember(&mut self, name: &str) {
+    pub fn remember(&mut self, name: &str) {
         self.languages.retain(|old| old != name);
         self.languages.insert(0, name.to_owned());
         self.languages.truncate(7);
     }
+}
+
+pub(crate) fn private_path(path: &std::path::Path) -> bool {
+    let store = crate::paths::state_dir().join("scratches");
+    path.starts_with(&store)
+        || (store
+            .canonicalize()
+            .ok()
+            .zip(path.canonicalize().ok())
+            .is_some_and(|(s, p)| p.starts_with(s)))
 }

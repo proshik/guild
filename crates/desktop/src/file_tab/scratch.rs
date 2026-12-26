@@ -11,6 +11,17 @@ pub(crate) struct Source {
     pub revision: u64,
 }
 impl FileTab {
+    pub(crate) fn scratch_metadata(&mut self, item: &Item, cx: &mut Context<Self>) {
+        self.scratch.as_mut().unwrap().untouched = false;
+        self.relative = item.name.clone().into();
+        self.apply_language(crate::scratch::language(&item.language), cx);
+        self.soft_wrap = item.language == "markdown";
+        cx.notify();
+    }
+    pub(crate) fn scratch_lock(&mut self, locked: bool, cx: &mut Context<Self>) {
+        self.read_only = locked;
+        cx.notify();
+    }
     pub(crate) fn from_scratch(
         source: Source,
         item: &Item,

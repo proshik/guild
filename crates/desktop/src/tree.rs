@@ -420,13 +420,18 @@ impl Tree {
             }
         }
 
+        let private = crate::scratch::private_path(&absolute);
         let listing = match std::fs::read_dir(&absolute) {
             Ok(read) => {
                 let mut entries: Vec<Entry> = read
                     .filter_map(Result::ok)
                     .filter_map(|found| {
                         let name = found.file_name().to_string_lossy().into_owned();
-                        if name == ".git" || crate::file_operations::is_staging(&name) {
+                        if private
+                            || (name == "scratches" && crate::scratch::private_path(&found.path()))
+                            || name == ".git"
+                            || crate::file_operations::is_staging(&name)
+                        {
                             return None;
                         }
                         let kind = match found.file_type() {

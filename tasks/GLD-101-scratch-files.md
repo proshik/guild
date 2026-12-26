@@ -367,7 +367,7 @@ scope key would require filesystem access on the UI thread. The store uses
 
 ### Task 4: Explorer and discovery
 
-- [ ] Project visible catalog rows into `view/tree.rs`, `root/tree.rs` and
+- [x] Project visible catalog rows into `view/tree.rs`, `root/tree.rs` and
   `view/menu/`. Route ID-based folder, binding and file operations to the owner.
   Search live snapshots and closed files via the scratch picker. Exercise fold,
   navigation, naming, duplicate, delete, stale hits and hidden holders.

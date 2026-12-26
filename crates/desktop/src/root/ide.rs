@@ -176,6 +176,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if ["new_file_path", "old_file_path", "filePath", "file_path"]
+            .iter()
+            .filter_map(|k| arguments.get(k)?.as_str())
+            .any(|p| crate::scratch::private_path(std::path::Path::new(p)))
+        {
+            self.answer_call(connection, id, ide::text_result("Private document"));
+            return;
+        }
         let answer = match tool {
             "getWorkspaceFolders" => Some(ide::json_result(&self.workspace_folders())),
             "getOpenEditors" => Some(ide::json_result(&self.open_editors(cx))),

@@ -248,3 +248,105 @@ fn scratch_restore_preserves_unvisited_seats_and_reopens_separate_tabs(cx: &mut 
     assert!(c.open.iter().all(|p| p.id == first));
     guild_session::flush();
 }
+
+#[gpui::test]
+fn scratch_organise_and_search_live_text(cx: &mut TestAppContext) {
+    if !crate::root::isolation::isolated_test(concat!(
+        module_path!(),
+        "::scratch_organise_and_search_live_text"
+    )) {
+        return;
+    }
+    cx.executor().allow_parking();
+    let fixture = tempfile::tempdir().unwrap();
+    let mut made = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        crate::editor::init(cx);
+        crate::actions::install(cx);
+        let root = cx.new(|cx| {
+            let mut desk = guild_session::Desk::default();
+            let project = desk.open_in(desk.active_workspace(), fixture.path());
+            desk.look_at(Some(project), None);
+            let mut root = Root::diagnostic(desk, crate::paths::state_dir(), cx);
+            root.active_project = Some(project);
+            root.isolated_render = true;
+            root
+        });
+        made = Some(root.clone());
+        gpui_component::Root::new(root, window, cx)
+    });
+    let root = made.unwrap();
+    cx.simulate_resize(gpui::size(px(1180.), px(760.)));
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.simulate_next_frame(cx);
+    });
+    cx.run_until_parked();
+
+    let state = crate::paths::state_dir();
+    cx.simulate_keystrokes("cmd-alt-shift-n j s o n enter");
+    cx.run_until_parked();
+    let id = root.read_with(cx, |r, _| match r.active_body().unwrap() {
+        crate::Body::Scratch { id, .. } => *id,
+        _ => panic!(),
+    });
+    assert!(
+        !crate::search::walker(&state)
+            .build()
+            .flatten()
+            .any(|e| e.path().starts_with(state.join("scratches")))
+    );
+    use super::Node::*;
+    use crate::i18n::Text::*;
+    let run = |node, cmd, cx: &mut gpui::VisualTestContext| {
+        cx.update(|w, cx| root.update(cx, |r, cx| r.scratch_command(node, cmd, w, cx)));
+        cx.run_until_parked();
+    };
+    run(Global, ScratchFolder, cx);
+    cx.simulate_keystrokes("a p i enter");
+    cx.run_until_parked();
+    run(Doc(id), ScratchRename, cx);
+    cx.simulate_keystrokes("cmd-a d a t a enter");
+    cx.run_until_parked();
+    run(Doc(id), ScratchPin, cx);
+    run(Doc(id), ScratchMove, cx);
+    cx.simulate_keystrokes("a p i enter");
+    cx.run_until_parked();
+    run(Doc(id), ScratchChange, cx);
+    cx.simulate_keystrokes("s q l enter");
+    cx.run_until_parked();
+    root.read_with(cx, |r, cx| {
+        let item = r.visible_scratch(id).unwrap();
+        assert_eq!(item.name, "data");
+        assert!(item.pinned);
+        assert!(item.parent.is_some());
+        assert_eq!(
+            r.scratch_view(id)
+                .unwrap()
+                .read(cx)
+                .language()
+                .unwrap()
+                .name,
+            "sql"
+        );
+    });
+    cx.simulate_keystrokes("h e l l o");
+    run(Doc(id), ScratchDuplicate, cx);
+    cx.simulate_keystrokes("cmd-a x");
+    run(Header, ShowScratchFiles, cx);
+    cx.simulate_keystrokes("h e l l o");
+    cx.run_until_parked();
+    assert_eq!(root.read_with(cx, |r, _| r.picker_lit().len()), 1);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    root.read_with(cx, |r, cx| {
+        assert!(matches!(r.active_body(),Some(crate::Body::Scratch{id:key,..}) if *key==id));
+        assert_eq!(
+            r.scratch_view(id).unwrap().read(cx).scratch_text(cx),
+            "hello"
+        );
+    });
+    run(Header, ScratchToggle, cx);
+    assert_eq!(root.read_with(cx, |r, _| r.scratch_rows().len()), 1);
+    guild_session::flush();
+}

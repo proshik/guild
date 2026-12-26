@@ -987,7 +987,16 @@ impl FileTab {
         self.refresh_git_baseline(cx);
         self.refresh_blame(cx);
         self.discover_tasks(cx);
-        let language = Language::of(relative);
+        self.apply_language(Language::of(relative), cx);
+        // Reconcile after the move freeze is released, or immediately for a
+        // caller that retargets an unfrozen tab. Never read on the UI thread.
+        if !self.relocating {
+            self.load_text(true, Some(window), cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_language(&mut self, language: Option<&'static Language>, cx: &mut Context<Self>) {
         if self.language.map(|l| l.name) != language.map(|l| l.name) {
             self.language = language;
             if let Some(editor) = &self.editor {
@@ -1007,14 +1016,7 @@ impl FileTab {
                 });
             }
         }
-        // Reconcile after the move freeze is released, or immediately for a
-        // caller that retargets an unfrozen tab. Never read on the UI thread.
-        if !self.relocating {
-            self.load_text(true, Some(window), cx);
-        }
-        cx.notify();
     }
-
     /// The path relative to the project.
     pub fn relative(&self) -> &Path {
         &self.relative

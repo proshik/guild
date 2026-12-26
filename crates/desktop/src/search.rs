@@ -552,7 +552,17 @@ pub fn walker(from: &Path) -> ignore::WalkBuilder {
         // shown since M8.1, against M8.7's decision 4 that a search looks
         // where the tree looks.
         .hidden(false)
-        .filter_entry(|entry| !never_searched(entry));
+        .filter_entry({
+            let private = crate::paths::state_dir().join("scratches");
+            let inside = crate::scratch::private_path(from);
+            move |entry| {
+                !inside
+                    && !never_searched(entry)
+                    && !entry.path().starts_with(&private)
+                    && !(entry.file_name() == "scratches"
+                        && crate::scratch::private_path(entry.path()))
+            }
+        });
     walker
 }
 

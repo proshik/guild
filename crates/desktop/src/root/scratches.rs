@@ -11,7 +11,11 @@ use gpui::{Context, Entity, Window, prelude::*};
 use guild_session::Seat;
 use std::io;
 
+mod discovery;
 mod lifecycle;
+mod organise;
+use discovery::Choice;
+pub(crate) use organise::{Node, TreeRow};
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +25,8 @@ pub(crate) struct State {
     pub repositories: std::collections::HashMap<guild_session::ProjectId, scratch::Repository>,
     queue: Option<Queue>,
     layout: lifecycle::Layout,
+    pub selected: Option<Node>,
+    pub folded: std::collections::HashSet<Node>,
     issued: u64,
     received: u64,
 }
@@ -29,13 +35,17 @@ pub(crate) struct Popup {
     pub placeholder: Text,
     pub hint: Text,
     pub rows: Vec<Row>,
+    node: Node,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub partial: bool,
+    pub loading: bool,
 }
 #[derive(Clone)]
 pub(crate) struct Row {
     pub title: String,
     pub detail: String,
     pub icon: String,
-    pub language: &'static str,
+    choice: Choice,
 }
 fn language_title(name: &str, ui: Ui) -> String {
     match name {
@@ -79,7 +89,7 @@ fn language_rows(query: &str, recent: &[String], ui: Ui) -> Vec<Row> {
                 title: language_title(language, ui),
                 detail,
                 icon: format!("scratch.{ext}"),
-                language,
+                choice: Choice::Language(language),
             }
         })
         .collect()
@@ -90,7 +100,10 @@ impl Root {
         if self.active_seat().is_none() || self.asking {
             return root;
         }
-        root.on_action(
+        root.on_action(cx.listener(|r, _: &actions::ShowScratchFiles, w, cx| {
+            r.scratch_popup(Node::Header, Text::ShowScratchFiles, w, cx)
+        }))
+        .on_action(
             cx.listener(|root, _: &actions::NewScratchFile, w, cx| root.choose_scratch(w, cx)),
         )
         .on_action(cx.listener(|root, _: &actions::NewPlainScratch, w, cx| {
@@ -101,41 +114,7 @@ impl Root {
         }))
     }
     pub(crate) fn choose_scratch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(seat) = self.active_seat() else {
-            return;
-        };
-        let popup = Popup {
-            title: Text::NewScratchFile,
-            placeholder: Text::ScratchLanguage,
-            hint: Text::ScratchCreateHint,
-            rows: language_rows("", &self.scratches.catalog.languages, self.ui()),
-        };
-        self.open_picker(
-            Holds::Scratch(Box::new(popup)),
-            Some(seat.project),
-            Scroll::children(),
-            window,
-            cx,
-        );
-    }
-    pub(crate) fn scratch_edited(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        let ui = self.ui();
-        if let Some(open) = &mut self.picker
-            && let Holds::Scratch(popup) = &mut open.holds
-        {
-            popup.rows = language_rows(open.picker.query(), &self.scratches.catalog.languages, ui);
-        }
-    }
-    pub(crate) fn scratch_take(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(open) = &self.picker else { return };
-        let Holds::Scratch(popup) = &open.holds else {
-            return;
-        };
-        let Some(choice) = popup.rows.get(row).cloned() else {
-            return;
-        };
-        self.close_picker(Focus::Back, window, cx);
-        self.create_scratch(choice.language, Vec::new(), false, window, cx);
+        self.scratch_popup(Node::Header, Text::NewScratchFile, window, cx);
     }
     pub(crate) fn remove_blank(&mut self, view: &Entity<FileTab>, cx: &mut Context<Self>) {
         let file = view.read(cx);

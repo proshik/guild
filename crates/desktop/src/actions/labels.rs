@@ -92,6 +92,7 @@ pub fn label(action: Named, ui: Ui) -> String {
         N::NewScratchFile => text(Text::NewScratchFile),
         N::NewPlainScratch => text(Text::NewPlainScratch),
         N::QuickNote => text(Text::QuickNote),
+        N::ShowScratchFiles => text(Text::ShowScratchFiles),
         N::NewProject => text(Text::ActionNewProject),
         N::CloseProject => text(Text::MenuCloseProject),
         N::CopyWorktreePath => text(Text::ActionCopyWorktreePath),

@@ -73,6 +73,7 @@ impl Root {
             return;
         }
         self.scratches.layout.active = active;
+        self.scratches.selected = None;
         let Some(seat) = active else { return };
         let Some(project) = self.desk.project(seat.project) else {
             return;
@@ -191,7 +192,9 @@ impl Root {
     }
     fn save_placements(&mut self, cx: &mut Context<Self>) {
         let layout = &mut self.scratches.layout;
-        if layout.visited.is_empty() {
+        if layout.visited.is_empty()
+            || (layout.saved.is_empty() && self.scratches.catalog.items.is_empty())
+        {
             return;
         }
         let mut next = Vec::new();

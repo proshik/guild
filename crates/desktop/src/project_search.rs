@@ -28,6 +28,9 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn read(root: &Path, path: &Path, buffer: Option<&Buffer>) -> Result<Self, String> {
         let full = root.join(path);
+        if crate::scratch::private_path(&full) {
+            return Err("Private document".into());
+        }
         let canonical = full.canonicalize().map_err(|error| error.to_string())?;
         let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
         if !canonical.starts_with(&canonical_root) {

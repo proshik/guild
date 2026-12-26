@@ -89,8 +89,13 @@ mode and settings. A write runs outside the connection queue. While it is
 outstanding the window refuses orderly close rather than losing the choice
 at the notification deadline. After publication, only the matching record
 UUID and choice clear pending confirmation, even across a reconnect.
-A missing record means one minute. Invalid reads keep the last applied policy;
-reconnect and last detach reconcile the disk record without a second writer.
+A missing record at startup means one minute. Invalid or missing records later
+cannot replace a confirmed policy. After detach, the server checks the writer
+lease before each off-loop read and reads again in a second if the writer
+could still publish. A new attachment supersedes outstanding reads. At expiry
+a fresh read shares `.server-lifetime.lock` with atomic publication, not with
+network acknowledgement. A read started before the deadline cannot retire
+the server.
 The monotonic idle interval starts at endpoint publication or last interactive
 detach, not a hook, CLI, job, IDE or menu request. A finite edit keeps that
 start; switching from Never to finite while empty starts a full interval.
@@ -109,8 +114,10 @@ next mode. Only a separately confirmed Restart can replace a boot.
 Stop and Restart refresh one owner cut, including pre-spawn reservations and
 hidden jobs but not duplicate job PTYs or exited screens. Desktop must have
 read `server.work` on this attachment even for shells alone. The accessory
-has a separate confirmation on its private channel. Stale cuts require
-new confirmation. The owner closes admission, revokes input, joins peers and
+has a separate confirmation on its private channel. Admitting manual input or
+one complete paste invalidates both cuts without implying Working. Refusal,
+partial staging and receipt replay do not. Stale cuts require new confirmation.
+The owner closes admission, revokes input, joins peers and
 terminates owned groups. A stopping reply is not proof of exit. Final job
 outcomes must reach disk and cleanup must succeed before the runtime and
 installation witnesses retire. The signed `session-menu` declaration is
@@ -121,8 +128,8 @@ separate from `session-server`; both keep the v1 resource seal.
 The private session-server protocol reserves a fresh managed launch under the
 qualified Desktop writer and server boot. A reconnect can inspect the original
 receipt by its unchanged request; receipt inspection cannot admit a launch.
-A new Desktop writer can look up a surviving managed terminal only by its boot,
-terminal generation, workspace, harness and exact bound conversation. That
+A new Desktop writer can reconnect to a bound conversation only by its boot,
+terminal generation, workspace, harness and exact conversation identity. That
 lookup does not grant input or start a harness; the screen subscription still
 names the exact terminal. An explicit interactive reopen is different: for
 Claude Code, Codex and OpenCode the server requires a prior exact generation
@@ -190,10 +197,13 @@ on the server. An unconfirmed launch can inspect its receipt but cannot run
 again on reconnect. Desktop saves a reconnect target only after the server
 reports the harness's bound identity; in particular, Claude's reserved ID is
 not confirmation until its root `SessionStart` arrives. Before this, a positive
-launch receipt can save just the boot and terminal generation. That admission
-can resolve only through the same session, workspace, harness and generation
-with a confirmed binding, including one first observed after exit. Restoration
-checks the exact target and never silently launches a replacement. Cmd+Q detaches, whereas
+launch receipt can save just the boot and terminal generation. With the
+same session, workspace, harness, boot and generation, Desktop may restore
+that PTY before binding. A live one accepts manual input under the normal
+screen grant so the person can answer a startup question. Only a confirmed
+binding, even one first observed after exit, establishes a conversation;
+admission alone cannot authorize automated input or resume. Restoration
+never silently launches a replacement. Cmd+Q detaches, whereas
 closing a tab requests cleanup of its verified terminal generation.
 
 Pi's server-owned binding door uses the existing gate and sealed journal. The

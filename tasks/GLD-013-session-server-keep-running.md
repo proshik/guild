@@ -540,6 +540,45 @@ windows. Check native permissions first and target only verified fixture PIDs.
   provider calls or independent review here. The integration owner retains
   native checks and the second review. No new durable decision beyond 61.
 
+### Second review corrections and evidence (2026-12-27)
+
+- **Late publication (`d4724c9`, `33f1ef8`).** Controlled clock tests first
+  missed a Never published after the completed detach read and expired on a
+  read begun before the deadline. Follow the disconnected writer off-loop,
+  checking the lease before the read, and serialize the final deadline sample
+  with publication using the existing file-lock primitive. No connection,
+  network acknowledgement or second write is needed. Tests cover both
+  directions, finite edits from the same idle start, superseded reads, a
+  malformed record and a missing record after acknowledgement. The first
+  workspace run exposed a writer acquisition returning Busy. A redundant
+  lease probe at publication could race the first writer; now only detach
+  starts follow-up reads. Startup still reads the policy before dispatch.
+- **Manual input (`5c0ce8c`).** Both Desktop and the private menu previously
+  accepted stale Stop after input. Invalidate their shared work revision
+  on queue admission, including the last part of a staged paste. Socket and
+  PTY tests check refusal, partial staging, Enter, short and large paste,
+  replay and fresh consent. The macOS trials on server PIDs 79166 and 178 saw
+  0/0/1/1/0/0 idle sleep assertions: none even after both PTYs acknowledged
+  Enter, one only after Working, one while detached with one worker left,
+  none after rest and exit or after shutdown.
+- **Waiting before binding (`c47095f`).** The isolated Desktop timed out
+  waiting for a live unbound screen. Two fresh roots now see the same
+  approval prompt from one launch. Wrong boot, generation, harness and
+  workspace are refused. A guessed conversation cannot reconnect or submit
+  managed input. A manual PTY reply lets the stand-in post `SessionStart`
+  to the server hook socket; the binding matches its Codex fixture rollout. The exited,
+  unbound neighbor remains read-only on both opens.
+- **Gate.** The first `just check` on `c47095f` also caught the hook fixture
+  reading an empty `door` before its shell wrote the first line. Both failed
+  cases passed separately and with four threads. The complete isolated
+  `just check` on `33f1ef8` passed without timeout or fixture concessions:
+  format, Clippy, boundaries and workspace tests, including 1,127 Desktop
+  unit and 1,563 integration tests, 8 server unit and 53 control tests, and
+  116 terminal unit tests. These are local protocol, PTY and GPUI checks,
+  not native menu clicks, Cmd+Q, focus or appearance verification. The
+  integration owner retains the native trial. Both code review rounds are
+  accounted for; no additional review or new durable decision.
+
 ## Checks
 
 - Tests first for the default, a saved custom duration, expiry after the last

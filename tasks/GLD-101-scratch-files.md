@@ -23,13 +23,12 @@ Keep a query, a payload or a thought across checkouts without adding a file to
 any of them. Use IDEA as the behaviour reference and Guild's own editor, Diff,
 Explorer and pickers as the interface.
 
-**Agreed:** the v1 feature set and files outside repositories as a distinct
-source in the ordinary editor. **Design and mockups: pending approval.** The
-integration owner completed the one independent specification review and owns
-the Penpot proposal **Proposals / GLD-101 — Scratch Files**. Neither review nor
-the board name implies user approval. The proposed acceptance details, design
-and single plan remain reversible. No product code or tests until the user
-approves both the design and the boards.
+**Approved for implementation:** the user accepted the v1 contract and the
+Penpot boards **Proposals / GLD-101 — Scratch Files** (before, Explorer,
+creation, actions, launcher and search). The private store and editor source
+are the agreed direction. The engineering choices below are the implementer's,
+not additional user requirements. The integration owner completed the single
+specification review and owns branch review and post-merge Penpot promotion.
 
 ## Acceptance
 
@@ -111,7 +110,7 @@ approves both the design and the boards.
 
 ## Design
 
-All choices in this section are proposed. Source references are relative to
+Implementation choices are reversible. Source references are relative to
 `crates/desktop/src/` unless stated otherwise.
 
 ### Identity, visibility and storage
@@ -227,15 +226,15 @@ All choices in this section are proposed. Source references are relative to
 ### Commands, languages and discovery
 
 - Route named actions through `actions/`, `root/everywhere.rs:188` and the same
-  handlers as the menu. Propose `cmd-alt-shift-n` for New Scratch File and
+  handlers as the menu. Use `cmd-alt-shift-n` for New Scratch File and
   `ctrl-cmd-n` for Quick Note, subject to keymap and native checks. Leave
   `cmd-shift-n` and `cmd-alt-n` alone (`actions/mod.rs:512,684`).
-- **Proposed menu layout, pending approval.** In the tab strip's clicked `+`
+- **Approved menu layout.** In the tab strip's clicked `+`
   menu, add a separate unnumbered group after the numbered entries: New Scratch
   File…, New Plain Scratch, Scratch from Clipboard, Quick Note. Keep the default
   launch, harness order and momentary digit shortcuts unchanged
   (`view/menu/strip.rs:33`, `root/tab_launcher.rs:29`).
-- The proposed scratch file menu offers explicit JSON Format, JSON Minify,
+- The scratch file menu offers explicit JSON Format, JSON Minify,
   JSON Validate or SQL Format as applicable, Change Language, Save to Project,
   Compare With, bind to repository or return to Global, pin/unpin, move to folder,
   rename, duplicate and delete. Offer New Scratch from Selection on the source
@@ -254,7 +253,7 @@ All choices in this section are proposed. Source references are relative to
   on language change, keep custom names. Apply the live highlighter and tab size
   as in `file_tab.rs:968` without path retargeting, reload or resetting undo.
   Use the editor's plain fallback for missing languages and highlighting limit.
-- **Proposed Explorer layout.** The collapsible Scratches header has an inline
+- **Approved Explorer layout.** The collapsible Scratches header has an inline
   `+` for New Scratch File. Below it show Quick Note, Global, then a group named
   after the current repository only when it has bound scratches. Put pinned
   items first in each group. Use Guild's row, menu and picker tokens and a
@@ -324,50 +323,81 @@ All choices in this section are proposed. Source references are relative to
 
 ## Plan
 
-Draft, gated on design and Penpot approval. For each implementation step, first
-observe the relevant failing behaviour in a test, implement, rerun the affected
-checks to green and commit that step. Record any departure here before proceeding.
+Execute in order. For each code step run the named behaviour tests red first,
+then green with `cargo test -p guild-desktop --lib scratch` in the isolated
+environment below. Check affected neighbours, inspect the diff and commit each
+step. Record departures here. No new dependencies or changes to checkout wire
+formats. Private tests exercise real files and Root; no test-only public API.
 
-- [ ] **Storage and scope.** In `scratch.rs` and `scratch/store.rs`, prove real
-  linked-worktree identity versus a separate clone, concurrent naming, private
-  paths, an enclosing repository created later, atomic create/save/delete, lock
-  contention and failed publication. Add the ID, catalog, scope checks and ordered
-  file owner.
-- [ ] **Editing and creation.** Exercise no folder, a non-Git folder, Plain Text,
-  the full language table, cancelled picker, Quick Note and two seats editing one
-  buffer. Connect `lib.rs`, `file_tab.rs`, `root/scratches.rs`, actions, `+`,
-  picker and EN/RU strings; verify ordinary editing, autosave, Save All and
-  project-service exclusion.
-- [ ] **Lifecycle.** Force a delayed save, competing disk change, cancelled close,
-  quit and restart with mixed panes and unvisited workspaces. Implement last-holder
-  rules and private lists of open scratches alongside `root/files.rs`, `root/tabs.rs`,
-  `root/workspaces.rs` and `root/quit.rs`. Restore separate tabs without changing
-  ordinary pane persistence.
-- [ ] **Explorer and discovery.** Cover folding, folder operations, pinning,
-  duplication, delete confirmation, rebinding with hidden holders and stale hits.
-  Connect `view/tree.rs`, `root/tree.rs`, menus and Show Scratch Files to the
-  filtered catalog and live search snapshots.
-- [ ] **Capture, copy and Diff.** Prove selection fidelity across all sources,
-  conservative clipboard detection, destination races and ordered dirty pairs.
-  Wire source actions, exclusive export in `file_operations.rs` and local pairs
-  in `diff_tab.rs` and `root/diff.rs`; check existing Git and IDE diffs.
-- [ ] **Formatting.** Pin lossless JSON and guarded SQL examples, malformed and
-  oversized input, stale completion and one-step Undo. Add `scratch/format.rs`
-  and explicit editor actions with localised feedback.
-- [ ] **Window and release evidence.** Repeat the checks below, compare the
-  isolated window with approved boards, resolve differences and add the user
-  line under Unreleased in `CHANGELOG.md`. The integration owner handles Penpot
-  promotion, relinking and token checks per `docs/penpot.md:99`.
-- [ ] **Decisions.** Record lasting source, privacy, persistence and shared-buffer
-  rules in `docs/decisions.md` or state here that none arose. Check links and
-  acceptance evidence, run the final checks and commit.
+### Review focus
+
+1. A repository enclosing a previously safe store must stop queued writes (1).
+2. Two seats and Undo while a save is pending must not lose text (2–3).
+3. A mixed split and an unvisited seat must survive independent restores (3).
+4. Rebinding during a search must revoke stale rows in every seat (4).
+5. A destination replaced by a symlink, or a format result overtaken by typing,
+   must not write to the wrong target (5–6).
+
+### Task 1: Storage and scope
+
+- [x] In `scratch.rs` and `scratch/store.rs` test then implement `Catalog`,
+  `ScratchId`, repository identity and `Store::open`, `create`, `read`, `save`,
+  `delete`. Require expected `Snapshot` on replacement/removal. Exercise actual
+  linked worktrees, clone isolation, numbering, locks, modes and stale snapshots.
+
+### Task 2: Editing and creation
+
+- [ ] Route `Named` actions, `view/menu/strip.rs` and `Holds::Scratch` through
+  `root/scratches.rs`. Open `Body::Scratch` with `FileTab` from a `Snapshot`;
+  share by ID. Connect ordered storage jobs, debounce, Save All, editor focus,
+  EN/RU and `view/scratches.rs`. Verify no-seat refusal, Plain Text, language
+  picker, Quick Note, cancellation, two seats, local Find and service isolation.
+
+### Task 3: Lifecycle
+
+- [ ] Await confirmed scratch saves in `root/files.rs` close walks and quit.
+  Keep ordered seat/area lists apart from `root/tabs.rs` ordinary projection;
+  restore after `root/workspaces.rs` switches. Exercise mixed panes, last close,
+  untouched vs cleared, failed writes, Undo and a fresh Root after restart.
+
+### Task 4: Explorer and discovery
+
+- [ ] Project visible catalog rows into `view/tree.rs`, `root/tree.rs` and
+  `view/menu/`. Route ID-based folder, binding and file operations to the owner.
+  Search live snapshots and closed files via the scratch picker. Exercise fold,
+  navigation, naming, duplicate, delete, stale hits and hidden holders.
+
+### Task 5: Capture, copy and Diff
+
+- [ ] Extract focused selections from editor, `terminal/view` and
+  `diff_tab/interaction.rs`; recognise clipboard text locally. Add exclusive
+  export in `file_operations.rs` and immutable pairs in `diff_tab.rs`. Verify
+  CRLF, source ranges, collision and symlink races, dirty pairs and no Git deeds.
+
+### Task 6: Formatting
+
+- [ ] In `scratch/format.rs` test then implement explicit JSON and SQL actions
+  over captured text, guarded by editor revision before one replacement. Check
+  duplicate keys, exponents, comments, ambiguous SQL, staleness and Undo.
+
+### Task 7: Window and release evidence
+
+- [ ] Exercise the isolated background native Root and compare against the six
+  approved exports. Check the scenarios below; record actual coverage. Add the
+  Unreleased line to `CHANGELOG.md`. Penpot remains with the integration owner.
+
+### Task 8: Decisions
+
+- [ ] Record lasting source, privacy and shared-buffer rules in `docs/decisions.md`
+  or state that none arose. Check task schema, links and diff, run `just check`
+  and commit the documented evidence.
 
 ## Checks
 
 - Contract phase only: check ID uniqueness, YAML against `task.schema.json`,
   component and paths, source references and the staged diff. No build, tests,
   window, Penpot work or review by the document author in this phase.
-- After approval: run targeted `cargo test -p guild-desktop scratch` and affected
+- Run targeted `cargo test -p guild-desktop scratch` and affected
   editor, picker, Explorer, Diff, restore and close suites, then `just check`.
   Use a disposable `GUILD_STATE_DIR` and `GUILD_NO_GLOBAL_HOOKS=1` throughout;
   isolate Root fixtures as in `docs/traps.md:1141`. Register public cases in

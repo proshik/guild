@@ -1,0 +1,97 @@
+use super::*;
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, symlink},
+};
+
+#[test]
+fn scratch_store_numbers_names_and_refuses_stale_writers_even_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::open(dir.path()).unwrap();
+    assert!(Store::open(dir.path()).is_err());
+    let mut original = None;
+    for expected in ["scratch.json", "scratch_1.json", "scratch_2.json"] {
+        let (id, snapshot) = db.create("json", b"1", false).unwrap();
+        assert_eq!(db.catalog.items[&id].name, expected);
+        original.get_or_insert((id, snapshot));
+    }
+    let (id, old) = original.unwrap();
+    let saved = db.save(id, &old, b"2\r\n").unwrap();
+    assert!(db.save(id, &old, b"3").is_err());
+    assert!(db.delete(id, Some(&old)).is_err());
+    drop(db);
+    let mut db = Store::open(dir.path()).unwrap();
+    assert_eq!(db.read(id).unwrap().bytes.as_ref(), b"2\r\n");
+    let home = dir.path().join("scratches");
+    assert_eq!(home.metadata().unwrap().mode() & 0o077, 0);
+    for file in fs::read_dir(home).unwrap() {
+        assert_eq!(file.unwrap().metadata().unwrap().mode() & 0o077, 0);
+    }
+    db.delete(id, Some(&saved)).unwrap();
+    assert!(db.read(id).is_err());
+    let (note, empty) = db.create("text", b"", true).unwrap();
+    assert!(db.delete(note, Some(&empty)).is_err());
+    assert_eq!(db.create("text", b"", true).unwrap().0, note);
+}
+
+#[test]
+fn scratch_rechecks_enclosing_repository_and_never_follows_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::open(dir.path()).unwrap();
+    let (id, base) = db.create("text", b"keep", false).unwrap();
+    let path = dir.path().join("scratches").join(id.to_string());
+    let original = dir.path().join("original");
+    fs::rename(&path, &original).unwrap();
+    symlink(&original, &path).unwrap();
+    assert!(db.read(id).is_err());
+    assert!(db.save(id, &base, b"lost").is_err());
+    fs::rename(&original, &path).unwrap();
+    git(dir.path(), &["init", "-q"]);
+    assert!(db.read(id).is_err());
+    assert!(db.save(id, &base, b"lost").is_err());
+    assert!(db.delete(id, Some(&base)).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"keep");
+}
+
+fn git(root: &std::path::Path, args: &[&str]) {
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn scratch_repository_scope_joins_worktrees_but_not_another_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "main"]);
+    git(
+        &root.join("main"),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
+    git(
+        &root.join("main"),
+        &["worktree", "add", "-q", "--detach", "../linked"],
+    );
+    git(root, &["clone", "-q", "main", "copy"]);
+    let key = |name: &str| {
+        Repository::of(&crate::repository_settings::resolve_repository(&root.join(name)).unwrap())
+            .unwrap()
+    };
+    assert_eq!(key("main"), key("linked"));
+    assert_ne!(key("copy"), key("main"));
+}

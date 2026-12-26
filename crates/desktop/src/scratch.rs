@@ -1,0 +1,136 @@
+use crate::{highlight::Language, repository_settings::RepositoryIdentity};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+};
+use uuid::Uuid;
+
+mod store;
+pub(crate) use store::Store;
+#[cfg(test)]
+mod tests;
+
+pub(crate) type ScratchId = Uuid;
+pub(crate) const NOTE: ScratchId = Uuid::nil();
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Repository {
+    key: Vec<u8>,
+    device: u64,
+    inode: u64,
+}
+impl Repository {
+    pub fn of(identity: &RepositoryIdentity) -> Option<Self> {
+        if !identity.git {
+            return None;
+        }
+        let metadata = identity.key.metadata().ok()?;
+        Some(Self {
+            key: identity.key.as_os_str().as_bytes().to_vec(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Item {
+    pub name: String,
+    pub language: String,
+    pub repository: Option<Repository>,
+    pub parent: Option<ScratchId>,
+    pub folder: bool,
+    pub pinned: bool,
+    pub generated: bool,
+}
+
+pub(crate) fn language(name: &str) -> Option<&'static Language> {
+    Language::ALL.iter().find(|row| row.name == name)
+}
+pub(crate) fn suffix(name: &str) -> &'static str {
+    language(name)
+        .and_then(|row| row.suffixes.first().copied())
+        .unwrap_or("txt")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Catalog {
+    version: u8,
+    pub items: BTreeMap<ScratchId, Item>,
+    pub recent: Vec<ScratchId>,
+    pub languages: Vec<String>,
+}
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            items: BTreeMap::new(),
+            recent: Vec::new(),
+            languages: Vec::new(),
+        }
+    }
+}
+impl Catalog {
+    fn available(&self, id: ScratchId, item: &Item) -> bool {
+        !self.items.iter().any(|(key, other)| {
+            *key != id
+                && other.repository == item.repository
+                && other.parent == item.parent
+                && other.name == item.name
+        })
+    }
+    fn valid(&self) -> bool {
+        self.version == 1
+            && self.items.iter().all(|(&id, item)| {
+                if item.name.trim().is_empty()
+                    || matches!(item.name.as_str(), "." | "..")
+                    || item.name.contains(['/', '\\'])
+                    || item.name.chars().any(char::is_control)
+                    || !self.available(id, item)
+                {
+                    return false;
+                }
+                if id == NOTE
+                    && (item.folder
+                        || item.language != "text"
+                        || item.parent.is_some()
+                        || item.repository.is_some())
+                {
+                    return false;
+                }
+                let mut parent = item.parent;
+                for _ in 0..self.items.len() {
+                    let Some(key) = parent else { return true };
+                    let Some(folder) = self.items.get(&key) else {
+                        return false;
+                    };
+                    if !folder.folder || folder.repository != item.repository {
+                        return false;
+                    }
+                    parent = folder.parent;
+                }
+                parent.is_none()
+            })
+    }
+    fn number(&self, id: ScratchId, item: &mut Item) {
+        let ext = suffix(&item.language);
+        item.name = format!("scratch.{ext}");
+        for n in 1.. {
+            if self.available(id, item) {
+                break;
+            }
+            item.name = format!("scratch_{n}.{ext}");
+        }
+    }
+    fn touch(&mut self, id: ScratchId) {
+        self.recent.retain(|old| *old != id);
+        self.recent.insert(0, id);
+        self.recent.truncate(50);
+    }
+    fn remember(&mut self, name: &str) {
+        self.languages.retain(|old| old != name);
+        self.languages.insert(0, name.to_owned());
+        self.languages.truncate(7);
+    }
+}

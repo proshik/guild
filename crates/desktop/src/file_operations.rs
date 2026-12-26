@@ -515,17 +515,17 @@ pub(crate) fn read_regular_file_up_to(path: &Path, limit: u64) -> Option<Vec<u8>
     Some(bytes)
 }
 
-fn c(name: &OsStr) -> std::io::Result<CString> {
+pub(crate) fn c(name: &OsStr) -> std::io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| invalid("NUL in a path"))
 }
-fn checked(value: libc::c_int) -> std::io::Result<()> {
+pub(crate) fn checked(value: libc::c_int) -> std::io::Result<()> {
     if value == -1 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
     }
 }
-fn open_at(
+pub(crate) fn open_at(
     parent: &File,
     name: &OsStr,
     flags: libc::c_int,
@@ -589,7 +589,12 @@ fn stat(parent: &File, name: &OsStr) -> std::io::Result<libc::stat> {
     })?;
     Ok(unsafe { result.assume_init() })
 }
-fn rename(from: &File, name: &OsStr, dest: &File, target: &OsStr) -> std::io::Result<()> {
+pub(crate) fn rename(
+    from: &File,
+    name: &OsStr,
+    dest: &File,
+    target: &OsStr,
+) -> std::io::Result<()> {
     let name = c(name)?;
     let target = c(target)?;
     // SAFETY: the two pinned parents and strings outlive the no-replace kernel operation.

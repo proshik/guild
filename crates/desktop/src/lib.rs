@@ -93,6 +93,8 @@ mod review_activity;
 pub mod root;
 pub mod run;
 pub mod scale;
+#[cfg(test)]
+mod scratch;
 pub mod search;
 pub mod search_tree;
 pub mod session_list;

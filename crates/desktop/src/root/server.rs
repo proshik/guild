@@ -12,6 +12,7 @@ use guild_session::{
         },
         handshake::Endpoint,
         ide::Event,
+        lifetime::{Choice as LifetimeChoice, Saved},
         local::{DesktopWriter, LeaseError, Mode, RuntimeLease, StateDirectory},
         receipts::OperationId,
         rpc,
@@ -660,7 +661,38 @@ type JobInventory = Arc<Mutex<Option<JobSnapshot>>>;
 type NotificationPermit = mpsc::Sender<std::convert::Infallible>;
 type NotificationGate = Arc<Mutex<Option<NotificationPermit>>>;
 
+type EffectiveLifetime = Arc<Mutex<Option<(Uuid, Saved)>>>;
+
+pub(crate) fn effective_lifetime(cx: &App) -> Option<(Uuid, Saved)> {
+    let worker = cx.try_global::<Backend>()?.worker.as_ref()?;
+    let value = *worker.lifetime.lock().unwrap();
+    value.filter(|(boot,_)|matches!(connection(cx),Some(Connection::Running{boot:current}) if current==*boot))
+}
+
+pub(crate) fn save_lifetime(
+    cx: &App,
+    choice: LifetimeChoice,
+) -> Result<oneshot::Receiver<Result<Saved, String>>, String> {
+    let (boot, _) = effective_lifetime(cx).ok_or(UNAVAILABLE)?;
+    let backend = cx.global::<Backend>();
+    let worker = backend.worker.as_ref().ok_or(UNAVAILABLE)?;
+    let permit = worker
+        .notifications
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or(UNAVAILABLE)?;
+    request(cx, |answer| Request::Lifetime {
+        boot,
+        writer: backend.startup.writer.clone(),
+        choice,
+        answer,
+        _permit: permit,
+    })
+}
+
 struct Worker {
+    lifetime: EffectiveLifetime,
     notifications: NotificationGate,
     notifications_drained: Option<mpsc::Receiver<std::convert::Infallible>>,
     jobs: JobInventory,
@@ -682,7 +714,9 @@ impl Worker {
         let jobs = Arc::new(Mutex::new(None));
         let (permit, drained) = mpsc::channel();
         let notifications = Arc::new(Mutex::new(Some(permit)));
+        let lifetime = EffectiveLifetime::default();
         let worker = Actor {
+            lifetime: lifetime.clone(),
             notifications: notifications.clone(),
             jobs: jobs.clone(),
             jobs_at: None,
@@ -703,6 +737,7 @@ impl Worker {
             .name("guild-desktop-session-server".into())
             .spawn(move || worker.run())?;
         Ok(Self {
+            lifetime,
             notifications,
             notifications_drained: Some(drained),
             jobs,
@@ -872,6 +907,13 @@ pub(crate) fn job_screen(cx: &App, boot: Uuid, terminal: TerminalId) -> Result<R
 }
 
 enum Request {
+    Lifetime {
+        boot: Uuid,
+        writer: Arc<DesktopWriter>,
+        choice: LifetimeChoice,
+        answer: ResultSender<Saved>,
+        _permit: NotificationPermit,
+    },
     Job(Uuid, JobRequest, JobAnswer),
     JobScreen(Uuid, TerminalId, Arc<Slot>),
     Overlay(TextOverlay, CommandAnswer),
@@ -1535,6 +1577,7 @@ impl Attachment {
 }
 
 struct Actor {
+    lifetime: EffectiveLifetime,
     notifications: NotificationGate,
     jobs: JobInventory,
     jobs_at: Option<(Uuid, u64)>,
@@ -1743,6 +1786,7 @@ impl Actor {
     }
 
     fn stale(&mut self, diagnostic: Option<String>) {
+        *self.lifetime.lock().unwrap() = None;
         self.ide.lock().unwrap().disconnect();
         for view in &mut self.views {
             *view.slot.active.lock().unwrap() = None;
@@ -1769,7 +1813,25 @@ impl Actor {
                 return Err(io::Error::from(io::ErrorKind::Interrupted).into());
             }
             match Client::connect(socket, &expected.identity, self.writer, stop) {
-                Ok(client) => return Ok(client),
+                Ok(mut client) => {
+                    let effective = if let Some(mut current) = client.lifetime()? {
+                        match self.state.lifetime() {
+                            Ok(saved) if !saved.revision.is_nil() && saved != current => {
+                                client.apply_lifetime(saved)?;
+                                current = saved;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error,"could not read saved server lifetime")
+                            }
+                            _ => {}
+                        }
+                        Some((client.endpoint().boot, current))
+                    } else {
+                        None
+                    };
+                    *self.lifetime.lock().unwrap() = effective;
+                    return Ok(client);
+                }
                 Err(Error::Io(error))
                     if may_launch
                         && waiting_until.is_none()
@@ -2015,6 +2077,40 @@ impl Actor {
 
     fn handle(&mut self, client: &mut Option<Client>, request: Request) -> Result<(), Error> {
         match request {
+            Request::Lifetime {
+                boot,
+                writer,
+                choice,
+                answer,
+                _permit,
+            } => {
+                let Some(client) = client.as_mut().filter(|c| {
+                    c.endpoint().boot == boot
+                        && self
+                            .lifetime
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|(id, _)| id == boot)
+                }) else {
+                    let _ = answer.send(Err(UNAVAILABLE.into()));
+                    return Ok(());
+                };
+                let saved = match writer.set_lifetime(choice) {
+                    Ok(saved) => saved,
+                    Err(e) => {
+                        let _ = answer.send(Err(e.to_string()));
+                        // The directory sync can fail after rename. Reconcile by read on reconnect.
+                        if self.state.lifetime().is_ok_and(|s| s.choice == choice) {
+                            return Err(e.into());
+                        }
+                        return Ok(());
+                    }
+                };
+                let applied = client.apply_lifetime(saved);
+                *self.lifetime.lock().unwrap() = applied.is_ok().then_some((boot, saved));
+                let _ = answer.send(Ok(saved));
+                applied?;
+            }
             Request::Job(boot, job, answer) => {
                 return self.run_job_request(client.as_mut(), boot, job, answer);
             }
@@ -2894,6 +2990,12 @@ mod tests {
             },
             "Desktop did not attach to the fixture server",
         );
+        let choice = guild_session::server::lifetime::Choice::Hour;
+        let mut changed = cx.update(|cx| save_lifetime(cx, choice).unwrap());
+        let saved = until(|| changed.try_recv().ok(), "lifetime not acknowledged").unwrap();
+        assert_eq!(saved.choice, choice);
+        assert_eq!(state.lifetime().unwrap(), saved);
+        assert_eq!(cx.update(|cx| effective_lifetime(cx)), Some((boot, saved)));
         let runs = [
             Runs::Claude(SessionMode::Terminal),
             Runs::Codex(SessionMode::Terminal),

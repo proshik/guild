@@ -326,6 +326,7 @@ pub struct Client {
     jobs: bool,
     agent_live: bool,
     agent_reconnect: bool,
+    lifetime: bool,
     agent_projection: bool,
     agent_notification_receipts: bool,
     ide: bool,
@@ -450,6 +451,9 @@ impl Client {
                 .all(|method| welcome.methods.iter().any(|m| m == method)),
             agent_reconnect: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && welcome.methods.iter().any(|m| m == "agent.reconnect"),
+            lifetime: ["server.lifetime", "server.applyLifetime"]
+                .iter()
+                .all(|m| welcome.methods.iter().any(|name| name == m)),
             agent_projection: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && ["agent.status", "agent.seen", "agent.notified"]
                     .iter()
@@ -1061,6 +1065,28 @@ impl Client {
         Ok(())
     }
 
+    pub fn lifetime(&mut self) -> Result<Option<super::lifetime::Saved>, Error> {
+        if !self.lifetime {
+            return Ok(None);
+        }
+        self.wire
+            .call(
+                "server.lifetime",
+                json!({"attachment": self.attached.attachment,"boot":self.endpoint.boot}),
+                None,
+            )
+            .map(Some)
+    }
+
+    pub fn apply_lifetime(&mut self, saved: super::lifetime::Saved) -> Result<(), Error> {
+        if !self.lifetime {
+            return Err(Error::Protocol);
+        }
+        let operation = self.operation()?;
+        let applied:super::lifetime::Saved=self.wire.call("server.applyLifetime",json!({"attachment":self.attached.attachment,"operation":operation,"boot":self.endpoint.boot,"saved":saved}),None)?;
+        (applied == saved).then_some(()).ok_or(Error::Protocol)
+    }
+
     pub fn guarded_stop(&mut self, boot: Uuid, inventory_revision: u64) -> Result<(), Error> {
         #[derive(Deserialize)]
         struct Stopping {
@@ -1320,6 +1346,7 @@ mod tests {
                 jobs: false,
                 agent_live: false,
                 agent_reconnect: false,
+                lifetime: false,
                 agent_projection: false,
                 agent_notification_receipts: false,
                 ide: false,

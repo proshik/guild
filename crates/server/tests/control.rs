@@ -2430,6 +2430,58 @@ fn signed_bundled_processes_hold_the_same_installation_until_both_exit() {
 }
 
 #[test]
+fn a_saved_lifetime_applies_to_this_boot_and_survives_desktop_loss() {
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = hello(&mut desktop);
+        let boot = &welcome["endpoint"]["boot"];
+        let attached = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({"writer": writer.generation()}),
+        )["result"]
+            .clone();
+        let params = json!({"attachment":attached["attachment"], "boot":boot});
+        let initial = call(&mut desktop, 3, "server.lifetime", params.clone());
+        assert_eq!(initial["result"]["choice"], "minute", "{initial}");
+        let saved = json!({"revision":Uuid::new_v4(),"choice":"never"});
+        std::fs::write(state.path().join("server-lifetime.json"), saved.to_string()).unwrap();
+        let change = json!({"attachment":attached["attachment"],"boot":boot,"operation":operation(&attached),"saved":saved});
+        let reply = call(&mut desktop, 4, "server.applyLifetime", change.clone());
+        assert_eq!(reply["result"], saved, "{reply}");
+        assert_eq!(
+            call(&mut desktop, 5, "server.applyLifetime", change)["result"],
+            saved
+        );
+        drop(desktop);
+        assert_eq!(
+            ended.recv_timeout(GRACE * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let mut desktop = connect(socket);
+        assert_eq!(hello(&mut desktop)["endpoint"]["boot"], *boot);
+        let attached = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({"writer": writer.generation()}),
+        )["result"]
+            .clone();
+        let inventory = call(&mut desktop, 3, "session.list", json!({}))["result"].clone();
+        let reply = call(
+            &mut desktop,
+            4,
+            "server.stop",
+            json!({"attachment":attached["attachment"],"operation":operation(&attached),"boot":boot,"inventory_revision":inventory["inventory_revision"]}),
+        );
+        assert_eq!(reply["result"]["stopping"], true, "{reply}");
+        ended.recv_timeout(Duration::from_secs(3)).unwrap();
+    });
+}
+
+#[test]
 fn hello_and_one_shot_requests_do_not_pin_the_published_server() {
     with_server(|state, socket, ended| {
         let mut client = connect(socket);

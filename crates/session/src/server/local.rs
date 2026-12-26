@@ -1,6 +1,10 @@
 //! Exclusive local ownership and the Desktop-owned startup sidecar.
 
-use super::handshake::{Endpoint, Identity};
+use super::{
+    handshake::{Endpoint, Identity},
+    lifetime::{Choice, Saved},
+};
+const LIFETIME_FILE: &str = "server-lifetime.json";
 use crate::update::lock::FileLock;
 use sha2::{Digest, Sha256};
 use std::{
@@ -52,6 +56,36 @@ pub struct StateDirectory {
 }
 
 impl StateDirectory {
+    /// Read only a bounded regular file owned by this user.
+    pub fn lifetime(&self) -> io::Result<Saved> {
+        self.revalidate()?;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(self.path.join(LIFETIME_FILE))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != uid() || meta.mode() & 0o022 != 0 || meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unqualified server lifetime file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(1025).read_to_end(&mut bytes)?;
+        let saved: Saved = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if bytes.len() > 1024 || saved.revision.is_nil() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid server lifetime",
+            ));
+        }
+        Ok(saved)
+    }
     /// Create if absent and resolve aliases before obtaining either lease.
     pub fn open(path: &Path) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
@@ -372,15 +406,32 @@ impl DesktopWriter {
 
     /// Atomically persist the next mode. Does not consult or stop a live server.
     pub fn set_mode(&self, mode: Mode) -> io::Result<()> {
+        self.persist(
+            MODE_FILE,
+            match mode {
+                Mode::Standalone => STANDALONE,
+                Mode::ExperimentalServer => SERVER,
+            },
+        )
+    }
+
+    /// Save before asking this boot to apply the new policy.
+    pub fn set_lifetime(&self, choice: Choice) -> io::Result<Saved> {
+        let saved = Saved {
+            revision: Uuid::new_v4(),
+            choice,
+        };
+        self.persist(LIFETIME_FILE, &serde_json::to_vec(&saved)?)?;
+        Ok(saved)
+    }
+
+    fn persist(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         self.state.revalidate()?;
         let mut file = tempfile::NamedTempFile::new_in(&self.state.path)?;
-        file.write_all(match mode {
-            Mode::Standalone => STANDALONE,
-            Mode::ExperimentalServer => SERVER,
-        })?;
+        file.write_all(bytes)?;
         file.as_file().sync_all()?;
         self.state.revalidate()?;
-        file.persist(self.state.path.join(MODE_FILE))?;
+        file.persist(self.state.path.join(name))?;
         File::open(&self.state.path)?.sync_all()
     }
 }

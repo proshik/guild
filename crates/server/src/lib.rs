@@ -3,6 +3,7 @@
 mod hooks;
 mod ide_adapter;
 mod jobs;
+mod lifetime;
 mod managed_input;
 mod overlays;
 mod peer;
@@ -95,8 +96,7 @@ fn serve_owned(
             .with_reserve(Pool::Control, 64, 128 * 1024)
             .with_reserve(Pool::Input, 4096, 2 * 1024 * 1024),
         endpoint,
-        grace,
-        deadline: listener.published_at() + grace,
+        clock: lifetime::Clock::new(state, grace, listener.published_at()),
         interactive: None,
         terminals: terminals::Terminals::default(),
         ide_enabled: ide_binary.is_some(),
@@ -147,8 +147,14 @@ fn serve_owned(
             if now >= expires || !peers.iter().any(|current| current.id == peer) {
                 break Ok(());
             }
-        } else if owner.interactive.is_none() && now >= owner.deadline {
-            break Ok(());
+        } else {
+            if owner.clock.expired(now) {
+                break Ok(());
+            }
+            owner.clock.poll(state, now);
+            if owner.clock.expired(now) {
+                break Ok(());
+            }
         }
         let mut accept_error = None;
         for (source, hook_only) in std::iter::once((&listener, false))
@@ -193,12 +199,15 @@ fn serve_owned(
         if let Some(error) = accept_error {
             break Err(error);
         }
-        let wait = if owner.interactive.is_some() || owner.stopping.is_some() {
+        let wait = if owner.stopping.is_some() {
             CONTROL_TICK
         } else {
-            CONTROL_TICK.min(owner.deadline.saturating_duration_since(now))
+            CONTROL_TICK.min(owner.clock.remaining(now).unwrap_or(CONTROL_TICK))
         };
         if let Ok(call) = inbox.recv_timeout(wait) {
+            if owner.stopping.is_none() && owner.clock.expired(Instant::now()) {
+                break Ok(());
+            }
             if Instant::now() >= call.expires {
                 continue;
             }
@@ -265,8 +274,7 @@ struct Owner<'a> {
     hook_socket: Option<PathBuf>,
     state: &'a StateDirectory,
     endpoint: Endpoint,
-    grace: Duration,
-    deadline: Instant,
+    clock: lifetime::Clock,
     interactive: Option<Attachment>,
     receipts: Receipts,
     terminals: terminals::Terminals,
@@ -523,7 +531,7 @@ impl Owner<'_> {
                 ide.detach();
             }
             self.terminals.clear_views();
-            self.deadline = Instant::now() + self.grace;
+            self.clock.detach(Instant::now());
             true
         } else {
             false
@@ -607,6 +615,8 @@ impl Owner<'_> {
                             "terminal.detach",
                             "terminal.effects",
                             "server.stop",
+                            "server.lifetime",
+                            "server.applyLifetime",
                         ],
                     )
                     .map(|welcome| {
@@ -635,6 +645,48 @@ impl Owner<'_> {
         let params = request.params;
         let method = request.method.as_str();
         match method {
+            "server.lifetime" | "server.applyLifetime" => {
+                let checked = (|| {
+                    let attachment = self.qualified(peer, parse(params["attachment"].clone())?)?;
+                    if parse::<Uuid>(params["boot"].clone())? != self.endpoint.boot {
+                        return Err((rpc::NOT_QUALIFIED, "server boot changed"));
+                    }
+                    Ok(attachment.writer)
+                })();
+                let writer = match checked {
+                    Ok(w) => w,
+                    Err(err) => return Decision::Reply(answer(id, Err(err)), false),
+                };
+                if method == "server.lifetime" {
+                    return Decision::Reply(answer(id, Ok(json!(self.clock.saved))), false);
+                }
+                #[derive(Deserialize)]
+                struct Apply {
+                    operation: OperationId,
+                    saved: guild_session::server::lifetime::Saved,
+                }
+                let apply: Apply = match parse(params) {
+                    Ok(req) => req,
+                    Err(err) => return Decision::Reply(answer(id, Err(err)), false),
+                };
+                let saved = apply.saved;
+                let intent = serde_json::to_vec(&(method, self.endpoint.boot, saved)).unwrap();
+                let reply = self.mutate(
+                    id,
+                    writer,
+                    apply.operation,
+                    &intent,
+                    Pool::Control,
+                    |owner| {
+                        if saved.revision.is_nil() {
+                            return Err((-32602, "missing saved revision"));
+                        }
+                        owner.clock.set(saved, Instant::now());
+                        Ok(json!(saved))
+                    },
+                );
+                return Decision::Reply(reply, false);
+            }
             "server.stop" => {
                 let reply = self.stop(peer, id, params);
                 return Decision::Reply(reply, self.stopping.is_some());
@@ -1733,7 +1785,7 @@ impl Owner<'_> {
                 "an interactive Desktop is already attached",
             ));
         }
-        if Instant::now() >= self.deadline {
+        if self.clock.expired(Instant::now()) {
             return Err((rpc::ADMISSION_REFUSED, "session server is closing"));
         }
         let (epoch, admission) = self
@@ -1741,6 +1793,7 @@ impl Owner<'_> {
             .issue_with_lifetime(proof.writer, Instant::now(), peer::IO_TIMEOUT * 2)
             .map_err(|_| (rpc::ADMISSION_REFUSED, "admission unavailable"))?;
         let id = Uuid::new_v4();
+        self.clock.attach();
         self.interactive = Some(Attachment {
             peer: peer.id,
             pid: peer.pid,

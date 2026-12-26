@@ -407,6 +407,8 @@ pub(crate) enum Target {
     /// task 6. Data, gathered at the click: a row's deed names a branch
     /// or an author by its place in this list.
     LogFilter(log_filter::FilterList),
+    LogPanels,
+    LogFilters,
     /// Find in Files' chevron over a field, with what it remembers —
     /// M12.7 task 7. Data, the counter's own pattern: gathered at the
     /// click, so a `UseHistory` deed resolves against the texts that were
@@ -509,6 +511,8 @@ impl Target {
             | Target::ActionBarAdd { .. }
             | Target::Setting(_)
             | Target::SessionServer
+            | Target::LogPanels
+            | Target::LogFilters
             | Target::LogFilter(_)
             | Target::ProjectSort { .. }
             | Target::SessionRow { .. }
@@ -552,6 +556,8 @@ impl Target {
             | Target::ActionBarAdd { .. }
             | Target::Setting(_)
             | Target::SessionServer
+            | Target::LogPanels
+            | Target::LogFilters
             | Target::LogFilter(_)
             | Target::ProjectSort { .. }
             | Target::SessionRow { .. }
@@ -641,6 +647,8 @@ pub enum Deed {
     Action(Named),
     /// A row of the Git tool's filter dropdowns — M12.7 task 6.
     LogFilter(FilterDeed),
+    LogPane(crate::log_layout::Pane),
+    OpenLogFilter(log_filter::FilterMenu),
     /// A row of Find in Files' history, by its place in the
     /// `Target::FindHistory` it was opened with — M12.7 task 7. The field
     /// travels with the deed because `Deed` stays `Copy` and the target,
@@ -1270,6 +1278,36 @@ impl crate::Root {
                     })
                     .collect();
             }
+            Target::LogPanels => {
+                let layout = self.log_geometry();
+                return crate::log_layout::Pane::ALL
+                    .into_iter()
+                    .map(|pane| {
+                        Entry::Choice(Choice {
+                            label: Label::Text(pane.label()),
+                            mark: Mark::None,
+                            deed: Deed::LogPane(pane),
+                            check: Some(layout.checked(pane)),
+                            enabled: layout.enabled(pane),
+                            detail: None,
+                            trailing: None,
+                        })
+                    })
+                    .collect();
+            }
+            Target::LogFilters => {
+                use log_filter::FilterMenu;
+                return [FilterMenu::Branch, FilterMenu::User, FilterMenu::Date]
+                    .into_iter()
+                    .map(|kind| {
+                        let (name, value, _) = self.log_filter_label(kind);
+                        Entry::NamedItem(
+                            format!("{}: {value}", self.ui().text(name)),
+                            Deed::OpenLogFilter(kind),
+                        )
+                    })
+                    .collect();
+            }
             Target::LogFilter(list) => return log_filter::log_filter(list),
             Target::OpenIn { folder, apps } => {
                 return open_in::open_in(apps, folder, &self.selected_open_in_target());
@@ -1690,6 +1728,15 @@ impl crate::Root {
         window: &mut Window,
         cx: &mut Context<crate::Root>,
     ) {
+        if matches!(
+            target,
+            Target::LogPanels | Target::LogFilters | Target::LogFilter(_)
+        ) && let Some(log) = self.log()
+        {
+            window.focus(&log.focus, cx);
+            cx.notify();
+            return;
+        }
         if matches!(target, Target::Change { .. })
             && let Some(state) = self.changes()
         {
@@ -2441,6 +2488,13 @@ impl crate::Root {
                     self.select_terminal_scope(scope, cx);
                 }
             }
+            Deed::LogPane(pane) => self.toggle_log_pane(pane, window, cx),
+            Deed::OpenLogFilter(kind) => self.open_menu(
+                Target::LogFilter(self.filter_list(kind)),
+                Anchor::Pointer(window.mouse_position()),
+                window,
+                cx,
+            ),
             Deed::LogFilter(deed) => self.run_filter_deed(deed, target, cx),
             Deed::Session(deed) => self.run_session_deed(deed, target, window, cx),
             Deed::SessionFilter(pick) => self.run_filter_pick(pick, target, cx),

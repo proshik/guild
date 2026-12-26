@@ -41,7 +41,7 @@ Use the approved [Git Log proposals](https://design.penpot.app/#/workspace?team-
 ## Plan
 
 - [x] Pin the stuck drag in a production Root fixture. Share the visible layout between drawing and dragging; store project sizes and visibility, with legacy fallback. The 700-point case uses a side dock: the window minimum prevents a 714-point frame from being a reliable test of a 700-point bottom dock.
-- [ ] Exercise visibility and filter access; implement the responsive dock, toolbars, history and details, including EN/RU strings and measures.
+- [x] Exercise visibility and filter access; implement the responsive dock, toolbars, history and details, including EN/RU strings and measures. Exercise all 15 nonempty configurations, the side dock and a changed font scale on a mounted Root.
 - [ ] Exercise fragment gestures, then implement selection, copy and invalidation. Compare isolated native fixtures with the approved views, update §6.13 and Unreleased, and run the workspace checks.
 - [ ] Record any lasting decisions or state that none arose.
 

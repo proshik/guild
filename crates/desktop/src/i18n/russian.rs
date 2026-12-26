@@ -1244,7 +1244,11 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::LogLoading => "Читаю\u{2026}",
         Text::LogNoMatches => "Под фильтр не подходит ни один коммит",
         Text::LogLocal => "Локальные",
-        Text::LogSelectCommit => "Выберите коммит, чтобы увидеть его",
+        Text::LogHistory => "История",
+        Text::LogMessage => "Сообщение",
+        Text::LogPanels => "Панели",
+        Text::LogFilters => "Фильтры",
+        Text::LogCopySelection => "Копировать выделение",
         Text::DiffViewTitle => "Вид дифа",
         Text::DiffViewHint => {
             "Две колонки, где изменённые строки друг напротив друга, или одна, как печатает git"

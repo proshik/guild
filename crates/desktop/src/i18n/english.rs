@@ -1250,7 +1250,11 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::LogLoading => "Reading\u{2026}",
         Text::LogNoMatches => "No commits match the filter",
         Text::LogLocal => "Local",
-        Text::LogSelectCommit => "Select a commit to see it",
+        Text::LogHistory => "History",
+        Text::LogMessage => "Message",
+        Text::LogPanels => "Panels",
+        Text::LogFilters => "Filters",
+        Text::LogCopySelection => "Copy selection",
         Text::DiffViewTitle => "Diff view",
         Text::DiffViewHint => {
             "Two columns with changed lines facing each other, or one as git prints it"

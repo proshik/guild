@@ -52,6 +52,7 @@ pub(crate) enum Typing {
 /// One project's log as the window holds it.
 pub(crate) struct LogState {
     pub viewport: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
+    pub reveal_history: bool,
     pub epoch: u64,
     pub navigation: Option<Navigation>,
     pub navigation_error: Option<String>,
@@ -121,6 +122,7 @@ impl Root {
         self.logs.insert(
             project,
             LogState {
+                reveal_history: false,
                 viewport: Default::default(),
                 epoch: 0,
                 navigation: None,
@@ -440,6 +442,7 @@ impl Root {
             return;
         };
         change(state);
+        state.reveal_history = true;
         state.navigation = None;
         state.navigation_error = None;
         state.epoch += 1;
@@ -782,6 +785,9 @@ impl LogState {
         if key == self.opened {
             return;
         }
+        if key.is_none() {
+            self.reveal_history = true;
+        }
         self.opened = key;
         self.speed = None;
         self.file_selection = Default::default();
@@ -843,5 +849,7 @@ impl Root {
     }
 }
 
+#[cfg(test)]
+mod dock_tests;
 #[cfg(test)]
 mod tests;

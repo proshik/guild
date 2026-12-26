@@ -270,7 +270,57 @@ impl Root {
             self.settings.ui_font_size / crate::scale::BASE_UI_FONT_SIZE,
             self.log_preferences(),
             log.opened.is_some(),
+            log.reveal_history,
         )
+    }
+
+    pub(crate) fn toggle_log_pane(
+        &mut self,
+        pane: crate::log_layout::Pane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::log_layout::Pane;
+        use crate::root::log::Typing;
+        let Some(id) = self.active_project.filter(|p| self.logs.contains_key(p)) else {
+            return;
+        };
+        let geometry = self.log_geometry();
+        if !geometry.enabled(pane) {
+            return;
+        }
+        let mut view = self.log_preferences();
+        let state = self.logs.get_mut(&id).unwrap();
+        match pane {
+            Pane::Branches => view.hide_branches = geometry.checked(pane),
+            Pane::History => {
+                state.reveal_history = false;
+                view.hide_history = geometry.checked(pane);
+            }
+            Pane::Files => {
+                state.speed = None;
+                view.hide_files = geometry.checked(pane);
+            }
+            Pane::Message => view.hide_message = geometry.checked(pane),
+        }
+        self.log_views.insert(id, view);
+        let geometry = self.log_geometry();
+        let state = self.logs.get_mut(&id).unwrap();
+        state.typing = if geometry.history {
+            Typing::Filter
+        } else {
+            Typing::Branch
+        };
+        window.focus(
+            if !geometry.history && view.hide_branches && geometry.files {
+                &state.file_focus
+            } else {
+                &state.focus
+            },
+            cx,
+        );
+        self.save_log_view(id);
+        cx.notify();
     }
 
     pub(crate) fn save_log_view(&self, id: guild_session::ProjectId) {

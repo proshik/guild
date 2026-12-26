@@ -14,56 +14,173 @@ use crate::theme;
 use crate::view::menu::log_filter::{FilterMenu, Since};
 use crate::view::menu::{Anchor, Target};
 
+use crate::log_layout::Pane;
+use crate::theme::space;
+use crate::view::tooltip::Hint as _;
+
+impl Pane {
+    pub(crate) fn label(self) -> Text {
+        match self {
+            Self::Branches => Text::BranchesTab,
+            Self::History => Text::LogHistory,
+            Self::Files => Text::EverywhereFiles,
+            Self::Message => Text::LogMessage,
+        }
+    }
+    fn button(self) -> &'static str {
+        match self {
+            Self::Branches => "log-toggle-branches",
+            Self::History => "log-toggle-history",
+            Self::Files => "log-toggle-files",
+            Self::Message => "log-toggle-message",
+        }
+    }
+}
+
 impl Root {
-    /// The strip across the top of the Log.
-    ///
-    /// **One row, and it follows the columns:** *Branch or tag* over the
-    /// branch column and *Text or hash* over the commits, on the same
-    /// line. Ours had the branch field inside the column below, so
-    /// the two sat at different heights and the filter strip started at
-    /// the panel's left edge whatever the columns were doing.
-    ///
-    /// `branches` is that column's width when there are three columns,
-    /// and `None` in a side dock, where there is no branch column to sit
-    /// over.
+    pub(crate) fn render_log_controls(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        self.log()?;
+        let layout = self.log_geometry();
+        let theme = self.theme;
+        let ui = self.ui();
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(space::TREE_INSET)
+            .text_size(theme::size::META)
+            .text_color(rgb(theme.text.secondary));
+        Some(
+            if !layout.wide {
+                controls.child(self.log_dropdown(true, layout.width, cx))
+            } else {
+                controls.children(Pane::ALL.into_iter().map(|pane| {
+                    let checked = layout.checked(pane);
+                    div()
+                        .id(pane.button())
+                        .debug_selector(move || pane.button().into())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(space::TREE_GAP)
+                        .px(space::CARD_GAP)
+                        .h(space::HEAD_TAB)
+                        .rounded(theme::radius::STATUS_BUTTON)
+                        .when(checked, |b| b.bg(rgb(theme.surface.raised)))
+                        .when(!checked, |b| {
+                            b.border_1().border_color(rgb(theme.surface.divider))
+                        })
+                        .when(!layout.available(pane), |b| b.opacity(0.5))
+                        .child(div().w(theme::size::UI).when(checked, |slot| {
+                            slot.child(
+                                crate::icons::glyph("ui/check.svg", theme::size::UI)
+                                    .text_color(rgb(theme.accent.patina)),
+                            )
+                        }))
+                        .child(ui.text(pane.label()))
+                        .when(layout.enabled(pane), |b| {
+                            b.cursor_pointer()
+                                .hover(|s| s.bg(theme::control_hover(theme, theme.surface.raised)))
+                                .on_click(cx.listener(move |root, _, window, cx| {
+                                    cx.stop_propagation();
+                                    root.toggle_log_pane(pane, window, cx)
+                                }))
+                        })
+                }))
+            }
+            .into_any_element(),
+        )
+    }
+
+    fn log_dropdown(&self, panels: bool, width: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let (id, label, target) = if panels {
+            ("log-panels", Text::LogPanels, Target::LogPanels)
+        } else {
+            ("log-filters", Text::LogFilters, Target::LogFilters)
+        };
+        let name = self.ui().text(label);
+        let compact = width
+            < if panels {
+                space::LOG_DETAIL
+            } else {
+                space::LOG_FIELD
+            }
+            .0 * crate::scale::BASE;
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(None));
+        let at = bounds.clone();
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(space::TREE_GAP)
+            .h(space::HEAD_TAB)
+            .px(space::CHIP_PADDING)
+            .rounded(theme::radius::STATUS_BUTTON)
+            .cursor_pointer()
+            .bg(rgb(theme.surface.raised))
+            .text_size(theme::size::META)
+            .text_color(rgb(theme.text.secondary))
+            .when(compact, |button| button.hint(name, theme))
+            .when(!compact, |button| button.child(name))
+            .child(crate::icons::inline_chevron(
+                true,
+                theme::size::META,
+                theme.text.secondary,
+            ))
+            .child(
+                gpui::canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .on_click(
+                cx.listener(move |root, event: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    root.open_menu(
+                        target.clone(),
+                        bounds
+                            .get()
+                            .map_or(Anchor::Pointer(event.position()), Anchor::Below),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn render_log_toolbar(
         &self,
-        branches: Option<f32>,
+        width: f32,
         cx: &mut Context<Root>,
     ) -> gpui::AnyElement {
+        let compact =
+            width < (space::LOG_DETAIL + space::LOG_SUMMARY_MIN * 2.).0 * crate::scale::BASE;
         div()
             .flex_none()
             .flex()
             .items_center()
-            .h(theme::space::LOG_TOOLBAR)
-            .children(branches.map(|width| {
-                div()
-                    .flex_none()
-                    .w(px(width))
-                    .px(theme::space::TREE_PADDING)
-                    .child(self.render_branch_field(cx))
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(theme::space::TREE_GAP)
-                    .px(theme::space::TREE_PADDING)
-                    .child(self.render_log_field(cx))
-                    .child(self.render_filter_button(FilterMenu::Branch, cx))
+            .h(space::LOG_TOOLBAR)
+            .gap(space::TREE_GAP)
+            .px(space::TREE_PADDING)
+            .child(self.render_log_field(cx))
+            .when(compact, |bar| {
+                bar.child(self.log_dropdown(false, width, cx))
+            })
+            .when(!compact, |bar| {
+                bar.child(self.render_filter_button(FilterMenu::Branch, cx))
                     .child(self.render_filter_button(FilterMenu::User, cx))
                     .child(self.render_filter_button(FilterMenu::Date, cx))
-                    .child(div().flex_1()),
-            )
+            })
             .into_any_element()
     }
 
     /// *Branch or tag*: it narrows the column under it and asks git
     /// nothing — the branches are already loaded, and re-walking the log
     /// to find a name among twelve would be absurd.
-    fn render_branch_field(&self, cx: &mut Context<Root>) -> gpui::AnyElement {
+    pub(crate) fn render_branch_field(&self, cx: &mut Context<Root>) -> gpui::AnyElement {
         let theme = self.theme;
         let ui = self.ui();
         let query = self.branch_query();
@@ -125,13 +242,15 @@ impl Root {
         let empty = text.is_empty();
 
         div()
-            .flex_none()
-            .w(theme::space::LOG_FIELD)
+            .flex_1()
+            .min_w(theme::space::LOG_SUMMARY_MIN)
+            .max_w(theme::space::LOG_FIELD)
             .h(theme::space::HEAD_TAB)
             .flex()
             .items_center()
             .px(theme::space::CARD_GAP)
             .id("log-filter-field")
+            .debug_selector(|| "log-filter-field".into())
             .rounded(theme::radius::ROW)
             .bg(rgb(theme.surface.inset))
             .cursor_pointer()
@@ -177,25 +296,13 @@ impl Root {
         )
     }
 
-    /// One dropdown: its name and what it is set to.
-    ///
-    /// **Its list is a menu of the engine** — M12.7 task 6: the button
-    /// gathers what the list shows and asks `open_menu` to hang it under
-    /// itself, section 6.17. Its bounds are recorded only while its menu
-    /// is not up, the tab strip's trigger rule — the menu hangs from the
-    /// place it was opened under — and it stays lit while the menu is up.
-    fn render_filter_button(&self, which: FilterMenu, cx: &mut Context<Root>) -> gpui::AnyElement {
-        let theme = self.theme;
-        let ui = self.ui();
+    pub(crate) fn log_filter_label(&self, which: FilterMenu) -> (Text, String, bool) {
         let filter = self.log_filter();
-        let open = self.log_filter_open(which);
-        let at = self.log_filter_at.clone();
-        let slot = which as usize;
-
+        let ui = self.ui();
         // **The name and the value, always both.** *Branch* alone is a
         // control that hides its own state; *Branch: HEAD* says what the
         // list is showing without being opened.
-        let (name, value, narrowed) = match which {
+        match which {
             FilterMenu::Branch => match self.log_scope() {
                 // Every branch is the unnarrowed log, so it wears no
                 // cross; `HEAD` is a choice like any branch and does.
@@ -232,11 +339,30 @@ impl Root {
                     false,
                 ),
             },
-        };
+        }
+    }
 
+    /// One dropdown: its name and what it is set to.
+    ///
+    /// **Its list is a menu of the engine** — M12.7 task 6: the button
+    /// gathers what the list shows and asks `open_menu` to hang it under
+    /// itself, section 6.17. Its bounds are recorded only while its menu
+    /// is not up, the tab strip's trigger rule — the menu hangs from the
+    /// place it was opened under — and it stays lit while the menu is up.
+    fn render_filter_button(&self, which: FilterMenu, cx: &mut Context<Root>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let ui = self.ui();
+
+        let open = self.log_filter_open(which);
+        let at = self.log_filter_at.clone();
+        let slot = which as usize;
+
+        let (name, value, narrowed) = self.log_filter_label(which);
         div()
             .relative()
-            .flex_none()
+            .min_w_0()
+            .flex_shrink(1.)
+            .max_w(gpui::relative(space::LOG_REFS_FRACTION))
             .child(
                 div()
                     .id(match which {
@@ -248,9 +374,13 @@ impl Root {
                     .h(theme::space::HEAD_TAB)
                     .flex()
                     .items_center()
-                    .gap(px(3.0))
+                    .gap(space::FOOTER_SOURCE_PADDING)
                     .pl(theme::space::CARD_GAP)
-                    .pr(px(if narrowed { 18.0 } else { 8.0 }))
+                    .pr(if narrowed {
+                        space::TREE_INDENT
+                    } else {
+                        space::CARD_GAP
+                    })
                     .rounded(theme::radius::ROW)
                     .cursor_pointer()
                     .text_size(theme::size::META)
@@ -261,6 +391,7 @@ impl Root {
                     .child(
                         div()
                             .text_color(rgb(theme.text.secondary))
+                            .truncate()
                             .child(format!("{}:", ui.text(name))),
                     )
                     .child(
@@ -270,6 +401,7 @@ impl Root {
                             } else {
                                 theme.text.primary
                             }))
+                            .truncate()
                             .child(value),
                     )
                     // A cross where the chevron is, once the filter is

@@ -40,6 +40,7 @@ impl Root {
         let Some(state) = self.logs.get_mut(&project) else {
             return;
         };
+        state.reveal_history = true;
         state.epoch += 1;
         let intent = Navigation {
             epoch: state.epoch,

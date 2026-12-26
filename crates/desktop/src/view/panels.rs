@@ -169,23 +169,24 @@ impl Root {
                 title,
                 Text::PanelLogEmpty,
                 self.render_git_tool(window, cx),
-                // What is being read, when it is not every branch.
-                // Nothing says it otherwise, and a log of one branch
-                // looks exactly like the log of all of them.
-                match self.log_scope() {
-                    crate::git::Scope::All => None,
-                    crate::git::Scope::Head => Some(self.ui().text(Text::LogHead).to_owned()),
-                    crate::git::Scope::Named(name) => Some(name),
-                }
-                .map(|reference| {
-                    div()
-                        .flex_none()
-                        .px(theme::space::CARD_GAP)
-                        .text_size(theme::size::EYEBROW)
-                        .text_color(rgb(self.theme.accent.brass))
-                        .child(reference)
-                        .into_any_element()
-                }),
+                if self.git_face() == guild_session::GitFace::Log {
+                    self.render_log_controls(cx)
+                } else {
+                    match self.log_scope() {
+                        crate::git::Scope::All => None,
+                        crate::git::Scope::Head => Some(self.ui().text(Text::LogHead).to_owned()),
+                        crate::git::Scope::Named(name) => Some(name),
+                    }
+                    .map(|reference| {
+                        div()
+                            .flex_none()
+                            .px(theme::space::CARD_GAP)
+                            .text_size(theme::size::EYEBROW)
+                            .text_color(rgb(self.theme.accent.brass))
+                            .child(reference)
+                            .into_any_element()
+                    })
+                },
             ),
             Some(Tool::Output) => (title, Text::PanelOutputEmpty, self.render_run(cx), None),
             Some(Tool::Terminal) => (

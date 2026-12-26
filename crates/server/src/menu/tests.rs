@@ -27,6 +27,7 @@ fn a_menu_without_an_interactive_client_cannot_keep_the_endpoint_alive() {
     let stop = cancelled.clone();
     let supervisor = thread::spawn(move || exchange(&mut server, &tx, &stop).unwrap());
     let menu = Menu {
+        draining: Arc::default(),
         calls,
         cancelled,
         supervisor: Some(supervisor),
@@ -78,6 +79,7 @@ fn a_private_menu_launches_once_then_activates_and_rechecks_stop() {
     let stop = cancelled.clone();
     let supervisor = thread::spawn(move || exchange(&mut server, &tx, &stop).unwrap());
     let menu = Menu {
+        draining: Arc::default(),
         calls,
         cancelled,
         supervisor: Some(supervisor),

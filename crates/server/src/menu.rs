@@ -26,6 +26,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct Menu {
     calls: mpsc::Receiver<Call>,
+    draining: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
 }
@@ -70,18 +71,20 @@ impl Menu {
         let state = state.to_owned();
         let (send, calls) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
+        let closing = draining.clone();
         let stop = cancelled.clone();
         let supervisor = thread::Builder::new()
             .name("guild-menu-owner".into())
             .spawn(move || {
                 let mut delay = Duration::from_secs(1);
-                while !stop.load(Ordering::Acquire) {
-                    match supervise(&app, &state, boot, &send, &stop) {
+                while !closing.load(Ordering::Acquire) {
+                    match supervise(&app, &state, boot, &send, &closing, &stop) {
                         Ok(true) => break,
                         Err(error) => eprintln!("Session menu unavailable: {error}"),
                         _ => {}
                     }
-                    if stop.load(Ordering::Acquire) {
+                    if closing.load(Ordering::Acquire) {
                         break;
                     }
                     thread::park_timeout(delay);
@@ -91,16 +94,28 @@ impl Menu {
             .ok()?;
         Some(Self {
             calls,
+            draining,
             cancelled,
             supervisor: Some(supervisor),
         })
     }
 
-    pub fn poll(&self, owner: &mut Owner<'_>) {
+    // Keep the current item up during cleanup, but never launch another one.
+    pub fn seal(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    pub fn poll(&self, owner: &mut Owner<'_>, peers: &[crate::Peer]) {
         if let Ok(call) = self.calls.try_recv()
             && Instant::now() < call.expires
         {
             let result = owner.menu_action(call.request);
+            if owner.stopping.is_some() {
+                self.seal();
+                for peer in peers {
+                    peer.revoke_input();
+                }
+            }
             let _ = call.answer.try_send(result);
         }
     }
@@ -108,6 +123,7 @@ impl Menu {
 
 impl Drop for Menu {
     fn drop(&mut self) {
+        self.seal();
         self.cancelled.store(true, Ordering::Release);
         if let Some(worker) = self.supervisor.take() {
             worker.thread().unpark();
@@ -121,13 +137,14 @@ fn supervise(
     state: &Path,
     boot: Uuid,
     send: &mpsc::SyncSender<Call>,
+    closing: &AtomicBool,
     stop: &AtomicBool,
 ) -> io::Result<bool> {
-    let server = bundle::verified_server(app, stop).map_err(io::Error::other)?;
+    let server = bundle::verified_server(app, closing).map_err(io::Error::other)?;
     let menu = server.with_file_name("guild-menu");
     if menu.canonicalize()? != menu
         || !menu.symlink_metadata()?.is_file()
-        || stop.load(Ordering::Acquire)
+        || closing.load(Ordering::Acquire)
     {
         return Err(io::Error::other("unverified accessory"));
     }

@@ -599,6 +599,12 @@ while IFS= read -r line; do printf '%s\n' "$line" >> submitted; done
         );
         drop(foreign_holder);
         assert!(!cwd.join("submitted").exists());
+        let before_turn = result(call(
+            &mut desktop,
+            22,
+            "server.work",
+            json!({"attachment":attachment["attachment"]}),
+        ));
         let delivered = loop {
             let reply = call(&mut desktop, 19, "agent.submit", request.clone());
             if reply["result"]["delivery"] == "written" {
@@ -611,6 +617,20 @@ while IFS= read -r line; do printf '%s\n' "$line" >> submitted; done
             );
             std::thread::sleep(Duration::from_millis(25));
         };
+        let stale = call(
+            &mut desktop,
+            23,
+            "server.stop",
+            json!({
+                "attachment":attachment["attachment"], "operation":operation(&attachment),
+                "boot":before_turn["boot"], "inventory_revision":before_turn["inventory_revision"]
+            }),
+        );
+        assert_eq!(
+            stale["error"]["code"],
+            guild_session::server::rpc::INVENTORY_CHANGED,
+            "a newly submitted turn must invalidate Stop even before Working"
+        );
         assert_eq!(
             result(call(&mut desktop, 13, "agent.delivery", delivered))["delivery"],
             "written"

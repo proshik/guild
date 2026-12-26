@@ -168,7 +168,7 @@ fn serve_owned(
         if let Some(menu) = &menu
             && owner.stopping.is_none()
         {
-            menu.poll(&mut owner);
+            menu.poll(&mut owner, &peers);
             if owner.stopping.is_some() {
                 break Ok(());
             }
@@ -260,6 +260,9 @@ fn serve_owned(
                     }
                 };
                 if let Some((ack, _)) = owner.stopping {
+                    if let Some(menu) = &menu {
+                        menu.seal();
+                    }
                     for peer in &peers {
                         peer.revoke_input();
                         if peer.id != ack {
@@ -276,6 +279,9 @@ fn serve_owned(
             }
         }
     };
+    if let Some(menu) = &menu {
+        menu.seal();
+    }
     #[cfg(target_os = "macos")]
     drop(power);
     owner.cancel_preparation();
@@ -998,6 +1004,7 @@ impl Owner<'_> {
         match delivery {
             Ok(delivery) => {
                 let (reply, wait) = mpsc::sync_channel(1);
+                self.terminals.revision += 1;
                 self.managed.push(PendingDelivery {
                     id,
                     operation: input.operation,
@@ -1035,6 +1042,7 @@ impl Owner<'_> {
                 }
             };
             let pending = self.managed.swap_remove(index);
+            self.terminals.revision += 1;
             if let Ok(terminal) = self.terminals.get(pending.terminal) {
                 terminal.settle_managed(outcome);
             }

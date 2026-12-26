@@ -36,22 +36,8 @@ fn recognise(text: &str) -> &'static str {
     {
         return "json";
     }
-    if text.len() as u64 <= crate::file_tab::HIGHLIGHT_LIMIT
-        && text
-            .split_whitespace()
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("select"))
-    {
-        let mut parser = tree_sitter::Parser::new();
-        if parser
-            .set_language(&(crate::grammars::of("sql").unwrap().language)())
-            .is_ok()
-            && let Some(tree) = parser.parse(text, None)
-            && !tree.root_node().has_error()
-            && tree.root_node().named_child_count() == 1
-        {
-            return "sql";
-        }
+    if scratch::format::sql(text).is_ok() {
+        return "sql";
     }
     "text"
 }

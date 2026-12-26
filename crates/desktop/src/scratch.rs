@@ -6,6 +6,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod format;
 mod queue;
 mod store;
 pub(crate) use queue::Queue;

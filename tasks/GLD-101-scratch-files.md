@@ -381,7 +381,7 @@ scope key would require filesystem access on the UI thread. The store uses
 
 ### Task 6: Formatting
 
-- [ ] In `scratch/format.rs` test then implement explicit JSON and SQL actions
+- [x] In `scratch/format.rs` test then implement explicit JSON and SQL actions
   over captured text, guarded by editor revision before one replacement. Check
   duplicate keys, exponents, comments, ambiguous SQL, staleness and Undo.
 

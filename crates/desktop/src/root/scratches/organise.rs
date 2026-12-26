@@ -137,6 +137,16 @@ impl Root {
                     action(ScratchCompare),
                     action(ScratchExport),
                 ]);
+                match item.language.as_str() {
+                    "json" => rows.extend([
+                        Entry::Separator,
+                        action(ScratchFormat),
+                        action(ScratchMinify),
+                        action(ScratchValidate),
+                    ]),
+                    "sql" => rows.extend([Entry::Separator, action(ScratchSql)]),
+                    _ => {}
+                }
             }
             rows.push(Entry::Separator);
             rows.push(action(if item.pinned {
@@ -199,6 +209,11 @@ impl Root {
             return;
         }
         match key {
+            ScratchFormat | ScratchValidate | ScratchMinify | ScratchSql => {
+                if let Some(id) = id {
+                    self.transform_scratch(id, key, w, cx);
+                }
+            }
             ScratchToggle => {
                 if !self.scratches.folded.remove(&node) {
                     self.scratches.folded.insert(node);

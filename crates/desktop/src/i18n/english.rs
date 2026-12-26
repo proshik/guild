@@ -56,6 +56,14 @@ pub(super) fn english(text: Text) -> &'static str {
             "Cannot create this copy. Check the folder and choose an unused name."
         }
         Text::ScratchExported => "Copy saved to project",
+        Text::ScratchFormat => "Format JSON",
+        Text::ScratchMinify => "Minify JSON",
+        Text::ScratchValidate => "Validate JSON",
+        Text::ScratchSql => "Format SQL",
+        Text::ScratchValid => "Valid JSON",
+        Text::ScratchJsonError => "Invalid JSON at line:column",
+        Text::ScratchUnsupported => "Unsupported SQL. Use a single complete SELECT query.",
+        Text::ScratchLimit => "Too large to format safely",
         Text::CommitSelectionChanged => {
             "Selection changed. Reopen the menu to act on the current group."
         }

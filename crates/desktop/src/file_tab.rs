@@ -1151,21 +1151,30 @@ impl FileTab {
         if !self.search_text_is(&snapshot.text, cx) {
             return Err("Buffer changed since this search; search again".into());
         }
-        self.pending_write = None;
-        if let Some(search) = &self.local_search {
-            search.update(cx, |search, cx| {
-                search.apply_document_edits(&edits, window, cx)
-            });
-        } else {
-            editor.update(cx, |editor, cx| {
-                crate::document_search::apply_matches(editor, &edits, window, cx)
-            });
-        }
-        self.changed(&editor, cx);
+        self.apply_edits(editor, &edits, window, cx);
         Ok(())
     }
 
     /// The editor, when there is text.
+    pub(crate) fn apply_edits(
+        &mut self,
+        editor: Entity<EditorState>,
+        edits: &[crate::document_search::Match],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_write = None;
+        if let Some(search) = &self.local_search {
+            search.update(cx, |search, cx| {
+                search.apply_document_edits(edits, window, cx)
+            });
+        } else {
+            editor.update(cx, |editor, cx| {
+                crate::document_search::apply_matches(editor, edits, window, cx)
+            });
+        }
+        self.changed(&editor, cx);
+    }
     pub fn editor(&self) -> Option<&Entity<EditorState>> {
         self.editor.as_ref()
     }

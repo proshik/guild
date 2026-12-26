@@ -15,6 +15,7 @@ mod capture;
 mod discovery;
 mod lifecycle;
 mod organise;
+mod transform;
 use discovery::Choice;
 pub(crate) use organise::{Node, TreeRow};
 #[cfg(test)]

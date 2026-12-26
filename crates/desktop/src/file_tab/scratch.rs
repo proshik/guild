@@ -18,6 +18,9 @@ impl FileTab {
         self.soft_wrap = item.language == "markdown";
         cx.notify();
     }
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
     pub(crate) fn scratch_lock(&mut self, locked: bool, cx: &mut Context<Self>) {
         self.read_only = locked;
         cx.notify();

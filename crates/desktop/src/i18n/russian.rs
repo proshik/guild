@@ -54,6 +54,14 @@ pub(super) fn russian(text: Text) -> &'static str {
             "Не удалось создать копию. Проверьте папку и выберите свободное имя."
         }
         Text::ScratchExported => "Копия сохранена в проект",
+        Text::ScratchFormat => "Форматировать JSON",
+        Text::ScratchMinify => "Сжать JSON",
+        Text::ScratchValidate => "Проверить JSON",
+        Text::ScratchSql => "Форматировать SQL",
+        Text::ScratchValid => "Корректный JSON",
+        Text::ScratchJsonError => "Ошибка JSON в строке:столбце",
+        Text::ScratchUnsupported => "Форматирование недоступно. Нужен один полный запрос SELECT.",
+        Text::ScratchLimit => "Слишком большой текст для форматирования",
         Text::CommitSelectionChanged => "Выбор изменился. Откройте меню заново для текущей группы.",
         Text::CommitRollbackMixed => {
             "Выберите только отслеживаемые файлы без конфликтов. Ничего не изменено."

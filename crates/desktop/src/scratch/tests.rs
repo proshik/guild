@@ -118,3 +118,38 @@ fn scratch_export_cannot_replace_escape_or_publish_through_a_link() {
     assert!(!outside.path().join("leak").exists());
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
 }
+
+#[test]
+fn scratch_json_reflows_only_insignificant_whitespace() {
+    use super::format::{Layout::*, json};
+    let input = r#"{"x":9007199254740993,"x":-0.00e+20000,"q":["a  b\"\\ ",true,null,{},[]]}"#;
+    let pretty = json(input, Pretty).unwrap();
+    assert!(pretty.contains("\n  \"x\": 9007199254740993,"));
+    assert_eq!(json(&pretty, Compact).unwrap(), input);
+    for bad in ["{\n// comment\n}", "[1,]", "[+3]", "1 2", r#""\q""#, " "] {
+        assert!(json(bad, Compact).is_err(), "{bad}");
+    }
+    assert_eq!(json("{\n ?}", Pretty).unwrap_err().0, 2);
+}
+#[test]
+fn scratch_sql_reflows_only_complete_select_clauses() {
+    use super::format::sql;
+    assert_eq!(
+        sql("select a, b from t where a = 'from x'").unwrap(),
+        "select a, b\nfrom t\nwhere a = 'from x'"
+    );
+    let q = "SELECT /*+ hint */ \"from\", 'a b' FROM t -- where\nWHERE id = $1 order by id";
+    assert_eq!(
+        sql(q).unwrap(),
+        "SELECT /*+ hint */ \"from\", 'a b'\nFROM t -- where\nWHERE id = $1\norder by id"
+    );
+    for bad in [
+        "delete from t",
+        "select (",
+        "select $$from t$$ from a",
+        "select x from t; drop table x",
+        "select 'incomplete",
+    ] {
+        assert!(sql(bad).is_err(), "{bad}");
+    }
+}

@@ -415,6 +415,28 @@ fn scratch_clipboard_selection_export_and_local_comparison(cx: &mut TestAppConte
         assert_eq!(tab.read(cx).scratch_text(cx), "1,\n2");
         *id
     });
+    cx.update(|w, cx| {
+        root.update(cx, |r, cx| {
+            r.scratch_command(
+                super::Node::Doc(first),
+                crate::i18n::Text::ScratchMinify,
+                w,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    let first_text = |cx: &mut gpui::VisualTestContext| {
+        root.read_with(cx, |r, cx| {
+            r.scratch_view(first).unwrap().read(cx).scratch_text(cx)
+        })
+    };
+    assert_eq!(first_text(cx), "[1,2,3]");
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    assert_eq!(first_text(cx), "[1,\n2,\n3]");
+    cx.update(|w, cx| root.update(cx, |r, cx| r.open_scratch(second, None, w, cx)));
+    cx.run_until_parked();
     cx.simulate_keystrokes("cmd-a x");
     cx.update(|w, cx| root.update(cx, |r, cx| r.compare_scratches(first, second, w, cx)));
     cx.run_until_parked();
@@ -438,5 +460,25 @@ fn scratch_clipboard_selection_export_and_local_comparison(cx: &mut TestAppConte
         std::fs::read(fixture.path().join("copy.json")).unwrap(),
         b"[1,\r\n2,\r\n3]"
     );
+    cx.update(|w, cx| {
+        root.update(cx, |r, cx| {
+            r.scratch_command(
+                super::Node::Doc(first),
+                crate::i18n::Text::ScratchFormat,
+                w,
+                cx,
+            );
+            let e = r
+                .scratch_view(first)
+                .unwrap()
+                .read(cx)
+                .editor()
+                .unwrap()
+                .clone();
+            e.update(cx, |e, cx| e.replace_all("[42]".to_string(), w, cx));
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(first_text(cx), "[42]");
     guild_session::flush();
 }

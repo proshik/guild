@@ -19,6 +19,7 @@ use guild_terminal::terminal::{
         CleanupReceipt, Emulator, GridSize, InputClock, InputDelivery, Launch, TerminalEvent,
     },
     pi_managed::{BindingAuthority, ManagedPi, PiLaunch, PiSource, prepare_extension},
+    pi_status::{Tracker, Witness},
     reply,
 };
 use portable_pty::CommandBuilder;
@@ -38,6 +39,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(4);
 const PI_GRANT_TIMEOUT: Duration = Duration::from_secs(4);
 
 struct PiRuntime {
+    tracker: Tracker,
     authority: Option<Arc<BindingAuthority>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -47,6 +49,7 @@ impl PiRuntime {
         emulator: &Emulator,
         managed: ManagedPi,
         launch: PiLaunch,
+        tracker: Tracker,
         session: guild_session::SessionId,
     ) -> Result<Self, Failure> {
         let unavailable = (rpc::ADMISSION_REFUSED, "Pi ownership could not start");
@@ -60,13 +63,10 @@ impl PiRuntime {
             })
             .map_err(|_| unavailable)?;
         Ok(Self {
+            tracker,
             authority: Some(authority),
             worker: Some(worker),
         })
-    }
-
-    fn conversation(&self) -> Option<String> {
-        Some(self.authority.as_ref()?.native_id()?.to_string())
     }
 }
 
@@ -491,7 +491,7 @@ impl Terminals {
                 .prepare(session, &command.cwd, source)
                 .map_err(|_| refused)?;
             builder.args(launch.session_args());
-            let (material, _, _) = prepare_extension(
+            let (material, cwd, delivery) = prepare_extension(
                 &mut builder,
                 &session.to_string(),
                 &launch.gate.runtime().to_string(),
@@ -505,13 +505,13 @@ impl Terminals {
             let mut wrapper = vec![executable.into_os_string()];
             wrapper.extend(launch.gate.wrapper_args(&launch.lease, PI_GRANT_TIMEOUT));
             builder.get_argv_mut().splice(..0, wrapper);
-            Some((managed, launch, material))
+            Some((managed, launch, material, Tracker::new(cwd, delivery)))
         } else {
             None
         };
         let hook_nonce = agent.as_ref().map(|_| {
             pi.as_ref()
-                .map_or_else(Uuid::new_v4, |(_, launch, _)| launch.gate.runtime())
+                .map_or_else(Uuid::new_v4, |(_, launch, ..)| launch.gate.runtime())
         });
         if let Some(nonce) = hook_nonce {
             builder.env(guild_session::SESSION_VAR, session.to_string());
@@ -576,9 +576,9 @@ impl Terminals {
         )
         .map_err(|_| (rpc::ADMISSION_REFUSED, "terminal could not start"))?;
         let pi = pi
-            .map(|(managed, launch, material)| {
+            .map(|(managed, launch, material, tracker)| {
                 emulator.hold_launch_material(material);
-                PiRuntime::start(&emulator, managed, launch, session)
+                PiRuntime::start(&emulator, managed, launch, tracker, session)
             })
             .transpose()?;
         // A successful open now owes its cleanup through the inventory entry.
@@ -709,19 +709,41 @@ impl Terminals {
             {
                 return false;
             }
-            return agent.pi.as_ref().is_some_and(|runtime| {
-                runtime.authority.as_ref().is_some_and(|owner| {
-                    matches!(
-                        report.event.as_str(),
-                        "bind" | "begin" | "settle" | "unbind" | "input_failed"
-                    ) && report
-                        .id
-                        .zip(report.file.as_ref())
-                        .is_some_and(|(id, path)| {
-                            owner.permits(peer_pid, report.generation, id, path, &report.cwd)
-                        })
-                })
-            });
+            let terminal = &mut self.entries[index];
+            let agent = terminal.agent.as_mut().unwrap();
+            let Some(pi) = agent.pi.as_mut() else {
+                return false;
+            };
+            if !pi
+                .authority
+                .as_ref()
+                .is_some_and(|owner| report.permitted_by(owner))
+            {
+                return false;
+            }
+            match pi.tracker.witness(report) {
+                Witness::Ignored => return false,
+                Witness::Pending => {}
+                Witness::Bound(identity) => {
+                    agent.identity.conversation = Some(identity.id);
+                    agent.bound = true;
+                    self.board.forget(terminal.id.session);
+                    if let Some(idle) = terminal.emulator.status_root().filter(|root| {
+                        root.state == guild_terminal::terminal::program_status::State::Idle
+                    }) {
+                        pi.tracker.report(Some(&idle));
+                    }
+                }
+                Witness::Unbound => {
+                    agent.bound = false;
+                    self.board.forget(terminal.id.session);
+                }
+                Witness::Report(record) => {
+                    agent.report(&mut self.board, terminal.id, Some(record));
+                }
+            }
+            self.agent_revision += 1;
+            return true;
         }
         match agent.identity.harness {
             HarnessKind::Claude => {
@@ -942,6 +964,7 @@ impl Terminals {
             terminal,
             identity: agent.identity.clone(),
             status: self.board.status(terminal.session),
+            pi_status: agent.pi.as_ref().map(|pi| pi.tracker.status().to_owned()),
             observed: self.board.reported(terminal.session).is_some(),
             turns: agent.turns,
             completion: agent.completion,
@@ -1105,13 +1128,6 @@ impl Terminals {
                 }
             }
             if let Some(agent) = &mut terminal.agent {
-                if let Some(conversation) = agent.pi.as_ref().and_then(PiRuntime::conversation)
-                    && agent.identity.conversation.as_deref() != Some(&conversation)
-                {
-                    agent.identity.conversation = Some(conversation);
-                    agent.bound = true;
-                    self.agent_revision += 1;
-                }
                 let progress = agent.input.progress();
                 if let Some(runtime) = &mut agent.codex {
                     runtime.tick(terminal.id.session, progress, &mut self.rollout_reads);
@@ -1136,9 +1152,21 @@ impl Terminals {
                     agent.lost_reports += lost;
                     self.board.report(terminal.id.session, None);
                     self.agent_revision += 1;
+                    if let Some(pi) = &mut agent.pi {
+                        pi.tracker.discontinuity();
+                        i += 1;
+                        continue;
+                    }
                 }
                 for change in changes {
-                    let record = change.record.as_ref().and_then(|record| record.reported());
+                    let record = if let Some(pi) = &mut agent.pi {
+                        let Some(report) = pi.tracker.report(change.record.as_ref()) else {
+                            continue;
+                        };
+                        Some(report)
+                    } else {
+                        change.record.as_ref().and_then(|record| record.reported())
+                    };
                     if !matches!(record, Some(Reported::Idle | Reported::Done))
                         && let Some(grant) = &terminal.managed_write
                     {

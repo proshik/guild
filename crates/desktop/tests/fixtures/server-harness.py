@@ -98,7 +98,8 @@ elif kind == "pi":
     report = {"generation": 1, "id": conversation, "cwd": str(cwd), "file": str(file)}
     receipt = str(uuid.uuid4())
     assert send(config["bindingSocket"], dict(report, event="bind", leaf="", receipt=receipt)) == receipt.encode()
-    hook(pi_event=dict(report, event="bind", pid=os.getpid()))
+    report.update(pid=os.getpid(), sequence=1, turn=0)
+    hook(pi_event=dict(report, event="bind"))
 else:
     raise AssertionError(kind)
 
@@ -127,6 +128,17 @@ printf '\033[?2004h\033]7501;state=done\007'
 while IFS= read -r line; do printf '%s\n' "$line" >> .gld012-codex-live; done
 """], os.environ)
 for line in sys.stdin:
+    if kind == "pi" and line.strip() == "begin":
+        report["turn"] += 1
+        report["sequence"] += 1
+        hook(pi_event=dict(report, event="begin"))
+        print("\033]7501;app=pi:state=working\007", end="", flush=True)
+    if kind == "pi" and line.strip() in ("finish", "abort"):
+        print("\033]7501;app=pi:state=done\007", end="", flush=True)
+        report["sequence"] += 1
+        hook(pi_event=dict(report, event="settle", aborted=line.strip() == "abort"))
+    if kind == "pi" and line.strip() == "fail":
+        print("\033]7501;app=pi:state=error\007", end="", flush=True)
     if line.strip() == "fixture-status":
         print("\033]7501;state=working\007\033]7501;state=blocked:kind=question\007", end="", flush=True)
         (cwd / ".fixture-status-blocked").touch()

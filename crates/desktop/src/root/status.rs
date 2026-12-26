@@ -459,7 +459,7 @@ impl Root {
                             }
                             pi_reports.push((session, Some(report)));
                         }
-                        Witness::Ignored => {}
+                        Witness::Ignored | Witness::Pending => {}
                     }
                 }
                 continue;

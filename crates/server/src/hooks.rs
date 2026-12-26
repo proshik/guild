@@ -21,18 +21,8 @@ pub(crate) struct Hook {
     pub hook_event_name: Option<String>,
     pub opencode_event: Option<String>,
     pub agent_id: Option<String>,
-    pub pi_event: Option<PiEvent>,
+    pub pi_event: Option<guild_terminal::terminal::pi_status::Event>,
     transcript_path: Option<PathBuf>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PiEvent {
-    pub event: String,
-    pub generation: u64,
-    pub pid: u32,
-    pub cwd: PathBuf,
-    pub id: Option<Uuid>,
-    pub file: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]

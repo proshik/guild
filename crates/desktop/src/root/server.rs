@@ -3309,6 +3309,48 @@ mod tests {
                     .unwrap()
                     .join("guild")
             });
+        let agent_cli = |desktop: &gpui::Entity<crate::Root>,
+                         cx: &mut gpui::TestAppContext,
+                         socket: &Path,
+                         session: SessionId,
+                         wait: Option<i32>| {
+            let mut command = std::process::Command::new(&cli);
+            command.arg("agent");
+            if wait.is_some() {
+                command.args(["wait", &session.to_string(), "--timeout", "0"]);
+            } else {
+                command.arg("list");
+            }
+            let mut child = command
+                .arg("--json")
+                .env("GUILD_SOCKET", socket.join("h.sock"))
+                .env_remove("GUILD_SESSION")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            until(
+                || {
+                    desktop.update(cx, |root, cx| root.poll_status(cx));
+                    child.try_wait().unwrap()
+                },
+                "agent CLI did not answer",
+            );
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(wait.unwrap_or(0)), "{out:?}");
+            let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            if wait.is_some() {
+                response
+            } else {
+                response["agents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["session"] == session.to_string())
+                    .unwrap()
+                    .clone()
+            }
+        };
         let prompt_file = dir.join("prompt.txt");
         let prompt = "--literal λ $HOME";
         std::fs::write(&prompt_file, prompt).unwrap();
@@ -3525,6 +3567,56 @@ mod tests {
             }
         };
         assert_overlays(&root, cx);
+        let pi = saved
+            .iter()
+            .find(|target| target.harness == HarnessKind::Pi)
+            .unwrap();
+        let pi_id = pi.terminal.session;
+        root.update(cx, |root, cx| {
+            root.window_focused = false;
+            root.restore_tab(pi_id, cx);
+        });
+        let drive_pi = |input: &[u8], expected: &str, cx: &mut gpui::TestAppContext| {
+            until(
+                || {
+                    root.read_with(cx, |root, cx| {
+                        root.tabs
+                            .iter()
+                            .flat_map(crate::Tab::bodies)
+                            .find_map(|body| {
+                                let crate::Body::Terminal { session, view, .. } = body else {
+                                    return None;
+                                };
+                                let remote = view.read(cx).server_view()?;
+                                (*session == pi_id && remote.snapshot().live && remote.send(input))
+                                    .then_some(())
+                            })
+                    })
+                },
+                "Pi fixture did not accept input",
+            );
+            until(
+                || {
+                    let row = agent_cli(&root, cx, &hook_dir, pi_id, None);
+                    (row["status"] == expected).then_some(row)
+                },
+                "agent list did not project Pi status",
+            )
+        };
+        for (command, status, code) in [
+            ("abort\n", "cancelled", 1),
+            ("fail\n", "failed", 1),
+            ("finish\n", "done", 0),
+        ] {
+            drive_pi(b"begin\n", "working", cx);
+            let row = drive_pi(command.as_bytes(), status, cx);
+            assert_eq!(row["conversation"], pi.conversation);
+            assert_eq!(row["turned"], true);
+            assert_eq!(
+                agent_cli(&root, cx, &hook_dir, pi_id, Some(code))["status"],
+                status
+            );
+        }
         root.update(cx, |root, cx| root.stop_every_process(cx));
         drop(root);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
@@ -3534,8 +3626,37 @@ mod tests {
             DesktopStartup::qualify(state.path()).unwrap().install(cx);
             cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
         });
-        replacement.update(cx, |root, cx| root.restore_tab(codex.terminal.session, cx));
+        let replacement_hooks = dir.join("replacement-hooks");
+        replacement.update(cx, |root, cx| {
+            root.window_focused = false;
+            root.attach_test_hooks(&replacement_hooks);
+            root.restore_tab(codex.terminal.session, cx);
+            root.restore_tab(pi_id, cx);
+        });
         assert_overlays(&replacement, cx);
+        let pi_done = until(
+            || {
+                replacement.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    root.tabs
+                        .iter()
+                        .flat_map(crate::Tab::bodies)
+                        .find_map(|body| {
+                            let crate::Body::Terminal { session, view, .. } = body else {
+                                return None;
+                            };
+                            let status = view.read(cx).server_view()?.agent_status()?;
+                            (*session == pi_id && status.status == Status::Done).then_some(status)
+                        })
+                })
+            },
+            "replacement Desktop did not retain Pi completion",
+        );
+        assert_eq!((pi_done.turns, pi_done.completion, pi_done.seen), (3, 1, 0));
+        assert_eq!(
+            agent_cli(&replacement, cx, &replacement_hooks, pi_id, Some(0))["status"],
+            "done"
+        );
         replacement.update(cx, |root, cx| root.stop_every_process(cx));
         drop(replacement);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));

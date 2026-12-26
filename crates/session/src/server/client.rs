@@ -115,6 +115,8 @@ pub struct AgentStatus {
     pub terminal: TerminalId,
     pub identity: ManagedAgent,
     pub status: crate::status::Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_status: Option<String>,
     #[serde(default)]
     pub observed: bool,
     pub turns: u64,

@@ -467,12 +467,19 @@ impl Root {
                             crate::Body::Terminal { session, view, .. }
                                 if *session == record.id =>
                             {
-                                view.read(cx).pi_status()
+                                let terminal = view.read(cx);
+                                if let Some(remote) = terminal.server_view() {
+                                    remote
+                                        .agent_status()
+                                        .filter(|row| row.terminal.session == *session)?
+                                        .pi_status
+                                } else {
+                                    terminal.pi_status().map(str::to_owned)
+                                }
                             }
                             _ => None,
                         })
-                        .unwrap_or("unknown")
-                        .to_owned()
+                        .unwrap_or_else(|| "unknown".into())
                 } else {
                     self.board.observed_status(record.id).to_owned()
                 },

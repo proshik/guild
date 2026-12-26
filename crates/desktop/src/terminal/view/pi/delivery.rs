@@ -7,7 +7,7 @@ use std::{
         fd::{AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,20 +17,9 @@ use socket2::{Domain, SockAddr, Socket, Type};
 const MAX_FRAME: usize = 8 * 1024;
 const DEADLINE: Duration = Duration::from_secs(4);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Binding {
-    pub runtime: String,
-    pub generation: u64,
-    pub session_id: String,
-    pub session_file: PathBuf,
-}
-
-pub(crate) struct Target {
-    pub socket: PathBuf,
-    pub binding: Binding,
-    pub turn: u64,
-}
+pub(crate) use guild_terminal::terminal::pi_status::{
+    DeliveryBinding as Binding, DeliveryTarget as Target,
+};
 
 pub(crate) use guild_session::resume_handoff::PiDelivery as Outcome;
 

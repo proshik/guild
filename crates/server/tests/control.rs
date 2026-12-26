@@ -722,13 +722,29 @@ if not restoring:
                dict(type='custom', customType='fixture', id='leaf', parentId=None)]
     file.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
     bind(dict(report, event='checkpoint', leaf='leaf', receipt=str(uuid.uuid4())))
-body = json.dumps(dict(guild_session=config['session'], guild_runtime=config['runtime'],
-                      pi_event=dict(event='bind', generation=1, id=id, file=str(file),
-                                    cwd=os.getcwd(), pid=os.getpid()))).encode()
-with socket.socket(socket.AF_UNIX) as link:
-    link.connect(config['socket'])
-    link.sendall(b'POST /hook HTTP/1.1\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
-    assert b' 204 ' in link.makefile('rb').readline()
+def hook(event, sequence, turn, expected=204, **extra):
+    fields = dict(event=event, generation=1, sequence=sequence, turn=turn,
+                  id=id, file=str(file), cwd=os.getcwd(), pid=os.getpid())
+    fields.update(extra)
+    body = json.dumps(dict(guild_session=config['session'], guild_runtime=config['runtime'],
+                           pi_event=fields)).encode()
+    with socket.socket(socket.AF_UNIX) as link:
+        link.connect(config['socket'])
+        link.sendall(b'POST /hook HTTP/1.1\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
+        assert int(link.makefile('rb').readline().split()[1]) == expected
+hook('bind', 1, 0)
+if not restoring:
+    print('\033]7501;app=pi:state=done\007\033]7501;app=pi:state=blocked:kind=question\007', end='', flush=True)
+    while not (base / 'begin').exists(): time.sleep(.01)
+    hook('begin', 2, 1)
+    print('\033]7501;app=pi:state=working\007', end='', flush=True)
+    hook('settle', 2, 1, 403, aborted=False)
+    hook('settle', 3, 1, 403, generation=2, aborted=False)
+    hook('settle', 3, 1, 403, file='/other.jsonl', aborted=False)
+    hook('settle', 3, 1, 403)
+    hook('settle', 3, 1, aborted=False)
+    hook('settle', 4, 1, 403, aborted=False)
+    print('\033]7501;app=pi:state=done\007', end='', flush=True)
 (base / ('resumed' if restoring else 'bound')).write_text(str(os.getpid()))
 sys.stdin.readline()
 "#;
@@ -760,7 +776,28 @@ sys.stdin.readline()
     let snapshot = result(call(&mut desktop, 4, "agent.status", json!({})));
     assert!(snapshot["agents"][0]["identity"]["conversation"].is_null());
     std::fs::write(fixture.path().join("bind"), []).unwrap();
+    let status = |desktop: &mut BufReader<UnixStream>, expected: Value| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let row = result(call(desktop, 4, "agent.status", json!({})))["agents"][0].clone();
+            if row["status"] == expected {
+                return row;
+            }
+            assert!(std::time::Instant::now() < deadline, "Pi status: {row}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let waiting = status(&mut desktop, json!({"waiting":"question"}));
+    assert_eq!(
+        waiting["completion"], 0,
+        "unpaired Pi Done is not a completion"
+    );
+    std::fs::write(fixture.path().join("begin"), []).unwrap();
     wait_for_file(&fixture.path().join("bound"));
+    let done = status(&mut desktop, json!("done"));
+    assert_eq!(done["turns"], 1);
+    assert_eq!(done["completion"], 1);
+    assert_eq!(done["seen"], 0);
     result(call(&mut desktop, 5, "desktop.detach", json!({})));
     drop(desktop);
     drop(writer);
@@ -778,6 +815,9 @@ sys.stdin.readline()
     ));
     assert_eq!(recovered["identity"]["conversation"], report["id"]);
     assert_eq!(recovered["terminal"], terminal);
+    assert_eq!(recovered["status"], "done");
+    assert_eq!(recovered["completion"], 1);
+    assert_eq!(recovered["seen"], 0);
     assert!(server.0.try_wait().unwrap().is_none());
     let resume = |conversation: &Value| {
         json!({

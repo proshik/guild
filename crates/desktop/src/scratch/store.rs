@@ -314,6 +314,7 @@ impl Store {
         }
         self.update(|catalog| {
             catalog.items.remove(&id);
+            catalog.open.retain(|p| p.id != id);
             catalog.recent.retain(|old| *old != id);
             Ok(())
         })?;

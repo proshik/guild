@@ -685,7 +685,11 @@ impl FileTab {
     /// The facts the autosave table decides on, at this moment.
     fn facts(&self, trigger: Trigger) -> Facts {
         Facts {
-            enabled: (self.scratch.is_some() || self.look.autosave) && self.conflict.is_none(),
+            enabled: self
+                .scratch
+                .as_ref()
+                .map_or(self.look.autosave, |_| self.write_failed.is_none())
+                && self.conflict.is_none(),
             dirty: self.dirty,
             is_text: self.editor.is_some(),
             changed_on_disk: self.changed_on_disk,
@@ -758,7 +762,9 @@ impl FileTab {
         let dirty = self.scratch.as_ref().is_some_and(|s| s.writing)
             || editor.read(cx).text() != self.clean.as_str();
         // A new change is a new chance for a write that failed.
-        self.write_failed = None;
+        if self.scratch.is_none() {
+            self.write_failed = None;
+        }
         if dirty != self.dirty {
             self.dirty = dirty;
             cx.notify();

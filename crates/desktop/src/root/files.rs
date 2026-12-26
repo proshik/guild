@@ -522,6 +522,15 @@ impl Root {
         if self.asking {
             return;
         }
+        let targets = tabs.clone();
+        if self.flush_scratches(
+            window,
+            cx,
+            |t| tabs.iter().any(|target| target.tab() == t.id),
+            move |root, w, cx| root.close_asking(targets, w, cx),
+        ) {
+            return;
+        }
         let dirty: Vec<Entity<FileTab>> = tabs
             .iter()
             .flat_map(|target| self.target_views(*target))
@@ -627,6 +636,29 @@ impl Root {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut gpui::App) + 'static,
     ) -> bool {
+        self.checked_quit(window, cx, Box::new(then), false)
+    }
+    fn checked_quit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: Box<dyn FnOnce(&mut gpui::App)>,
+        deferred: bool,
+    ) -> bool {
+        if self.asking {
+            return false;
+        }
+        if self.dirty_scratches(cx, |_| true) {
+            self.flush_scratches(
+                window,
+                cx,
+                |_| true,
+                move |root, w, cx| {
+                    root.checked_quit(w, cx, then, true);
+                },
+            );
+            return false;
+        }
         if self.pending_workspace_move.is_some()
             || !self.desk.recovering_workspace_receipt().is_empty()
         {
@@ -638,7 +670,12 @@ impl Root {
         let dirty = self.dirty_file_tabs(None, cx);
         let running = self.running_sessions();
         match Closing::of(self.asking, !dirty.is_empty(), running > 0) {
-            Closing::Now => return true,
+            Closing::Now => {
+                if deferred {
+                    then(cx);
+                }
+                return true;
+            }
             Closing::AlreadyAsked => return false,
             Closing::Ask => {}
         }

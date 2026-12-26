@@ -57,7 +57,25 @@ pub(crate) fn suffix(name: &str) -> &'static str {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Placement {
+    pub workspace: guild_session::WorkspaceId,
+    pub project: guild_session::ProjectId,
+    pub area: guild_session::AreaId,
+    pub id: ScratchId,
+    pub front: bool,
+}
+impl Placement {
+    pub fn seat(&self) -> guild_session::Seat {
+        guild_session::Seat {
+            workspace: self.workspace,
+            project: self.project,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Catalog {
+    #[serde(default)]
+    pub open: Vec<Placement>,
     version: u8,
     pub items: BTreeMap<ScratchId, Item>,
     pub recent: Vec<ScratchId>,
@@ -67,6 +85,7 @@ impl Default for Catalog {
     fn default() -> Self {
         Self {
             version: 1,
+            open: Vec::new(),
             items: BTreeMap::new(),
             recent: Vec::new(),
             languages: Vec::new(),

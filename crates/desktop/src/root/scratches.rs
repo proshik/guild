@@ -11,6 +11,7 @@ use gpui::{Context, Entity, Window, prelude::*};
 use guild_session::Seat;
 use std::io;
 
+mod lifecycle;
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +20,7 @@ pub(crate) struct State {
     pub catalog: Catalog,
     pub repositories: std::collections::HashMap<guild_session::ProjectId, scratch::Repository>,
     queue: Option<Queue>,
+    layout: lifecycle::Layout,
     issued: u64,
     received: u64,
 }
@@ -151,24 +153,29 @@ impl Root {
         {
             return;
         }
-        let Some(item) = self.scratches.catalog.items.get(&id).cloned() else {
+        let Some(item) = self.visible_scratch(id).cloned() else {
             return;
         };
+        self.scratches.issued += 1;
+        let ticket = self.scratches.issued;
         let expected = source.base.clone();
         let future = source.queue.submit(move |store| {
             if store.catalog.items.get(&id) != Some(&item) {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
-            store.delete(id, Some(&expected))
+            store.delete(id, Some(&expected))?;
+            Ok(store.catalog.clone())
         });
         cx.spawn(async move |root, cx| {
             let result = future.await;
             let _ = root.update(cx, |root, cx| {
                 if let Err(e) = result {
                     root.fail(format!("{}: {e}", root.ui().text(Text::ScratchUnavailable)));
-                } else {
-                    root.scratches.catalog.items.remove(&id);
-                    root.scratches.catalog.recent.retain(|i| *i != id);
+                } else if let Ok(catalog) = result
+                    && ticket > root.scratches.received
+                {
+                    root.scratches.received = ticket;
+                    root.scratches.catalog = catalog;
                 }
                 cx.notify();
             });
@@ -260,7 +267,7 @@ impl Root {
         if self.active_seat() != Some(seat) {
             return;
         }
-        let Some(item) = self.scratches.catalog.items.get(&id).cloned() else {
+        let Some(item) = self.visible_scratch(id).cloned() else {
             return;
         };
         if let Some((tab, pane)) =
@@ -269,27 +276,41 @@ impl Root {
             self.focus_pane(tab, pane, cx);
             self.show_tab(tab, cx);
         } else {
-            let tab = if let Some(tab) = self.scratch_view(id) {
-                tab
-            } else {
-                let Some(base) = base else { return };
-                let source = Source {
-                    id,
-                    base,
-                    queue: self.scratch_queue(cx),
-                    untouched,
-                    writing: false,
-                    revision: 0,
-                };
-                let view = cx.new(|cx| {
-                    FileTab::from_scratch(source, &item, self.file_look(), self.ui(), window, cx)
-                });
-                cx.observe(&view, |_, _, cx| cx.notify()).detach();
-                view
+            let Some(tab) = self.scratch_editor(id, base, untouched, &item, window, cx) else {
+                return;
             };
             let made = self.adopt(seat, seat.project, Body::Scratch { id, tab }, cx);
             self.show_tab(made, cx);
         }
         self.refocus(window, cx);
+    }
+    fn scratch_editor(
+        &mut self,
+        id: ScratchId,
+        base: Option<Snapshot>,
+        untouched: bool,
+        item: &scratch::Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<FileTab>> {
+        Some(if let Some(tab) = self.scratch_view(id) {
+            tab
+        } else {
+            let base = base?;
+            let source = Source {
+                id,
+                base,
+                queue: self.scratch_queue(cx),
+                untouched,
+                writing: false,
+                waiters: Vec::new(),
+                revision: 0,
+            };
+            let view = cx.new(|cx| {
+                FileTab::from_scratch(source, item, self.file_look(), self.ui(), window, cx)
+            });
+            cx.observe(&view, |_, _, cx| cx.notify()).detach();
+            view
+        })
     }
 }

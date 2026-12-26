@@ -360,7 +360,7 @@ scope key would require filesystem access on the UI thread. The store uses
 
 ### Task 3: Lifecycle
 
-- [ ] Await confirmed scratch saves in `root/files.rs` close walks and quit.
+- [x] Await confirmed scratch saves in `root/files.rs` close walks and quit.
   Keep ordered seat/area lists apart from `root/tabs.rs` ordinary projection;
   restore after `root/workspaces.rs` switches. Exercise mixed panes, last close,
   untouched vs cleared, failed writes, Undo and a fresh Root after restart.

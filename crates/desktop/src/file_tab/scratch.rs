@@ -7,6 +7,7 @@ pub(crate) struct Source {
     pub queue: Queue,
     pub untouched: bool,
     pub writing: bool,
+    pub waiters: Vec<tokio::sync::oneshot::Sender<bool>>,
     pub revision: u64,
 }
 impl FileTab {
@@ -81,6 +82,12 @@ impl FileTab {
                             Some(format!("{}: {e}", tab.ui.text(Label::ScratchFailure)));
                         tab.dirty = true;
                         tab.pending_write = None;
+                    }
+                }
+                let source = tab.scratch.as_mut().unwrap();
+                if !source.writing {
+                    for waiter in source.waiters.drain(..) {
+                        let _ = waiter.send(!tab.dirty);
                     }
                 }
                 cx.notify();

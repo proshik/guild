@@ -1597,6 +1597,7 @@ impl Root {
             if root.integrations.external() {
                 crate::git::stop_resolution_publication();
             }
+            let scratches = root.finish_scratches(cx);
             let conflict_resolution = cx.background_executor().spawn(async {
                 crate::git::finish_resolution_shutdown();
             });
@@ -1633,6 +1634,7 @@ impl Root {
                     Box::pin(async {})
                 };
             Box::pin(async move {
+                scratches.await;
                 conflict_resolution.await;
                 forge.await;
                 diagram_worker.await;

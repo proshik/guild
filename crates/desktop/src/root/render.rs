@@ -20,6 +20,7 @@ impl Render for Root {
         #[cfg(test)]
         crate::view::region::record_root_render();
         // What has the keys before this render hands them anywhere.
+        self.sync_scratches(window, cx);
         let focused_before = window.focused(cx);
         // A column-owned disclosure must not leave an orphan menu when the
         // column folds, including programmatic folds and hover-peek.

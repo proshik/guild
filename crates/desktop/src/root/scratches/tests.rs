@@ -107,5 +107,144 @@ fn scratch_shortcuts_create_once_and_restore_editor_focus(cx: &mut TestAppContex
         assert_eq!(views[0], views[1]);
         assert_eq!(views[1].read(cx).scratch_text(cx), "hi");
     });
+    cx.simulate_keystrokes("cmd-alt-shift-n j s o n enter");
+    cx.run_until_parked();
+    let path = root.read_with(cx, |r, _| {
+        let Some(crate::Body::Scratch { id, .. }) = r.active_body() else {
+            panic!()
+        };
+        crate::paths::state_dir()
+            .join("scratches")
+            .join(id.to_string())
+    });
+    cx.simulate_keystrokes("x cmd-w");
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    let catalog: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(crate::paths::state_dir().join("scratches/catalog.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(catalog["open"].as_array().unwrap().len(), 2);
+    cx.simulate_keystrokes("cmd-alt-shift-n enter");
+    cx.run_until_parked();
+    let cleared = root.read_with(cx, |r, _| {
+        let Some(crate::Body::Scratch { id, .. }) = r.active_body() else {
+            panic!()
+        };
+        path.with_file_name(id.to_string())
+    });
+    cx.simulate_keystrokes("a cmd-s cmd-z cmd-w");
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(cleared).unwrap(), b"");
+    let note = path.with_file_name(uuid::Uuid::nil().to_string());
+    std::fs::write(&note, b"external").unwrap();
+    cx.simulate_keystrokes("z cmd-w");
+    cx.run_until_parked();
+    root.update(cx, |r, cx| {
+        let Some(crate::Body::Scratch { tab, .. }) = r.active_body() else {
+            panic!("a failed close lost the editor")
+        };
+        assert!(tab.read(cx).is_dirty());
+        assert!(tab.read(cx).scratch_text(cx).contains('z'));
+        assert!(tab.read(cx).write_failure().is_some());
+    });
+    assert_eq!(std::fs::read(&note).unwrap(), b"external");
+    guild_session::flush();
+}
+
+#[gpui::test]
+fn scratch_restore_preserves_unvisited_seats_and_reopens_separate_tabs(cx: &mut TestAppContext) {
+    if !crate::root::isolation::isolated_test(concat!(
+        module_path!(),
+        "::scratch_restore_preserves_unvisited_seats_and_reopens_separate_tabs"
+    )) {
+        return;
+    }
+    cx.executor().allow_parking();
+    let fixture = tempfile::tempdir().unwrap();
+    let mut desk = guild_session::Desk::default();
+    desk.normalise();
+    let workspace = desk.active_workspace();
+    let project = desk.open_in(workspace, fixture.path());
+    desk.look_at(Some(project), None);
+    let mut db = crate::scratch::Store::open(&crate::paths::state_dir()).unwrap();
+    let (first, _) = db.create("sql", b"SELECT 1", false).unwrap();
+    let (second, _) = db.create("text", b"", false).unwrap();
+    let area = guild_session::AreaId::new();
+    db.update(|c| {
+        for id in [first, second] {
+            c.open.push(crate::scratch::Placement {
+                workspace,
+                project,
+                id,
+                area,
+                front: id == second,
+            });
+        }
+        c.open.push(crate::scratch::Placement {
+            workspace: guild_session::WorkspaceId::new(),
+            project,
+            id: first,
+            area,
+            front: true,
+        });
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let mut made = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        crate::editor::init(cx);
+        crate::actions::install(cx);
+        let root = cx.new(|cx| {
+            let mut root = Root::diagnostic(desk, crate::paths::state_dir(), cx);
+            root.active_project = Some(project);
+            root.isolated_render = true;
+            root
+        });
+        made = Some(root.clone());
+        gpui_component::Root::new(root, window, cx)
+    });
+    let root = made.unwrap();
+    cx.simulate_resize(gpui::size(px(1180.), px(760.)));
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.simulate_next_frame(cx);
+    });
+    cx.run_until_parked();
+
+    root.update(cx, |r, cx| {
+        assert_eq!(r.tabs.len(), 2);
+        assert!(matches!(r.active_body(),Some(crate::Body::Scratch{id,..}) if *id==second));
+        assert_eq!(
+            r.scratch_view(first).unwrap().read(cx).scratch_text(cx),
+            "SELECT 1"
+        );
+        let panes = &mut r.tabs[0].panes;
+        let pane = panes.focused();
+        let other = panes
+            .split(pane, guild_session::layout::Axis::Horizontal)
+            .unwrap();
+        assert!(
+            panes
+                .fill(
+                    other,
+                    crate::Body::Settings {
+                        section: crate::Section::General
+                    }
+                )
+                .is_ok()
+        );
+        cx.notify();
+    });
+    cx.simulate_keystrokes("cmd-w");
+    cx.run_until_parked();
+    let dir = crate::paths::state_dir().join("scratches");
+    assert!(dir.join(second.to_string()).exists());
+    let json = std::fs::read_to_string(dir.join("catalog.json")).unwrap();
+    assert!(!json.contains("pane"));
+    let c: crate::scratch::Catalog = serde_json::from_str(&json).unwrap();
+    assert_eq!(c.open.len(), 2);
+    assert!(c.open.iter().all(|p| p.id == first));
     guild_session::flush();
 }

@@ -286,6 +286,19 @@ impl Root {
         // Ask only when there is something to lose. It asked every time,
         // which teaches people to dismiss it without reading — and then it
         // is not there when it matters.
+        let workspace = self.active_workspace;
+        if self.flush_scratches(
+            window,
+            cx,
+            |t| t.seat == Seat { workspace, project },
+            move |root, w, cx| {
+                if root.active_workspace == workspace {
+                    root.ask_to_close_project(project, w, cx);
+                }
+            },
+        ) {
+            return;
+        }
         let ask_live = self.settings.confirm_closing_live_project;
         self.autosave_files(crate::autosave::Trigger::Close, cx);
         let dirty = self.dirty_file_tabs(Some(project), cx);
@@ -425,6 +438,10 @@ impl Root {
         // must not outlive it. M12.7 final fix.
         self.close_menu_for_switch();
         let seat = Seat { workspace, project };
+        if self.dirty_scratches(cx, |t| t.seat == seat) {
+            self.fail(self.ui().text(crate::i18n::Text::ScratchFailure).into());
+            return;
+        }
         self.restored_moved_seats.remove(&seat);
         let holders = self.desk.holders(project);
         let released = holders.len() <= 1;

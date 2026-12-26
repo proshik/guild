@@ -750,6 +750,7 @@ impl Root {
             }
             self.closed.move_seat(old, new);
             self.stage.moved(old, new);
+            self.move_scratches(old, new, cx);
 
             let individually_restored = self.restored_moved_seats.remove(&old);
             if source_restored || individually_restored {

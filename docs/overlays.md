@@ -47,6 +47,14 @@ renderers without introducing operation lifecycles into the board. The common
 GPUI host owns frame, visibility, scrolling and focus. Each surface has its own
 focus handle, including surfaces simultaneously visible in split panes.
 
+A saved tab keeps its pane IDs even when it has only one pane. The `shows`
+mirror remains for older readers. A legacy tab with no pane ID still opens,
+but cannot claim an unmatched stream by position or focus. Restoring a shown
+or hidden job uses the exact saved target, not another Show command. A native
+Show supplies the previous target as well as the selected pane; a mismatch
+refuses the move before changing visibility or input coverage. Reattachment
+does not change the job's owner, project or output stream.
+
 The text and generic terminal renderers share this host. A new build, test,
 search or task view reuses it without introducing a second lifecycle owner.
 Terminal Jobs retains process receipts and optional archive_viewer metadata;

@@ -48,7 +48,7 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 - [x] WHEN the window reloads while the server runs THEN every agent's
       status, kind, unread state, turn count and conversation identity are
       as before, and no completion is chimed twice or lost.
-- [ ] WHEN a supported managed harness starts or resumes THEN the server
+- [x] WHEN a supported managed harness starts or resumes THEN the server
       owns the exact session and conversation through the existing launch,
       permission and positive-quiescence guards. A retry after losing the
       reply inspects the original outcome; it cannot spawn a duplicate.
@@ -79,6 +79,50 @@ only Unix IPC. The adapter delivers tools only to a qualified local Desktop.
 subscribed to a session THEN each sees its overlays and an update from the
 session reaches all of them; showing or hiding in one is seen in the others.
 Focus, geometry and scrolling are independent on the two clients.
+
+### Corrections after `d3ad1f4`
+
+The parent's native trial used a signed debug bundle from clean `d3ad1f4`.
+Pi stayed Working across Cmd+Q on the same process, reached Done, printed
+`pi-final-output` and returned exited (wait code 6). A further restart lost
+that screen and reported unknown, not exited. See `pi-working.png`,
+`pi-restored.png`, `pi-settled.png`, `pi-exit.png` and
+`pi-reopen-after-exit.png` in `/private/tmp/gld012-checked.NAQPXCJV`.
+These are reproduction evidence, not a native rerun of the fixes.
+
+- **Exited screens (`303422d`).** The Desktop fixture reproduced the server's
+  refusal to reconnect. The exact bound Pi generation now retains its final
+  screen, unread completion and exited verdict across two replacements. Claude
+  finished and exited after detach; the replacement delivered its one pending
+  notification and the next did not repeat it. The fixture rejected stale
+  generation, input, paste and resize, confirmed explicit close and refused
+  reattachment afterwards. No restart or weaker stopped-resume proof is involved.
+- **First Claude launch (`c02ab33`).** Another client saw a PTY before the
+  controlled adapter had announced its port. It now sees none before either
+  announcement or application of the current attachment, and can query the
+  server throughout. The command received one `--ide` and the matching port;
+  receipt lookup did not spawn again. A stale attachment or missing configured
+  helper refused launch; an explicitly headless server still launched without
+  IDE arguments. The bundled helper also ran with fresh and resumed stand-ins
+  and the loopback IDE suite. One intermediate real-helper run timed out waiting
+  for all four bindings; repeated isolated runs passed without establishing why.
+- **Job presentation (`a685f8a`).** Both serialization and Desktop restore lost
+  the only pane's ID. Native Show output now survives a real project save and
+  restore, first shown with `public-job-output`, then hidden after another save
+  and restore. The pane still belongs to the same session alongside other tabs,
+  with one launch and unchanged owner and stream. A delayed native Show used
+  to move the job again; it now checks the previous target before any change.
+  The CLI's stale-target refusal still holds. Legacy `shows`-only records and
+  Markdown presentation round trips remain covered.
+
+**Stopped OpenCode verified.** With the external holder gone, the parent ran
+`isolated_server_resumes_stopped_opencode_without_other_holders` on clean
+`d3ad1f4`: 1 passed, 0 ignored, in
+`/private/tmp/g012-suite-diagnosis.IZ9OOxFf/opencode-stopped-complete.jr8TW2i3/test.log`.
+This is a private stand-in with real PTY and holder checks, not a provider run.
+The ordinary suite still exercises foreign-holder refusal and skips the opt-in.
+The corrected paths were tested with sockets, PTYs, public CLI commands and
+GPUI test windows, not a new signed native build. Decision 61 is unchanged.
 
 ### Corrections after `492c6d5`
 
@@ -126,10 +170,8 @@ The old login shell selected Homebrew Codex and OpenCode. The revised trial
 (`8f55026`) resolved all four stand-ins in Bash and Zsh and refused a missing
 Pi before launch. Explicit test Desktop socket selection is not GLD-014.
 
-**Still unverified:** a non-fixture OpenCode holder remained present on this
-host. The positive stopped OpenCode opt-in below was not run. The ordinary
-fixture checks refusal, not success. No process was hidden or stopped to make
-the opt-in eligible. An intermediate parallel Desktop run also reported
+The external OpenCode holder prevented the positive opt-in at this checkpoint;
+it subsequently passed on `d3ad1f4`. An intermediate parallel Desktop run also reported
 `Busy` in `standalone_retires_after_live_and_previously_closed_ptys`; the
 isolated group passed, which does not establish the cause.
 
@@ -172,12 +214,10 @@ Desktop. Neither fixture called a provider. Both were closed after the checks.
    fixtures proved protected stopped Claude/Codex recovery, sealed Pi recovery,
    refusal without exact identity and positive quiescence, and original receipt
    lookup rather than another spawn. OpenCode foreign-holder refusal passed.
-   **Only remaining GLD-012 check:** positive stopped OpenCode resume. The
-   unrelated holder was still running at acceptance. The user will close it;
-   leave it and the guard alone. Once no external holder remains, run
+   Positive stopped OpenCode recovery was blocked at this revision and later
+   verified on `d3ad1f4`. Its separate command, only without other holders, is
    `cargo test -p guild-desktop --lib isolated_server_resumes_stopped_opencode_without_other_holders -- --ignored`
-   in a fresh private test environment and verify that the original
-   conversation resumes exactly once. `just check` skips this opt-in case.
+   in a fresh private test environment.
 3. **Hooks — verified.** Managed stand-ins exercised the server hook endpoint;
    control fixtures rejected unknown, stale and mismatched provenance. Launch
    uses Guild-owned settings under private state, not the person's hook files.
@@ -258,7 +298,7 @@ visibility shared, presentation local, and terminal output on its job stream.
 
 ## Plan
 
-- [ ] **Managed launch and resume.** In `crates/server`, its typed protocol in
+- [x] **Managed launch and resume.** In `crates/server`, its typed protocol in
       `crates/session/src/server`, and `root/body.rs`, `root/command.rs` and
       `root/resume_handoff.rs`, pin exact fresh/resumed identity, refusal when
       quiescence is unproven, and one process after a lost reply with real
@@ -579,7 +619,7 @@ record above reflects the later checks.
   wrong generation and wrong checkout, then recovers one resumed process by
   receipt without replay. The Desktop fixture reopens Claude Code and Codex
   after confirmed close and verifies refusal with a foreign OpenCode holder.
-  The opt-in positive OpenCode case is blocked on this host by a pre-existing
+  The opt-in positive OpenCode case was blocked at that checkpoint by a
   non-fixture OpenCode holder; no external process was changed. Automatic
   continuation and managed input remain fail-closed. The first full run found
   stale imports after the probe move; the next passed lint and dependency

@@ -118,8 +118,13 @@ the sound, not the unread state.
 
 Only a stopped inventory row for the attached boot and terminal generation,
 not closing or awaiting cleanup verification, marks the open tab exited. A
-missing row or lost connection is not an exit. The final screen stays available;
-exit alone neither closes the tab nor proves quiescence for recovery.
+missing row or lost connection is not an exit. While the server retains the
+exact bound runtime, a replacement Desktop can read its final screen and
+status even if the exit happened while detached. The completion, unread and
+notification cursors remain with that runtime. Desktop checks exit before
+fitting the restored screen; the server refuses input and resize after exit.
+Reattachment does not spawn or resume a process. Explicit close retires the
+screen; a stopped relaunch still requires its own recovery proof.
 
 A separate private Unix socket receives legacy hook posts. Session and current
 launch nonce are checked before accepting an exact Claude conversation or binding
@@ -166,6 +171,15 @@ closed. Standalone retains its existing behavior.
 The experimental Claude IDE loopback listener belongs to the bundled
 `guild-ide` process. The server qualifies that process by its parent-owned PID
 and boot on the private Unix socket; the server itself has no TCP listener.
+Before a managed `claude` launch, including a stopped resume or startup prompt,
+the connection worker waits up to one second within the RPC deadline for the
+adapter to apply the current Desktop attachment. The server loop continues
+servicing peers, including the adapter. The launch is reserved once and the
+attachment and port are checked again before spawning. An unavailable or
+unready configured adapter refuses the launch rather than omitting `--ide`
+and `CLAUDE_CODE_SSE_PORT`. The explicitly headless server and non-Claude
+executables do not acquire an IDE dependency.
+
 Claude keeps the same loopback port when Desktop reattaches. An IDE request
 belongs to the attachment observed when it arrived, and a new attachment is
 eligible only after the helper has applied it. Detach invalidates parked diffs.

@@ -1252,6 +1252,12 @@ impl Owner<'_> {
             Pool::Ordinary,
             |owner| {
                 let entry = owner.terminals.get(resize.target.terminal)?;
+                if entry.exited && entry.agent.is_some() {
+                    return Err((
+                        rpc::ADMISSION_REFUSED,
+                        "the final agent screen is read-only",
+                    ));
+                }
                 if entry
                     .view
                     .as_ref()

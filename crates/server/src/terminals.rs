@@ -960,15 +960,9 @@ impl Terminals {
         let agent = self
             .entries
             .iter()
-            .find(|entry| entry.id == target.terminal && !entry.exited && !entry.is_closing())
+            .find(|entry| entry.id == target.terminal && !entry.is_closing())
             .and_then(|entry| entry.agent.as_ref())
-            .filter(|agent| {
-                let identity = &agent.identity;
-                agent.bound
-                    && identity.workspace == target.workspace
-                    && identity.harness == target.harness
-                    && identity.conversation.as_deref() == Some(target.conversation.as_str())
-            })
+            .filter(|agent| agent.bound && matches_agent(&agent.identity, target))
             .ok_or((rpc::TERMINAL_NOT_FOUND, "managed runtime is not available"))?;
         Ok(self.agent_status(target.terminal, agent))
     }

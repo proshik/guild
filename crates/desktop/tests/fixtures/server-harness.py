@@ -127,6 +127,11 @@ stty -echo
 printf '\033[?2004h\033]7501;state=done\007'
 while IFS= read -r line; do printf '%s\n' "$line" >> .gld012-codex-live; done
 """], os.environ)
+if kind == "claude" and resuming and os.environ.get("GUILD_MANAGED_SERVER_FIXTURE"):
+    while not (cwd / ".fixture-detached-exit").exists():
+        time.sleep(.01)
+    print("\033]7501;state=working\007\033]7501;state=done\007claude-final-output", flush=True)
+    sys.exit(7)
 for line in sys.stdin:
     if kind == "pi" and line.strip() == "exit":
         print("pi-final-output", flush=True)

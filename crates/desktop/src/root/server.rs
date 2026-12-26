@@ -1589,6 +1589,7 @@ impl Actor {
                             Ok(connected) => {
                                 tracing::info!(boot = %connected.endpoint().boot, build = %connected.endpoint().build, "Desktop attached to the local session server");
                                 client = Some(connected);
+                                heartbeat = Instant::now();
                                 diagnostic = None;
                             }
                             Err(Error::Io(error))
@@ -1646,7 +1647,11 @@ impl Actor {
                 self.resolve_jobs(client.as_mut())?;
                 if let Some(client) = client.as_mut() {
                     for view in &mut self.views {
-                        view.resolve_agent(client)?;
+                        if view.lookup.is_some() {
+                            // A reconnect can be read-only. Check exit before the first fit or input.
+                            heartbeat = Instant::now();
+                            view.resolve_agent(client)?;
+                        }
                     }
                     let boot = client.endpoint().boot;
                     if self.views.iter().any(|view| {
@@ -1668,7 +1673,7 @@ impl Actor {
                 client = None;
             }
             if let Some(connected) = client.as_mut() {
-                let checked = self.refresh(connected).and_then(|()| {
+                let checked = (|| {
                     if Instant::now() >= heartbeat {
                         let inventory = connected.inventory()?;
                         self.refresh_overlays(connected)?;
@@ -1685,6 +1690,7 @@ impl Actor {
                         }
                         heartbeat = Instant::now() + Duration::from_millis(500);
                     }
+                    self.refresh(connected)?;
                     if Instant::now() >= next_ide_poll {
                         self.poll_ide(connected)?;
                         next_ide_poll = Instant::now() + Duration::from_millis(64);
@@ -1692,8 +1698,8 @@ impl Actor {
                     for view in &mut self.views {
                         view.acknowledge_agent(connected, &self.notifications)?;
                     }
-                    Ok(())
-                });
+                    Ok::<(), Error>(())
+                })();
                 if let Err(error) = checked {
                     diagnostic = Some(error.to_string());
                     client = None;
@@ -1838,6 +1844,7 @@ impl Actor {
         if Instant::now() >= deadline
             || !slot.upgrade().is_some_and(|slot| {
                 slot.close_deadline().is_none()
+                    && slot.active.lock().unwrap().as_ref() == Some(&(target.boot, target.terminal))
                     && slot.view.lock().unwrap().live
                     && slot.binding.lock().unwrap().as_ref() == Some(&target)
             })
@@ -2474,18 +2481,29 @@ impl Actor {
             }
             let fit = slot.desired.lock().unwrap().clone();
             let update = (|| {
+                let slot = &view.slot;
                 let mut changed = !view.projection.is_live();
                 if changed {
                     client.baseline(terminal, &mut view.projection)?;
                 }
                 if let Some(fit) = fit
                     && view.fit.as_ref() != Some(&fit)
+                    && !(view.agent.is_some() && slot.view.lock().unwrap().exited)
                 {
                     let resized = view.projection.current().unwrap().header.geometry != fit.size;
                     if resized {
                         slot.publish(None, false, None, Vec::new());
                     }
-                    client.resize(terminal, fit.size, &fit.display)?;
+                    if let Err(error) = client.resize(terminal, fit.size, &fit.display) {
+                        if view.agent.is_none() || !error.code(rpc::ADMISSION_REFUSED) {
+                            return Err(error);
+                        }
+                        // The agent can exit between inventory and fit. Do not drop other attachments.
+                        view.record_binding(&client.inventory()?);
+                        if !slot.view.lock().unwrap().exited {
+                            return Err(error);
+                        }
+                    }
                     view.fit = Some(fit);
                     if resized {
                         client.baseline(terminal, &mut view.projection)?;
@@ -2507,7 +2525,8 @@ impl Actor {
             })();
             if let Err(error) = update {
                 view.projection.invalidate();
-                slot.publish(None, false, Some(error.to_string()), Vec::new());
+                view.slot
+                    .publish(None, false, Some(error.to_string()), Vec::new());
                 if error.code(rpc::TERMINAL_NOT_FOUND) || error.needs_baseline() {
                     continue;
                 }
@@ -3856,8 +3875,141 @@ mod tests {
         drop(replacement);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
 
+        std::fs::write(checkout.join(".fixture-detached-exit"), []).unwrap();
+        let desk = guild_session::persist::load(&state.path().join("workspace.json"));
+        let claude = desk
+            .session(reporting)
+            .unwrap()
+            .server_runtime
+            .clone()
+            .unwrap();
+        {
+            let writer = state.writer().unwrap();
+            let mut client = connect(&writer);
+            until(
+                || {
+                    client
+                        .inventory()
+                        .unwrap()
+                        .sessions
+                        .into_iter()
+                        .find(|entry| entry.terminal == claude.terminal && !entry.running)
+                },
+                "Claude did not exit while detached",
+            );
+            let status = reporting_status(&mut client);
+            assert_eq!((status.completion, status.seen, status.notified), (1, 0, 0));
+            client.detach().unwrap();
+        }
+        let before = CHIMES.load(Ordering::Relaxed);
+        for pass in 0..2 {
+            let desk = guild_session::persist::load(&state.path().join("workspace.json"));
+            let hooks = dir.join(format!("exited-hooks-{pass}"));
+            let restored = cx.update(|cx| {
+                DesktopStartup::qualify(state.path()).unwrap().install(cx);
+                cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
+            });
+            restored.update(cx, |root, cx| {
+                root.window_focused = false;
+                root.set_sound_player(sound);
+                root.attach_test_hooks(&hooks);
+                root.restore_tab(pi_id, cx);
+                root.restore_tab(reporting, cx);
+            });
+            for (target, text, turns) in [
+                (pi, "pi-final-output", 3),
+                (&claude, "claude-final-output", 1),
+            ] {
+                let id = target.terminal.session;
+                until(
+                    || {
+                        restored.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            let tab =
+                                root.tabs
+                                    .iter()
+                                    .flat_map(crate::Tab::bodies)
+                                    .find_map(|body| match body {
+                                        crate::Body::Terminal { session, view, .. }
+                                            if *session == id =>
+                                        {
+                                            Some(view.read(cx))
+                                        }
+                                        _ => None,
+                                    })?;
+                            let remote = tab.server_view()?;
+                            let snapshot = remote.snapshot();
+                            assert!(
+                                snapshot.problem.is_none(),
+                                "exited screen unavailable: {:?}",
+                                snapshot.problem
+                            );
+                            if !snapshot.live {
+                                return None;
+                            }
+                            assert!(!remote.send(b"ignored\n"));
+                            assert!(remote.paste(b"ignored".to_vec()).is_err());
+                            assert!(remote.active().is_none());
+                            let status = remote.agent_status()?;
+                            assert_eq!(status.terminal, target.terminal);
+                            assert_eq!(
+                                status.identity.conversation.as_ref(),
+                                Some(&target.conversation)
+                            );
+                            assert_eq!(
+                                (status.status, status.turns, status.completion, status.seen),
+                                (Status::Done, turns, 1, 0)
+                            );
+                            (tab.exited()
+                                && status.notified == 1
+                                && snapshot
+                                    .screen?
+                                    .rows
+                                    .iter()
+                                    .any(|r| r.plain_text().contains(text)))
+                            .then_some(())
+                        })
+                    },
+                    "lost final screen or completion on Desktop restore",
+                );
+                let row = agent_cli(&restored, cx, &hooks, id, Some(6));
+                assert_eq!(row["exited"], true);
+                assert_eq!(row["status"], "done");
+            }
+            restored.update(cx, |root, cx| root.stop_every_process(cx));
+            assert_eq!(CHIMES.load(Ordering::Relaxed), before + 1);
+            drop(restored);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        }
         let writer = state.writer().unwrap();
         let mut client = connect(&writer);
+        for target in [pi, &claude] {
+            let mut stale = target.clone();
+            stale.terminal.generation = Uuid::new_v4();
+            assert!(client.reconnect_agent(&stale).is_err());
+            let mut projection = Projection::default();
+            client.baseline(target.terminal, &mut projection).unwrap();
+            assert!(client.input(target.terminal, b"no").is_err());
+            assert!(
+                client
+                    .resize(target.terminal, [2, 1], &Display::default())
+                    .is_err()
+            );
+            client.close(target.terminal).unwrap();
+            until(
+                || {
+                    (!client
+                        .inventory()
+                        .unwrap()
+                        .sessions
+                        .iter()
+                        .any(|row| row.terminal == target.terminal))
+                    .then_some(())
+                },
+                "exited terminal close was not verified",
+            );
+            assert!(client.reconnect_agent(target).is_err());
+        }
         let running = client
             .job_page(None, 0)
             .unwrap()

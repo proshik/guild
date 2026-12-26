@@ -140,27 +140,50 @@ Guild pins its session and socket variables in the launched Codex process’s `s
 ### Experimental server: agent menu and restart
 
 Build the adjacent debug binaries in the task checkout. Use a new fixture home
-and project; none of the four launcher names below invokes a provider.
+and project. Guild checks the login shell's PATH first. On macOS `/bin/sh -lic`
+can put Homebrew ahead of the stand-ins even with a private HOME. Use a shell
+without startup files and verify all four paths before **each** launch.
 
 ```sh
-cargo build --locked -p guild-desktop -p guild-server -p guild-cli
+cargo build --locked -p guild-desktop -p guild-server -p guild-cli -p guild-ide
 repo="$PWD"
-trial=$(mktemp -d /tmp/gld-012-menu.XXXXXXXX)
+trial=$(mktemp -d /tmp/gld-012-menu.XXXXXXXX) || exit 1
 mkdir -m 700 "$trial/bin" "$trial/home" "$trial/project" "$trial/state"
 touch "$trial/project/.owned-gld-012-fixture"
 printf 'experimental-server\n' > "$trial/state/experimental-server"
+printf '%s\n' '#!/bin/sh' 'exec /bin/bash --noprofile --norc "$@"' > "$trial/shell"
+chmod 700 "$trial/shell"
 for harness in claude codex opencode pi; do
   install -m 700 "$repo/crates/desktop/tests/fixtures/server-harness.py" "$trial/bin/$harness"
 done
 run_gld012() (
-  cd "$trial/project" || exit
-  exec env -i HOME="$trial/home" ZDOTDIR="$trial/home" USER="$USER" SHELL=/bin/sh \
-    PATH="$trial/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  set -e
+  cd "$trial/project"
+  export HOME="$trial/home" ZDOTDIR="$trial/home" SHELL="$trial/shell"
+  export PATH="$trial/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  env -i HOME="$HOME" ZDOTDIR="$ZDOTDIR" USER="$USER" SHELL="$SHELL" PATH="$PATH" \
+    "$SHELL" -l -i -c '
+      printf "Login PATH: %s\n" "$PATH"
+      test "${PATH%%:*}" = "$1" || exit 1
+      for h in claude codex opencode pi; do
+        test -x "$1/$h" && test "$(command -v "$h")" = "$1/$h" || exit 1
+        cmp "$2" "$1/$h" || exit 1
+      done
+    ' check "$trial/bin" "$repo/crates/desktop/tests/fixtures/server-harness.py" </dev/null || exit 1
+  exec env -i HOME="$HOME" ZDOTDIR="$ZDOTDIR" USER="$USER" SHELL="$SHELL" PATH="$PATH" \
     CODEX_HOME="$trial/home/.codex" GUILD_STATE_DIR="$trial/state" \
     GUILD_NO_GLOBAL_HOOKS=1 "$repo/target/debug/guild-desktop"
 )
 run_gld012 &
 ```
+
+Do not pass an inherited `GUILD_SOCKET` to Desktop, the server or its agents.
+The managed hook socket is not the Desktop command socket. For a controlled
+`guild` probe from a stand-in, set `GUILD_SOCKET` **only on that invocation**
+to the verified test Desktop's `guild-hooks-<desktop-pid>.sock`, keeping the
+stand-in's own `GUILD_SESSION`. Verify the PID and socket again after restart;
+stop if either is uncertain. This tests an explicit local route, not automatic
+CLI discovery or the common server API (GLD-014).
 
 If the fixture project is not already open, open `$trial/project` with Open
 Folder. Open **Claude Code, Codex, OpenCode and Pi** individually from the tab

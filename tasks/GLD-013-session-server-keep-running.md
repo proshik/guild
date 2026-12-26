@@ -579,6 +579,28 @@ windows. Check native permissions first and target only verified fixture PIDs.
   integration owner retains the native trial. Both code review rounds are
   accounted for; no additional review or new durable decision.
 
+### Final native trial (2026-12-27)
+
+The clean local bundle at `50e06f4` passed `codesign --verify --deep --strict`
+and arm64 checks. A fresh, isolated, re-signed copy replaced only Desktop with
+`session-server-preview` built with `native-policy-probe`. The other five
+executables matched the local bundle byte for byte. The fixture was empty
+and had no saved timeout.
+
+`NSRunningApplication.terminate()` targeted the verified test Desktop.
+`kqueue` confirmed its exit 0.122 s after the request. Accessibility reported
+the same enabled Guild Server `AXMenuBarItem` with the same boot prefix before
+and after Desktop exited. Measured from the request, the IDE exited at
+60.161 s, the menu at 60.210 s and the server at 60.241 s — 60.119 s after
+Desktop. The runtime witness was zero bytes and no test processes remained.
+
+This was a termination request, not Cmd+Q or a click. The Mac was locked
+(Cua reported `screen_locked`); no input was sent. Live gestures, focus,
+Open Guild, Stop server and visual comparison remain unverified.
+
+The full `just check` on `33f1ef8` recorded 3,744 passed, 0 failed and
+376 ignored across 28 suites.
+
 ## Checks
 
 - Tests first for the default, a saved custom duration, expiry after the last

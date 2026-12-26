@@ -307,19 +307,13 @@ impl Root {
         self.log_views.insert(id, view);
         let geometry = self.log_geometry();
         let state = self.logs.get_mut(&id).unwrap();
-        state.typing = if geometry.history {
-            Typing::Filter
-        } else {
-            Typing::Branch
-        };
-        window.focus(
-            if !geometry.history && view.hide_branches && geometry.files {
-                &state.file_focus
-            } else {
-                &state.focus
-            },
-            cx,
-        );
+        if !geometry.history {
+            state.typing = Typing::Branch;
+        } else if view.hide_branches || pane == Pane::History {
+            state.typing = Typing::Filter;
+        }
+        let files = state.file_focus.is_focused(window);
+        window.focus(state.pane_focus(geometry, files), cx);
         self.save_log_view(id);
         cx.notify();
     }

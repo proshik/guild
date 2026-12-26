@@ -341,33 +341,187 @@ fn fragments_do_not_activate_rows_and_file_copy_falls_back_to_paths(cx: &mut Tes
     cx.update(|_, cx| assert_eq!(root.read(cx).tabs.len(), tabs + 1));
 }
 
+fn refresh_files(root: &mut Root, cx: &mut Context<Root>, names: &[&str]) {
+    let files = names
+        .iter()
+        .map(|name| FileChange {
+            path: format!("desktop/src/{name}").into(),
+            from: None,
+            mark: crate::theme::Mark::Modified,
+        })
+        .collect();
+    root.log_files_landed(root.active_project.unwrap(), SHA.into(), Ok(files), cx);
+}
+
+fn drag_during_reply(cx: &mut VisualTestContext, root: &Entity<Root>, cell: &'static str) {
+    let bounds = cx.debug_bounds(cell).unwrap();
+    let from = gpui::point(bounds.left() + px(0.1), bounds.center().y);
+    let to = from + gpui::point(px(24.), px(0.));
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-copy-selection").is_some());
+    root.update(cx, |r, cx| refresh_files(r, cx, &["other.rs"]));
+    cx.run_until_parked();
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+}
+
 #[gpui::test]
 #[ignore = "runs in isolated_log_tree_state"]
-fn minimum_side_dock_preserves_subject_and_restore_button(cx: &mut TestAppContext) {
+fn file_reply_keeps_a_drag_on_another_commit(cx: &mut TestAppContext) {
+    let (_dir, root, cx) = mount(cx);
+    drag_during_reply(cx, &root, "log-summary-1");
+    cx.update(|_, cx| assert_eq!(root.read(cx).log().unwrap().opened.as_deref(), Some(SHA)));
+    cx.simulate_keystrokes("cmd-c");
+    let part = clipboard(cx);
+    assert!(!part.is_empty() && "Retain".starts_with(&part));
+    click(cx, "log-summary-1");
+    cx.update(|_, cx| {
+        assert_eq!(
+            root.read(cx).log().unwrap().opened.as_deref(),
+            Some("beef56789")
+        )
+    });
+}
+
+#[gpui::test]
+#[ignore = "runs in isolated_log_tree_state"]
+fn replacing_a_dragged_file_does_not_open_a_diff(cx: &mut TestAppContext) {
+    let (_dir, root, cx) = mount(cx);
+    let tabs = cx.update(|_, cx| root.read(cx).tabs.len());
+    drag_during_reply(cx, &root, "log-file-name-1");
+    assert!(cx.debug_bounds("log-copy-selection").is_none());
+    cx.update(|_, cx| assert_eq!(root.read(cx).tabs.len(), tabs));
+    click(cx, "log-file-name-1");
+    cx.update(|_, cx| assert_eq!(root.read(cx).tabs.len(), tabs + 1));
+}
+
+#[gpui::test]
+#[ignore = "runs in isolated_log_tree_state"]
+fn panels_returns_keys_to_files_without_navigating_hidden_history(cx: &mut TestAppContext) {
+    let (_dir, root, cx) = mount(cx);
+    for button in [
+        "log-toggle-branches",
+        "log-toggle-history",
+        "log-toggle-message",
+    ] {
+        click(cx, button);
+    }
+    root.update(cx, |r, cx| {
+        r.move_tool(Tool::Git, Dock::Right, cx);
+        r.with_panels(|p| p.right.size = 494.);
+        refresh_files(r, cx, &["panes.rs", "tabs.rs"]);
+    });
+    cx.run_until_parked();
+    let file = cx.debug_bounds("log-file-name-1").unwrap().center();
+    cx.simulate_click(
+        file,
+        gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        },
+    );
+    cx.run_until_parked();
+    for branches in [false, true] {
+        if branches {
+            click(cx, "log-panels");
+            click(cx, "menu-item-0");
+            cx.simulate_keystrokes("up");
+        }
+        assert_eq!(cx.debug_bounds("log-branches").is_some(), branches);
+        assert!(cx.debug_bounds("log-history").is_none());
+        click(cx, "log-panels");
+        assert!(cx.debug_bounds("menu-item-0").is_some());
+        cx.simulate_keystrokes("escape cmd-c");
+        assert_eq!(clipboard(cx), "desktop/src/panes.rs");
+        cx.simulate_keystrokes("down cmd-c");
+        cx.update(|_, cx| assert_eq!(root.read(cx).log().unwrap().opened.as_deref(), Some(SHA)));
+        assert_eq!(clipboard(cx), "desktop/src/tabs.rs");
+    }
+    click(cx, "log-branch-field");
+    cx.simulate_keystrokes("down enter");
+    cx.update(|_, cx| assert_eq!(root.read(cx).log().unwrap().opened.as_deref(), Some(SHA)));
+}
+
+#[gpui::test]
+#[ignore = "runs in isolated_log_tree_state"]
+fn a_new_relative_minute_retires_the_previous_caption(cx: &mut TestAppContext) {
+    let (_dir, root, cx) = mount(cx);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let set_age = |cx: &mut VisualTestContext, seconds| {
+        root.update(cx, |r, cx| {
+            r.logs.get_mut(&r.active_project.unwrap()).unwrap().commits[0].time = now - seconds;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    set_age(cx, 90_i64);
+    let date = cx.debug_bounds("log-date-0").unwrap();
+    drag(
+        cx,
+        gpui::point(date.left() + px(0.1), date.center().y),
+        date.bottom_right(),
+    );
+    click(cx, "log-copy-selection");
+    assert_eq!(
+        clipboard(cx),
+        cx.update(|_, cx| root.read(cx).ui().commit_date(now - 90, now, 0))
+    );
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("other".into())));
+    set_age(cx, 150);
+    assert!(cx.debug_bounds("log-copy-selection").is_none());
+    cx.simulate_keystrokes("cmd-c");
+    assert_eq!(clipboard(cx), "other");
+}
+
+#[gpui::test]
+#[ignore = "runs in isolated_log_tree_state"]
+fn minimum_side_dock_keeps_both_tabs_copy_and_panels_reachable(cx: &mut TestAppContext) {
     let (_dir, root, cx) = mount(cx);
     root.update(cx, |r, cx| {
         r.move_tool(Tool::Git, Dock::Right, cx);
         r.with_panels(|p| p.right.size = 160.);
         r.settings.language = guild_session::Language::Russian;
+        r.logs.get_mut(&r.active_project.unwrap()).unwrap().scope =
+            crate::git::Scope::Named("feature/a-long-branch-name-for-the-console".into());
         cx.notify();
     });
     cx.run_until_parked();
-    let title = cx.debug_bounds("log-summary-0").unwrap();
-    assert!(title.size.width >= px(80.), "{:?}", title);
-    drag(
-        cx,
-        title.origin + gpui::point(px(1.), px(4.)),
-        title.bottom_right(),
-    );
-    cx.simulate_keystrokes("cmd-c");
-    let text = clipboard(cx);
-    assert!(
-        !text.is_empty() && "Retain single-pane job targets".starts_with(&text),
-        "{text}"
-    );
-    click(cx, "log-panels");
-    click(cx, "menu-item-0");
-    assert!(cx.debug_bounds("log-branches").is_none());
+    assert!(cx.debug_bounds("log-summary-0").unwrap().size.width >= px(80.));
+    for font in [
+        crate::scale::BASE_UI_FONT_SIZE,
+        guild_session::MAX_UI_FONT_SIZE,
+    ] {
+        root.update(cx, |r, cx| {
+            r.settings.ui_font_size = font;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let title = cx.debug_bounds("log-summary-0").unwrap();
+        drag(
+            cx,
+            title.origin + gpui::point(px(1.), px(4.)),
+            title.bottom_right(),
+        );
+        cx.simulate_keystrokes("cmd-c");
+        let text = clipboard(cx);
+        assert!(
+            !text.is_empty() && "Retain single-pane job targets".starts_with(&text),
+            "{text}"
+        );
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("other".into())));
+        click(cx, "log-copy-selection");
+        assert_eq!(clipboard(cx), text);
+        click(cx, "git-tab-console");
+        cx.update(|_, cx| assert_eq!(root.read(cx).git_face(), guild_session::GitFace::Console));
+        click(cx, "git-tab-log");
+        cx.update(|_, cx| assert_eq!(root.read(cx).git_face(), guild_session::GitFace::Log));
+        let branches = cx.debug_bounds("log-branches").is_some();
+        click(cx, "log-panels");
+        click(cx, "menu-item-0");
+        assert_ne!(cx.debug_bounds("log-branches").is_some(), branches);
+    }
 }
 
 #[gpui::test]

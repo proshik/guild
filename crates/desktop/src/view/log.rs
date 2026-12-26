@@ -100,9 +100,7 @@ impl Root {
         let theme = self.theme;
         let ui = self.ui();
         let mono = self.code_font.clone();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         // Asked once for the whole list rather than once per row: it is a
         // message to AppKit, and every row would get the same answer.
         let offset = crate::system::utc_offset();

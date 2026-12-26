@@ -407,7 +407,9 @@ pub(crate) enum Target {
     /// task 6. Data, gathered at the click: a row's deed names a branch
     /// or an author by its place in this list.
     LogFilter(log_filter::FilterList),
-    LogPanels,
+    LogPanels {
+        return_to_files: bool,
+    },
     LogFilters,
     /// Find in Files' chevron over a field, with what it remembers —
     /// M12.7 task 7. Data, the counter's own pattern: gathered at the
@@ -511,7 +513,7 @@ impl Target {
             | Target::ActionBarAdd { .. }
             | Target::Setting(_)
             | Target::SessionServer
-            | Target::LogPanels
+            | Target::LogPanels { .. }
             | Target::LogFilters
             | Target::LogFilter(_)
             | Target::ProjectSort { .. }
@@ -556,7 +558,7 @@ impl Target {
             | Target::ActionBarAdd { .. }
             | Target::Setting(_)
             | Target::SessionServer
-            | Target::LogPanels
+            | Target::LogPanels { .. }
             | Target::LogFilters
             | Target::LogFilter(_)
             | Target::ProjectSort { .. }
@@ -1278,7 +1280,7 @@ impl crate::Root {
                     })
                     .collect();
             }
-            Target::LogPanels => {
+            Target::LogPanels { .. } => {
                 let layout = self.log_geometry();
                 return crate::log_layout::Pane::ALL
                     .into_iter()
@@ -1730,10 +1732,16 @@ impl crate::Root {
     ) {
         if matches!(
             target,
-            Target::LogPanels | Target::LogFilters | Target::LogFilter(_)
+            Target::LogPanels { .. } | Target::LogFilters | Target::LogFilter(_)
         ) && let Some(log) = self.log()
         {
-            window.focus(&log.focus, cx);
+            let files = matches!(
+                target,
+                Target::LogPanels {
+                    return_to_files: true
+                }
+            );
+            window.focus(log.pane_focus(self.log_geometry(), files), cx);
             cx.notify();
             return;
         }

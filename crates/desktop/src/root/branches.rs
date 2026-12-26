@@ -73,7 +73,7 @@ impl Root {
             if let Some(log) = self.logs.get_mut(&project)
                 && self.branch_lists.get(&project) != Some(&branches)
             {
-                log.fragment = None;
+                log.retire_fragment(&["log-branch-name"]);
             }
             self.branch_lists.insert(project, branches);
             // The list the highlight was counted against has just been

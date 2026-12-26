@@ -170,7 +170,7 @@ impl Root {
                 Text::PanelLogEmpty,
                 self.render_git_tool(window, cx),
                 if self.git_face() == guild_session::GitFace::Log {
-                    self.render_log_controls(window, cx)
+                    self.render_log_controls(window, self.git_head_slot(dock), cx)
                 } else {
                     match self.log_scope() {
                         crate::git::Scope::All => None,
@@ -179,7 +179,8 @@ impl Root {
                     }
                     .map(|reference| {
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .truncate()
                             .px(theme::space::CARD_GAP)
                             .text_size(theme::size::EYEBROW)
                             .text_color(rgb(self.theme.accent.brass))
@@ -535,6 +536,10 @@ impl Root {
         let shown = self.tool_shown(dock);
         let menu_open = self.dock_menu_open(dock);
         let head_at = self.dock_head_at.clone();
+        let git = shown == Some(Tool::Git);
+        let slot = git.then(|| self.git_head_slot(dock)).flatten();
+        let tight = slot.is_some()
+            && f32::from(self.side_dock_width(dock)) < self.rem_px(theme::space::LOG_FIELD);
 
         div()
             .relative()
@@ -545,6 +550,7 @@ impl Root {
             .h(theme::space::PANEL_HEAD)
             .pl(theme::space::CARD_PADDING)
             .pr(theme::space::CARD_GAP)
+            .when(tight, |head| head.px(theme::space::STATUS_BUTTON_GAP))
             .text_size(theme::size::EYEBROW)
             .text_color(rgb(theme.text.faint))
             // Where the head itself ended up, for the `⋮`'s menu to hang
@@ -583,6 +589,7 @@ impl Root {
                 div()
                     .flex()
                     .flex_1()
+                    .when(git, |naming| naming.flex_auto().flex_shrink(0.))
                     .min_w_0()
                     .overflow_hidden()
                     .items_center()
@@ -612,6 +619,7 @@ impl Root {
                         // ellipsis rather than mid-word.
                         Some(tool) => div()
                             .id(("dock-title", dock as usize))
+                            .when(tight, |name| name.hidden())
                             .flex_none()
                             .max_w_full()
                             .min_w_0()
@@ -645,9 +653,7 @@ impl Root {
                     .when(shown == Some(Tool::Terminal), |naming| {
                         naming.children(self.render_terminal_panel_tabs(cx))
                     })
-                    .when(shown == Some(Tool::Git), |naming| {
-                        naming.child(self.render_git_tabs(cx))
-                    })
+                    .when(git, |naming| naming.child(self.render_git_tabs(slot, cx)))
                     // The Find tool's searches, a tab each with its cross —
                     // *feign.Contract in Project Files ×*. M8.15.
                     .when(shown == Some(Tool::Find), |naming| {

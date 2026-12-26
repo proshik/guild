@@ -26,7 +26,7 @@ impl Root {
         }
         for (owner, state) in &mut self.logs {
             if Some(*owner) != project || !log_up {
-                state.fragment = None;
+                state.cancel_fragment();
             }
             if Some(*owner) != project || !log_up || state.opened.is_none() {
                 state.speed = None;

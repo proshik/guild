@@ -114,7 +114,7 @@ impl Render for Root {
             && self.tool_is_up(guild_session::Tool::Git)
             && self.git_face() == guild_session::GitFace::Log
         {
-            window.focus(&log.focus, cx);
+            window.focus(log.pane_focus(self.log_geometry(), false), cx);
         }
         self.enforce_frame_minimum(window, cx);
         self.viewport = window.viewport_size();

@@ -55,6 +55,7 @@ pub(crate) enum Typing {
 pub(crate) struct LogState {
     pub viewport: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
     pub fragment: Option<fragment::Fragment>,
+    fragment_drag: Option<fragment::Drag>,
     pub fragment_focus: FocusHandle,
     pub reveal_history: bool,
     pub epoch: u64,
@@ -128,6 +129,7 @@ impl Root {
             project,
             LogState {
                 fragment: None,
+                fragment_drag: None,
                 fragment_focus: cx.focus_handle(),
                 reveal_history: false,
                 viewport: Default::default(),
@@ -281,7 +283,17 @@ impl Root {
     ) {
         if let Some(state) = self.logs.get_mut(&project) {
             if state.opened.as_ref() == Some(&sha) {
-                state.fragment = None;
+                if state.fragment.is_some() && state.files.get(&sha) != Some(&result) {
+                    state.retire_fragment(&[
+                        "log-project",
+                        "log-directory-name",
+                        "log-count",
+                        "log-file-name",
+                        "log-from",
+                        "log-total",
+                        "log-files-count",
+                    ]);
+                }
                 match &result {
                     Ok(files) => state.file_tree.refresh(files),
                     // Hide stale rows/selection during an error, but retain the last
@@ -376,6 +388,11 @@ impl Root {
         let Some(state) = self.logs.get(&project) else {
             return false;
         };
+        if matches!(event.keystroke.key.as_str(), "down" | "up" | "enter")
+            && !self.log_geometry().history
+        {
+            return false;
+        }
         let count = state.commits.len();
         let current = state
             .cursor
@@ -514,7 +531,7 @@ impl Root {
             && let Some(state) = self.logs.get_mut(&project)
         {
             if state.opened.as_ref() == Some(&sha) && state.contains.get(&sha) != Some(&branches) {
-                state.fragment = None;
+                state.retire_fragment(&["log-contains"]);
             }
             state.contains.insert(sha, branches);
         }
@@ -791,6 +808,18 @@ impl Root {
 }
 
 impl LogState {
+    pub(crate) fn pane_focus(
+        &self,
+        geometry: crate::log_layout::Geometry,
+        files: bool,
+    ) -> &FocusHandle {
+        if geometry.files && (files || (!geometry.history && geometry.branches == 0.)) {
+            &self.file_focus
+        } else {
+            &self.focus
+        }
+    }
+
     /// Cache identity and visible rows move together; late replies are keyed by
     /// the immutable selection and cannot paint another selection's tree.
     fn sync_selection(&mut self) {

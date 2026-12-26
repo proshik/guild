@@ -10,11 +10,11 @@ pub(crate) struct Fragment {
     text: gpui::SharedString,
     anchor: usize,
     range: Range<usize>,
-    drag: Option<Drag>,
     _blur: gpui::Subscription,
 }
 
-struct Drag {
+// A reply may retire the text, but GPUI still has a pending row click until release.
+pub(super) struct Drag {
     origin: Point<Pixels>,
     layout: TextLayout,
     limit: usize,
@@ -46,12 +46,36 @@ impl Drag {
 }
 
 impl LogState {
+    pub(crate) fn cancel_fragment(&mut self) {
+        self.fragment = None;
+        self.fragment_drag = None;
+    }
+
+    pub(crate) fn retire_fragment(&mut self, cells: &[&str]) {
+        if self
+            .fragment
+            .as_ref()
+            .is_some_and(|f| cells.contains(&f.cell.0))
+        {
+            self.fragment = None;
+        }
+    }
+
     pub(crate) fn highlight(&self, cell: Cell, text: &str) -> Option<Range<usize>> {
         let f = self.fragment.as_ref()?;
         (f.cell == cell && !f.range.is_empty() && f.text.as_ref() == text).then(|| f.range.clone())
     }
-    pub(crate) fn fragment_text(&self) -> Option<&str> {
+
+    pub(crate) fn fragment_text(&self, ui: crate::i18n::Ui) -> Option<&str> {
         let f = self.fragment.as_ref()?;
+        // A relative caption can change without a new page from Git.
+        if let ("log-date", index) = f.cell {
+            let at = self.commits.get(index)?.time;
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            if ui.commit_date(at, now, crate::system::utc_offset()) != f.text.as_ref() {
+                return None;
+            }
+        }
         f.text.get(f.range.clone()).filter(|s| !s.is_empty())
     }
 }
@@ -103,9 +127,9 @@ impl Root {
             text,
             anchor,
             range: anchor..anchor,
-            drag: Some(drag),
             _blur: blur,
         });
+        log.fragment_drag = Some(drag);
         window.prevent_default();
         window.focus(&log.fragment_focus, cx);
         cx.notify();
@@ -139,6 +163,7 @@ impl Root {
             cx,
         )
     }
+
     pub(crate) fn fragment_release(
         &mut self,
         event: &MouseUpEvent,
@@ -154,19 +179,15 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(f) = self
-            .active_project
-            .and_then(|id| self.logs.get_mut(&id))
-            .and_then(|log| log.fragment.as_mut())
-        else {
+        let Some(log) = self.active_project.and_then(|id| self.logs.get_mut(&id)) else {
             return false;
         };
-        let Some(drag) = f.drag.as_mut() else {
+        let Some(drag) = log.fragment_drag.as_mut() else {
             return false;
         };
         drag.moved |= (point - drag.origin).magnitude() > 2.;
         let moved = drag.moved;
-        if moved {
+        if moved && let Some(f) = &mut log.fragment {
             let end = drag.index(point);
             let range = f.anchor.min(end)..f.anchor.max(end);
             if f.range != range {
@@ -175,15 +196,16 @@ impl Root {
             }
         }
         if release {
-            f.drag = None;
-            if f.range.is_empty() {
+            log.fragment_drag = None;
+            if log.fragment.as_ref().is_some_and(|f| f.range.is_empty()) {
                 self.clear_fragment(window, cx);
             }
         }
         moved
     }
+
     pub(crate) fn copy_fragment(&self, cx: &mut Context<Self>) {
-        if let Some(text) = self.log().and_then(LogState::fragment_text) {
+        if let Some(text) = self.log().and_then(|log| log.fragment_text(self.ui())) {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
             cx.stop_propagation();
         }

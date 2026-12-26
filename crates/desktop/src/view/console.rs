@@ -15,9 +15,24 @@ use gpui_component::input::Textarea;
 
 use crate::Root;
 use crate::i18n::Text;
-use crate::theme;
+use crate::theme::{self, space};
+use crate::view::tooltip::Hint as _;
 
 impl Root {
+    pub(crate) fn git_head_slot(&self, dock: guild_session::Dock) -> Option<gpui::Pixels> {
+        if dock == guild_session::Dock::Bottom {
+            return None;
+        }
+        let width = f32::from(self.side_dock_width(dock));
+        if width >= self.rem_px(space::LOG_DETAIL) {
+            return None;
+        }
+        // Reserve both dock actions, five gaps and two insets before sharing
+        // the rest between the tabs, Copy and Panels, even at maximum scale.
+        let spare = width - self.rem_px(space::STATUS_BUTTON * 2. + space::STATUS_BUTTON_GAP * 7.);
+        Some(gpui::px((spare / 4.).min(self.rem_px(space::HEAD_TAB))))
+    }
+
     /// The Git tool: the strip, and whichever face it names.
     pub(crate) fn render_git_tool(
         &self,
@@ -34,7 +49,11 @@ impl Root {
     }
 
     /// *Log* and *Console*, and which of them is showing.
-    pub(crate) fn render_git_tabs(&self, cx: &mut Context<Root>) -> gpui::AnyElement {
+    pub(crate) fn render_git_tabs(
+        &self,
+        slot: Option<gpui::Pixels>,
+        cx: &mut Context<Root>,
+    ) -> gpui::AnyElement {
         let face = self.git_face();
         let theme = self.theme;
         let ui = self.ui();
@@ -43,6 +62,7 @@ impl Root {
             let chosen = face == wanted;
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .flex_none()
                 .h(theme::space::HEAD_TAB)
                 .flex()
@@ -61,7 +81,28 @@ impl Root {
                     t.text_color(rgb(theme.text.faint))
                         .hover(|t| t.bg(crate::theme::control_hover(theme, theme.surface.panel)))
                 })
-                .child(ui.text(label).to_uppercase())
+                .when_some(slot, |tab, width| {
+                    let icon = match wanted {
+                        GitFace::Log => "ui/workspace-history.svg",
+                        GitFace::Console => "ui/workspace-terminal.svg",
+                    };
+                    tab.w(width)
+                        .px_0()
+                        .justify_center()
+                        .hint(ui.text(label), theme)
+                        .child(
+                            crate::icons::toolbar(icon)
+                                .text_color(rgb(if chosen {
+                                    theme.text.primary
+                                } else {
+                                    theme.text.secondary
+                                }))
+                                .size(width.min(gpui::px(self.rem_px(space::HEAD_ICON)))),
+                        )
+                })
+                .when(slot.is_none(), |tab| {
+                    tab.child(ui.text(label).to_uppercase())
+                })
                 .on_click(cx.listener(move |root, _event, _window, cx| {
                     cx.stop_propagation();
                     root.show_git_face(wanted, cx);

@@ -41,6 +41,7 @@ impl Root {
     pub(crate) fn render_log_controls(
         &self,
         window: &gpui::Window,
+        slot: Option<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let state = self.log()?;
@@ -56,10 +57,14 @@ impl Root {
         let controls = div()
             .flex()
             .items_center()
-            .gap(space::TREE_INSET)
+            .gap(if slot.is_some() {
+                space::STATUS_BUTTON_GAP
+            } else {
+                space::TREE_INSET
+            })
             .text_size(theme::size::META)
             .text_color(rgb(theme.text.secondary));
-        let controls = controls.when(state.fragment_text().is_some(), |bar| {
+        let controls = controls.when(state.fragment_text(ui).is_some(), |bar| {
             let label = ui.text(Text::LogCopySelection);
             let compact = layout.width < space::LOG_COPY_WIDE.0 * crate::scale::BASE;
             bar.child(
@@ -72,6 +77,7 @@ impl Root {
                     .gap(space::TREE_GAP)
                     .h(space::HEAD_TAB)
                     .px(space::CHIP_PADDING)
+                    .when_some(slot, |b, w| b.w(w).px_0().justify_center())
                     .rounded(theme::radius::STATUS_BUTTON)
                     .bg(rgb(theme.accent.patina_bg))
                     .cursor_pointer()
@@ -79,6 +85,9 @@ impl Root {
                     .hint(label, theme)
                     .child(
                         crate::icons::toolbar("ui/menu-copy.svg")
+                            .when_some(slot, |icon, w| {
+                                icon.size(w.min(px(self.rem_px(space::HEAD_ICON))))
+                            })
                             .text_color(rgb(theme.text.secondary)),
                     )
                     .when(!compact, |button| {
@@ -117,7 +126,7 @@ impl Root {
         });
         Some(
             if !layout.wide {
-                controls.child(self.log_dropdown(true, layout.width, cx))
+                controls.child(self.log_dropdown(true, layout.width, slot, cx))
             } else {
                 controls.children(Pane::ALL.into_iter().map(|pane| {
                     let checked = layout.checked(pane);
@@ -145,6 +154,9 @@ impl Root {
                         .child(ui.text(pane.label()))
                         .when(layout.enabled(pane), |b| {
                             b.cursor_pointer()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
                                 .hover(|s| s.bg(theme::control_hover(theme, theme.surface.raised)))
                                 .on_click(cx.listener(move |root, _, window, cx| {
                                     cx.stop_propagation();
@@ -157,12 +169,18 @@ impl Root {
         )
     }
 
-    fn log_dropdown(&self, panels: bool, width: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn log_dropdown(
+        &self,
+        panels: bool,
+        width: f32,
+        slot: Option<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let theme = self.theme;
-        let (id, label, target) = if panels {
-            ("log-panels", Text::LogPanels, Target::LogPanels)
+        let (id, label) = if panels {
+            ("log-panels", Text::LogPanels)
         } else {
-            ("log-filters", Text::LogFilters, Target::LogFilters)
+            ("log-filters", Text::LogFilters)
         };
         let name = self.ui().text(label);
         let compact = width
@@ -189,6 +207,7 @@ impl Root {
             .bg(rgb(theme.surface.raised))
             .text_size(theme::size::META)
             .text_color(rgb(theme.text.secondary))
+            .when_some(slot, |b, w| b.w(w).px_0().justify_center())
             .when(compact, |button| button.hint(name, theme))
             .when(!compact, |button| button.child(name))
             .child(crate::icons::inline_chevron(
@@ -201,11 +220,23 @@ impl Root {
                     .absolute()
                     .inset_0(),
             )
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default()
+            })
             .on_click(
                 cx.listener(move |root, event: &gpui::ClickEvent, window, cx| {
                     cx.stop_propagation();
+                    let target = if panels {
+                        Target::LogPanels {
+                            return_to_files: root
+                                .log()
+                                .is_some_and(|log| log.file_focus.is_focused(window)),
+                        }
+                    } else {
+                        Target::LogFilters
+                    };
                     root.open_menu(
-                        target.clone(),
+                        target,
                         bounds
                             .get()
                             .map_or(Anchor::Pointer(event.position()), Anchor::Below),
@@ -232,7 +263,7 @@ impl Root {
             .px(space::TREE_PADDING)
             .child(self.render_log_field(cx))
             .when(compact, |bar| {
-                bar.child(self.log_dropdown(false, width, cx))
+                bar.child(self.log_dropdown(false, width, None, cx))
             })
             .when(!compact, |bar| {
                 bar.child(self.render_filter_button(FilterMenu::Branch, cx))

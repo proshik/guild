@@ -777,6 +777,9 @@ impl Root {
         let Some(root) = self.root_of(project, crate::Origin::Project) else {
             return;
         };
+        if crate::scratch::private_path(&root.join(path)) {
+            return;
+        }
         let path = path.to_owned();
         let lookup_path = path.clone();
         let lookup = cx

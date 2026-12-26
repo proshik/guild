@@ -2475,20 +2475,20 @@ impl crate::Root {
             Deed::Scratch(key @ (Text::ScratchFromSelection | Text::MenuCopy)) => {
                 let selection = match target {
                     Target::DiffSelection(tab, pane) => self
-                        .tabs
-                        .iter()
+                        .seat_tabs()
                         .find(|t| t.id == *tab)
                         .and_then(|t| t.panes.body_of(*pane))
+                        .filter(|b| self.scratch_accessible(b))
                         .and_then(|b| b.scratch_selection(cx)),
                     Target::Terminal { at, .. } => self
                         .terminal_at(*at)
                         .and_then(|v| v.read(cx).selected_source())
                         .map(|s| (s, None)),
                     Target::Tab { id, .. } => self
-                        .tabs
-                        .iter()
+                        .seat_tabs()
                         .find(|t| t.id == *id)
                         .and_then(crate::Tab::body)
+                        .filter(|b| self.scratch_accessible(b))
                         .and_then(|b| b.scratch_selection(cx)),
                     _ => None,
                 };

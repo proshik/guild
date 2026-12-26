@@ -17,6 +17,10 @@ mod tests;
 pub(crate) type ScratchId = Uuid;
 pub(crate) const NOTE: ScratchId = Uuid::nil();
 
+#[cfg(test)]
+pub(crate) static FAIL_NOTE_SYNC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Repository {
     key: Vec<u8>,
@@ -157,6 +161,18 @@ impl Catalog {
         self.languages.insert(0, name.to_owned());
         self.languages.truncate(7);
     }
+}
+
+/// Resolve once per Git walk, not once per row. An empty prefix protects the entire project.
+pub(crate) fn private_prefix(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let state = crate::paths::state_dir();
+    let store = state.canonicalize().unwrap_or(state).join("scratches");
+    let store = store.canonicalize().unwrap_or(store);
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    if root.starts_with(&store) {
+        return Some(Default::default());
+    }
+    store.strip_prefix(root).ok().map(ToOwned::to_owned)
 }
 
 pub(crate) fn private_path(path: &std::path::Path) -> bool {

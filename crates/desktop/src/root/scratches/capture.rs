@@ -59,6 +59,7 @@ impl Root {
             cx.notify();
             return;
         };
+        let generation = self.scratches.generation;
         let work = cx.background_executor().spawn(async move {
             let lang = language.unwrap_or_else(|| recognise(&text));
             let bytes = if text.contains("\r\n") {
@@ -73,7 +74,7 @@ impl Root {
         cx.spawn_in(w, async move |r, cx| {
             let (lang, bytes) = work.await;
             let _ = r.update_in(cx, |r, w, cx| {
-                if r.active_seat() == Some(seat) {
+                if r.active_seat() == Some(seat) && r.scratches.generation == generation {
                     r.create_scratch(lang, bytes, false, w, cx);
                 }
             });
@@ -150,6 +151,7 @@ impl Root {
     pub(super) fn export_scratch(
         &mut self,
         id: ScratchId,
+        root: crate::file_operations::ExportRoot,
         path: PathBuf,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -160,9 +162,7 @@ impl Root {
         let Some(item) = self.visible_scratch(id).cloned() else {
             return;
         };
-        let Some(root) = self.project_root() else {
-            return;
-        };
+        let generation = self.scratches.generation;
         let current = self.scratch_bytes(id, cx);
         let target = path.clone();
         let work = self.scratch_queue(cx).submit(move |db| {
@@ -176,12 +176,15 @@ impl Root {
         cx.spawn_in(w, async move |r, cx| {
             let result = work.await;
             let _ = r.update_in(cx, |r, w, cx| {
-                if result.is_err() {
+                if r.active_seat() != Some(seat) || r.scratches.generation != generation {
+                    return;
+                }
+                if let Err(e) = result {
                     r.fail(r.ui().text(Text::ScratchExportFailed).into());
-                    if r.active_seat() == Some(seat) {
+                    if e.kind() == io::ErrorKind::AlreadyExists && r.picker.is_none() {
                         r.scratch_popup(Node::Doc(id), Text::ScratchExport, w, cx);
                     }
-                } else if r.active_seat() == Some(seat) {
+                } else {
                     if let Some(tree) = r.tree_mut()
                         && let Some(dir) = path.parent()
                     {

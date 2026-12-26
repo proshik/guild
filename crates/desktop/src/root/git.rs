@@ -830,10 +830,20 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
             } else {
                 git::status(root)?
             };
-            let entries = parse(&bytes).map_err(|err| GitError::Failed(err.to_string()))?;
+            let mut entries = parse(&bytes).map_err(|err| GitError::Failed(err.to_string()))?;
+            let mut staged_private = false;
+            if let Some(store) = crate::scratch::private_prefix(&top) {
+                entries.retain(|entry| {
+                    let private = entry.path.starts_with(&store)
+                        || matches!(&entry.kind, git::status::Kind::Renamed { from } if from.starts_with(&store));
+                    staged_private |= private && entry.staged;
+                    !private
+                });
+            }
             // What lies outside the folder is dropped, except what is
             // staged there, which a commit from here would take along.
-            let (inside, elsewhere) = crate::git::status::within(entries, &prefix);
+            let (inside, mut elsewhere) = crate::git::status::within(entries, &prefix);
+            if staged_private { elsewhere.push("scratches/".into()); }
             Ok(StatusMap::from_entries(inside).with_staged_elsewhere(elsewhere))
         });
         unsettled = hunked && answer.is_err();

@@ -29,10 +29,15 @@ pub(crate) struct State {
     layout: lifecycle::Layout,
     pub selected: Option<Node>,
     pub folded: std::collections::HashSet<Node>,
+    seat: Option<Seat>,
+    generation: u64,
+    returning: Option<crate::TabId>,
     issued: u64,
     received: u64,
 }
 pub(crate) struct Popup {
+    seat: Seat,
+    destination: Option<crate::file_operations::ExportRoot>,
     pub title: Text,
     pub placeholder: Text,
     pub hint: Text,
@@ -183,6 +188,33 @@ impl Root {
         })
         .detach();
     }
+    pub(crate) fn activate_scratch_seat(&mut self) {
+        let seat = self.active_seat();
+        self.scratches.seat = seat;
+        self.scratches.generation += 1;
+        self.scratches.returning = None;
+        if let Some(seat) = seat {
+            self.scratches.repositories.remove(&seat.project);
+            self.scratches.returning = self
+                .tabs
+                .iter()
+                .find(|tab| {
+                    tab.seat == seat
+                        && Some(tab.area) == self.focused_area()
+                        && self.stage.remembered(tab.area, &[tab.id]).is_some()
+                        && tab.body().is_some_and(|b| !self.scratch_accessible(b))
+                })
+                .map(|t| t.id);
+        }
+        self.scratches.selected = None;
+        if matches!(
+            self.picker.as_ref().map(|p| &p.holds),
+            Some(Holds::Scratch(_))
+        ) {
+            self.picker = None;
+            self.focusing_front = true;
+        }
+    }
     fn scratch_queue(&mut self, cx: &gpui::App) -> Queue {
         self.scratches
             .queue
@@ -198,6 +230,7 @@ impl Root {
     ) {
         self.scratches.issued += 1;
         let ticket = self.scratches.issued;
+        let generation = self.scratches.generation;
         let future = self.scratch_queue(cx).submit(move |store| {
             let value = work(store)?;
             Ok((store.catalog.clone(), value))
@@ -211,7 +244,9 @@ impl Root {
                             root.scratches.received = ticket;
                             root.scratches.catalog = catalog;
                         }
-                        done(root, value, window, cx);
+                        if generation == root.scratches.generation {
+                            done(root, value, window, cx);
+                        }
                     }
                     Err(e) => {
                         root.fail(format!("{}: {e}", root.ui().text(Text::ScratchUnavailable)))

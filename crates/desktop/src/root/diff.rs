@@ -73,6 +73,12 @@ impl Root {
             return;
         };
 
+        if target
+            .as_ref()
+            .is_some_and(|p| crate::scratch::private_path(&root.join(p)))
+        {
+            return;
+        }
         let existing = self.find_showing(self.seat_for_project(project), |body| {
             matches!(body, Body::Diff { path, base: shown, .. } if *path == target && *shown == base)
         });

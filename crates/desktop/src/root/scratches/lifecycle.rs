@@ -5,7 +5,9 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct Layout {
     visited: HashSet<Seat>,
-    active: Option<Seat>,
+    activation: u64,
+    // Only placements actually mounted here can subsequently be closed here.
+    managed: HashSet<(Seat, ScratchId)>,
     saved: Vec<Placement>,
 }
 
@@ -65,14 +67,18 @@ impl Root {
         true
     }
     pub(crate) fn sync_scratches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_seat() != self.scratches.seat {
+            self.activate_scratch_seat();
+        }
         self.save_placements(cx);
-        let active = self.active_seat();
-        if active == self.scratches.layout.active {
+        let generation = self.scratches.generation;
+        if generation == self.scratches.layout.activation {
             return;
         }
-        self.scratches.layout.active = active;
-        self.scratches.selected = None;
-        let Some(seat) = active else { return };
+        self.scratches.layout.activation = generation;
+        let Some(seat) = self.active_seat() else {
+            return;
+        };
         let Some(project) = self.desk.project(seat.project) else {
             return;
         };
@@ -82,7 +88,8 @@ impl Root {
         let queue = self.scratch_queue(cx);
         self.scratches.issued += 1;
         let ticket = self.scratches.issued;
-        let restore = !self.scratches.layout.visited.contains(&seat);
+        let managed = self.scratches.layout.managed.clone();
+        let returning = self.scratches.returning.take();
         cx.spawn_in(window, async move |root, cx| {
             let (repository, exists) = cx
                 .background_executor()
@@ -90,33 +97,39 @@ impl Root {
                     let repo = crate::repository_settings::resolve_repository(&path)
                         .ok()
                         .and_then(|i| Repository::of(&i));
-                    (repo, state.join("scratches").symlink_metadata().is_ok())
+                    let exists = match state.join("scratches").symlink_metadata() {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                        other => other.map(|_| true),
+                    };
+                    (repo, exists)
                 })
                 .await;
             let repo = repository.clone();
             let result =
-                if exists {
-                    queue
-                        .submit(move |db| {
-                            db.check()?;
-                            let mut docs = Vec::new();
-                            if restore {
-                                for p in db.catalog.open.iter().filter(|p| p.seat() == seat) {
+                match exists {
+                    Ok(true) => {
+                        queue
+                            .submit(move |db| {
+                                db.check()?;
+                                let mut docs = Vec::new();
+                                for p in db.catalog.open.iter().filter(|p| {
+                                    p.seat() == seat && !managed.contains(&(seat, p.id))
+                                }) {
                                     if db.catalog.items.get(&p.id).is_some_and(|i| {
                                         i.repository.is_none() || i.repository == repo
                                     }) {
                                         docs.push((p.clone(), db.read(p.id)));
                                     }
                                 }
-                            }
-                            Ok((db.catalog.clone(), docs))
-                        })
-                        .await
-                } else {
-                    Ok((Catalog::default(), Vec::new()))
+                                Ok((db.catalog.clone(), docs))
+                            })
+                            .await
+                    }
+                    Ok(false) => Ok((Catalog::default(), Vec::new())),
+                    Err(e) => Err(e),
                 };
             let _ = root.update_in(cx, |root, w, cx| {
-                if root.active_seat() != Some(seat) {
+                if root.active_seat() != Some(seat) || generation != root.scratches.generation {
                     return;
                 }
                 root.scratches.repositories.remove(&seat.project);
@@ -132,54 +145,87 @@ impl Root {
                     root.scratches.received = ticket;
                     root.scratches.catalog = catalog;
                 }
-                if root.scratches.layout.visited.insert(seat) {
-                    let focused = root.focused_area();
-                    let unchanged = root.active_tab == initial && root.picker.is_none();
-                    for (p, read) in docs {
-                        let Some(item) = root.visible_scratch(p.id).cloned() else {
-                            continue;
-                        };
-                        if root
-                            .find_showing(seat, |b| matches!(b,Body::Scratch{id,..} if *id==p.id))
-                            .is_some()
-                        {
-                            continue;
-                        }
-                        let Ok(base) = read else {
-                            root.fail(root.ui().text(Text::ScratchUnavailable).to_owned());
-                            continue;
-                        };
-                        let Some(tab) = root.scratch_editor(p.id, Some(base), false, &item, w, cx)
-                        else {
-                            continue;
-                        };
-                        let made =
-                            root.adopt(seat, seat.project, Body::Scratch { id: p.id, tab }, cx);
-                        let found = root.stage.areas(seat).is_some_and(|a| a.contains(p.area));
-                        if found {
-                            root.tabs.last_mut().unwrap().area = p.area;
-                        }
-                        let area = root.tabs.last().unwrap().area;
-                        if p.front && unchanged && (found || initial.is_none()) {
-                            root.stage.bring_forward(seat, area, made);
-                            if focused.is_none_or(|a| a == area) {
-                                root.active_tab = Some(made);
-                                root.focusing_front = true;
-                            }
-                        }
-                    }
+                let first_visit = root.scratches.layout.visited.insert(seat);
+                let focused = root.focused_area();
+                let unchanged = root.active_tab == initial && root.picker.is_none();
+                if unchanged
+                    && let Some(id) = returning
+                    && root.visible_tabs().any(|tab| tab.id == id)
+                {
+                    root.active_tab = Some(id);
+                    root.focusing_front = true;
                     if let Some(area) = focused {
-                        root.stage.focus(seat, area);
+                        root.stage.bring_forward(seat, area, id);
                     }
-                    if root.active_tab.is_none() {
-                        let first = root.seat_tabs().next().map(|t| t.id);
-                        root.active_tab = first;
+                }
+                for (p, read) in docs {
+                    if root.scratches.layout.managed.contains(&(seat, p.id)) {
+                        continue;
                     }
+                    let Some(item) = root.visible_scratch(p.id).cloned() else {
+                        continue;
+                    };
+                    if root
+                        .find_showing(seat, |b| matches!(b,Body::Scratch{id,..} if *id==p.id))
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let Ok(base) = read else {
+                        root.fail(root.ui().text(Text::ScratchUnavailable).to_owned());
+                        continue;
+                    };
+                    let Some(tab) = root.scratch_editor(p.id, Some(base), false, &item, w, cx)
+                    else {
+                        continue;
+                    };
+                    let made = root.adopt(seat, seat.project, Body::Scratch { id: p.id, tab }, cx);
+                    let found = root.stage.areas(seat).is_some_and(|a| a.contains(p.area));
+                    if found {
+                        root.tabs.last_mut().unwrap().area = p.area;
+                    }
+                    let area = root.tabs.last().unwrap().area;
+                    if first_visit && p.front && unchanged && (found || initial.is_none()) {
+                        root.stage.bring_forward(seat, area, made);
+                        if focused.is_none_or(|a| a == area) {
+                            root.active_tab = Some(made);
+                            root.focusing_front = true;
+                        }
+                    }
+                }
+                if let Some(area) = focused {
+                    root.stage.focus(seat, area);
+                }
+                if root.active_tab.is_none() {
+                    let first = root.seat_tabs().next().map(|t| t.id);
+                    root.active_tab = first;
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+    pub(crate) fn scratch_accessible(&self, body: &Body) -> bool {
+        self.body_in_scope(body, self.active_seat())
+    }
+    fn body_in_scope(&self, body: &Body, seat: Option<Seat>) -> bool {
+        let visible = |id: &ScratchId| {
+            self.scratches.catalog.items.get(id).is_some_and(|item| {
+                item.repository.is_none()
+                    || (seat == self.active_seat() && self.visible_scratch(*id).is_some())
+            })
+        };
+        match body {
+            Body::Scratch { id, .. } => visible(id),
+            Body::ScratchDiff { ids, .. } => ids.iter().all(visible),
+            _ => true,
+        }
+    }
+    pub(crate) fn accessible_face<'a>(&self, tab: &'a Tab) -> Option<&'a Body> {
+        let allowed = |b: &&Body| self.body_in_scope(b, Some(tab.seat));
+        tab.face()
+            .filter(allowed)
+            .or_else(|| tab.bodies().find(allowed))
     }
     pub(crate) fn visible_scratch(&self, id: ScratchId) -> Option<&scratch::Item> {
         let seat = self.active_seat()?;
@@ -190,18 +236,14 @@ impl Root {
     }
     fn save_placements(&mut self, cx: &mut Context<Self>) {
         let layout = &mut self.scratches.layout;
-        if layout.visited.is_empty()
-            || (layout.saved.is_empty() && self.scratches.catalog.items.is_empty())
-        {
+        if layout.saved.is_empty() && self.scratches.catalog.items.is_empty() {
             return;
         }
         let mut next = Vec::new();
         for tab in &self.tabs {
-            if !layout.visited.contains(&tab.seat) {
-                continue;
-            }
             for (pane, body) in tab.panes.bodies() {
                 if let Body::Scratch { id, .. } = body {
+                    layout.managed.insert((tab.seat, *id));
                     let front = tab.panes.focused() == pane
                         && (self.active_tab == Some(tab.id)
                             || self.stage.remembered(tab.area, &[tab.id]).is_some());
@@ -219,10 +261,10 @@ impl Root {
             return;
         }
         layout.saved = next.clone();
-        let visited = layout.visited.clone();
+        let managed = layout.managed.clone();
         let write = self.scratch_queue(cx).submit(move |db| {
             db.update(|c| {
-                c.open.retain(|p| !visited.contains(&p.seat()));
+                c.open.retain(|p| !managed.contains(&(p.seat(), p.id)));
                 c.open
                     .extend(next.into_iter().filter(|p| c.items.contains_key(&p.id)));
                 Ok(())
@@ -239,8 +281,14 @@ impl Root {
         .detach();
     }
     pub(crate) fn move_scratches(&mut self, old: Seat, new: Seat, cx: &mut Context<Self>) {
-        if self.scratches.layout.visited.remove(&old) {
-            self.scratches.layout.visited.insert(new);
+        let layout = &mut self.scratches.layout;
+        layout.managed = layout
+            .managed
+            .drain()
+            .map(|(seat, id)| (if seat == old { new } else { seat }, id))
+            .collect();
+        if layout.visited.remove(&old) {
+            layout.visited.insert(new);
         }
         let write = self.scratch_queue(cx).submit(move |db| {
             db.update(|c| {

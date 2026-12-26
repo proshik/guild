@@ -189,7 +189,7 @@ impl Root {
         tab: &crate::Tab,
         cx: &Context<Root>,
     ) -> Option<(Kind, Status, String)> {
-        let face = tab.face()?;
+        let face = self.accessible_face(tab)?;
         let (kind, status, named, _, _) = self.strip_face(tab, face, cx)?;
         let status = match self.loudest_body(tab) {
             Some(loud) if !std::ptr::eq(loud, face) => self
@@ -262,7 +262,7 @@ impl Root {
             .filter_map(|tab| {
                 // The strip names a tab by its face — its focused pane's
                 // body, else its first that shows something (M12.8).
-                let face = tab.face()?;
+                let face = self.accessible_face(tab)?;
                 let (kind, status, named, icon, mark) = self.strip_face(tab, face, cx)?;
                 // **The mark is the most urgent pane's** — M12.8's second
                 // window check, O7: an agent working or waiting beside a

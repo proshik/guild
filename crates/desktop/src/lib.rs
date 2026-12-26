@@ -1961,14 +1961,7 @@ impl Root {
 
     /// The strip in front: the seat in front's tabs in its focused area.
     fn visible_tabs(&self) -> impl Iterator<Item = &Tab> {
-        let active = self.active_project.map(|project| Seat {
-            workspace: self.active_workspace,
-            project,
-        });
-        let area = self.focused_area();
-        self.tabs
-            .iter()
-            .filter(move |tab| Some(tab.seat) == active && Some(tab.area) == area)
+        self.area_tabs(self.focused_area())
     }
 
     /// Write down the tab in front as its own area's front, and that area
@@ -1993,6 +1986,7 @@ impl Root {
         // What was in front a moment ago is its seat's, even if no save
         // came between it and this.
         self.note_front();
+        self.activate_scratch_seat();
         // The focused area of the seat now in front, and the tab left in
         // front of it — every way into a project comes through here
         // (traps.md, 2026-09-26), and since M12.8 it is the area's front.
@@ -2008,6 +2002,7 @@ impl Root {
             .iter()
             .find(|tab| tab.id == active)
             .and_then(Tab::body)
+            .filter(|b| self.scratch_accessible(b))
     }
 }
 

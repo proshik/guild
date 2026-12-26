@@ -43,6 +43,7 @@ impl Root {
         };
         self.present_scratch(seat, id, None, false, w, cx);
         let file = view.read(cx);
+        let generation = self.scratches.generation;
         let revision = file.scratch.as_ref().unwrap().revision;
         let text = file.scratch_text(cx);
         let ui = self.ui();
@@ -72,6 +73,9 @@ impl Root {
         cx.spawn_in(w, async move |root, cx| {
             let (text, result) = work.await;
             let _ = root.update_in(cx, |r, w, cx| {
+                if generation != r.scratches.generation {
+                    return;
+                }
                 let f = view.read(cx);
                 if r.active_seat() != Some(seat)
                     || r.visible_scratch(id) != Some(&item)

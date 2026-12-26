@@ -16,7 +16,8 @@ fn scratch_store_numbers_names_and_refuses_stale_writers_even_after_reopen() {
         original.get_or_insert((id, snapshot));
     }
     let (id, old) = original.unwrap();
-    let saved = db.save(id, &old, b"2\r\n").unwrap();
+    let (saved, sync) = db.save(id, &old, b"2\r\n").unwrap();
+    sync.unwrap();
     assert!(db.save(id, &old, b"3").is_err());
     assert!(db.delete(id, Some(&old)).is_err());
     drop(db);
@@ -119,12 +120,13 @@ fn scratch_repository_scope_joins_worktrees_but_not_another_clone() {
 
 #[test]
 fn scratch_export_cannot_replace_escape_or_publish_through_a_link() {
-    use crate::file_operations::export_scratch;
+    use crate::file_operations::{ExportRoot, export_scratch};
     let dest = tempfile::tempdir().unwrap();
     let root = dest.path();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), root.join("alias")).unwrap();
-    assert!(export_scratch(&root.join("alias"), "leak".as_ref(), b"test").is_err());
+    assert!(ExportRoot::capture(&root.join("alias")).is_err());
+    let pinned = ExportRoot::capture(root).unwrap();
     for path in [
         "../leak",
         "alias/leak",
@@ -132,10 +134,10 @@ fn scratch_export_cannot_replace_escape_or_publish_through_a_link() {
         "/absolute",
         ".guild/state.json",
     ] {
-        assert!(export_scratch(root, path.as_ref(), b"test").is_err());
+        assert!(export_scratch(&pinned, path.as_ref(), b"test").is_err());
     }
-    export_scratch(root, "копия.txt".as_ref(), b"saved").unwrap();
-    assert!(export_scratch(root, "копия.txt".as_ref(), b"changed").is_err());
+    export_scratch(&pinned, "копия.txt".as_ref(), b"saved").unwrap();
+    assert!(export_scratch(&pinned, "копия.txt".as_ref(), b"changed").is_err());
     assert_eq!(std::fs::read(root.join("копия.txt")).unwrap(), b"saved");
     assert!(!outside.path().join("leak").exists());
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);

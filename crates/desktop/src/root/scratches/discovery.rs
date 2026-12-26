@@ -54,6 +54,8 @@ impl Root {
             _ => (ScratchName, ScratchApplyHint),
         };
         let popup = Popup {
+            seat,
+            destination: None,
             node,
             title,
             placeholder,
@@ -75,7 +77,38 @@ impl Root {
         {
             self.picker.as_mut().unwrap().picker.prefill(item.name);
         }
-        self.scratch_edited(w, cx);
+        if title == ScratchExport {
+            let path = self.project_root().unwrap();
+            let p = self.current_scratch_popup().unwrap();
+            p.loading = true;
+            let token = p.cancel.clone();
+            let capture = cx
+                .background_executor()
+                .spawn(async move { crate::file_operations::ExportRoot::capture(&path) });
+            cx.spawn_in(w, async move |r, cx| {
+                let result = capture.await;
+                let _ = r.update_in(cx, |r, w, cx| {
+                    let Some(p) = r
+                        .current_scratch_popup()
+                        .filter(|p| Arc::ptr_eq(&token, &p.cancel))
+                    else {
+                        return;
+                    };
+                    let Ok(destination) = result else {
+                        r.close_picker(Focus::Back, w, cx);
+                        r.fail(r.ui().text(ScratchExportFailed).into());
+                        return;
+                    };
+                    p.destination = Some(destination);
+                    r.scratch_edited(w, cx);
+                    r.settle_picker();
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.scratch_edited(w, cx);
+        }
         self.settle_picker();
     }
     pub(crate) fn scratch_edited(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
@@ -85,6 +118,11 @@ impl Root {
         let Holds::Scratch(popup) = &open.holds else {
             return;
         };
+        if self.active_seat() != Some(popup.seat)
+            || (popup.title == ScratchExport && popup.destination.is_none())
+        {
+            return;
+        }
         let (node, title, query) = (popup.node, popup.title, open.picker.query().to_owned());
         let ui = self.ui();
         let mut rows = Vec::new();
@@ -171,8 +209,9 @@ impl Root {
         }
     }
     fn current_scratch_popup(&mut self) -> Option<&mut Popup> {
+        let seat = self.active_seat()?;
         match &mut self.picker.as_mut()?.holds {
-            Holds::Scratch(p) => Some(p),
+            Holds::Scratch(p) if p.seat == seat => Some(p),
             _ => None,
         }
     }
@@ -334,6 +373,7 @@ impl Root {
         let Some(row) = p.rows.get(index).cloned() else {
             return;
         };
+        let destination = p.destination.take();
         self.close_picker(Focus::Back, w, cx);
         match row.choice {
             Choice::Language(lang) if key == NewScratchFile => {
@@ -342,8 +382,8 @@ impl Root {
             Choice::Language(lang) => self.mutate_scratch(node, key, lang.into(), None, w, cx),
             Choice::Folder(parent) => self.mutate_scratch(node, key, String::new(), parent, w, cx),
             Choice::Input if key == ScratchExport => {
-                if let Some(id) = node.id() {
-                    self.export_scratch(id, row.title.into(), w, cx)
+                if let (Some(id), Some(root)) = (node.id(), destination) {
+                    self.export_scratch(id, root, row.title.into(), w, cx)
                 }
             }
             Choice::Document(id, _) if key == ScratchCompare => {

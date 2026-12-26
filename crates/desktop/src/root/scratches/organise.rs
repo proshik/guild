@@ -198,6 +198,7 @@ impl Root {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let generation = self.scratches.generation;
         let Some(seat) = self.active_seat() else {
             return;
         };
@@ -242,7 +243,8 @@ impl Root {
                         cx,
                         |_, _, key| key == id,
                         move |r, w, cx| {
-                            if r.active_seat() == Some(seat) {
+                            if r.active_seat() == Some(seat) && generation == r.scratches.generation
+                            {
                                 r.scratch_command(node, key, w, cx);
                             }
                         },
@@ -268,6 +270,7 @@ impl Root {
                     let _ = root.update_in(cx, |r, w, cx| {
                         r.asking = false;
                         if yes
+                            && generation == r.scratches.generation
                             && r.active_seat() == Some(seat)
                             && r.visible_scratch(id) == Some(&item)
                         {
@@ -293,6 +296,7 @@ impl Root {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let generation = self.scratches.generation;
         let Some(seat) = self.active_seat() else {
             return;
         };
@@ -463,7 +467,9 @@ impl Root {
                     r.scratches.received = ticket;
                 }
                 if let Some((new, base)) = created {
-                    r.present_scratch(seat, new, Some(base), false, w, cx);
+                    if generation == r.scratches.generation {
+                        r.present_scratch(seat, new, Some(base), false, w, cx);
+                    }
                     return;
                 }
                 if let Some(item) = r.scratches.catalog.items.get(&id)
@@ -472,12 +478,15 @@ impl Root {
                     v.update(cx, |f, cx| f.scratch_metadata(item, cx));
                 }
                 if lock {
+                    r.revoke_scratches(id, matches!(key, ScratchDelete | ScratchDiscard), cx);
+                    if generation != r.scratches.generation || r.active_seat() != Some(seat) {
+                        return;
+                    }
                     r.close_menu_for_switch();
                     if matches!(r.picker.as_ref().map(|p| &p.holds), Some(Holds::Scratch(_))) {
                         r.close_picker(Focus::Back, w, cx);
                     }
-                    r.revoke_scratches(id, matches!(key, ScratchDelete | ScratchDiscard), cx);
-                    if key == ScratchDiscard && r.active_seat() == Some(seat) {
+                    if key == ScratchDiscard {
                         r.open_scratch(id, None, w, cx);
                     }
                     r.refocus(w, cx);

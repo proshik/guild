@@ -81,9 +81,12 @@ impl FileTab {
                 let source = tab.scratch.as_mut().expect("scratch source");
                 source.writing = false;
                 let changed = revision != source.revision;
+                let result = result.and_then(|((base, sync), text)| {
+                    source.base = base;
+                    sync.map(|()| text)
+                });
                 match result {
-                    Ok((base, text)) => {
-                        source.base = base;
+                    Ok(text) => {
                         tab.clean = text;
                         tab.write_failed = None;
                         tab.dirty = changed && tab.scratch_text(cx) != tab.clean;

@@ -759,7 +759,10 @@ impl FileTab {
             s.revision += 1;
             s.untouched = false;
         }
-        let dirty = self.scratch.as_ref().is_some_and(|s| s.writing)
+        let dirty = self
+            .scratch
+            .as_ref()
+            .is_some_and(|s| s.writing || self.write_failed.is_some())
             || editor.read(cx).text() != self.clean.as_str();
         // A new change is a new chance for a write that failed.
         if self.scratch.is_none() {

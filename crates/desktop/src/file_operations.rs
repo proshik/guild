@@ -744,7 +744,34 @@ fn remove_owned(parent: &File, name: &OsStr) -> std::io::Result<()> {
         )
     })
 }
-pub(crate) fn export_scratch(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+
+pub(crate) struct ExportRoot {
+    path: PathBuf,
+    pinned: File,
+}
+impl ExportRoot {
+    fn open(path: &Path) -> std::io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+    }
+    pub(crate) fn capture(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            pinned: Self::open(path)?,
+        })
+    }
+    fn destination(&self, parent: &Path) -> std::io::Result<File> {
+        // macOS aliases such as /tmp are valid, but they must still resolve to the pinned root.
+        if fstat(&Self::open(&self.path)?)? != fstat(&self.pinned)? {
+            return Err(invalid("Project changed"));
+        }
+        directory(&self.pinned, parent)
+    }
+}
+pub(crate) fn export_scratch(root: &ExportRoot, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     valid_relative(path, false)?;
     if path.components().any(|p| {
@@ -757,7 +784,7 @@ pub(crate) fn export_scratch(root: &Path, path: &Path, bytes: &[u8]) -> std::io:
     }
     let target = path.file_name().ok_or_else(|| invalid("Missing name"))?;
     let parent = path.parent().unwrap();
-    let folder = root.join(parent);
+    let folder = root.path.join(parent);
     if crate::scratch::private_path(&folder)
         || crate::paths::state_dir()
             .canonicalize()
@@ -765,15 +792,7 @@ pub(crate) fn export_scratch(root: &Path, path: &Path, bytes: &[u8]) -> std::io:
     {
         return Err(invalid("Private destination"));
     }
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let destination = || {
-        let opened = File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(root)?;
-        directory(&opened, parent)
-    };
-    let dest = destination()?;
+    let dest = root.destination(parent)?;
     let name = OsString::from(format!("{STAGING}{}", uuid::Uuid::new_v4()));
     let _live = LiveStage::hold(name.clone());
     let mut file = open_at(
@@ -789,7 +808,7 @@ pub(crate) fn export_scratch(root: &Path, path: &Path, bytes: &[u8]) -> std::io:
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        if fstat(&dest)? != fstat(&destination()?)? || !owned(&file)? {
+        if fstat(&dest)? != fstat(&root.destination(parent)?)? || !owned(&file)? {
             return Err(invalid("Destination changed"));
         }
         rename(&dest, &name, &dest, target)

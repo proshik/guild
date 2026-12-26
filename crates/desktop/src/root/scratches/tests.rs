@@ -1,3 +1,7 @@
+mod boundaries;
+mod ownership;
+mod reactivation;
+
 use crate::Root;
 use gpui::{AppContext, TestAppContext, px};
 
@@ -567,9 +571,16 @@ fn scratch_clipboard_selection_export_and_local_comparison(cx: &mut TestAppConte
     });
     cx.update(|w, cx| {
         root.update(cx, |r, cx| {
-            r.export_scratch(first, "copy.json".into(), w, cx)
+            r.scratch_popup(
+                super::Node::Doc(first),
+                crate::i18n::Text::ScratchExport,
+                w,
+                cx,
+            )
         })
     });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-a c o p y . j s o n enter");
     cx.run_until_parked();
     assert_eq!(
         std::fs::read(fixture.path().join("copy.json")).unwrap(),

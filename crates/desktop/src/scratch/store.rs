@@ -99,9 +99,10 @@ fn publish(
         libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
         0o600,
     )?;
-    let write = || -> io::Result<()> {
+    let write = || -> io::Result<(u64, u64)> {
         (&file).write_all(bytes)?;
         file.sync_all()?;
+        let inode = identity(&file.metadata()?);
         if let Some(expected) = expected {
             if read_at(dir, name)? != *expected {
                 return Err(conflict());
@@ -114,15 +115,14 @@ fn publish(
             })
         } else {
             rename(dir, tmp.as_ref(), dir, name.as_ref())
-        }
+        }?;
+        Ok(inode)
     };
-    if let Err(e) = write() {
+    let identity = write().inspect_err(|_| {
         let _ = unlink(dir, &tmp);
-        return Err(e);
-    }
-    dir.sync_all()?;
+    })?;
     Ok(Snapshot {
-        identity: identity(&file.metadata()?),
+        identity,
         bytes: bytes.into(),
     })
 }
@@ -158,6 +158,7 @@ impl Store {
                     .tempdir_in(&parent)?;
                 let dir = File::open(temp.path())?;
                 publish(&dir, INDEX, &serde_json::to_vec(&Catalog::default())?, None)?;
+                dir.sync_all()?;
                 rename(
                     &top,
                     temp.path().file_name().unwrap(),
@@ -223,7 +224,7 @@ impl Store {
             Some(&self.index),
         )?;
         self.catalog = next;
-        Ok(())
+        self.directory.sync_all()
     }
     pub fn read(&self, id: ScratchId) -> io::Result<Snapshot> {
         self.check()?;
@@ -277,6 +278,7 @@ impl Store {
         }
         let name = id.to_string();
         let snapshot = publish(&self.directory, &name, bytes, None)?;
+        self.directory.sync_all()?;
         self.update(|catalog| {
             catalog.touch(id);
             if id != NOTE {
@@ -292,7 +294,7 @@ impl Store {
         id: ScratchId,
         expected: &Snapshot,
         bytes: &[u8],
-    ) -> io::Result<Snapshot> {
+    ) -> io::Result<(Snapshot, io::Result<()>)> {
         self.check()?;
         if !self.catalog.items.contains_key(&id)
             || bytes.contains(&0)
@@ -300,7 +302,13 @@ impl Store {
         {
             return Err(invalid());
         }
-        publish(&self.directory, &id.to_string(), bytes, Some(expected))
+        // After rename the new inode, not the last durable one, guards the next write.
+        let published = publish(&self.directory, &id.to_string(), bytes, Some(expected))?;
+        #[cfg(test)]
+        if id == NOTE && super::FAIL_NOTE_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Ok((published, Err(io::Error::from_raw_os_error(libc::EIO))));
+        }
+        Ok((published, self.directory.sync_all()))
     }
     pub fn delete(&mut self, id: ScratchId, expected: Option<&Snapshot>) -> io::Result<()> {
         if id == NOTE

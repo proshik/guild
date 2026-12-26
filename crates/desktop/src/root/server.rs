@@ -991,6 +991,7 @@ struct AgentAck {
 pub(crate) struct Snapshot {
     pub screen: Option<Arc<Screen>>,
     pub live: bool,
+    pub exited: bool,
     pub problem: Option<String>,
     pub previous_server: bool,
     generation: u64,
@@ -1077,6 +1078,10 @@ impl Remote {
         })
     }
 
+    pub(super) fn exited(&self) -> bool {
+        self.slot.view.lock().unwrap().exited
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.slot.view.lock().unwrap().clone()
     }
@@ -1152,6 +1157,7 @@ impl Remote {
         }
         let state = self.slot.view.lock().unwrap();
         state.live
+            && !state.exited
             && !state.input_suspended
             && !self.slot.live_input_busy.load(Ordering::Acquire)
             && self
@@ -1167,7 +1173,11 @@ impl Remote {
 
     pub fn paste(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
         let view = self.slot.view.lock().unwrap();
-        if !view.live || view.input_suspended || self.slot.live_input_busy.load(Ordering::Acquire) {
+        if !view.live
+            || view.exited
+            || view.input_suspended
+            || self.slot.live_input_busy.load(Ordering::Acquire)
+        {
             return Err("Terminal paste was not queued: the connection is not current.");
         }
         if self.paste_busy.swap(true, Ordering::AcqRel) {
@@ -1397,35 +1407,40 @@ impl Attachment {
     }
 
     fn record_binding(&self, inventory: &Inventory) {
-        *self.slot.active.lock().unwrap() = self.terminal.filter(|(boot, terminal)| {
-            *boot == inventory.boot
-                && inventory
-                    .sessions
-                    .iter()
-                    .any(|entry| entry.terminal == *terminal && entry.running && !entry.closing)
+        let current = self.terminal.and_then(|(boot, terminal)| {
+            inventory.sessions.iter().find(|entry| {
+                boot == inventory.boot
+                    && entry.terminal == terminal
+                    && !entry.closing
+                    && !entry.cleanup_unverified
+            })
         });
+        *self.slot.active.lock().unwrap() = current
+            .filter(|entry| entry.running)
+            .map(|entry| (inventory.boot, entry.terminal));
+        let Some(entry) = current else {
+            return;
+        };
+        if !entry.running {
+            let mut view = self.slot.view.lock().unwrap();
+            if !view.exited {
+                view.exited = true;
+                view.changed = true;
+                view.generation = view.generation.wrapping_add(1);
+                self.slot.changed.notify_one();
+            }
+            return;
+        }
         let Some((harness, workspace)) = self.agent else {
             return;
         };
-        let Some((boot, terminal)) = self.terminal else {
-            return;
-        };
-        if boot != inventory.boot {
-            return;
-        }
-        let identity = inventory.sessions.iter().find_map(|entry| {
-            if entry.terminal != terminal || !entry.running || entry.closing || !entry.agent_bound {
-                return None;
-            }
-            entry
-                .agent
-                .as_ref()
-                .filter(|identity| identity.harness == harness && identity.workspace == workspace)
+        let identity = entry.agent.as_ref().filter(|identity| {
+            entry.agent_bound && identity.harness == harness && identity.workspace == workspace
         });
         if let Some(conversation) = identity.and_then(|identity| identity.conversation.as_ref()) {
             *self.slot.binding.lock().unwrap() = Some(AgentReconnect {
-                boot,
-                terminal,
+                boot: inventory.boot,
+                terminal: entry.terminal,
                 workspace,
                 harness,
                 conversation: conversation.clone(),
@@ -2622,6 +2637,22 @@ mod tests {
         );
         attachment.reconcile(&inventory(boot, terminal, false));
         assert_eq!(attachment.terminal, Some((boot, terminal)));
+        attachment
+            .slot
+            .publish(None, false, Some("disconnected".into()), Vec::new());
+        let mut exit = inventory(boot, terminal, false);
+        exit.sessions[0].running = false;
+        exit.boot = Uuid::new_v4();
+        attachment.record_binding(&exit);
+        exit.boot = boot;
+        exit.sessions[0].terminal.generation = Uuid::new_v4();
+        attachment.record_binding(&exit);
+        exit.sessions[0].terminal = terminal;
+        exit.sessions[0].closing = true;
+        attachment.record_binding(&exit);
+        exit.sessions.clear();
+        attachment.record_binding(&exit);
+        assert!(!attachment.slot.view.lock().unwrap().exited);
     }
 
     #[test]
@@ -3630,10 +3661,8 @@ mod tests {
         replacement.update(cx, |root, cx| {
             root.window_focused = false;
             root.attach_test_hooks(&replacement_hooks);
-            root.restore_tab(codex.terminal.session, cx);
             root.restore_tab(pi_id, cx);
         });
-        assert_overlays(&replacement, cx);
         let pi_done = until(
             || {
                 replacement.update(cx, |root, cx| {
@@ -3657,6 +3686,49 @@ mod tests {
             agent_cli(&replacement, cx, &replacement_hooks, pi_id, Some(0))["status"],
             "done"
         );
+        let group = (pi.workspace, checkout.clone());
+        let pi_view = replacement.read_with(cx, |root, _| {
+            assert!(root.active_groups.since(&group).is_some());
+            root.tabs
+                .iter()
+                .flat_map(crate::Tab::bodies)
+                .find_map(|body| match body {
+                    crate::Body::Terminal { session, view, .. } if *session == pi_id => {
+                        Some(view.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert!(pi_view.read_with(cx, |tab, _| tab.server_view().unwrap().send(b"exit\n")));
+        until(
+            || {
+                replacement.update(cx, |root, cx| root.poll_status(cx));
+                pi_view.read_with(cx, |tab, _| {
+                    let remote = tab.server_view().unwrap();
+                    (tab.exited()
+                        && remote.snapshot().screen.is_some_and(|screen| {
+                            screen
+                                .rows
+                                .iter()
+                                .any(|row| row.plain_text().contains("pi-final-output"))
+                        }))
+                    .then_some(())
+                })
+            },
+            "open tab did not retain the final output and confirmed Pi exit",
+        );
+        let ended = agent_cli(&replacement, cx, &replacement_hooks, pi_id, None);
+        assert_eq!(ended["open"], true);
+        assert_eq!(ended["exited"], true);
+        assert_eq!(
+            agent_cli(&replacement, cx, &replacement_hooks, pi_id, Some(6))["exited"],
+            true
+        );
+        assert!(replacement.read_with(cx, |root, _| root.active_groups.since(&group).is_none()));
+        drop(pi_view);
+        replacement.update(cx, |root, cx| root.restore_tab(codex.terminal.session, cx));
+        assert_overlays(&replacement, cx);
         replacement.update(cx, |root, cx| root.stop_every_process(cx));
         drop(replacement);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));

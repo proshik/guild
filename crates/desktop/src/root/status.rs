@@ -278,9 +278,24 @@ impl Root {
         for tab in &self.tabs {
             let seen = fronts.contains(&tab.id);
             for body in tab.bodies() {
-                let Body::Terminal { session, view, .. } = body else {
+                let Body::Terminal {
+                    session,
+                    view,
+                    facts,
+                    ..
+                } = body
+                else {
                     continue;
                 };
+                if !facts.exited()
+                    && view
+                        .read(cx)
+                        .server_view()
+                        .is_some_and(|remote| remote.exited())
+                {
+                    changed |= facts.set_exited();
+                    gpui::App::notify(cx, view.entity_id());
+                }
                 let Some(remote) = view.read(cx).server_view() else {
                     continue;
                 };

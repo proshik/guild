@@ -128,6 +128,9 @@ printf '\033[?2004h\033]7501;state=done\007'
 while IFS= read -r line; do printf '%s\n' "$line" >> .gld012-codex-live; done
 """], os.environ)
 for line in sys.stdin:
+    if kind == "pi" and line.strip() == "exit":
+        print("pi-final-output", flush=True)
+        sys.exit(7)
     if kind == "pi" and line.strip() == "begin":
         report["turn"] += 1
         report["sequence"] += 1

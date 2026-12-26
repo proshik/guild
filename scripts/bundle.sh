@@ -40,6 +40,9 @@ cp "$bin/guild-desktop" "$app/Contents/MacOS/"
 # window puts this folder on every session's PATH (M13).
 cp "$bin/guild" "$bin/guild-server" "$bin/guild-ide" "$app/Contents/MacOS/"
 printf '1\n' > "$app/Contents/Resources/session-server"
+xcrun --no-cache swiftc -O -target arm64-apple-macos13.0 \
+    crates/desktop/src/system/session_menu.swift -o "$app/Contents/MacOS/guild-menu"
+printf '1\n' > "$app/Contents/Resources/session-menu"
 cp assets/update-keys.json "$app/Contents/Resources/"
 if [ "${GITHUB_ACTIONS:-false}" = true ] || [ "${GUILD_PRODUCTION_BUNDLE:-0}" = 1 ]; then
     "$bin/guild-release" keys-check assets/update-keys.json
@@ -59,7 +62,7 @@ cp tools/diagrams/renderer/LICENSE "$app/Contents/Resources/diagrams/HELPER-LICE
 # Existing ad-hoc trust route: sign secondary executables first. The outer
 # app signing signs the primary executable and seals its resource envelope.
 lipo "$app/Contents/MacOS/guild-desktop" -verify_arch arm64
-for executable in guild guild-server guild-ide guild-diagram-renderer; do
+for executable in guild guild-server guild-ide guild-menu guild-diagram-renderer; do
     codesign --force --sign - "$app/Contents/MacOS/$executable"
     lipo "$app/Contents/MacOS/$executable" -verify_arch arm64
 done

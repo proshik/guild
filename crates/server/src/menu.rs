@@ -63,7 +63,7 @@ pub(super) struct Opening {
 impl Menu {
     pub fn start(state: &Path, boot: Uuid) -> Option<Self> {
         let server = std::env::current_exe().ok()?;
-        let app = installation::enclosing_app(&server)?.to_owned();
+        let app = installation::enclosing_app(&server)?.canonicalize().ok()?;
         if !app.join("Contents/Resources/session-menu").is_file() {
             return None;
         }

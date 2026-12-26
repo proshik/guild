@@ -2509,6 +2509,36 @@ fn signed_bundled_processes_hold_the_same_installation_until_both_exit() {
         fs::copy(env!("CARGO_BIN_EXE_guild-server"), &path).unwrap();
         sign(&path);
     }
+    let helper = bin.join("guild-menu");
+    let source = root.path().join("menu.c");
+    fs::write(
+        &source,
+        r#"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 4 || chdir(argv[2])) return 1;
+    dprintf(0, "{\"op\":\"work\",\"seq\":1,\"boot\":\"%s\"}\n", argv[1]);
+    char reply[256];
+    if (!fgets(reply, sizeof reply, stdin) || !strstr(reply, "\"rows\":[]")) return 2;
+    FILE *w = fopen("menu-boots", "a");
+    if (!w) return 3;
+    fprintf(w, "%s\n", argv[1]);
+    fclose(w);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    bundle::tool(
+        "/usr/bin/clang",
+        &[source.as_os_str(), "-o".as_ref(), helper.as_os_str()],
+        &cancel,
+    )
+    .unwrap();
+    fs::write(resources.join("session-menu"), b"1\n").unwrap();
+    sign(&helper);
     sign(&app);
     let server = bundle::verified_server(&app, &cancel).unwrap();
     let prepare = |name: &str| {
@@ -2556,6 +2586,25 @@ fn signed_bundled_processes_hold_the_same_installation_until_both_exit() {
     let (mut first, mut first_client, _first_writer) = launch("first");
     let (mut second, mut second_client, _second_writer) = launch("second");
     assert_ne!(first_client.endpoint().boot, second_client.endpoint().boot);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (name, boot) in [
+        ("first", first_client.endpoint().boot),
+        ("second", second_client.endpoint().boot),
+    ] {
+        loop {
+            let boots =
+                fs::read_to_string(root.path().join(name).join("menu-boots")).unwrap_or_default();
+            if boots.lines().count() >= 2 {
+                assert!(boots.lines().all(|line| line == boot.to_string()));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "accessory was not relaunched for {name}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     assert!(installation::Replacement::acquire(&app).is_err());
     let inventory = first_client.inventory().unwrap();
     first_client

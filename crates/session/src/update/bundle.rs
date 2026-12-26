@@ -266,29 +266,33 @@ pub fn tool(
 const SERVER_MARKER: &str = "Contents/Resources/session-server";
 const SERVER_EXECUTABLE: &str = "Contents/MacOS/guild-server";
 
-fn server_path(app: &Path) -> Result<Option<PathBuf>, String> {
-    let marker = app.join(SERVER_MARKER);
-    let path = app.join(SERVER_EXECUTABLE);
+const MENU_MARKER: &str = "Contents/Resources/session-menu";
+const MENU_EXECUTABLE: &str = "Contents/MacOS/guild-menu";
+
+fn declared_sibling(app: &Path, marker: &str, executable: &str) -> Result<Option<PathBuf>, String> {
+    let marker = app.join(marker);
+    let path = app.join(executable);
     match fs::symlink_metadata(&marker) {
         Ok(_) if read_small(&marker, 8)? == b"1\n" => {
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-                return Err("missing regular bundled session server".into());
+                return Err(format!("missing regular {executable}"));
             }
             Ok(Some(path))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                _ => Err("bundled session server is not declared".into()),
+                _ => Err(format!("{executable} is not declared")),
             }
         }
-        _ => Err("invalid bundled session server declaration".into()),
+        _ => Err(format!("invalid {executable} declaration")),
     }
 }
 
 /// Resolve a signed sibling in this installation; caller holds the launch fence.
 pub fn verified_server(app: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
-    let path = server_path(app)?.ok_or("no bundled session server is available")?;
+    let path = declared_sibling(app, SERVER_MARKER, SERVER_EXECUTABLE)?
+        .ok_or("no bundled session server is available")?;
     validate(app, None, cancel)?;
     Ok(path)
 }
@@ -354,13 +358,17 @@ pub fn validate(
     {
         return Err("update requires a newer macOS version".into());
     }
-    let server = server_path(app)?;
+    let server = declared_sibling(app, SERVER_MARKER, SERVER_EXECUTABLE)?;
+    let menu = declared_sibling(app, MENU_MARKER, MENU_EXECUTABLE)?;
+    if menu.is_some() && server.is_none() {
+        return Err("menu without a session server".into());
+    }
     for executable in [
         app.join("Contents/MacOS/guild-desktop"),
         app.join("Contents/MacOS/guild"),
     ]
     .into_iter()
-    .chain(server.iter().cloned())
+    .chain(server.iter().chain(menu.iter()).cloned())
     {
         if !executable.is_file()
             || !executable
@@ -373,10 +381,14 @@ pub fn validate(
         check_cancel(cancel)?;
         macho::validate(&executable)?;
     }
-    if let Some(server) = server {
+    for sibling in server.iter().chain(menu.iter()) {
         tool(
             "/usr/bin/codesign",
-            &["--verify".as_ref(), "--strict".as_ref(), server.as_os_str()],
+            &[
+                "--verify".as_ref(),
+                "--strict".as_ref(),
+                sibling.as_os_str(),
+            ],
             cancel,
         )?;
     }
@@ -689,10 +701,19 @@ mod tests {
 
     #[test]
     fn declared_server_must_be_present_native_and_signed() {
+        check_sibling("guild-server", "session-server");
+    }
+
+    #[test]
+    fn declared_menu_must_be_present_native_and_signed() {
+        check_sibling("guild-menu", "session-menu");
+    }
+
+    fn check_sibling(binary: &str, marker: &str) {
         let root = tempfile::tempdir().unwrap();
         let app = fixture(root.path(), &"d".repeat(40));
         let cancel = AtomicBool::new(false);
-        let server = app.join("Contents/MacOS/guild-server");
+        let server = app.join("Contents/MacOS").join(binary);
         let sign = |path: &Path| {
             tool(
                 "/usr/bin/codesign",
@@ -706,13 +727,25 @@ mod tests {
             )
             .unwrap();
         };
-        fs::write(app.join("Contents/Resources/session-server"), b"1\n").unwrap();
+        if binary == "guild-menu" {
+            fs::copy(
+                std::env::current_exe().unwrap(),
+                app.join(SERVER_EXECUTABLE),
+            )
+            .unwrap();
+            fs::write(app.join(SERVER_MARKER), b"1\n").unwrap();
+            sign(&app.join(SERVER_EXECUTABLE));
+        }
+        fs::write(app.join("Contents/Resources").join(marker), b"1\n").unwrap();
         sign(&app);
         assert!(
             validate(&app, None, &cancel).is_err(),
-            "declared server is missing"
+            "declared {binary} is missing"
         );
 
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &server).unwrap();
+        assert!(validate(&app, None, &cancel).is_err(), "escaping {binary}");
+        fs::remove_file(&server).unwrap();
         let wrong = root.path().join("wrong.c");
         fs::write(&wrong, b"int main(void) { return 0; }\n").unwrap();
         tool(
@@ -731,7 +764,7 @@ mod tests {
         sign(&app);
         assert!(
             validate(&app, None, &cancel).is_err(),
-            "a signed x86_64 server is not an arm64 sibling"
+            "a signed x86_64 {binary} is not an arm64 sibling"
         );
 
         fs::copy(std::env::current_exe().unwrap(), &server).unwrap();

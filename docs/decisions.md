@@ -887,6 +887,13 @@ here; the comment beside the citation carries the rule it names.
     all state directories using that installation; a live or unverified
     server defers it. Default change requires parity and tested rollback;
     embedded retirement is a separate later step.
+    - Only an interactive attachment suspends idle shutdown. Menu, IDE,
+      hooks, jobs and working agents do not. The signed accessory belongs
+      to one boot, not the window. Open can activate or attach to that boot
+      once, never start a replacement or change the next-launch preference.
+      Stop and Restart compare a complete work revision, including admitted
+      work, in the same owner turn that seals admission. Only the server
+      holds the idle-sleep assertion, while any live managed agent works.
     - A separate lease gives one Desktop process per state directory the
       ordered state writer and workflow queue (decision 17). The server
       never owns either. Window deeds retain their admission and result

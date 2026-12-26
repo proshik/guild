@@ -8,6 +8,7 @@ would notice adds its line under `Unreleased` in its own branch.
 ## [Unreleased]
 
 ### Added
+- In Experimental server mode, choose how long sessions keep running after quitting Guild, or choose Never. Reopen Guild or review and stop running work from the Mac menu bar. Working agents keep the Mac from idle sleep.
 - In Experimental server mode, open agent tabs from the tab menu and reconnect to their running conversations after restarting Guild. Waiting states and unread completions are restored with the tabs.
 - Reopen a stopped conversation in Experimental server mode when Guild can confirm the previous process is gone and the exact session history is still available.
 - Send a follow-up to a managed Codex task with `guild session resume` in Experimental server mode. Guild refuses the prompt if it cannot verify that the exact terminal is ready.

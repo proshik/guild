@@ -82,6 +82,35 @@ Errors expose no credential or raw response. The executor remains standalone;
 workflow recovery retains its stricter existing holder guard. Unknown service
 versions, custom launch arguments/prefixes or uncertain clients fail closed.
 
+### Local server lifetime and menu
+
+The Desktop writer atomically replaces `server-lifetime.json` separately from
+mode and settings. The connected owner acknowledges the record UUID and choice.
+A missing record means one minute. Invalid reads keep the last applied policy;
+reconnect and last detach reconcile the disk record without a second writer.
+The monotonic idle interval starts at endpoint publication or last interactive
+detach, not a hook, CLI, job, IDE or menu request. A finite edit keeps that
+start; switching from Never to finite while empty starts a full interval.
+While a live managed agent reports Working, the server holds a single macOS
+`PreventUserIdleSystemSleep` assertion. It does not prevent expiry, display
+sleep or sleep on lid closure.
+
+The signed `guild-menu` accessory gets a private socket pair, never a Desktop
+lease. It cannot submit input or start work. Its supervisor owns and reaps it
+before retry or installation retirement. Open requests window activation on
+the qualified attachment or issues a one-use, 15-second ticket. A new Desktop
+checks the boot before attachment, passes the ticket with its writer proof,
+and pins retries to that boot. This explicit launch does not change the saved
+next mode. Only a separately confirmed Restart can replace a boot.
+
+Stop and Restart refresh one owner cut, including pre-spawn reservations and
+hidden jobs but not duplicate job PTYs or exited screens. Stale cuts require
+new confirmation. The owner closes admission, revokes input, joins peers and
+terminates owned groups. A stopping reply is not proof of exit. Final job
+outcomes must reach disk and cleanup must succeed before the runtime and
+installation witnesses retire. The signed `session-menu` declaration is
+separate from `session-server`; both keep the v1 resource seal.
+
 ### Experimental managed runtime
 
 The private session-server protocol reserves a fresh managed launch under the
@@ -150,8 +179,11 @@ The agent menu can open interactive Claude Code, Codex, OpenCode and Pi tabs
 on the server. An unconfirmed launch can inspect its receipt but cannot run
 again on reconnect. Desktop saves a reconnect target only after the server
 reports the harness's bound identity; in particular, Claude's reserved ID is
-not confirmation until its root `SessionStart` arrives. Restoration checks that
-exact target and never silently launches a replacement. Cmd+Q detaches, whereas
+not confirmation until its root `SessionStart` arrives. Before this, a positive
+launch receipt can save just the boot and terminal generation. That admission
+can resolve only through the same session, workspace, harness and generation
+with a confirmed binding, including one first observed after exit. Restoration
+checks the exact target and never silently launches a replacement. Cmd+Q detaches, whereas
 closing a tab requests cleanup of its verified terminal generation.
 
 Pi's server-owned binding door uses the existing gate and sealed journal. The

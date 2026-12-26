@@ -9,14 +9,29 @@ depends_on: [GLD-012]
 touches:
   - crates/server/**
   - scripts/bundle.sh
-  - justfile
-  - crates/session/src/settings.rs
+  - crates/session/src/desk.rs
+  - crates/session/src/server.rs
+  - crates/session/src/server/client.rs
+  - crates/session/src/server/lifetime.rs
+  - crates/session/src/server/local.rs
+  - crates/session/src/update/bundle.rs
+  - crates/session/tests/server_local.rs
+  - crates/desktop/examples/session-server-preview.rs
+  - crates/desktop/src/lib.rs
+  - crates/desktop/src/main.rs
+  - crates/desktop/src/native_preview/session_server.rs
   - crates/desktop/src/root/quit.rs
+  - crates/desktop/src/root/server.rs
   - crates/desktop/src/root/settings.rs
+  - crates/desktop/src/root/status.rs
+  - crates/desktop/src/root/watch.rs
+  - crates/desktop/src/view/session_server.rs
   - crates/desktop/src/view/settings/**
-  - crates/desktop/src/system.rs
-  - crates/desktop/src/system/**
+  - crates/desktop/src/system/session_menu.swift
   - crates/desktop/src/i18n/**
+  - docs/decisions.md
+  - docs/desktop-dev.md
+  - docs/runtime-ownership.md
 harness: any
 reviews: {spec: 0, code: 2}
 created: "2026-11-07"
@@ -43,13 +58,13 @@ idle sleep.
       positive custom duration (including hours or days), or **Never**. The
       choice is saved across Guild launches. Standalone starts no server or
       helper; `cmd-q` retains its confirmation for interrupted work.
-- [ ] WHEN the last interactive client detaches and a finite timeout is
+- [x] WHEN the last interactive client detaches and a finite timeout is
       selected THEN the server keeps its sessions running until the timeout
       expires, then shuts down through the existing guarded drain. A qualifying
       interactive reattach before expiry cancels the timer; the next last
       detach starts a full interval. A one-shot CLI, hook or job does not
       cancel or extend the timer.
-- [ ] WHEN **Never** is selected and the last interactive client detaches THEN
+- [x] WHEN **Never** is selected and the last interactive client detaches THEN
       there is no idle shutdown deadline. The server and its sessions keep
       running with no window open, and the person can still stop the server
       explicitly.
@@ -70,7 +85,7 @@ idle sleep.
       revision while closing admission. WHEN work starts or changes before
       confirmation THEN no work is stopped on the old confirmation; the
       person sees the current list and decides again.
-- [ ] WHEN any agent is working THEN the server holds a no-idle-sleep power
+- [x] WHEN any agent is working THEN the server holds a no-idle-sleep power
       assertion (an `IOPMAssertion`, as `caffeinate -i` takes), and WHEN
       every agent rests THEN it is released; a closed lid on battery is not
       covered (*Limits*).
@@ -79,7 +94,7 @@ idle sleep.
       exact server boot ends THEN the helper removes its item and exits.
       Open Guild attaches to that boot or reports it gone, with no restart.
       AppKit stays in the helper's platform code, outside the core.
-- [ ] `CHANGELOG.md`; the settings row, the menu bar item and the stop sheet
+- [x] `CHANGELOG.md`; the settings row, the menu bar item and the stop sheet
       designed in Penpot and approved before they are coded (`docs/penpot.md`).
 
 ## Design
@@ -93,13 +108,12 @@ separately confirmed Desktop Restart may replace it. Keep the existing quit,
 dirty-file, workspace and notification guards. No new CLI route, simultaneous
 observers, input handover or Chat work (GLD-014/015/018).
 
-**Proposal, not approval.** References are to `d3f3a38`, with crate paths
-relative to `crates/` and Desktop modules to `crates/desktop/src/`. The
-proposals below are unimplemented and unverified. The parent owns the
-[Penpot process](../docs/penpot.md#L79). Stop
-here until the person explicitly approves the settings, accessory and Stop
-boards. The estimates in `touches` omit shared wire, startup, restore, update
-and packaging paths below; coordinate those with the parent before coding.
+**Design approved 2026-12-26.** The parent owns Penpot promotion and the
+native comparison. The approved boards are Before, Options, Custom hours,
+Settings states, Menu bar, Stop, Changed and Stop states. Line references
+below describe the original design against `d3f3a38`, with crate paths
+relative to `crates/` and Desktop modules to `crates/desktop/src/`.
+Implementation choices and departures are recorded with the plan below.
 
 ### One saved choice, one server clock
 
@@ -286,19 +300,18 @@ and packaging paths below; coordinate those with the parent before coding.
   focus Cancel initially and after changes, Escape cancels before submission,
   no default destructive Return. Use English and Russian throughout.
 
-**To settle with the boards.** Propose showing the row for active or next
-Experimental server, editable only on a qualified supporting connection.
-Confirm custom units/commit gesture and the finite-to-finite idle rule above.
-One mode conflict needs a decision: if Standalone is saved for next launch
-but the old boot survives without a window, should an explicit Open ticket
-attach just this once, preserving the saved selection for ordinary launch?
-Do not silently override the mode or start Standalone alongside that boot.
-Also confirm how to distinguish concurrent local servers in the native menu.
+**Resolved with the boards.** Show the row for active or next Experimental
+server, editable only on a qualified supporting connection. Apply presets
+immediately, Custom on Apply/Enter only, Escape to discard. Keep the finite
+idle start. For the two unillustrated cases the implementation uses one-time
+Open with no mode write, and a short boot identifier in the item tooltip.
 
 ## Plan
 
-**Not started.** After explicit design and Penpot approval only, work in this
-order. For each code step first run the named new cases against the old path
+**Execution order.** Approval preceded the implementation. Checked plan
+items indicate implemented steps; the evidence below distinguishes exercised
+checks from the native and fault-injection cases not run. For each code step
+first run the named new cases against the old path
 and verify the intended failure, then implement, rerun those and adjacent
 regressions to green and commit by name. Record any deviation here. Spec
 review budget is zero; the two code rounds are a ceiling, not authorization
@@ -316,7 +329,7 @@ or external integrations for the signed trial; otherwise report it unverified.
 No live providers, user config edits, global hooks, installed app or other
 windows. Check native permissions first and target only verified fixture PIDs.
 
-- [ ] **Policy and clock.** In `crates/session/tests/server_local.rs` and
+- [x] **Policy and clock.** In `crates/session/tests/server_local.rs` and
       `crates/server/tests/control.rs` cover missing, round-trip presets and
       custom units, zero/negative/fraction/overflow, bad files and failed save.
       Test monotonic boundaries with injected instants and real short-grace
@@ -328,7 +341,7 @@ windows. Check native permissions first and target only verified fixture PIDs.
       replies, stale generations, unsupported peers and quit during save. Run
       `cargo test -p guild-session --test server_local`, `cargo test -p guild-server`
       and `just test-crate guild-desktop --lib root::server`; commit.
-- [ ] **Settings and quit.** Add isolated Desktop tests for the five choices,
+- [x] **Settings and quit.** Add isolated Desktop tests for the five choices,
       search, draft validation/paste, unit change, focus, cancellation, failed
       persistence and active versus next mode. Wire the approved row and both
       languages. Prove a changed duration applies on the same PID/boot and
@@ -337,7 +350,7 @@ windows. Check native permissions first and target only verified fixture PIDs.
       dirty file, confirmed detach and notification drain; Standalone still
       asks and starts neither child. Run `just test-crate guild-desktop --lib`
       and compare the isolated row to the boards; commit.
-- [ ] **One guarded drain.** In the control suite pause IDE/stopped checks and
+- [x] **One guarded drain.** In the control suite pause IDE/stopped checks and
       job persistence before spawn. Capture a list, admit a job, reject the
       stale Stop and prove old and new work still run. Repeat for status-only
       change, exit, same-name replacement, empty list and wrong boot. Implement
@@ -346,14 +359,14 @@ windows. Check native permissions first and target only verified fixture PIDs.
       no duplicate rows, groups reaped, durable receipts reload, failed cleanup
       still fences restart and swap. Rerun server control, Desktop Restart and
       GLD-012 job/restore fixtures; commit.
-- [ ] **Power.** With real PTYs exercise two overlapping Working agents,
+- [x] **Power.** With real PTYs exercise two overlapping Working agents,
       blocked/idle/done/error, Pi binding loss, exit while Working, detach,
       expiry and explicit Stop. Implement the shared predicate and IOKit guard.
       Rerun server tests including assertion failure and repeated ticks. With
       a Pi stand-in (`begin`, `finish`), check `pmset -g assertions` for the
       **server PID** while working with and without Desktop and absence after
       last rest, even on Never. Commit.
-- [ ] **Accessory and Open.** Pin wrong helper/boot, no PTY authority, peer
+- [x] **Accessory and Open.** Pin wrong helper/boot, no PTY authority, peer
       saturation, helper death, headless operation, duplicate Open, busy writer,
       expired ticket and boot replacement between hello and attach. Implement
       supervision, private control, activation and connect-only startup, then
@@ -362,7 +375,7 @@ windows. Check native permissions first and target only verified fixture PIDs.
       through expiry does not pin the server, that no launch follows a miss,
       and that Cancel and stale reconfirmation work. Check the saved mode
       conflict, quit before binding, and independent helper exit; commit.
-- [ ] **Signed integration.** First reject missing, escaping, wrong-architecture
+- [x] **Signed integration.** First reject missing, escaping, wrong-architecture
       and unsigned declared helpers in update fixtures. Wire packaging and
       verification; run `cargo test -p guild-session update`, `just boundaries`
       and `just bundle` in the task checkout. Verify the sibling and outer app
@@ -376,13 +389,91 @@ windows. Check native permissions first and target only verified fixture PIDs.
       overlays, IDE port and one notification. Compare both languages, themes,
       narrow/large text, pointer and keyboard focus against approved boards.
       Record evidence and gaps; commit.
-- [ ] **Integration and lasting decisions.** Update `docs/runtime-ownership.md`,
+- [x] **Integration and lasting decisions.** Update `docs/runtime-ownership.md`,
       `docs/desktop-dev.md` and one user-facing Unreleased changelog line. Run
       isolated `just check` in project order and repeat affected native checks
       on the final build. Record only verified Acceptance results here; parent
       handles Penpot promotion and integration. Amend decision 61 in
       `docs/decisions.md` for any lasting rule or state here that none arose.
       Commit the verified result.
+
+### Implementation and evidence
+
+- **Policy (`1beb2af`) and settings (`aa36908`).** `server-lifetime.json` uses
+  a strict, independently replaceable record with a UUID revision rather than
+  a numeric schema version. Positive decimal `NonZeroU32` counts fit in `u64`
+  seconds even in days. Reading the initial record happens during owner setup
+  after bind, before dispatch; the interval still starts at publication. The
+  clock unit test covers finite and Never transitions. `server_local` checks
+  round trips and bad data; control tests exercise publication, reattach,
+  one-shot traffic and saved Never. The settings catalog and the real Desktop
+  fixture check the five choices, no save on unit edit and same-boot Hour ACK.
+  Existing quit, dirty-file and Standalone ownership paths remain in force.
+- **Drain (`ec2bce5`).** Extend the owner revision instead of maintaining
+  parallel counters. `server.work` supplies the richer cut; `server.stop`
+  retains its receipt and refuses terminal-only consent for a job or pending
+  launch. The adapter fixture catches the old unchanged revision before spawn.
+  `stop_rechecks_a_new_job_and_saves_its_final_receipt` checks the stale and
+  legacy refusals, both PIDs still live, no duplicate row, cleanup and disk
+  outcome. Integration found a second race (`6b2f9ce`): a submitted follow-up
+  could be interrupted before its first Working report. The Codex fixture
+  reproduced it and now requires refusal of the stale cut. Admission and
+  settlement invalidate it; power still follows reports, not a pending input.
+  The supervisor stops retrying launches when the owner seals admission.
+- **Power (`7d41731`).** The opt-in `only_working_agents` test used the actual
+  server executable, two shell stand-ins reporting OSC 7501 and Never. On
+  PID 52590, `pmset -g assertions` counted 0 before, 1 for both, 1 detached
+  with one waiting, 0 after the other exited while Working, 0 after Stop.
+  A separate local trial on the release executable (PID 49476) used the
+  production Rust client and the fixture Pi script with file-gated begin and
+  finish. The owner kept one assertion for 62.4 seconds with no attachment
+  or writer, then released it while detached. The same boot and generation
+  returned with one turn and one completion; explicit Stop exited cleanly.
+  IOKit failure injection was not performed.
+- **Accessory (`2d28d17`).** A Swift/AppKit sibling in `desktop/src/system`,
+  compiled by the existing bundle script like the renderer, avoids linking
+  GPUI or adding another runtime to the owner. It has its own EN/RU text,
+  light/dark palette and system symbols, not the Desktop translation tables
+  or custom tints. A private inherited Unix socket pair replaces an extra
+  listener role: one outstanding request, bounded frames, increasing sequence
+  per child and no retry on uncertainty. This avoids competing for public
+  peer slots. The child checks parent PID, watches exit and EOF and does not
+  create an item outside a login session. It checks its signed sibling before
+  passing boot and ticket by pipe. The window attaches before GPUI startup;
+  retries remain pinned until explicit Restart. Socket tests cover a forged
+  ticket, wrong boot, coalescing, activation acknowledgement, an outstanding
+  Open through expiry and changed Stop. A prior positive launch receipt may
+  persist just boot and terminal before first binding; restore must still
+  qualify the generation and conversation. The four-harness fixture exercised
+  this admission-only cut; another test catches a first binding after exit.
+- **Signed integration (`543bb9b`).** `just bundle`, arm64 `lipo`, deep strict
+  `codesign` on app and siblings, `just boundaries` and session update tests
+  passed. The new marker is `session-menu`; the server marker remains `1`.
+  A signed disposable command-line accessory exited twice on each of two
+  servers in the same installation; the test exposed the `/tmp` alias, now
+  resolved before validating the sibling. Replacement stayed fenced until
+  both retired and after an unverified crash. This is not an AppKit trial.
+- **Integration.** Decision 61, runtime ownership, the isolated trial and
+  Unreleased describe the new behavior. All checks used disposable state and
+  homes with private stand-ins and no inherited Guild sockets or global hooks.
+  The manual preview uses the diagnostic Root also after Open and never
+  starts automated window probing. The parent owns the remaining native
+  checks: gestures, focus, appearance, helper visibility, two native restores,
+  Never beyond a minute in the native menu and shutdown with and without a
+  window. No signed production window was opened. No independent review was
+  run here. No deliberate disk stall during job reservation, every transport
+  loss boundary or simultaneous paste/hook/Stop stress run was performed.
+- **Final gate (`6b2f9ce`, documentation followed).** Isolated `just check`
+  passed in project order: format, Clippy with warnings denied, boundaries,
+  then the four-thread workspace suite (Desktop 1,125 unit and 1,563 public
+  tests; server 5 unit, 50 control and 1 executable; zero failures).
+  Earlier runs had intermittent worktree removal, configured harness launch,
+  commit index lock, availability, forge and cold IDE readiness failures.
+  Each passed separately and in the final full run. A separate remainder run
+  saw an empty PID file in the HUP fixture and missing Go and Node in the
+  private PATH. The PID test passed separately; linking just those installed
+  tools into the temporary bin fixed the offline Go and plugin checks. No
+  product or test timeout was raised and no system configuration was changed.
 
 ## Checks
 

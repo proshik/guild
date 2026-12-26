@@ -128,7 +128,7 @@ pub mod workspaces;
 /// or there were none, and the `terminate:` this sends must not be
 /// cancelled to ask them again. M5.11's decision 20.
 pub fn quit(cx: &mut gpui::App) {
-    if !root::server::quit_after_standalone_cleanup(cx) {
+    if !root::server::quit_after_backend_cleanup(cx) {
         system::allow_termination();
         cx.quit();
     }

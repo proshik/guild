@@ -86,7 +86,7 @@ impl DesktopStartup {
         if let Some(error) = &error {
             tracing::warn!(%error, "terminal backend is unavailable");
         }
-        crate::system::set_quit_needs_routing(runtime.is_some());
+        crate::system::set_quit_needs_routing(runtime.is_some() || worker.is_some());
         let next_mode = self.mode.as_ref().ok().copied();
         cx.set_global(Backend {
             startup: self,
@@ -152,17 +152,29 @@ pub(crate) fn track_view(view: &Entity<TerminalTab>, cx: &mut App) {
     }
 }
 
-fn drain_standalone(cx: &mut App) -> Option<impl FnOnce() -> bool + Send + 'static + use<>> {
-    cx.try_global::<Backend>()?.runtime.as_ref()?;
+fn drain_backend(cx: &mut App) -> Option<Box<dyn FnOnce() -> bool + Send>> {
+    cx.try_global::<Backend>()?;
     let backend = cx.global_mut::<Backend>();
     backend.draining = true;
+    if let Some(worker) = &mut backend.worker {
+        // Seal admission before waiting. The last sender drops only after publication or reconciliation.
+        worker.notifications.lock().unwrap().take();
+        let drained = worker.notifications_drained.take()?;
+        return Some(Box::new(move || {
+            if drained.recv_timeout(CLOSE_TIMEOUT) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                return true;
+            }
+            tracing::warn!("notification confirmation did not settle before Desktop quit");
+            false
+        }));
+    }
     let runtime = backend.runtime.take()?;
     let receipts = std::mem::take(&mut backend.receipts);
     let views = std::mem::take(&mut backend.views);
     for view in views.into_iter().filter_map(|view| view.upgrade()) {
         view.update(cx, |view, cx| view.hang_up_for_quit(cx));
     }
-    Some(move || {
+    Some(Box::new(move || {
         let deadline = Instant::now() + Duration::from_secs(3);
         while receipts.iter().any(|receipt| receipt.settled().is_none())
             && Instant::now() < deadline
@@ -183,16 +195,19 @@ fn drain_standalone(cx: &mut App) -> Option<impl FnOnce() -> bool + Send + 'stat
             tracing::warn!("standalone cleanup could not be verified; keeping the runtime witness");
         }
         false
-    })
+    }))
 }
 
 pub(crate) fn needs_quit_cleanup(cx: &App) -> bool {
     cx.try_global::<Backend>().is_some_and(|backend| {
-        backend.draining || backend.checking_runtime || backend.runtime.is_some()
+        backend.draining
+            || backend.checking_runtime
+            || backend.runtime.is_some()
+            || backend.worker.is_some()
     })
 }
 
-pub(crate) fn quit_after_standalone_cleanup(cx: &mut App) -> bool {
+pub(crate) fn quit_after_backend_cleanup(cx: &mut App) -> bool {
     if !needs_quit_cleanup(cx) {
         return false;
     }
@@ -200,15 +215,15 @@ pub(crate) fn quit_after_standalone_cleanup(cx: &mut App) -> bool {
     if !backend.draining {
         backend.draining = true;
         if !backend.checking_runtime {
-            finish_standalone_quit(cx);
+            finish_backend_quit(cx);
         }
     }
     true
 }
 
-fn finish_standalone_quit(cx: &mut App) {
+fn finish_backend_quit(cx: &mut App) {
     cx.defer(|cx| {
-        let Some(finish) = drain_standalone(cx) else {
+        let Some(finish) = drain_backend(cx) else {
             crate::system::allow_termination();
             cx.quit();
             return;
@@ -566,7 +581,7 @@ impl crate::Root {
                     Err(error) => Some(error.to_string()),
                 };
                 if backend.draining {
-                    finish_standalone_quit(cx);
+                    finish_backend_quit(cx);
                     return;
                 }
                 let error = backend.error.clone();
@@ -642,7 +657,12 @@ impl crate::Root {
 type JobSnapshot = (Uuid, u64, Vec<JobView>);
 type JobInventory = Arc<Mutex<Option<JobSnapshot>>>;
 
+type NotificationPermit = mpsc::Sender<std::convert::Infallible>;
+type NotificationGate = Arc<Mutex<Option<NotificationPermit>>>;
+
 struct Worker {
+    notifications: NotificationGate,
+    notifications_drained: Option<mpsc::Receiver<std::convert::Infallible>>,
     jobs: JobInventory,
     status: watch::Receiver<Connection>,
     requests: mpsc::SyncSender<Request>,
@@ -660,7 +680,10 @@ impl Worker {
         let (report, status) = watch::channel(Connection::Connecting);
         let ide = Arc::new(Mutex::new(IdeMailbox::default()));
         let jobs = Arc::new(Mutex::new(None));
+        let (permit, drained) = mpsc::channel();
+        let notifications = Arc::new(Mutex::new(Some(permit)));
         let worker = Actor {
+            notifications: notifications.clone(),
             jobs: jobs.clone(),
             jobs_at: None,
             job_lookups: Vec::new(),
@@ -680,6 +703,8 @@ impl Worker {
             .name("guild-desktop-session-server".into())
             .spawn(move || worker.run())?;
         Ok(Self {
+            notifications,
+            notifications_drained: Some(drained),
             jobs,
             status,
             requests,
@@ -971,6 +996,8 @@ struct Slot {
     live_input_busy: Arc<AtomicBool>,
     agent_ack: Mutex<Option<AgentAck>>,
     chime: AtomicBool,
+    #[cfg(test)]
+    notification_probe: Mutex<Option<(mpsc::Sender<bool>, mpsc::Receiver<bool>)>>,
     binding: Mutex<Option<AgentReconnect>>,
     close: Mutex<CloseState>,
     paste_notice: Mutex<Option<String>>,
@@ -1278,7 +1305,7 @@ struct Attachment {
     agent: Option<(HarnessKind, WorkspaceId)>,
     lookup: Option<AgentLookup>,
     startup: Option<oneshot::Sender<StartupOutcome>>,
-    notification: Option<AgentNotification>,
+    notification: Option<(AgentNotification, NotificationPermit)>,
     overlays_at: Option<(Uuid, u64)>,
     slot: Arc<Slot>,
     projection: Projection,
@@ -1332,10 +1359,14 @@ impl Attachment {
             .cloned();
     }
 
-    fn acknowledge_agent(&mut self, client: &mut Client) -> Result<(), Error> {
+    fn acknowledge_agent(
+        &mut self,
+        client: &mut Client,
+        notifications: &NotificationGate,
+    ) -> Result<(), Error> {
         use guild_session::status::Status;
-        if let Some(notice) = self.notification.take() {
-            return self.confirm_notification(client, notice, true);
+        if let Some((notice, permit)) = self.notification.take() {
+            return self.confirm_notification(client, notice, permit, true);
         }
         let Some(ack) = self.slot.agent_ack.lock().unwrap().take() else {
             return Ok(());
@@ -1358,10 +1389,13 @@ impl Attachment {
         {
             return Ok(());
         }
+        let Some(permit) = notifications.lock().unwrap().clone() else {
+            return Ok(());
+        };
         if !ack.seen
             && let Some(notice) = client.prepare_agent_notification(ack.terminal, ack.completion)?
         {
-            return self.confirm_notification(client, notice, false);
+            return self.confirm_notification(client, notice, permit, false);
         }
         match client.acknowledge_agent(ack.terminal, ack.completion, ack.seen) {
             Ok(true) => {
@@ -1386,9 +1420,24 @@ impl Attachment {
         &mut self,
         client: &mut Client,
         notice: AgentNotification,
+        permit: NotificationPermit,
         lookup: bool,
     ) -> Result<(), Error> {
-        match client.agent_notification(&notice, lookup) {
+        let reply = client.agent_notification(&notice, lookup);
+        #[cfg(test)]
+        let reply = if matches!(reply, Ok(true))
+            && let Some((received, resume)) = self.slot.notification_probe.lock().unwrap().as_ref()
+        {
+            received.send(lookup).unwrap();
+            if resume.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Err(io::Error::from(io::ErrorKind::UnexpectedEof).into())
+            } else {
+                reply
+            }
+        } else {
+            reply
+        };
+        match reply {
             Ok(true) => {
                 if let Some(status) = self.slot.agent_status.lock().unwrap().as_mut() {
                     status.notified = status.notified.max(notice.completion);
@@ -1399,7 +1448,7 @@ impl Attachment {
             Err(error)
                 if error.definite_refusal() || lookup && error.code(rpc::UNKNOWN_OUTCOME) => {}
             Err(error) => {
-                self.notification = Some(notice);
+                self.notification = Some((notice, permit));
                 return Err(error);
             }
         }
@@ -1486,6 +1535,7 @@ impl Attachment {
 }
 
 struct Actor {
+    notifications: NotificationGate,
     jobs: JobInventory,
     jobs_at: Option<(Uuid, u64)>,
     job_lookups: Vec<JobLookup>,
@@ -1640,7 +1690,7 @@ impl Actor {
                         next_ide_poll = Instant::now() + Duration::from_millis(64);
                     }
                     for view in &mut self.views {
-                        view.acknowledge_agent(connected)?;
+                        view.acknowledge_agent(connected, &self.notifications)?;
                     }
                     Ok(())
                 });
@@ -3150,8 +3200,81 @@ mod tests {
         drop(view);
         drop(quitting);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        for (number, lose_reply) in [(3, true), (4, false)] {
+            let desk = guild_session::persist::load(&state.path().join("workspace.json"));
+            let quitting = restore(desk, cx);
+            let view = quitting.read_with(cx, |root, _| {
+                root.tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == reporting => {
+                            Some(view.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            });
+            until(
+                || {
+                    quitting.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let remote = view.read(cx).server_view()?;
+                        (remote.snapshot().live && remote.agent_status()?.notified == number - 1)
+                            .then_some(())
+                    })
+                },
+                "replacement did not retain the notification cursor",
+            );
+            assert_eq!(CHIMES.load(Ordering::Relaxed), number as usize - 1);
+            assert!(view.read_with(cx, |view, _| {
+                view.server_view().unwrap().send(b"fixture-status\n")
+            }));
+            let status = until(
+                || {
+                    view.read_with(cx, |view, _| {
+                        view.server_view()?
+                            .agent_status()
+                            .filter(|row| row.completion == number)
+                    })
+                },
+                "completion not observed",
+            );
+            let (reported, received) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            view.read_with(cx, |view, _| {
+                let remote = view.server_view().unwrap();
+                *remote.slot.notification_probe.lock().unwrap() = Some((reported, paused));
+                remote.acknowledge_agent(&status, false);
+            });
+            assert!(!received.recv_timeout(Duration::from_secs(5)).unwrap());
+            let finish = cx
+                .update(drain_backend)
+                .expect("quit must wait for the outstanding confirmation");
+            resume.send(lose_reply).unwrap();
+            if lose_reply {
+                resume.send(false).unwrap();
+            }
+            assert!(finish());
+            quitting.update(cx, |root, cx| root.stop_every_process(cx));
+            assert_eq!(
+                CHIMES.load(Ordering::Relaxed),
+                number as usize,
+                "quit lost in-flight notification (lost reply: {lose_reply})"
+            );
+            if lose_reply {
+                assert!(
+                    received.try_recv().unwrap(),
+                    "mutation repeated instead of receipt lookup"
+                );
+            }
+            drop(view);
+            drop(quitting);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        }
         let writer = state.writer().unwrap();
         let mut client = connect(&writer);
+        assert_eq!(reporting_status(&mut client).notified, 4);
         let inventory = client.inventory().unwrap();
         assert_eq!(inventory.sessions.len(), 4);
         let stopped: Vec<_> = saved
@@ -3797,7 +3920,7 @@ mod tests {
             let stopped = view::open_job(command(), dir.path(), look(), cx).unwrap();
             let pids = [&closed, &live, &stopped].map(|view| view.read(cx).process_id().unwrap());
             drop(closed);
-            (live, stopped, pids, drain_standalone(cx).unwrap())
+            (live, stopped, pids, drain_backend(cx).unwrap())
         });
         assert!(finish(), "all three PTYs must be confirmed gone");
         for pid in pids {

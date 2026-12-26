@@ -80,6 +80,59 @@ subscribed to a session THEN each sees its overlays and an update from the
 session reaches all of them; showing or hiding in one is seen in the others.
 Focus, geometry and scrolling are independent on the two clients.
 
+### Corrections after `492c6d5`
+
+All five review cases failed before their fixes and passed afterwards. These
+checks used private sockets, real PTYs, stand-ins and, where noted, Desktop
+`Root` and the `guild` executable. They did not exercise new native gestures,
+actual speaker output, a newly signed bundle or live providers. The native
+results below apply to the earlier production code only. Decision 61 stands.
+
+1. **Pi (`b7595ea`).** A bound PTY's unpaired Done previously counted as a
+   completion and `guild agent list` missed Pi's verdict. The shared tracker
+   and server tests now distinguish an ordered bound turn from stale, duplicate,
+   mismatched and incomplete events. `list` and `wait` observed cancellation,
+   failure and success (wait exits 1, 1, 0). The replacement Desktop retained
+   the conversation, three ended turns and one unread completion. Standalone
+   uses the same tracker; this was not an installed-Pi trial.
+2. **Process exit (`a9a0d9d`).** The open Pi tab previously missed independent
+   exit. It now retains the last output, reports open and exited to `list`,
+   returns 6 from `wait` and no longer keeps the project active. Disconnection,
+   a different boot or generation, a missing row and a closing row did not
+   mark it exited. No recovery guard changed.
+3. **Overlay ownership (`5143f3b`).** The old owner previously kept `build`.
+   At the 64-surface limit a verified explicit close freed the ID and slots,
+   invalidated its pending upload and kept the neighbor's presentation and
+   running and saved job output. Hide, detach and process exit are not close.
+4. **Job capacity (`d1c1a16`).** One shell plus 31 completed jobs previously
+   refused another shell. It now opens. At 32 job streams an exact retry still
+   returns the original stream and a new job is refused before execution.
+   Release freed one slot, preserved the exit receipt and left adjacent output
+   readable. Active jobs reserve output capacity; unverified cleanup still
+   occupies live capacity. No screen or snapshot budget was raised.
+5. **Orderly quit (`6a5ecb7`).** The test paused a successful RPC after the
+   server moved `notified`, before Desktop could publish the chime. Quit used
+   to miss it. With new acknowledgements barred, both a delayed reply and a
+   discarded reply followed by read-only receipt lookup produced one playback
+   callback each. Reattachment preserved the cursor without a duplicate. The
+   off-UI wait is bounded to six seconds; a timeout, expired receipt or crash
+   is not an atomic playback guarantee.
+
+The IDE startup probe reproduced `PermissionDenied` before chmod and
+`ConnectionRefused` before listen. Both phases then delivered one `hello` on
+one qualified stream within the original deadline (`dcf5129`). The real
+loopback fixture passed with the IDE suite and five more isolated starts.
+The old login shell selected Homebrew Codex and OpenCode. The revised trial
+(`8f55026`) resolved all four stand-ins in Bash and Zsh and refused a missing
+Pi before launch. Explicit test Desktop socket selection is not GLD-014.
+
+**Still unverified:** a non-fixture OpenCode holder remained present on this
+host. The positive stopped OpenCode opt-in below was not run. The ordinary
+fixture checks refusal, not success. No process was hidden or stopped to make
+the opt-in eligible. An intermediate parallel Desktop run also reported
+`Busy` in `standalone_retires_after_live_and_previously_closed_ptys`; the
+isolated group passed, which does not establish the cause.
+
 ### Acceptance evidence at `aca33dc`
 
 The parent ran an isolated native window in `/private/tmp/gld012-final.JmKiv0te`.

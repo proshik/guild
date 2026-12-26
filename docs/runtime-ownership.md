@@ -109,11 +109,17 @@ its unread and notification positions separately. Desktop mirrors the exact
 attached terminal's status and turn count, not its input-readiness evidence.
 A focused front acknowledges the current unread completion. A background
 completion sounds only after the server advances its notification cursor;
-Desktop drains confirmations it already received before orderly quit. If the
-reply is lost, the same qualified writer can inspect the original operation
-receipt without advancing either cursor again. A Desktop crash before playback
-or an expired receipt can still lose the sound, not the unread state. Terminal
-output remains on the existing server terminal stream.
+on orderly quit Desktop stops admitting acknowledgements, waits up to six
+seconds off the UI thread for outstanding confirmations, then drains the
+confirmed sounds. If a reply is lost, the same qualified writer can inspect
+the original receipt during that wait without advancing either cursor again.
+A crash before playback, a drain timeout or an expired receipt can still lose
+the sound, not the unread state.
+
+Only a stopped inventory row for the attached boot and terminal generation,
+not closing or awaiting cleanup verification, marks the open tab exited. A
+missing row or lost connection is not an exit. The final screen stays available;
+exit alone neither closes the tab nor proves quiescence for recovery.
 
 A separate private Unix socket receives legacy hook posts. Session and current
 launch nonce are checked before accepting an exact Claude conversation or binding
@@ -144,12 +150,18 @@ exact target and never silently launches a replacement. Cmd+Q detaches, whereas
 closing a tab requests cleanup of its verified terminal generation.
 
 Pi's server-owned binding door uses the existing gate and sealed journal. The
-exec grant and native binding must come from the owned PTY PID. An explicit
-stopped Pi reopen verifies the old owner is gone and stages only the exact
-sealed conversation. The server-mode launch does not install hooks in the person's
-harness configuration: Claude uses scoped settings, and native Codex and
-OpenCode need their existing Guild hook or plugin. Unsupported custom launch
-settings fail closed. Standalone retains its existing behavior.
+exec grant and native binding must come from the owned PTY PID. Standalone
+and the server use the same Pi turn tracker. After binding, an ordered extension
+begin, native root `pi` Working followed by Done, and a matching non-aborted
+settle are required for completion. Done and settle may arrive in either order.
+The CLI distinguishes cancellation and failure from successful completion;
+neither creates an unread success. An explicit stopped Pi reopen verifies the
+old owner is gone and stages only the exact sealed conversation.
+
+A server-mode launch does not install hooks in the person's harness
+configuration: Claude uses scoped settings, and native Codex and OpenCode need
+their existing Guild hook or plugin. Unsupported custom launch settings fail
+closed. Standalone retains its existing behavior.
 
 The experimental Claude IDE loopback listener belongs to the bundled
 `guild-ide` process. The server qualifies that process by its parent-owned PID

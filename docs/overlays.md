@@ -28,10 +28,13 @@ the presentation. Producer-specific cancellation is a separate explicit action.
 Background content updates never take keyboard focus or select another tab.
 
 Standalone keeps presentation records in the window. In Experimental server
-mode, the server retains session text and terminal-job overlays for its
-lifetime. A replacement Desktop projects their titles, targets and hidden
-or shown state. A terminal overlay refers to the job's existing stream, not a
-copy of its output. The board is capped at 64 surfaces with 1 MiB of text each.
+mode, the server retains session text and terminal-job overlays across detach
+and process exit. A replacement Desktop projects their titles, targets and
+hidden or shown state. A confirmed explicit session close retires only that
+session's presentations and pending upload, freeing their IDs and board slots.
+It does not cancel jobs, discard receipts or release saved output. A terminal
+overlay refers to the job's existing stream, not a copy of its output. The
+board is capped at 64 surfaces with 1 MiB of text each.
 Producers keep their own durable data. Existing retired native review archives
 remain untouched; Guild no longer reads or executes their state.
 

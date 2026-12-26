@@ -9,6 +9,8 @@ depends_on: [GLD-012]
 touches:
   - crates/server/**
   - scripts/bundle.sh
+  - scripts/session-menu-assets.py
+  - crates/terminal/src/terminal/emulator/job.rs
   - crates/session/src/desk.rs
   - crates/session/src/server.rs
   - crates/session/src/server/client.rs
@@ -20,11 +22,15 @@ touches:
   - crates/desktop/src/lib.rs
   - crates/desktop/src/main.rs
   - crates/desktop/src/native_preview/session_server.rs
+  - crates/desktop/src/root/files.rs
   - crates/desktop/src/root/quit.rs
+  - crates/desktop/src/root/render.rs
   - crates/desktop/src/root/server.rs
   - crates/desktop/src/root/settings.rs
   - crates/desktop/src/root/status.rs
   - crates/desktop/src/root/watch.rs
+  - crates/desktop/src/system.rs
+  - crates/desktop/src/view/menu/mod.rs
   - crates/desktop/src/view/session_server.rs
   - crates/desktop/src/view/settings/**
   - crates/desktop/src/system/session_menu.swift
@@ -474,6 +480,65 @@ windows. Check native permissions first and target only verified fixture PIDs.
   private PATH. The PID test passed separately; linking just those installed
   tools into the temporary bin fixed the offline Go and plugin checks. No
   product or test timeout was raised and no system configuration was changed.
+
+### First review corrections and evidence (2026-12-27)
+
+- **Admission and Stop (`43f1f59`).** With the Desktop writer still held,
+  the socket fixtures closed the peer during IDE preparation and during a
+  FIFO-gated durable job reservation. Both previously spawned; now both
+  return negative receipts, leaving the original shell alive. Qualification
+  probes the socket without consuming a queued next frame; only finished
+  workers are joined on the ordinary reap path. The agent-only Pi case
+  previously accepted `session.list` alone. Require a current `server.work`
+  cut on this attachment even for an empty server or shells alone: the
+  shipped Restart path already requests it. The private menu retains its
+  own cut. No compatibility exception for an incomplete Desktop list.
+- **Terminal publication (`43f1f59`).** The synchronous observer test saw a
+  missing result at cleanup. Publish the job result first and retain the
+  independent process cleanup verdict, including when HUP fails. The Stop
+  fixture also checks the final durable job receipt.
+- **Early exit (`056b64c`).** A real managed PTY exited with code 7 before
+  binding. Restore previously reported a different boot. Two fresh Desktop
+  roots now read its exact final output with one launch, no active terminal,
+  no bound conversation or resume target, and rejected input, paste and
+  resize. Bound-exit and live reconnect checks remain separate.
+- **Save and quit (`2ee69e2`).** Ruling: write on the background executor,
+  not behind the RPC queue or a chime permit. Refuse orderly close immediately
+  while writing; the person retries after it settles. No UI wait, automatic
+  quit after failure, or second disk write. After publication, the actor
+  applies the pending revision and confirms it by exact ACK or readback.
+  Dropping a connection after ACK no longer resurrects Pending. GPUI runs
+  the disk task with a parked actor, including Never, close before rename,
+  failed publication and a lost acknowledgement. The separate socket trial
+  discards a reply and disconnects again between rename and apply, then
+  verifies the same boot and saved revision. The live worker fixture runs
+  the disk task before subscribing the deterministic UI scheduler to OS
+  thread events. It still requires the same-boot Hour ACK.
+- **Keyboard and preview (`2ee69e2`).** The isolated Settings window caught
+  lost focus after unit selection. It now exercises zero, Escape, unit change,
+  Enter, Apply and persistence. Activation already preceded the diagnostic
+  early return; quit did not. Start the manual watch at window creation and
+  route quit without enabling production integrations. The first-tick test
+  observes routing, not an actual macOS termination gesture.
+- **Presentation (`49aa3ef`).** Compile local theme export values and Guild
+  SVGs into the signed sibling. Use secondary text ink for the small Pi and
+  shell strokes on raised rows. The windowless Swift check previously saw one
+  mark and English on the first Russian opening. It now sees four distinct
+  images per palette, three distinguishable same-name labels including a
+  prefix collision, and EN/RU/EN on first preparation. The button now presents
+  a native menu after the asynchronous preferences read; actual tracking,
+  accessibility, focus and panel appearance still need a native trial.
+- **Gate.** One isolated `just check` on `49aa3ef` passed: format, Clippy,
+  boundaries and the four-thread workspace suite, including 1,127 Desktop
+  unit and 1,563 integration tests, 51 server control and 116 terminal unit
+  tests. A targeted hidden-job fixture timed out once, then passed alone,
+  in the targeted group and in the full check without deadline changes.
+  The opt-in power trial observed 0/1/1/0/0 assertions on server PID 5478.
+  The integration owner observed the **earlier** signed diagnostic menu and
+  IDE/menu/server exits at 60.05/60.21/60.24 s after SIGTERM of an empty
+  trial Desktop. That was not Cmd+Q or a click. No locked-screen interaction,
+  provider calls or independent review here. The integration owner retains
+  native checks and the second review. No new durable decision beyond 61.
 
 ## Checks
 

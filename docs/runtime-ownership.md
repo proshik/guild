@@ -85,7 +85,10 @@ versions, custom launch arguments/prefixes or uncertain clients fail closed.
 ### Local server lifetime and menu
 
 The Desktop writer atomically replaces `server-lifetime.json` separately from
-mode and settings. The connected owner acknowledges the record UUID and choice.
+mode and settings. A write runs outside the connection queue. While it is
+outstanding the window refuses orderly close rather than losing the choice
+at the notification deadline. After publication, only the matching record
+UUID and choice clear pending confirmation, even across a reconnect.
 A missing record means one minute. Invalid reads keep the last applied policy;
 reconnect and last detach reconcile the disk record without a second writer.
 The monotonic idle interval starts at endpoint publication or last interactive
@@ -104,7 +107,9 @@ and pins retries to that boot. This explicit launch does not change the saved
 next mode. Only a separately confirmed Restart can replace a boot.
 
 Stop and Restart refresh one owner cut, including pre-spawn reservations and
-hidden jobs but not duplicate job PTYs or exited screens. Stale cuts require
+hidden jobs but not duplicate job PTYs or exited screens. Desktop must have
+read `server.work` on this attachment even for shells alone. The accessory
+has a separate confirmation on its private channel. Stale cuts require
 new confirmation. The owner closes admission, revokes input, joins peers and
 terminates owned groups. A stopping reply is not proof of exit. Final job
 outcomes must reach disk and cleanup must succeed before the runtime and
@@ -125,7 +130,9 @@ from this boot. It keeps bounded evidence of verified closes and can also
 inspect a naturally exited, unreaped leader for positive session quiescence.
 It reserves the request before checking exact history and process holders off
 its control loop. Only the still-qualified Desktop can finish that reservation;
-no unknown process is signaled or replaced. A missing original generation is a
+a worker waiting on inspection or job persistence is not evidence that the
+socket is still connected. The owner checks for EOF without consuming input.
+No unknown process is signaled or replaced. A missing original generation is a
 refusal, not a fallback to transcript-only recovery. OpenCode still refuses a
 separate process holder and rechecks the exact standalone export before launch.
 For stopped tasks, the server admits a literal argv prompt for Claude Code or
@@ -152,7 +159,10 @@ exact bound runtime, a replacement Desktop can read its final screen and
 status even if the exit happened while detached. The completion, unread and
 notification cursors remain with that runtime. Desktop checks exit before
 fitting the restored screen; the server refuses input and resize after exit.
-Reattachment does not spawn or resume a process. Explicit close retires the
+Reattachment does not spawn or resume a process. If a positively admitted
+agent exited before binding, only its retained final screen can be recovered
+by exact boot, session, generation, workspace and harness. This does not
+establish a conversation or grant input. Explicit close retires the
 screen; a stopped relaunch still requires its own recovery proof.
 
 A separate private Unix socket receives legacy hook posts. Session and current

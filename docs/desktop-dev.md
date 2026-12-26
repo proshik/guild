@@ -229,7 +229,23 @@ plus a newline, and create empty `manual-menu` and
 trial does not start login PATH discovery. Check all four inherited commands
 resolve to the fixture scripts. The same diagnostic entry handles menu Open;
 it does not start Usage, update polling, screen capture or input automation.
-Use only the fixture project and no real agents.
+Use only the fixture project and no real agents. Manual mode starts the watch
+clock at window creation for activation and quit, independently of first paint.
+
+For a check of the menu data **without opening a window or creating a status
+item**, run the following in an isolated shell with a fresh private HOME. The
+export reads the checkout's theme files only. The test builds native menus
+and decodes the marks in memory, not the interactive Stop panel.
+
+```bash
+set -eo pipefail
+python3 -I scripts/penpot-tokens.py . | python3 -I scripts/session-menu-assets.py > "$HOME/MenuAssets.swift"
+cp crates/desktop/src/system/session_menu.swift "$HOME/main.swift"
+xcrun --no-cache swiftc -warnings-as-errors -D MENU_PREVIEW -target arm64-apple-macos13.0 \
+  "$HOME/main.swift" "$HOME/MenuAssets.swift" -o "$HOME/menu-check"
+"$HOME/menu-check" "$(uuidgen)" unused "$$"
+true  # Keep the shell alive as the expected parent.
+```
 
 In the trial window, check Terminal settings, Apply/Enter and Escape, then
 choose Never. Compare the menu tooltip's boot prefix, the server PID and the

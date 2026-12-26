@@ -702,6 +702,7 @@ pub struct Root {
     /// The log of every project whose Log face has been shown: its pages,
     /// the commit opened, and the files of the commits opened so far.
     logs: std::collections::HashMap<ProjectId, root::log::LogState>,
+    log_views: std::collections::HashMap<ProjectId, guild_session::project_state::LogPreferences>,
     /// The code face, resolved once from what is installed: walking the
     /// font list is a CoreText enumeration and a sort, and doing it per
     /// frame in two views cost more than everything else a keystroke did.
@@ -864,7 +865,7 @@ pub struct Root {
     /// Beside `dragging` rather than inside it: the two obey different
     /// bounds and write to different state, and one field holding either
     /// would need a match at every use.
-    column_drag: Option<crate::view::panels::Column>,
+    column_drag: Option<(ProjectId, crate::view::panels::Column)>,
     /// The window's size at the last render: what a panel that fills the
     /// width is as wide as.
     viewport: gpui::Size<gpui::Pixels>,
@@ -1258,8 +1259,12 @@ impl Root {
 
         let mut commands = std::collections::HashMap::new();
         let mut in_front = None;
+        let mut log_views = std::collections::HashMap::new();
         for project in desk.projects() {
             let state = guild_session::project_state::load(&project.path);
+            if let Some(view) = state.log {
+                log_views.insert(project.id, view);
+            }
             if Some(project.id) == active_project {
                 in_front = Some(state.panels.clone());
             }
@@ -1428,6 +1433,7 @@ impl Root {
             trees: std::collections::HashMap::new(),
             changes: std::collections::HashMap::new(),
             logs: std::collections::HashMap::new(),
+            log_views,
             code_font: terminal::font::choose_code(&[], None).into(),
             code_font_setting: None,
             code_font_resolved: false,

@@ -14,11 +14,8 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{Context, SharedString, div, px, rgb, uniform_list};
 
-use guild_session::{Dock, Tool};
-
 use crate::git::GitError;
 use crate::i18n::Text;
-use crate::log_layout::{LogLayout, layout};
 use crate::view::panels::Column;
 use crate::view::tooltip::Hint as _;
 use crate::{Root, icons, theme};
@@ -209,18 +206,9 @@ impl Root {
         .track_scroll(&scroll)
         .size_full();
 
-        // Three columns when the panel is wide enough — the bottom dock is,
-        // a side dock is not — and M8.3's stacked shape otherwise.
-        // Decision 6 of M8.3.1.
-        let panels = self.panels();
-        let width = match self.docks().dock_of(Tool::Git) {
-            Dock::Bottom => f32::from(self.viewport.width),
-            Dock::Left => panels.left.size,
-            Dock::Right => panels.right.size,
-        };
-        let wide = layout(width) == LogLayout::Wide;
-        // What the hand left the two outer columns at, given the room.
-        let (branches_width, details_width) = crate::log_layout::columns(width, panels.columns);
+        let geometry = self.log_geometry();
+        let wide = geometry.wide;
+        let (branches_width, details_width) = (geometry.branches, geometry.details);
         let detail = self.render_opened_commit(wide, details_width, window, cx);
         // **The note stands in for the commits and for nothing else.**
         // A word that matches no commit says so where the commits are;
@@ -250,18 +238,8 @@ impl Root {
         let columns = if wide {
             root.flex_row()
                 .child(self.render_branches(branches_width, cx))
-                .child(self.render_column_grip(Column::LogBranches, cx))
                 .child(list)
-                .child(self.render_column_grip(Column::LogDetails, cx))
-                .child(detail.unwrap_or_else(|| {
-                    div()
-                        .flex_none()
-                        .w(px(details_width))
-                        .border_l_1()
-                        .border_color(rgb(theme.surface.divider))
-                        .child(self.tree_note(Text::LogSelectCommit, None))
-                        .into_any_element()
-                }))
+                .children(detail)
                 .into_any_element()
         } else {
             root.flex_col()
@@ -314,6 +292,13 @@ impl Root {
                         .child(reason.clone())
                 }))
                 .child(columns)
+                .child(super::overlay_viewport::measure(state.viewport.clone(), cx))
+                .when(wide, |log| {
+                    log.child(self.render_column_grip(Column::LogBranches, branches_width, cx))
+                })
+                .when(wide && details_width > 0., |log| {
+                    log.child(self.render_column_grip(Column::LogDetails, details_width, cx))
+                })
                 .into_any_element(),
         )
     }
@@ -342,8 +327,6 @@ impl Root {
             .flex_none()
             .w(px(width))
             .overflow_y_scroll()
-            .border_r_1()
-            .border_color(rgb(theme.surface.divider))
             .py(theme::space::CARD_GAP)
             .px(theme::space::TREE_INSET)
             // *All Branches* — the scope the log starts in. It has a
@@ -733,15 +716,16 @@ impl Root {
                 .into_any_element(),
         };
 
-        let message_height = self.panels().columns.message;
+        let message_height = self.log_geometry().message;
 
         Some(
             div()
                 .id("log-detail")
+                .relative()
                 .flex_none()
                 .flex()
                 .flex_col()
-                .when(wide, |this| this.w(px(width)).h_full().border_l_1())
+                .when(wide, |this| this.w(px(width)).h_full())
                 .when(!wide, |this| {
                     this.max_h(theme::space::LOG_DETAIL).border_t_1()
                 })
@@ -850,7 +834,7 @@ impl Root {
                         )
                         .child(files),
                 )
-                .child(self.render_column_grip(Column::LogMessage, cx))
+                .child(self.render_column_grip(Column::LogMessage, message_height, cx))
                 .child(
                     div()
                         .id("log-detail-message")

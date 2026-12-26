@@ -929,33 +929,47 @@ impl Root {
             }))
     }
 
-    /// The border between two columns of a tool.
-    ///
-    /// The same three pixels as `render_grip`, and the same two gestures:
-    /// drag to size, double click to put it back where the design system
-    /// had it. Drawn by the tool that has the columns.
+    /// The line lies on the boundary; the hit area overlaps both neighbours.
     pub(crate) fn render_column_grip(
         &self,
         column: Column,
+        distance: f32,
         cx: &mut Context<Root>,
     ) -> gpui::AnyElement {
-        // The message's border lies across the column rather than down
-        // it: it sets a height, and a hand reaching for it comes from
-        // above or below.
         let across = column == Column::LogMessage;
-
-        // Nothing is drawn: the columns' own dividers are the border, and
-        // the cursor is what says it can be dragged — 2026-09-18, when the
-        // patina that lit under the hand was taken off every handle.
+        let offset = px(distance - GRIP_REACH / 2.);
+        let ink = if across {
+            crate::theme::card_outline(self.theme)
+        } else {
+            rgb(self.theme.surface.divider)
+        };
+        let active = self.theme.accent.patina;
         div()
             .id(column.grip_id())
             .debug_selector(move || column.grip_id().into())
-            .flex_none()
+            .absolute()
+            .occlude()
+            .group("log-grip")
             .flex()
             .items_center()
             .justify_center()
-            .when(!across, |grip| grip.w(px(GRIP_REACH)).h_full())
-            .when(across, |grip| grip.h(px(GRIP_REACH)).w_full())
+            .map(|grip| match column {
+                Column::LogBranches => grip.left(offset).top_0().w(px(GRIP_REACH)).h_full(),
+                Column::LogDetails => grip.right(offset).top_0().w(px(GRIP_REACH)).h_full(),
+                Column::LogMessage => grip.bottom(offset).left_0().h(px(GRIP_REACH)).w_full(),
+            })
+            .child(
+                div()
+                    .bg(ink)
+                    .group_hover("log-grip", move |s| s.bg(rgb(active)))
+                    .map(|line| {
+                        if across {
+                            line.h(px(1.)).w_full()
+                        } else {
+                            line.w(px(1.)).h_full()
+                        }
+                    }),
+            )
             .cursor(if across {
                 CursorStyle::ResizeUpDown
             } else {

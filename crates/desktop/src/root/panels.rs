@@ -257,6 +257,37 @@ impl Root {
         cx.notify();
     }
 
+    pub(crate) fn log_preferences(&self) -> guild_session::project_state::LogPreferences {
+        self.active_project
+            .and_then(|p| self.log_views.get(&p).copied())
+            .unwrap_or_else(|| self.panels().columns.into())
+    }
+
+    pub(crate) fn log_geometry(&self) -> crate::log_layout::Geometry {
+        let log = self.log().expect("a mounted Log");
+        crate::log_layout::Geometry::new(
+            log.viewport.get(),
+            self.settings.ui_font_size / crate::scale::BASE_UI_FONT_SIZE,
+            self.log_preferences(),
+            log.opened.is_some(),
+        )
+    }
+
+    pub(crate) fn save_log_view(&self, id: guild_session::ProjectId) {
+        let (Some(project), Some(view)) = (self.desk.project(id), self.log_views.get(&id)) else {
+            return;
+        };
+        let Some(mut state) = guild_session::project_state::load_for_change(&project.path) else {
+            return;
+        };
+        if state.log != Some(*view) {
+            state.log = Some(*view);
+            if let Err(error) = guild_session::project_state::save(&project.path, &state) {
+                tracing::warn!(%error,"could not save Git Log preferences");
+            }
+        }
+    }
+
     /// Take hold of a border inside a tool.
     pub(crate) fn grab_column(
         &mut self,
@@ -264,18 +295,19 @@ impl Root {
         at: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.column_drag = Some(column);
+        self.column_drag = self.active_project.map(|id| (id, column));
         self.drag_from = Some(at);
         cx.notify();
     }
 
-    /// Follow the pointer while one of them is being dragged, measured
-    /// against where the pointer was last seen — `drag_panel`'s reason.
     pub(crate) fn drag_column(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        let (Some(column), Some(from)) = (self.column_drag, self.drag_from) else {
+        let (Some((id, column)), Some(from)) = (self.column_drag, self.drag_from) else {
             return;
         };
-        // A height is dragged down the screen and a width across it.
+        if self.active_project != Some(id) || self.log().is_none() {
+            self.stop_dragging(cx);
+            return;
+        }
         let moved = if column == Column::LogMessage {
             f32::from(at.y - from.y)
         } else {
@@ -285,30 +317,36 @@ impl Root {
             return;
         }
         self.drag_from = Some(at);
-        self.with_panels(|panels| match column {
-            Column::LogBranches => panels.columns.resize_branches(moved),
-            Column::LogDetails => panels.columns.resize_details(moved),
-            Column::LogMessage => panels.columns.resize_message(moved),
-        });
+        let mut view = self.log_preferences();
+        self.log_geometry().drag(&mut view, column, moved);
+        self.log_views.insert(id, view);
         cx.notify();
     }
 
-    /// Put one of them back where the design system put it.
     pub(crate) fn reset_column(&mut self, column: Column, cx: &mut Context<Self>) {
+        let Some(id) = self.active_project else {
+            return;
+        };
+        let mut view = self.log_preferences();
         let fresh = guild_session::Columns::default();
-        self.with_panels(|panels| match column {
-            Column::LogBranches => panels.columns.branches = fresh.branches,
-            Column::LogDetails => panels.columns.details = fresh.details,
-            Column::LogMessage => panels.columns.message = fresh.message,
-        });
+        match column {
+            Column::LogBranches => view.branches = fresh.branches,
+            Column::LogDetails => view.details = fresh.details,
+            Column::LogMessage => view.message = fresh.message,
+        }
+        self.log_views.insert(id, view);
+        self.save_log_view(id);
         cx.notify();
     }
 
     /// The hand let go of the border.
     pub(crate) fn stop_dragging(&mut self, cx: &mut Context<Self>) {
         let panel = self.dragging.take().is_some();
-        let column = self.column_drag.take().is_some();
-        if panel || column {
+        let column = self.column_drag.take();
+        if let Some((id, _)) = column {
+            self.save_log_view(id);
+        }
+        if panel || column.is_some() {
             self.drag_from = None;
             cx.notify();
         }

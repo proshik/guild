@@ -31,8 +31,6 @@ impl Root {
         branches: Option<f32>,
         cx: &mut Context<Root>,
     ) -> gpui::AnyElement {
-        let theme = self.theme;
-
         div()
             .flex_none()
             .flex()
@@ -43,8 +41,6 @@ impl Root {
                     .flex_none()
                     .w(px(width))
                     .px(theme::space::TREE_PADDING)
-                    .border_r_1()
-                    .border_color(rgb(theme.surface.divider))
                     .child(self.render_branch_field(cx))
             }))
             .child(

@@ -51,6 +51,7 @@ pub(crate) enum Typing {
 
 /// One project's log as the window holds it.
 pub(crate) struct LogState {
+    pub viewport: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
     pub epoch: u64,
     pub navigation: Option<Navigation>,
     pub navigation_error: Option<String>,
@@ -120,6 +121,7 @@ impl Root {
         self.logs.insert(
             project,
             LogState {
+                viewport: Default::default(),
                 epoch: 0,
                 navigation: None,
                 navigation_error: None,

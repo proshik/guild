@@ -1,0 +1,58 @@
+---
+id: GLD-102
+title: Resize, rearrange and copy from Git Log
+kind: feature
+status: backlog
+priority: 2
+component: desktop
+depends_on: []
+touches:
+  - crates/desktop/src/log_layout.rs
+  - crates/desktop/src/root/log*
+  - crates/desktop/src/view/log*
+  - crates/desktop/src/view/menu/*
+  - crates/desktop/src/root/panels.rs
+  - crates/desktop/src/view/panels.rs
+  - crates/desktop/src/theme/*
+  - crates/desktop/src/i18n/*
+  - crates/session/src/project_state.rs
+  - docs/design-system.md
+  - scripts/penpot-tokens.py
+harness: any
+reviews: {spec: 0, code: 1}
+created: "2026-12-26"
+---
+
+## Goal
+
+Make room for history, the changed files or the message without fighting an invisible saved width. Copy an exact passage without opening a diff or changing commits.
+
+## Acceptance
+
+- [ ] With saved widths 200 and 320 in a 700-point Log, dragging the visible 140-point branch edge left by two immediately shows 138. At either limit reversing moves immediately. Scale and container changes, release outside and double-click reset work on all three edges. A 9-point target adds no space to its 1-point line.
+- [ ] When a project reopens it remembers sizes and four independent visibility choices. Legacy state opens. No selection reserves no details space, and changing scope or losing a selection cannot strand the user without history. The last available pane stays.
+- [ ] In the bottom dock one toolbar lines up the searches, three filters and Files count/tree actions. History starts with ancestry and ends with refs, date and author. The message has its own ground, full-width rule, hash copy action, subject, wrapped body and metadata. Narrow docks retain filters and the Panels menu. Keyboard navigation, folding, multi-selection and empty results still work.
+- [ ] Dragging across displayed branch, history, tree or message text selects a Unicode fragment; Cmd+C and Copy selection copy that fragment, including hard line breaks. Clicks and modifier clicks still select or open. Escape, focus, data and project changes cannot leave stale copy targets. Text fields own editing; file selection still copies paths when there is no fragment.
+
+## Design
+
+Use the approved [Git Log proposals](https://design.penpot.app/#/workspace?team-id=7b7d55f9-965b-8000-8008-f839b2bb5db1&file-id=42288968-6e5e-808d-8008-fc91921f4a36&page-id=f8703b5a-600a-8013-8008-faa7b6c797d7): Selected commit, Before selection, Reading a long message, Branches and files, Narrow dock · Panels menu. Keep the existing dock head, menu engine and virtual history. Measure the Log itself, not the window; separate preferred visibility from available panes. Preserve window-wide dock and Push settings, with a project override only for Log. Use GPUI's shaped text and capture path rather than estimating glyph widths or mounting an editor per cell.
+
+## Plan
+
+- [x] Pin the stuck drag in a production Root fixture. Share the visible layout between drawing and dragging; store project sizes and visibility, with legacy fallback. The 700-point case uses a side dock: the window minimum prevents a 714-point frame from being a reliable test of a 700-point bottom dock.
+- [ ] Exercise visibility and filter access; implement the responsive dock, toolbars, history and details, including EN/RU strings and measures.
+- [ ] Exercise fragment gestures, then implement selection, copy and invalidation. Compare isolated native fixtures with the approved views, update §6.13 and Unreleased, and run the workspace checks.
+- [ ] Record any lasting decisions or state that none arose.
+
+## Checks
+
+Run targeted session, layout and isolated GPUI regressions, a background native preview and `just check` with disposable state and no global hooks. Use GPUI's private test clipboard for copy assertions, never the person's pasteboard.
+
+## Limits / non-goals
+
+No new Git actions, dependencies, Console or Push behavior, publication or Penpot changes. Library promotion follows integration.
+
+## Context
+
+`view/log.rs`, `view/log_filters.rs`, `root/log.rs`, `root/panels.rs`, `session/src/project_state.rs`, `docs/design-system.md` §6.13.

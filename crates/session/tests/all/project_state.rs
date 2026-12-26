@@ -796,6 +796,27 @@ fn the_push_files_column_starts_at_its_width_and_clamps() {
     assert_eq!(read.push_files, Columns::PUSH_FILES);
 }
 
+#[test]
+fn log_preferences_survive_a_project_save_without_moving_push() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut state = serde_json::from_str::<ProjectState>(
+        r#"{
+        "log": {"branches":138,"details":320,"message":104,"hide_history":true,"hide_files":true}
+    }"#,
+    )
+    .unwrap();
+    state.panels.columns.push_files = 438.;
+    project_state::save(folder.path(), &state).unwrap();
+    flush();
+    let loaded = project_state::load(folder.path());
+    assert_eq!(loaded.panels.columns.push_files, 438.);
+    let wire = serde_json::to_value(loaded).unwrap();
+    assert_eq!(wire["log"]["branches"], 138.);
+    assert_eq!(wire["log"]["hide_history"], true);
+    assert_eq!(wire["log"]["hide_files"], true);
+    assert_eq!(wire["log"]["hide_message"], false);
+}
+
 /// A file written by M8.3.1 has no columns at all, and reads back with
 /// the design system's — the field is new, not missing.
 #[test]

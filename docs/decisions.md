@@ -912,8 +912,9 @@ here; the comment beside the citation carries the rule it names.
       workflows, Git, file/editor service or new permission bypass. The
       local-only Claude IDE adapter preserves decision 27 without opening
       a server port or exposing the IDE to remote clients.
-    - In server mode the server also owns shared local LSP processes and
-      mediates one authoritative document stream per URI. Desktop keeps
+    - Until GLD-100, Desktop owns local LSP even in server mode. After that
+      slice, the server owns shared local LSP processes and mediates one
+      authoritative document stream per URI. Desktop keeps
       buffers, providers and disk writes under decision 25. ACP agents are
       a separate server-owned session kind; ACP terminates at the server,
       which projects Guild events and offers no ACP filesystem capability.

@@ -3,9 +3,9 @@ id: GLD-100
 title: Host and share local language-server processes in session-server mode
 kind: feature
 status: backlog
-priority: 3
+priority: 4
 component: server
-depends_on: [GLD-011, GLD-013]
+depends_on: [GLD-011, GLD-013, GLD-110]
 touches:
   - crates/server/**
   - crates/session/src/**
@@ -25,9 +25,11 @@ Keep a language server's index through ordinary local Desktop reattach and
 share it between windows of the same state directory. Implement the [LSP
 contract](GLD-010-session-server-design.md#domain-routing): the session server
 owns a bounded process and a mediated LSP connection; Desktop owns buffers,
-configuration, disk writes and providers. Keep standalone unchanged. Until
-this task, language servers stay with the Desktop window in both modes
-(GLD-010, 2026-11-30).
+configuration, disk writes and providers. Use the working Desktop-owned
+local LSP path immediately before this migration as the baseline, with
+matched projects, servers and builds for the comparison. Desktop still
+owns LSP after terminal backend retirement; this task comes last and
+blocks neither the local default change nor that retirement.
 
 ## Acceptance
 
@@ -56,7 +58,11 @@ this task, language servers stay with the Desktop window in both modes
       the current source's, THEN it cannot mark that buffer. Use a
       qualified versioned push or request-scoped pull path; otherwise
       report diagnostics unavailable for that server. Do not count this as
-      parity if standalone supplies diagnostics.
+      parity if the Desktop-owned baseline supplies diagnostics.
+- [ ] WHEN the same supported project and language server are exercised before
+      and after the move THEN document sync, diagnostics, navigation, progress,
+      cancellation and cleanup retain the Desktop-owned behavior in addition
+      to the new sharing and reattach guarantees.
 
 ## Checks
 
@@ -67,8 +73,9 @@ this task, language servers stay with the Desktop window in both modes
   put late versioned and unversioned diagnostics on the same process's
   pipe after a document handover and reopen, then send one with the current
   version. Test any qualified pull path with a superseding edit in flight.
-- `just check`; verify an isolated local Desktop reconnect with the stand-in.
-  Keep notices/status in the existing surface; if a visible design changes,
+- `just check`; compare the same local project in isolated builds before and
+  after the migration and verify reconnect with the stand-in. Keep
+  notices/status in the existing surface; if a visible design changes,
   follow the Penpot approval process before coding. Add the Unreleased line.
 
 ## Limits / non-goals

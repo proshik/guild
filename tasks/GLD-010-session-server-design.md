@@ -121,6 +121,26 @@ slice, not the default change or removal. Settings format, routing and UX
 remain design work; this agreed requirement does not close the design or
 consume its spec review.
 
+#### Local parity follow-up (2026-12-26)
+
+The [Plan](#plan) gives the one recommended local work order, from lifetime
+and managed CLI discovery through the remaining parity work, qualification,
+the default change and retirement. `depends_on` records hard prerequisites,
+not every sequencing recommendation. Do not run slices with overlapping
+`touches` in parallel. The new cards describe proposed checks and gates, not
+approvals to change the default, retire an owner, publish or run paid tests.
+
+**Board preflight.** GLD-012's implementation is in main at `d3f3a38`, but
+there is no `Task: GLD-012` trailer in that revision's first-parent history.
+Before auto-starting its dependants, check how the board resolves this and
+agree how to account for it separately. Do not treat implementation evidence
+as a board status override.
+
+Desktop-owned LSP must keep working throughout the transition. Moving the
+LSP processes is last, after embedded terminal retirement; it is not a gate
+for the default change or retirement. The extra-client/remote and ACP lines
+in the Plan do not block the local switch.
+
 ## Design questions
 
 The dated answers and choices intentionally left to later slices are in the
@@ -314,15 +334,16 @@ GLD-013, GLD-015 and GLD-016 respectively, not new decisions here.
   installed bundle must defer or stop every live server from that bundle
   with explicit confirmation for the work each would end. A state-directory
   lease or the Desktop's exit is not evidence about the whole installation
-  (the [current swap](../scripts/swap-guild.sh#L62) waits only for the Desktop
-  PID *(code)*). Coordinate starts and swaps by canonical installation,
-  across state directories and accounts using it. Use a gate outside the
-  replaced bundle: each server holds a shared launch lease through cleanup
-  and exit; the installer needs the exclusive side through revalidation,
-  swap and any recovery. A delayed launch must revalidate the installation
-  before taking ownership. If another user or an untracked instance cannot
-  be accounted for, defer; do not treat a partial census as quiescence. An
-  ordinary compatible Desktop relaunch is not a swap and can attach to
+  (the [installation gate](../crates/session/src/update/installation.rs#L105)
+  checks live holders and clean-stop witnesses *(code)*). Coordinate starts
+  and swaps by canonical installation, across state directories and accounts
+  using it. Use a gate outside the replaced bundle: each server holds a
+  shared launch lease through cleanup and exit; the installer needs the
+  exclusive side through revalidation, swap and any recovery. A delayed
+  launch must revalidate the installation before taking ownership. If
+  another user or an untracked instance cannot be accounted for, defer;
+  do not treat a partial census as quiescence. An ordinary compatible
+  Desktop relaunch is not a swap and can attach to
   the live server. Preserve the mode sidecar and standalone install path.
   Version skew is not a reason to stop an owner or use the other backend.
   No rolling helper upgrades or handoff of live processes; the parity and
@@ -351,8 +372,8 @@ base this design is written against.
   truncating spare rows on a clone. These are not proposed wire sizes.
 - **Guild state:** the restored grid has no OSC 133 marks, OSC 7 cwd or OSC
   7501 root record; they live in
-  [ShellState](../crates/desktop/src/terminal/shell_state.rs#L23) and its
-  [ordered normalizer](../crates/desktop/src/terminal/semantic.rs#L54)
+  [ShellState](../crates/terminal/src/terminal/shell_state.rs#L27) and its
+  [ordered normalizer](../crates/terminal/src/terminal/semantic.rs#L76)
   *(code)*. An explicit sidecar projection of prompt/input/output/end and
   exit status round-tripped exactly in 33 bytes for one command in history.
   That is a rendered view of the marks, not restoration of `ShellState`.
@@ -387,7 +408,7 @@ modes, not a full VTE parser. Client-dependent effects (such as clipboard
 or a bell) use explicitly scoped live events, never replayed merely by
 applying a snapshot. Only the server sends PTY replies. No client display
 queue controls the PTY reader; the reader currently waits for event capacity
-([reader](../crates/desktop/src/terminal/emulator.rs#L686)) *(code)*, so
+([reader](../crates/terminal/src/terminal/emulator.rs#L948)) *(code)*, so
 GLD-011 separates local owner processing from remote delivery.
 
 `terminal.screen.v1` is a validated Guild projection of the active surface
@@ -564,8 +585,8 @@ fallback. The fallback for a missing baseline is a new rendered snapshot.
   Verify end-to-end workflow parity while the appropriate window is
   attached before changing the default.
 - **Local IDE.** `CLAUDE_CODE_SSE_PORT` is a launch env value
-  ([launch](../crates/desktop/src/terminal/view/mod.rs#L1993)) and the current
-  [adapter](../crates/desktop/src/ide/server.rs#L103) binds `127.0.0.1`
+  ([server launch](../crates/server/src/terminals.rs#L462)) and the
+  [adapter](../crates/ide/src/server.rs#L80) binds `127.0.0.1`
   *(code)*.
   Keep that protocol in a private, bundled adapter run with the local server,
   not inside `guild-server` or the macOS menu helper. It is the only legacy
@@ -656,8 +677,8 @@ fallback. The fallback for a missing baseline is a new rendered snapshot.
   previously shown diagnostics when their text is superseded. GLD-100
   qualifies each shipped language server for versioned push or a supported
   pull path tied to the document lease and version; otherwise report
-  diagnostics unavailable, not guessed. Missing coverage where standalone
-  has diagnostics remains a parity blocker. No persistent server editor
+  diagnostics unavailable, not guessed. Missing coverage relative to the
+  Desktop-owned baseline blocks that LSP migration. No persistent server editor
   buffer, filesystem service, remote LSP or competing launch for the same
   key. Command discovery can use a typed launch description from the current
   [language table](../crates/desktop/src/highlight.rs#L21) *(code)*, separate
@@ -735,15 +756,39 @@ libraries or claims that their terminals implement Guild's features.
   model library. Its exact use and wire traffic in Rider/Gateway were not
   verified; there is no reason here to introduce its model runtime.
 
+Rollout follow-up (2026-12-26; source and contract comparison, not runtime
+verification):
+
+- **Herdr** *(ext)*: [bounded controls, pending state and one render slot](https://github.com/herdrdev/herdr/blob/fc0f99a5c54e40e60270c4f91c20ebaef03bb924/src/server/client_transport.rs#L396-L465)
+  and [boot/projection/base checks](https://github.com/herdrdev/herdr/blob/fc0f99a5c54e40e60270c4f91c20ebaef03bb924/src/server/render_stream.rs#L244-L266)
+  inform Guild's slow-subscriber and resync tests. Do not adopt its
+  [live handoff](https://github.com/herdrdev/herdr/blob/fc0f99a5c54e40e60270c4f91c20ebaef03bb924/src/server/handoff.rs#L183-L227).
+- **agterm** *(ext)*: the [pending-close journal](https://github.com/umputun/agterm/blob/1740d4c448711c2e7247af22f68b219385bf8c84/agtermCore/Sources/AgtermServerKit/PendingCloseJournal.swift#L60-L74)
+  suggests testing interrupted closes, not adopting undo or kill behavior.
+  The [spawn pacer](https://github.com/umputun/agterm/blob/1740d4c448711c2e7247af22f68b219385bf8c84/agtermCore/Sources/agtermCore/SpawnPacer.swift)
+  and patches for [soft wraps](https://github.com/umputun/agterm/blob/1740d4c448711c2e7247af22f68b219385bf8c84/scripts/zmx-patches/0014-keep-soft-wraps.patch),
+  [wrap edges on partial erase](https://github.com/umputun/agterm/blob/1740d4c448711c2e7247af22f68b219385bf8c84/scripts/zmx-patches/0015-soft-wrap-edges.patch#L37-L56)
+  and [output drain on exit](https://github.com/umputun/agterm/blob/1740d4c448711c2e7247af22f68b219385bf8c84/scripts/zmx-patches/0007-drain-output-on-exit.patch)
+  point to cold-start pressure and final-screen regressions to check in Guild.
+- **Superlogical Rex** *(ext)*: public server source was not found; compare
+  only the official contracts for [session restore](https://superlogical.com/rex/docs/features/session-restore),
+  [program resume](https://superlogical.com/rex/docs/build/program-resume)
+  and the [server API](https://superlogical.com/rex/docs/automate/server-api).
+  A resume hint is not launch authority. For Guild, distinguish a live
+  attachment from a saved screen or qualified stopped continuation; do not
+  copy automatic respawn or add network endpoints.
+
 ## Plan
 
 These are ordered implementation slices, not changes to make in this
-architecture-only worktree. Each slice starts with a failing test against
-its Acceptance, runs targeted and integration checks to green, and is a
-separate local commit and merge. The person agreed to this order on
-2026-11-30. Keep the terminal owner independent of GPUI, use isolated
-runtime state for live checks, and agree changes to the plan here rather
-than coding around the contract.
+architecture-only worktree. Each implementation slice starts with a failing
+test against its Acceptance, runs targeted checks and `just check` to green,
+and is a separate local commit and merge. The terminal core and initial
+rollout were agreed on 2026-11-30; the local parity follow-up below is dated
+2026-12-26. Keep the terminal owner independent of GPUI and use isolated
+runtime state for live checks. Get Penpot approval before coding visible
+changes and add an Unreleased changelog line for user-visible changes.
+Agree changes to the plan rather than coding around the contract.
 
 - [ ] **GLD-008 → GLD-009: portable terminal core.** Untangle then move the
       existing core without behavior changes. Keep current PTY ownership,
@@ -763,45 +808,60 @@ than coding around the contract.
       Compare release throughput, latency and memory to
       the embedded owner before proceeding. The GLD-011 card names the
       entry points and checks; it ships no new TUI, SSH, ACP or LSP client.
-- [ ] **GLD-012 → GLD-013: runtime parity and lifetime.** Move managed
-      harness/identity, hook admission, status, job receipts and overlays to
-      the owner, with the separate local IDE adapter. Prove no repeated
-      managed launch or lost/repeated notification across view reattach.
-      Add keep-running and the same-bundle accessory; verify reopen on the
-      same boot, expiry/Stop, signed bundle and idle-sleep assertion. Any
-      visible change follows Penpot approval in its implementation slice.
-- [ ] **GLD-014 → GLD-015: common API and input rights.** Move `guild` to
-      the common API without changing public command output. Verify qualified
-      window routing, headless refusals and attached workflow parity against
-      the same guarded Git/receipt path; prove no replay on a lost reply.
-      Add several observers and explicit handover; fence the old writer
-      generation including in-flight paste and disconnect.
-- [ ] **GLD-016 → GLD-065 → GLD-066 → GLD-067: new clients and remote.**
-      Ship a local TUI first. Add SSH stdio bridge and CLI/TUI transport,
-      then the separate machine window, then the cross-machine waiting list.
-      Test a wrong boot, missing capability, host/key failure and a dropped
-      stream without auto-relaunch or input transfer. Check aliases and
-      repeated snapshots do not double-count a wait. Never route remote paths
-      or commands into the local editor, IDE or Git.
-- [ ] **GLD-013 → GLD-100, and GLD-018 → GLD-099: runtime slices beside the
-      client line.** After GLD-013, prove local LSP keeps the same process
-      across a reattach, sends one initialize, is reaped 60 seconds after the
-      last project window leaves even with keep-running on, and isolates
-      conflicting document versions. Once GLD-018 qualifies an adapter and
-      GLD-015 defines input rights, prove ACP projection, reconnect and
-      permission settlement with a stand-in in GLD-099. The GLD-018 design
-      must file the local Desktop, TUI and `guild` client slices, dependent
-      on GLD-099 and their respective client bases. They consume Guild
-      events and use the same input fence, not ACP. Neither ACP Chat nor
-      SSH gates current-feature parity.
-- [ ] **Rollout gates and lasting decisions.** Prove parity in real work
-      and ordinary updates, including LSP, attached workflow, responsiveness
-      and return to standalone, before proposing a separate default-change
-      task. Keep standalone until a separate retirement decision after stable
-      updates. The lasting rules of this design are already
-      [decision 61](../docs/decisions.md), written with it; a slice that
-      finds one wrong reports the revision here rather than coding around
-      it.
+- [ ] **[GLD-012](GLD-012-session-server-agents-and-jobs.md): managed runtime.**
+      Move managed harness/identity, hook admission, status, job receipts and
+      overlays to the owner, with the separate local IDE adapter. Prove no
+      repeated managed launch or lost/repeated notification across reattach.
+- [ ] **Local rollout work order (2026-12-26).** After the board preflight
+      above, take these cards in order. The order is a recommendation where
+      a card does not declare the preceding slice as a hard dependency.
+    1. [GLD-013](GLD-013-session-server-keep-running.md): keep-running and
+       the same-bundle accessory. Verify same-boot reopen, expiry/Stop,
+       signed bundle and idle-sleep assertion.
+    2. [GLD-014](GLD-014-common-api-gui-and-cli.md): common API and endpoint
+       discovery inside a managed agent. Verify attached deeds and workflow,
+       fresh headless refusals and lost replies without replay. GLD-013 and
+       GLD-014 both depend on GLD-012; GLD-013 first is the work order.
+    3. [GLD-103](GLD-103-server-managed-launch-parity.md): managed Desktop
+       launch, submit and recovery parity.
+    4. [GLD-104](GLD-104-server-dock-shells-and-run.md): Terminal dock and Run.
+    5. [GLD-105](GLD-105-server-layout-reconciliation.md): reconcile runtime
+       inventory and saved layout across interrupted launch, close and reopen.
+    6. [GLD-106](GLD-106-server-native-terminal-fidelity.md): prove native
+       terminal fidelity on reattach.
+    7. [GLD-107](GLD-107-server-release-performance.md): close the release
+       performance and capacity gaps.
+    8. [GLD-111](GLD-111-server-cold-restoration.md): restore saved local
+       sessions after a clean end without pretending the prior boot lives.
+    9. [GLD-112](GLD-112-installation-gate-qualification.md): qualify the
+       installation-wide gate across accounts and permission boundaries.
+    10. [GLD-108](GLD-108-local-server-parity-qualification.md): qualify in
+        real work, across ordinary updates and rollback, with Desktop LSP
+        working throughout. A PASS is evidence, not permission to switch.
+    11. [GLD-109](GLD-109-local-server-default.md): separately approve changing
+        the default; keep standalone as a working explicit rollback.
+    12. [GLD-110](GLD-110-retire-embedded-terminal-backend.md): separately
+        approve retirement after stable updates with the new default.
+- [ ] **Extra clients and ACP, separate from the local rollout.**
+    - GLD-015 adds several observers and explicit handover; fence the old
+      writer generation, including in-flight paste and disconnect.
+      GLD-016 ships a local TUI first; GLD-065 → GLD-066 → GLD-067 add SSH
+      stdio bridging, the separate machine window and the waiting list.
+      Test version skew, dropped streams and aliases without auto-relaunch,
+      input transfer, double counting or local routing of remote deeds.
+    - Once GLD-018 qualifies an adapter and GLD-015 defines input rights,
+      GLD-099 proves ACP projection, reconnect and permission settlement
+      with a stand-in. GLD-018 must file the local Desktop, TUI and `guild`
+      client slices, dependent on GLD-099 and their respective client bases.
+      They consume Guild events and use the same input fence, not ACP.
+- [ ] **[GLD-100](GLD-100-server-lsp-runtime.md): move local LSP last.** After
+      GLD-110, prove process reuse across reattach, one initialize, 60-second
+      last-project expiry independent of keep-running and isolation of
+      conflicting document versions. Compare with the existing Desktop-owned
+      LSP path; the migration is not a gate for the local switch or retirement.
+- [ ] **Lasting decisions.** The lasting rules of this design are already in
+      [decision 61](../docs/decisions.md), written with it. A slice that finds
+      a rule wrong reports the revision here rather than coding around it.
 
 ## Checks
 

@@ -38,6 +38,27 @@ the caller — becomes the server's.
       only to the qualified local Desktop; for a fresh request without it,
       return `WindowRequired` before a reservation or effect. No headless
       git or workflow.
+- [ ] WHEN the bundled `guild` runs inside a server-managed agent with no
+      manually supplied `GUILD_SOCKET` THEN it discovers and qualifies the
+      endpoint for that session's state directory, preserving caller
+      provenance. Replace the Desktop while the agent stays alive; the same
+      agent's next invocation reaches the same server and, for window deeds,
+      only the qualified replacement Desktop. A bogus endpoint, a genuine
+      endpoint for another state directory, or one from a stale owner/boot
+      grants no authority and receives no mutation. No fallback to ambient
+      Desktop sockets or another state directory.
+- [ ] WHEN the bundled `guild` runs inside an ordinary server-owned shell
+      without an exported `GUILD_SOCKET` THEN `guild status` reaches the
+      correct state directory before and after Desktop replacement. The
+      shell does not inherit a managed agent's privileges.
+- [ ] WHEN that managed caller uses `guild session new`, simple `guild session resume
+      SESSION`, `guild worktree create NAME --from-file PATH`, `guild agent
+      send`, or a supported attached workflow command THEN the visible
+      result, target and CLI output match Standalone, including input and
+      provenance refusals. A fresh window deed while detached returns
+      `WindowRequired` with no effect; a lost reply from an already admitted
+      deed is resolved by its receipt or reported unknown, never replayed
+      or reclassified as a fresh `WindowRequired`.
 - [ ] WHEN a client subscribes THEN it receives a snapshot with a sequence
       number and every change after it, in order; WHEN it reconnects with its
       last sequence number THEN it receives what it missed, or a new snapshot
@@ -78,7 +99,13 @@ the caller — becomes the server's.
   path and headless refusals. Drop the control link after a successful
   write but before its reply, retry before and after the original Desktop
   rejoins, and separately lose that Desktop entirely. Assert no repeated
-  git, spawn or external review. No live provider is needed.
+  git, spawn, input or external review.
+- Run the bundled CLI from a managed stand-in and an ordinary shell in an
+  isolated Desktop and state directory, without exporting `GUILD_SOCKET`.
+  Run the commands above on both backends; on Server, repeat after Desktop
+  replacement. Exercise fresh requests while detached and after a lost reply;
+  include a second state directory with a real endpoint and fixtures for
+  bogus and stale endpoints. No live provider is needed.
 - `just check` (`guild-cli` still links only `guild-session` and
   `serde_json`, or `just boundaries` is updated deliberately, with the reason
   in decisions).
@@ -99,6 +126,12 @@ the caller — becomes the server's.
 
 - Today provenance is the `GUILD_SESSION` value looked up by the window with
   the 0600 socket as the outer gate ([caller
-  resolution](../crates/desktop/src/root/command.rs#L1701)) *(code)*.
+  resolution](../crates/desktop/src/root/command.rs#L1779)) *(code)*.
+- GLD-012 owns managed runtimes, identity, hooks, jobs and overlays. This
+  task owns the CLI endpoint and routing, not a replacement implementation.
+  The managed spawn path deliberately [removes `GUILD_SOCKET`](../crates/server/src/terminals.rs#L526-L534)
+  *(code)*; exporting the old Desktop socket is not a discovery test. The
+  earlier [ordinary-shell check](GLD-011-session-server-terminals.md#L672)
+  failed before and after reconnect; the same CLI worked outside the shell.
 - `docs/decisions.md` — decision 35 (provenance).
 - GLD-010's protocol.

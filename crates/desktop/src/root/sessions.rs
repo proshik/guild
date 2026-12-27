@@ -25,125 +25,144 @@ impl Root {
         settings
     }
 
-    /// Take from the live views what must survive a tab closing.
-    ///
-    /// **On the watch loop's clock, never in `render`.** It was called at
-    /// the top of every frame, and it read session views and updated
-    /// every terminal — which GPUI records as the window depending on
-    /// them, so any tab's output redrew the whole window, the tabs nobody
-    /// could see included. A read outside a draw ties nothing. What a
-    /// terminal runs in front is asked on the terminal's own clock now,
-    /// and the window hears of it through `terminal::facts`.
+    /// Only one transcript batch can own offsets at a time. A replacement
+    /// runtime may legitimately inherit both the tab and the conversation.
     pub(crate) fn sync_from_views(&mut self, cx: &mut Context<Root>) {
-        let changed = self.probe_terminal_turns();
-
-        // Whether a finished turn has been seen is the board's question
-        // since M5.10, and `poll_status` asks it for every kind of tab.
-
-        // A topic, a turn or a cost is drawn — by the strip, the agents
-        // list, the status bar — and nothing else redraws for it now that
-        // this is off the frame.
-        if changed {
-            self.save();
-            cx.notify();
-        }
+        self.probe_in(paths::claude_projects_dir(), cx);
     }
 
-    /// Notice that a terminal tab has had a turn.
-    ///
-    /// A turn is visible from the transcript file, because the pty's output is
-    /// characters. Checked while work is going on rather than at closing:
-    /// closing is sometimes a crash, and then the session would look empty
-    /// and be forgotten.
-    pub(crate) fn probe_terminal_turns(&mut self) -> bool {
-        let projects = paths::claude_projects_dir();
-        let mut turns = Vec::new();
-        let mut spending = Vec::new();
-        let mut names = Vec::new();
-
-        for tab in &mut self.tabs {
-            // Every terminal pane of the tab — M12.8: a split tab watches
-            // one session per pane.
-            let terminals: Vec<SessionId> = tab
-                .bodies()
-                .filter_map(|body| match body {
-                    Body::Terminal { session, .. } => Some(*session),
-                    _ => None,
+    fn probe_in(&mut self, projects: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self.transcript_probe.is_some() {
+            return;
+        }
+        let mut requests = Vec::new();
+        let now = Instant::now();
+        for _ in 0..self.tabs.len() {
+            self.probe_cursor %= self.tabs.len();
+            let tab = &mut self.tabs[self.probe_cursor];
+            self.probe_cursor += 1;
+            if now.duration_since(tab.last_probe) < PROBE {
+                continue;
+            }
+            tab.last_probe = now;
+            for body in tab.bodies() {
+                let Body::Terminal { session, view, .. } = body else {
+                    continue;
+                };
+                let Some(record) = self.desk.session(*session).filter(|s| s.runs.is_claude())
+                else {
+                    continue;
+                };
+                requests.push((
+                    view.entity_id(),
+                    *session,
+                    record.transcript_offset,
+                    !record.had_turn,
+                    record.topic.is_none(),
+                    record.server_admission,
+                    record.server_runtime.clone(),
+                    self.transcript_paths.get(session).cloned(),
+                ));
+            }
+            // Keep a split tab together; resume the round at the next tab.
+            if requests.len() >= 16 {
+                break;
+            }
+        }
+        if requests.is_empty() {
+            return;
+        }
+        self.transcript_probe = Some(cx.spawn(async move |root, cx| {
+            let replies = cx
+                .background_executor()
+                .spawn(async move {
+                    requests
+                        .into_iter()
+                        .filter_map(
+                            |(
+                                view,
+                                session,
+                                offset,
+                                need_turn,
+                                need_topic,
+                                admission,
+                                runtime,
+                                cached,
+                            )| {
+                                let path = cached.filter(|path| path.is_file()).or_else(|| {
+                                    transcript::path(&projects, &session.to_string())
+                                })?;
+                                let turn = need_turn && transcript::conversation_at(&path);
+                                let topic = need_topic.then(|| transcript::name(&path)).flatten();
+                                let usage = transcript::usage_since(&path, offset)
+                                    .filter(|(_, next)| *next != offset);
+                                Some((
+                                    view, session, offset, admission, runtime, turn, topic, usage,
+                                    path,
+                                ))
+                            },
+                        )
+                        .collect::<Vec<_>>()
                 })
-                .collect();
-            if terminals.is_empty() {
-                continue;
-            }
-            // The throttle applies to every terminal tab. It used to be
-            // tangled with `had_turn`, which stopped the polling for good
-            // the moment a turn was seen — right for that question, wrong
-            // for spending, which keeps arriving afterwards.
-            if tab.last_probe.elapsed() < PROBE {
-                continue;
-            }
-            for session in terminals {
-                let Some(record) = self.desk.session(session) else {
-                    continue;
-                };
-                tab.last_probe = Instant::now();
-                if record.runs.harness() != Some(guild_session::HarnessKind::Claude) {
-                    continue;
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.transcript_probe = None;
+                if replies.is_empty() {
+                    return;
                 }
-
-                let id = session.to_string();
-
-                if !record.had_turn && transcript::has_conversation(&projects, &id) {
-                    turns.push(session);
-                }
-
-                // Read only what was appended. A transcript reaches
-                // megabytes, and this runs every couple of seconds per
-                // open tab.
-                let Some(path) = transcript::path(&projects, &id) else {
-                    continue;
-                };
-
-                // Until the conversation has a name — and only until
-                // then: `transcript::name` answers a `/rename` or
-                // `claude`'s own `aiTitle` when the file has one, and the
-                // person's first words when it does not. This runs every
-                // couple of seconds and the `user` record comes before
-                // the `ai-title`, so a live tab usually settles on the
-                // first words, and a title written after them does not
-                // reach it. The start screen's rows read the titles
-                // fresh.
-                if record.topic.is_none()
-                    && let Some(topic) = transcript::name(&path)
+                let live: std::collections::HashSet<_> = root
+                    .tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .filter_map(|body| match body {
+                        Body::Terminal { view, session, .. } => Some((view.entity_id(), *session)),
+                        _ => None,
+                    })
+                    .collect();
+                let mut changed = false;
+                for (view, session, offset, admission, runtime, turn, topic, usage, path) in replies
                 {
-                    names.push((session, topic));
+                    let Some(record) = root.desk.session(session) else {
+                        continue;
+                    };
+                    if !live.contains(&(view, session))
+                        || !record.open
+                        || record.server_runtime != runtime
+                        || record.server_admission != admission
+                        || record.transcript_offset != offset
+                    {
+                        continue;
+                    }
+                    root.transcript_paths.insert(session, path);
+                    let turn = turn && !record.had_turn;
+                    if record.topic.is_none()
+                        && let Some(topic) = topic
+                    {
+                        root.desk.name_session(session, topic);
+                        changed = true;
+                    }
+                    if turn {
+                        root.desk.mark_turn(session);
+                        changed = true;
+                    }
+                    if let Some((usage, next)) = usage {
+                        root.desk.record_usage(session, usage, next);
+                        changed = true;
+                    }
                 }
-
-                if let Some((usage, offset)) =
-                    transcript::usage_since(&path, record.transcript_offset)
-                    && offset > record.transcript_offset
-                {
-                    spending.push((session, usage, offset));
+                if changed {
+                    root.write();
+                    cx.notify();
                 }
-            }
-        }
-
-        let changed = !turns.is_empty() || !spending.is_empty() || !names.is_empty();
-        for (id, topic) in names {
-            self.desk.name_session(id, topic);
-        }
-        for id in turns {
-            self.desk.mark_turn(id);
-        }
-        for (id, usage, offset) in spending {
-            self.desk.record_usage(id, usage, offset);
-        }
-        changed
+            });
+        }));
     }
 
     /// Put away the session a closing tab or pane was watching, and
     /// remember it with `area` — where it was closed from — so that
     /// `cmd-shift-t` brings it back there (M12.8).
     pub(crate) fn retire_session(&mut self, id: SessionId, area: Option<guild_session::AreaId>) {
+        self.transcript_paths.remove(&id);
         self.started_as.retain(|_, now| *now != id);
         if self
             .desk
@@ -283,5 +302,81 @@ impl Root {
             .flat_map(crate::Tab::bodies)
             .filter(|body| matches!(body, Body::Terminal { .. }))
             .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::view::{Look, open_job};
+    use gpui::{AppContext, TestAppContext};
+    #[gpui::test]
+    fn late_transcript_reply_cannot_charge_a_new_offset(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let repo = projects.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut desk = guild_session::Desk::default();
+        let project = desk.open_in(desk.active_workspace(), &repo);
+        let seat = guild_session::Seat {
+            project,
+            workspace: desk.active_workspace(),
+        };
+        let mut record = guild_session::SessionRecord::new(
+            "fixture".into(),
+            seat,
+            repo.clone(),
+            guild_session::Runs::Claude(guild_session::SessionMode::Terminal),
+        );
+        record.transcript_offset = 4096;
+        let session = desk.add_session(record);
+        let root = cx.new(|cx| Root::diagnostic(desk, dir.path().into(), cx));
+        let contents = concat!(
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":21}}}"#,
+            "\n"
+        );
+        std::fs::write(repo.join(format!("{session}.jsonl")), contents).unwrap();
+        root.update(cx, |r, cx| {
+            let mut cmd = portable_pty::CommandBuilder::new("/bin/sleep");
+            cmd.arg("30");
+            let view = open_job(
+                cmd,
+                &repo,
+                Look::of(&Default::default(), Default::default()),
+                cx,
+            )
+            .unwrap();
+            let facts = view.read(cx).facts().clone();
+            r.adopt(
+                seat,
+                project,
+                Body::Terminal {
+                    session,
+                    view,
+                    facts,
+                },
+                cx,
+            );
+            r.tabs[0].last_probe = Instant::now() - PROBE;
+            r.probe_in(projects.clone(), cx);
+            r.desk.record_usage(session, Default::default(), 4097);
+        });
+        cx.run_until_parked();
+        assert!(!root.read_with(cx, |r, _| r.desk.session(session).unwrap().had_turn));
+        for _ in 0..2 {
+            root.update(cx, |r, cx| {
+                r.tabs[0].last_probe = Instant::now() - PROBE;
+                r.probe_in(projects.clone(), cx);
+            });
+            cx.run_until_parked();
+            root.read_with(cx, |r, _| {
+                let record = r.desk.session(session).unwrap();
+                assert!(record.had_turn);
+                assert_eq!(record.transcript_offset, contents.len() as u64);
+                assert_eq!(record.usage.input_tokens, 21);
+            });
+        }
+        guild_session::flush();
     }
 }

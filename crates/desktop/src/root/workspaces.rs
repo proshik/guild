@@ -7,6 +7,9 @@ use guild_session::{ProjectId, Seat, WorkspaceId};
 use crate::Root;
 use crate::actions::{NextWorkspace, PreviousWorkspace};
 
+#[cfg(test)]
+mod responsiveness;
+
 impl Root {
     pub(crate) fn workspace_refusal(&self, refusal: guild_session::Refused) -> String {
         match refusal {
@@ -152,6 +155,10 @@ impl Root {
             }
         }
         self.restored_workspaces.remove(&id);
+        self.saved_strips
+            .get_mut()
+            .retain(|seat, _| seat.workspace != id);
+        self.prepared_seats.retain(|seat, _| seat.workspace != id);
         self.restored_moved_seats
             .retain(|seat| seat.workspace != id);
         self.active_workspace = self.desk.active_workspace();
@@ -194,8 +201,7 @@ impl Root {
         // are now, not as the last save heard them — M12.8: `store_tabs`
         // reads both from the stage.
         self.note_front();
-        self.store_tabs();
-        self.store_expanded();
+        self.store_front();
         self.sidebar_speed = None;
         self.sidebar_speed_revealed = None;
         self.active_workspace = workspace;
@@ -204,8 +210,8 @@ impl Root {
         self.put_fields_away();
         self.restore_tabs(cx);
         self.come_back();
-        self.save();
-        self.rebuild_menu(cx);
+        self.forge_reconcile();
+        self.save_front();
         cx.notify();
         true
     }
@@ -235,7 +241,7 @@ impl Root {
         self.desk.look_at(Some(seat.project), self.active_session());
         self.come_back();
         self.unfold_group_of(seat.project);
-        self.save();
+        self.save_front();
         cx.notify();
         true
     }
@@ -284,7 +290,7 @@ impl Root {
             // other pane of the tab already in front (12.2).
             self.focusing_front = true;
             self.active_tab = Some(tab);
-            self.save();
+            self.save_front();
             cx.notify();
             return true;
         }

@@ -489,7 +489,7 @@ impl Root {
                                         root.active_tab = Some(id);
                                         // The one in front is part of the state: a
                                         // restart shows it.
-                                        root.save();
+                                        root.save_front();
                                         // **And it takes the keys.** The press gave
                                         // them to the root, whose own focus tracking
                                         // wins where nothing focusable was pressed,
@@ -524,7 +524,7 @@ impl Root {
                                             root.tab_landing = None;
                                             root.note_place(cx);
                                             root.active_tab = Some(id);
-                                            root.save();
+                                            root.save_front();
                                             root.refocus(window, cx);
                                         }),
                                         move |cx| {

@@ -220,6 +220,8 @@ impl Root {
         // The state writer's thread cannot show a notice; this loop asks
         // it, so a failing disk is still seen rather than only logged.
         if let Some((path, reason)) = guild_session::take_failure() {
+            self.checkpoint.invalidate();
+            self.saved_strips.get_mut().clear();
             let text = format!(
                 "{} ({}: {reason})",
                 self.ui().text(crate::i18n::Text::NoticeStateNotSaved),

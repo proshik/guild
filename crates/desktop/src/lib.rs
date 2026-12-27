@@ -130,9 +130,24 @@ pub mod workspaces;
 /// cancelled to ask them again. M5.11's decision 20.
 pub fn quit(cx: &mut gpui::App) {
     if !root::server::quit_after_backend_cleanup(cx) {
-        system::allow_termination();
-        cx.quit();
+        flush_then_quit(cx);
     }
+}
+
+// AppKit's terminate: need not return through main. The GPUI shutdown
+// callback has only 200 ms, less than a backlog of synced project writes.
+fn flush_then_quit(cx: &mut gpui::App) {
+    let flush = cx
+        .background_executor()
+        .spawn(async { guild_session::flush() });
+    cx.spawn(async move |cx| {
+        flush.await;
+        cx.update(|cx| {
+            system::allow_termination();
+            cx.quit();
+        });
+    })
+    .detach();
 }
 
 pub use root::server::DesktopStartup;
@@ -181,6 +196,12 @@ pub struct Root {
     /// The tabs below hold only what cannot be saved — live processes and
     /// views.
     desk: Desk,
+    checkpoint: guild_session::persist::Checkpoint,
+    saved_strips: std::cell::RefCell<std::collections::HashMap<Seat, root::tabs::SavedStrip>>,
+    prepared_seats: std::collections::HashMap<Seat, std::sync::Arc<guild_session::ProjectState>>,
+    transcript_probe: Option<gpui::Task<()>>,
+    probe_cursor: usize,
+    transcript_paths: std::collections::HashMap<SessionId, PathBuf>,
     /// Workspace whose seats are currently drawn.
     active_workspace: WorkspaceId,
     /// The trackpad gesture over the sidebar, measured and classified by
@@ -1189,7 +1210,13 @@ impl Root {
         let settings = Store::<Settings>::new(paths::settings_file())
             .load()
             .unwrap_or_default();
-        let mut root = Self::from_state(settings, load_desk(), cx);
+        Self::start(settings, PreparedDesk::read(), cx)
+    }
+
+    /// Consume the same startup snapshot that supplied the recent-project menu.
+    pub fn start(settings: Settings, prepared: PreparedDesk, cx: &mut Context<Self>) -> Self {
+        let mut root =
+            Self::from_prepared(settings, prepared, root::isolation::Policy::Production, cx);
         root.start_ide(cx);
         root.start_hooks(
             root::server::modes(cx).0 == Some(guild_session::server::local::Mode::Standalone),
@@ -1200,16 +1227,36 @@ impl Root {
 
     // State construction is separate from process/socket startup so panel behavior
     // can be exercised with an in-memory desk and disposable projects.
+    #[cfg(test)]
     fn from_state(settings: Settings, desk: Desk, cx: &mut Context<Self>) -> Self {
         Self::from_state_with_policy(settings, desk, root::isolation::Policy::Production, cx)
     }
 
+    #[cfg(any(test, feature = "native-preview"))]
     fn from_state_with_policy(
         settings: Settings,
-        mut desk: Desk,
+        desk: Desk,
         integrations: root::isolation::Policy,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::from_prepared(
+            settings,
+            PreparedDesk {
+                desk,
+                projects: Default::default(),
+            },
+            integrations,
+            cx,
+        )
+    }
+
+    fn from_prepared(
+        settings: Settings,
+        prepared: PreparedDesk,
+        integrations: root::isolation::Policy,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let PreparedDesk { mut desk, projects } = prepared;
         network::publish(&settings.network);
         // First-run windows also need a real workspace to own an asynchronous clone.
         // Persisted desks already pass through this normalization.
@@ -1262,14 +1309,30 @@ impl Root {
         let mut in_front = None;
         let mut log_views = std::collections::HashMap::new();
         for project in desk.projects() {
-            let state = guild_session::project_state::load(&project.path);
+            let state = projects.get(&project.id).cloned().unwrap_or_else(|| {
+                std::sync::Arc::new(guild_session::project_state::load(&project.path))
+            });
             if let Some(view) = state.log {
                 log_views.insert(project.id, view);
             }
             if Some(project.id) == active_project {
                 in_front = Some(state.panels.clone());
             }
-            commands.insert(project.id, state.commands);
+            commands.insert(project.id, state.commands.clone());
+        }
+        let mut prepared_seats = std::collections::HashMap::new();
+        for w in desk.workspaces() {
+            for &project in &w.projects {
+                if let Some(state) = projects.get(&project) {
+                    prepared_seats.insert(
+                        Seat {
+                            workspace: w.id,
+                            project,
+                        },
+                        state.clone(),
+                    );
+                }
+            }
         }
         // **The panels are the window's since M12.2**, and a layout that
         // lived in a project's file is not thrown away: the project in
@@ -1302,6 +1365,12 @@ impl Root {
 
             settings,
             desk,
+            checkpoint: Default::default(),
+            saved_strips: Default::default(),
+            prepared_seats,
+            transcript_probe: None,
+            probe_cursor: 0,
+            transcript_paths: Default::default(),
             active_workspace,
             workspace_swipe: swipe::Detector::default(),
             workspace_swipe_epoch: std::time::Instant::now(),
@@ -1697,6 +1766,33 @@ impl Root {
             .and_then(Tab::session)
     }
 
+    fn save_front(&mut self) {
+        self.note_front();
+        self.desk
+            .look_at(self.active_project, self.active_session());
+        if self.pending_workspace_move.is_some()
+            || !self.desk.recovering_workspace_receipt().is_empty()
+        {
+            self.save();
+            return;
+        }
+        self.write_placement();
+        self.store_front();
+    }
+
+    fn write_placement(&mut self) {
+        let global = self.integrations.state_dir().join("workspace.json");
+        if self.pending_workspace_move.is_some()
+            || !self.desk.recovering_workspace_receipt().is_empty()
+            || !matches!(
+                self.checkpoint.navigation(&mut self.desk, &global),
+                Ok(true)
+            )
+        {
+            self.write();
+        }
+    }
+
     fn save(&mut self) {
         // Nearly every change of the tab in front ends here, whichever
         // path made it — a click, a jump, a reopen into another project —
@@ -1732,10 +1828,11 @@ impl Root {
             .is_some_and(|pending| pending.publishing)
             || !self.desk.recovering_workspace_receipt().is_empty()
         {
+            self.checkpoint.invalidate();
             guild_session::persist::save_checkouts(&mut self.desk);
             return;
         }
-        if let Err(err) = guild_session::persist::save(
+        if let Err(err) = self.checkpoint.save(
             &mut self.desk,
             &self.integrations.state_dir().join("workspace.json"),
         ) {
@@ -2053,6 +2150,23 @@ impl Root {
     }
 }
 
+/// Startup state read before the application event loop takes the main thread.
+pub struct PreparedDesk {
+    /// Global placement and the sessions of all readable seats.
+    pub desk: Desk,
+    projects: std::collections::HashMap<ProjectId, std::sync::Arc<guild_session::ProjectState>>,
+}
+impl PreparedDesk {
+    /// Keep the layouts from the first read until each seat is restored or changed.
+    pub fn read() -> Self {
+        let mut projects = std::collections::HashMap::new();
+        let desk = read_desk(|id, state| {
+            projects.insert(id, std::sync::Arc::new(state));
+        });
+        Self { desk, projects }
+    }
+}
+
 /// Read the state, migrating the old one if needed.
 ///
 /// The format changed: it used to be a flat list of sessions, now it is
@@ -2060,12 +2174,15 @@ impl Root {
 /// one appears — otherwise a person's sessions would vanish on upgrade,
 /// and vanish silently.
 pub fn load_desk() -> Desk {
+    read_desk(|_, _| {})
+}
+fn read_desk(loaded: impl FnMut(ProjectId, guild_session::ProjectState)) -> Desk {
     let current = paths::workspace_file();
     if current.exists() {
         // The global file plus every project's own. A file still in the
         // old format carries its sessions here, and they move to their
         // projects on the next save.
-        return guild_session::persist::load(&current);
+        return guild_session::persist::load_with_projects(&current, loaded);
     }
 
     let legacy = paths::legacy_sessions_file();

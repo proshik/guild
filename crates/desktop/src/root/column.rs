@@ -753,6 +753,9 @@ impl Root {
             self.move_scratches(old, new, cx);
 
             let individually_restored = self.restored_moved_seats.remove(&old);
+            self.saved_strips.get_mut().remove(&old);
+            self.prepared_seats.remove(&old);
+            self.prepared_seats.remove(&new);
             if source_restored || individually_restored {
                 if !target_restored {
                     self.restored_moved_seats.insert(new);

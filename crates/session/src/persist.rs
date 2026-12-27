@@ -14,6 +14,7 @@
 //! which were recent, which one was last looked at — and each project keeps
 //! its own sessions beside itself, in `<project>/.guild/`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::desk::Desk;
@@ -29,6 +30,15 @@ use crate::{ProjectId, WorkspaceId, project_group::ProjectGroupId};
 /// own projects on the next save, which happens on the first change. There
 /// is no separate migration step to forget to run.
 pub fn load(global: &Path) -> Desk {
+    load_with_projects(global, |_, _| {})
+}
+
+/// Yield the matching project snapshots from the same read that restored the desk.
+/// The sessions themselves have already been taken into the desk.
+pub fn load_with_projects(
+    global: &Path,
+    mut loaded: impl FnMut(ProjectId, crate::ProjectState),
+) -> Desk {
     let mut desk: Desk = Store::new(global.to_path_buf()).load().unwrap_or_default();
     // Seats the global file carries whole: read, wherever their folder is.
     let read_away = std::mem::take(&mut desk.read_away);
@@ -86,18 +96,23 @@ pub fn load(global: &Path) -> Desk {
         // A record whose project has been forgotten would be invisible and
         // unreachable, so the project it was found beside is the one it
         // belongs to.
-        desk.absorb_sessions(state.sessions.into_iter().filter_map(|mut session| {
-            session.project = id;
-            if session.workspace.is_nil() {
-                session.workspace = first?;
-            }
-            // A seat the global file carries whole has nothing to add
-            // from here: a record here and not there was removed.
-            (holders.contains(&session.workspace)
-                && !whole.contains(&session.workspace)
-                && !carried.iter().any(|kept| kept.id == session.id))
-            .then_some(session)
-        }));
+        desk.absorb_sessions(std::mem::take(&mut state.sessions).into_iter().filter_map(
+            |mut session| {
+                session.project = id;
+                if session.workspace.is_nil() {
+                    session.workspace = first?;
+                }
+                // A seat the global file carries whole has nothing to add
+                // from here: a record here and not there was removed.
+                (holders.contains(&session.workspace)
+                    && !whole.contains(&session.workspace)
+                    && !carried.iter().any(|kept| kept.id == session.id))
+                .then_some(session)
+            },
+        ));
+        if read_it {
+            loaded(id, state);
+        }
     }
 
     desk.absorb_sessions(carried);
@@ -115,20 +130,23 @@ pub fn load(global: &Path) -> Desk {
 /// away, or a file that will not read, leaves its seats unread: [`save`]
 /// keeps their records on disk.
 pub fn read_unread(desk: &mut Desk) {
+    let mut unread = HashMap::<ProjectId, Vec<WorkspaceId>>::new();
+    for holder in desk.workspaces() {
+        for &project in &holder.projects {
+            if !desk.loaded.contains(&Seat {
+                workspace: holder.id,
+                project,
+            }) {
+                unread.entry(project).or_default().push(holder.id);
+            }
+        }
+    }
     let waiting: Vec<_> = desk
         .projects()
-        .filter_map(|project| {
-            let seats: Vec<_> = desk
-                .holders(project.id)
-                .into_iter()
-                .filter(|&workspace| {
-                    !desk.loaded.contains(&Seat {
-                        workspace,
-                        project: project.id,
-                    })
-                })
-                .collect();
-            (!seats.is_empty()).then(|| (project.id, project.path.clone(), seats))
+        .filter_map(|p| {
+            unread
+                .remove(&p.id)
+                .map(|seats| (p.id, p.path.clone(), seats))
         })
         .collect();
     for (id, path, seats) in waiting {
@@ -168,9 +186,21 @@ pub fn read_unread(desk: &mut Desk) {
 
 /// Materialize a prepared transfer only after the desk has committed it.
 pub fn resolve_seat_move(desk: &Desk, state: &mut project_state::ProjectState) {
+    let receipt = state
+        .prepared_seat_move
+        .as_ref()
+        .and_then(|p| desk.seat_move_receipts.get(&p.project))
+        .copied();
+    resolve_receipt(receipt, state);
+}
+
+pub(crate) fn resolve_receipt(
+    receipt: Option<uuid::Uuid>,
+    state: &mut project_state::ProjectState,
+) {
     let Some(prepared) = state
         .prepared_seat_move
-        .take_if(|prepared| desk.seat_move_receipts.get(&prepared.project) == Some(&prepared.id))
+        .take_if(|prepared| receipt == Some(prepared.id))
     else {
         return;
     };
@@ -391,21 +421,90 @@ pub fn settle_workspace_move(
 /// file at the first save.
 pub fn save(desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
     let global_state = save_checkouts(desk);
-    Store::new(global.to_path_buf()).save_soon(&global_state)
+    Store::new(global.to_path_buf()).save_owned(global_state)
+}
+
+/// The fallback is part of every subsequent placement, even if no checkout
+/// changed. Only a full save may retire it after a successful read and write.
+#[derive(Default)]
+pub struct Checkpoint {
+    previous: HashMap<ProjectId, SavedRecords>,
+    fallback: Option<Fallback>,
+}
+
+struct Fallback {
+    records: Vec<crate::SessionRecord>,
+    away: Vec<(WorkspaceId, ProjectId)>,
+}
+
+struct SavedRecords {
+    holders: Vec<WorkspaceId>,
+    records: Vec<crate::SessionRecord>,
+}
+
+impl Checkpoint {
+    /// Save changed checkout records and remember global recovery ownership.
+    pub fn save(&mut self, desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
+        let snapshot = collect(desk, Some(&mut self.previous));
+        self.fallback = Some(Fallback {
+            records: snapshot.sessions().cloned().collect(),
+            away: snapshot.read_away.clone(),
+        });
+        Store::new(global.to_owned()).save_owned(snapshot)
+    }
+
+    /// Save placement alone. False requests the first full snapshot or a late read.
+    pub fn navigation(&self, desk: &mut Desk, global: &Path) -> Result<bool, StoreError> {
+        let Some(Fallback { records, away }) = &self.fallback else {
+            return Ok(false);
+        };
+        if let Some(project) = desk.active_project()
+            && !desk.loaded.contains(&Seat {
+                project,
+                workspace: desk.active_workspace(),
+            })
+        {
+            return Ok(false);
+        }
+        let mut state = desk.placement();
+        state.absorb_sessions(records.iter().cloned());
+        state.read_away.clone_from(away);
+        Store::new(global.to_owned()).save_owned(state)?;
+        Ok(true)
+    }
+
+    /// Discard comparisons after a transfer or an asynchronous write failure.
+    pub fn invalidate(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Save checkout-owned records without publishing a workspace snapshot.
 pub fn save_checkouts(desk: &mut Desk) -> Desk {
-    read_unread(desk);
-    let desk = &*desk;
-    let mut global_state = desk.clone();
-    let sessions = global_state.take_sessions();
+    collect(desk, None)
+}
 
+fn collect(desk: &mut Desk, mut previous: Option<&mut HashMap<ProjectId, SavedRecords>>) -> Desk {
+    read_unread(desk);
+    let mut global_state = desk.placement();
+    let mut by_root = HashMap::<ProjectId, Vec<&crate::SessionRecord>>::new();
+    for record in desk.sessions() {
+        by_root.entry(record.project).or_default().push(record);
+    }
+    let mut owners = HashMap::<ProjectId, Vec<WorkspaceId>>::new();
+    for holder in desk.workspaces() {
+        for &project in &holder.projects {
+            owners.entry(project).or_default().push(holder.id);
+        }
+    }
     let mut homeless = Vec::new();
     global_state.read_away.clear();
+    if let Some(cache) = previous.as_mut() {
+        cache.retain(|id, _| owners.contains_key(id));
+    }
     for project in desk.projects() {
-        let holders = desk.holders(project.id);
-        let read: Vec<_> = holders
+        let holders = owners.remove(&project.id).unwrap_or_default();
+        let read: HashSet<_> = holders
             .iter()
             .copied()
             .filter(|&workspace| {
@@ -415,28 +514,37 @@ pub fn save_checkouts(desk: &mut Desk) -> Desk {
                 })
             })
             .collect();
+        let sessions = by_root.remove(&project.id).unwrap_or_default();
         // Whenever a root's records go to the global file instead of its
         // own — its folder away, or its file refusing the write — what
         // this run read of it goes there whole, and is said to be: the
         // next run takes those seats from there, not from the older file.
-        let whole = read.iter().map(|&workspace| (workspace, project.id));
-        if !project.path.is_dir() {
-            global_state.read_away.extend(whole);
-            homeless.extend(
-                sessions
-                    .iter()
-                    .filter(|session| session.project == project.id)
-                    .cloned(),
-            );
-            continue;
+        let whole = holders
+            .iter()
+            .filter(|w| read.contains(w))
+            .map(|&workspace| (workspace, project.id));
+        if let Some(cache) = previous.as_mut() {
+            if cache.get(&project.id).is_some_and(|saved| {
+                saved.holders == holders && saved.records.iter().eq(sessions.iter().copied())
+            }) && read.len() == holders.len()
+                && project.path.is_dir()
+            {
+                continue;
+            }
+            cache.remove(&project.id);
         }
+        let Some(mut state) = project_state::load_for_change(&project.path) else {
+            global_state.read_away.extend(whole);
+            homeless.extend(sessions.into_iter().cloned());
+            continue;
+        };
         let mine: Vec<_> = sessions
             .iter()
-            .filter(|session| session.project == project.id && holders.contains(&session.workspace))
+            .copied()
+            .filter(|s| holders.contains(&s.workspace))
             .cloned()
             .collect();
-
-        let mut state = project_state::load(&project.path);
+        let replaced: HashSet<_> = mine.iter().map(|r| r.id).collect();
         resolve_seat_move(desk, &mut state);
         // Only replace records owned by seats this run has read. Records of
         // a workspace which stopped holding this root stay on disk: adding
@@ -446,7 +554,7 @@ pub fn save_checkouts(desk: &mut Desk) -> Desk {
         state.sessions.retain(|session| {
             !read.contains(&session.workspace)
                 && !desk.removed.contains(&session.id)
-                && !mine.iter().any(|replacement| replacement.id == session.id)
+                && !replaced.contains(&session.id)
         });
         state.sessions.extend(mine);
         if let Err(err) = project_state::save(&project.path, &state) {
@@ -458,23 +566,24 @@ pub fn save_checkouts(desk: &mut Desk) -> Desk {
                 tracing::warn!(project = %project.path.display(), %err, "a project's state was not saved");
             }
             global_state.read_away.extend(whole);
-            homeless.extend(
-                sessions
-                    .iter()
-                    .filter(|session| session.project == project.id)
-                    .cloned(),
+            homeless.extend(sessions.into_iter().cloned());
+        } else if let Some(cache) = previous.as_mut()
+            && read.len() == holders.len()
+        {
+            cache.insert(
+                project.id,
+                SavedRecords {
+                    holders,
+                    records: sessions.into_iter().cloned().collect(),
+                },
             );
         }
     }
-
-    // Anything belonging to no open project at all: the same rule again.
-    let open: Vec<_> = desk.projects().map(|project| project.id).collect();
     homeless.extend(
-        sessions
-            .into_iter()
-            .filter(|session| !open.contains(&session.project)),
+        desk.sessions()
+            .filter(|s| by_root.contains_key(&s.project))
+            .cloned(),
     );
-
     global_state.absorb_sessions(homeless);
     // Queued, like each project's file: this runs on every change in the
     // window, and a synced write is not something to wait for there.

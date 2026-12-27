@@ -13,6 +13,79 @@ use guild_session::{
 };
 
 #[test]
+fn an_unread_seat_cannot_replace_a_strip_even_if_its_folder_returns_before_flush() {
+    let dir = temp("absent-layout");
+    let mut desk = guild_session::Desk::default();
+    desk.normalise();
+    let workspace = desk.active_workspace();
+    let project = desk.open_in(workspace, &dir);
+    let seat = guild_session::Seat { workspace, project };
+    let tab = OpenTab::showing(Shows::Settings);
+    let state = ProjectState {
+        tabs: vec![tab.clone()],
+        ..Default::default()
+    };
+    project_state::save(&dir, &state).unwrap();
+    flush();
+    let empty = SavedAreas::one(vec![], None);
+    project_state::save_layout(&desk, seat, empty.clone(), None, Default::default()).unwrap();
+    flush();
+    assert_eq!(
+        project_state::load(&dir).seat(workspace, workspace).tabs,
+        vec![tab]
+    );
+    guild_session::persist::read_unread(&mut desk);
+    project_state::save_layout(&desk, seat, empty, None, Default::default()).unwrap();
+    flush();
+    assert!(
+        project_state::load(&dir)
+            .seat(workspace, workspace)
+            .tabs
+            .is_empty()
+    );
+}
+
+#[test]
+fn layout_updates_compose_across_workspace_and_project_writes() {
+    let dir = temp("pending-layout");
+    let mut desk = guild_session::Desk::default();
+    desk.normalise();
+    let first = desk.active_workspace();
+    let second = desk.add_workspace("second", None).unwrap();
+    let project = desk.open_in(first, &dir);
+    desk.open_in(second, &dir);
+    guild_session::persist::read_unread(&mut desk);
+    let write = |workspace, expanded| {
+        assert!(
+            project_state::save_layout(
+                &desk,
+                guild_session::Seat { workspace, project },
+                SavedAreas::one(vec![OpenTab::showing(Shows::Settings)], Some(0)),
+                expanded,
+                Default::default()
+            )
+            .unwrap()
+        );
+    };
+    write(first, Some(vec!["src".into()]));
+    write(second, Some(vec!["tests".into()]));
+    let mut state = project_state::load_for_change(&dir).unwrap();
+    assert_eq!(state.seat(first, first).active, Some(0));
+    state.sessions.push(session(project, &dir));
+    project_state::save(&dir, &state).unwrap();
+    write(first, None);
+    write(second, None);
+    flush();
+    let saved: ProjectState =
+        serde_json::from_slice(&std::fs::read(dir.join(".guild/state.json")).unwrap()).unwrap();
+    assert_eq!(saved.sessions, state.sessions);
+    for (id, path) in [(first, "src"), (second, "tests")] {
+        assert_eq!(saved.seat(id, first).expanded, vec![PathBuf::from(path)]);
+        assert_eq!(saved.seat(id, first).active, Some(0));
+    }
+}
+
+#[test]
 fn legacy_tabs_become_the_first_workspace_seat_on_write() {
     let first = guild_session::WorkspaceId::new();
     let other = guild_session::WorkspaceId::new();

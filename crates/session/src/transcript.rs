@@ -26,9 +26,11 @@ use std::path::Path;
 /// the file holds nothing but service records. All three mean the same:
 /// `--resume` will return an error.
 pub fn has_conversation(projects_dir: &Path, session_id: &str) -> bool {
-    let Some(path) = path(projects_dir, session_id) else {
-        return false;
-    };
+    path(projects_dir, session_id).is_some_and(|path| conversation_at(&path))
+}
+
+/// Check the already located transcript without a second directory search.
+pub fn conversation_at(path: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
         return false;
     };

@@ -15,7 +15,7 @@ use std::io::Write as _;
 use std::marker::PhantomData;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -127,7 +127,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-impl<T: Default + Serialize + DeserializeOwned + Normalise> Store<T> {
+impl<T: Default + Serialize + DeserializeOwned + Normalise + 'static> Store<T> {
     /// A state file at the given path.
     ///
     /// The path comes from outside rather than being computed here: that
@@ -162,7 +162,10 @@ impl<T: Default + Serialize + DeserializeOwned + Normalise> Store<T> {
     /// reported once per path per run, for [`take_unreadable`] — this is
     /// [`Self::load_reporting`] with the report queued.
     pub fn load(&self) -> Result<T, StoreError> {
-        let (state, report) = self.load_reporting()?;
+        Self::reported(self.load_reporting()?)
+    }
+
+    fn reported((state, report): (T, Option<Unreadable>)) -> Result<T, StoreError> {
         if let Some(report) = report {
             let mut queue = writer().queue.lock().unwrap_or_else(|e| e.into_inner());
             let Queue {
@@ -194,11 +197,23 @@ impl<T: Default + Serialize + DeserializeOwned + Normalise> Store<T> {
         // What is queued for this path but not yet on the disk is the
         // newest state there is: a save is seen by the next load without
         // waiting for the write.
-        if let Some(text) = writer().pending(&self.path)
-            && let Some(state) = Self::parse(&self.path, &text)
-        {
-            return Ok((state, None));
+        if let Some(snapshot) = writer().pending(&self.path) {
+            if let Some(mut state) = snapshot.copy::<T>() {
+                state.normalise();
+                return Ok((state, None));
+            }
+            if let Some(state) = Self::parse(&self.path, &snapshot.encode()?) {
+                return Ok((state, None));
+            }
         }
+        self.load_disk()
+    }
+
+    pub(crate) fn read_base(&self) -> Result<T, StoreError> {
+        Self::reported(self.load_disk()?)
+    }
+
+    fn load_disk(&self) -> Result<(T, Option<Unreadable>), StoreError> {
         let backup = sibling(&self.path, BACKUP);
         let main = match Self::read(&self.path) {
             Read::State(state) => return Ok((state, None)),
@@ -359,25 +374,143 @@ impl<T: Default + Serialize + DeserializeOwned + Normalise> Store<T> {
     ) -> Result<std::sync::mpsc::Receiver<Result<(), StoreError>>, StoreError> {
         let text = serde_json::to_string_pretty(state).map_err(StoreError::Encode)?;
         let (send, receive) = std::sync::mpsc::channel();
-        writer().queue(self.path.clone(), text, Some(send))?;
+        writer().queue(self.path.clone(), |_| Snapshot::Encoded(text), Some(send))?;
         Ok(receive)
     }
 
     /// Write the state without waiting for the disk.
     ///
-    /// The bytes are made here and handed to one writer thread, which
-    /// puts them on the disk the way [`Self::save`] does, in the order
-    /// they came, the latest snapshot of a path winning over an older one
-    /// still queued. Until then a [`Self::load`] of the path answers from
-    /// the queue. This is what the window calls on every change: a
-    /// synced write costs twenty milliseconds on the main thread, and a
-    /// tab switch made two of them. A failure on the thread is kept for
-    /// [`take_failure`], so the window can still say so. Refused, like
-    /// [`Self::save`], for a path this run could not read.
-    pub fn save_soon(&self, state: &T) -> Result<(), StoreError> {
-        let text = serde_json::to_string_pretty(state).map_err(StoreError::Encode)?;
-        writer().queue(self.path.clone(), text, None)
+    /// The typed snapshot is visible immediately. Encoding failures, like
+    /// disk failures, are reported through `take_failure` by the writer.
+    pub fn save_soon(&self, state: &T) -> Result<(), StoreError>
+    where
+        T: Clone + Send + Sync,
+    {
+        self.save_owned(state.clone())
     }
+
+    pub(crate) fn save_owned(&self, state: T) -> Result<(), StoreError>
+    where
+        T: Clone + Send + Sync,
+    {
+        writer().queue(
+            self.path.clone(),
+            |_| Snapshot::Owned(Box::new(state)),
+            None,
+        )
+    }
+}
+
+trait Value: Send + Sync {
+    fn encode(&self) -> Result<String, StoreError>;
+    fn copy(&self) -> Box<dyn std::any::Any>;
+}
+impl<T: Clone + Serialize + Sync + Send + 'static> Value for T {
+    fn encode(&self) -> Result<String, StoreError> {
+        serde_json::to_string_pretty(self).map_err(StoreError::Encode)
+    }
+    fn copy(&self) -> Box<dyn std::any::Any> {
+        Box::new(self.clone())
+    }
+}
+
+enum Snapshot {
+    Encoded(String),
+    Owned(Box<dyn Value>),
+    Layout(Layout),
+}
+
+impl Snapshot {
+    fn encode(&self) -> Result<String, StoreError> {
+        match self {
+            Self::Encoded(text) => Ok(text.clone()),
+            Self::Owned(value) => value.encode(),
+            Self::Layout(layout) => layout.materialize()?.encode(),
+        }
+    }
+    fn copy<T: 'static>(&self) -> Option<T> {
+        let owned = match self {
+            Self::Owned(value) => value.copy(),
+            Self::Layout(layout) => Box::new(layout.materialize().ok()?) as Box<dyn std::any::Any>,
+            Self::Encoded(_) => return None,
+        };
+        owned.downcast::<T>().ok().map(|boxed| *boxed)
+    }
+}
+
+// All patches coalesced during a write share one immutable base. Reloading
+// the file mid-rename could otherwise turn a new patch into an empty project.
+struct LayoutBase {
+    path: PathBuf,
+    prior: Option<Arc<Snapshot>>,
+    state: OnceLock<Result<crate::ProjectState, String>>,
+}
+#[derive(Clone)]
+struct Layout {
+    base: Arc<LayoutBase>,
+    changes:
+        std::collections::BTreeMap<crate::WorkspaceId, Arc<crate::project_state::LayoutChange>>,
+}
+impl Layout {
+    fn materialize(&self) -> Result<crate::ProjectState, StoreError> {
+        let path = &self.base.path;
+        let state = self.base.state.get_or_init(|| {
+            if let Some(snapshot) = &self.base.prior {
+                if let Some(state) = snapshot.copy::<crate::ProjectState>() {
+                    return Ok(state);
+                }
+                return serde_json::from_str(&snapshot.encode().map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string());
+            }
+            let root = path
+                .parent()
+                .and_then(Path::parent)
+                .expect("project state path");
+            if !root.is_dir() {
+                return Err("project folder unavailable".into());
+            }
+            let state = Store::new(path.clone())
+                .read_base()
+                .map_err(|e| e.to_string())?;
+            if !root.is_dir() {
+                return Err("project folder unavailable".into());
+            }
+            Ok(state)
+        });
+        let mut state = state.clone().map_err(|reason| StoreError::NotRead {
+            path: path.clone(),
+            reason,
+        })?;
+        for change in self.changes.values() {
+            change.apply(&mut state);
+        }
+        Ok(state)
+    }
+}
+
+pub(crate) fn layout(
+    path: PathBuf,
+    change: crate::project_state::LayoutChange,
+) -> Result<(), StoreError> {
+    writer().queue(
+        path.clone(),
+        |previous| {
+            let mut layout = match previous.as_deref() {
+                Some(Snapshot::Layout(layout)) => layout.clone(),
+                _ => Layout {
+                    base: Arc::new(LayoutBase {
+                        path,
+                        prior: previous,
+                        state: OnceLock::new(),
+                    }),
+                    changes: Default::default(),
+                },
+            };
+            layout.changes.insert(change.workspace, Arc::new(change));
+            Snapshot::Layout(layout)
+        },
+        None,
+    )
 }
 
 /// What one file held.
@@ -585,7 +718,7 @@ struct Writer {
 type Completion = std::sync::mpsc::Sender<Result<(), StoreError>>;
 struct Pending {
     path: PathBuf,
-    text: String,
+    snapshot: Arc<Snapshot>,
     completions: Vec<Completion>,
 }
 #[derive(Default)]
@@ -627,7 +760,7 @@ impl Writer {
     fn queue(
         &self,
         path: PathBuf,
-        text: String,
+        make: impl FnOnce(Option<Arc<Snapshot>>) -> Snapshot,
         completion: Option<Completion>,
     ) -> Result<(), StoreError> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -641,12 +774,12 @@ impl Writer {
             });
         }
         if let Some(entry) = queue.pending.iter_mut().find(|p| p.path == path) {
-            entry.text = text;
+            entry.snapshot = Arc::new(make(Some(entry.snapshot.clone())));
             entry.completions.extend(completion);
         } else {
             queue.pending.push_back(Pending {
                 path,
-                text,
+                snapshot: Arc::new(make(None)),
                 completions: completion.into_iter().collect(),
             });
         }
@@ -654,20 +787,20 @@ impl Writer {
         Ok(())
     }
 
-    fn pending(&self, path: &Path) -> Option<String> {
+    fn pending(&self, path: &Path) -> Option<Arc<Snapshot>> {
         let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue
             .pending
             .iter()
             .find(|entry| entry.path == path)
-            .map(|entry| entry.text.clone())
+            .map(|entry| entry.snapshot.clone())
     }
 }
 
 fn run() {
     let writer = writer();
     loop {
-        let (path, text, mut completions) = {
+        let (path, snapshot, mut completions) = {
             let mut queue = writer.queue.lock().unwrap_or_else(|e| e.into_inner());
             while queue.pending.is_empty() {
                 queue = writer
@@ -678,11 +811,16 @@ fn run() {
             let entry = &mut queue.pending[0];
             (
                 entry.path.clone(),
-                entry.text.clone(),
+                entry.snapshot.clone(),
                 std::mem::take(&mut entry.completions),
             )
         };
-        let result = write_atomically(&path, &text);
+        let result = snapshot.encode().and_then(|text| {
+            if matches!(snapshot.as_ref(), Snapshot::Layout(_)) {
+                crate::project_state::prepare_layout(&path)?;
+            }
+            write_atomically(&path, &text)
+        });
         let mut queue = writer.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.notices.retain(|(pending, _)| *pending != path);
         if let Err(err) = &result {
@@ -701,7 +839,7 @@ fn run() {
         if queue
             .pending
             .front()
-            .is_some_and(|entry| entry.path == path && entry.text == text)
+            .is_some_and(|entry| entry.path == path && Arc::ptr_eq(&entry.snapshot, &snapshot))
         {
             completions.extend(
                 queue
@@ -710,6 +848,9 @@ fn run() {
                     .expect("the current write")
                     .completions,
             );
+        } else if let Some(next) = queue.pending.pop_front() {
+            // A hot path must not hold up the rest of the desk indefinitely.
+            queue.pending.push_back(next);
         }
         for completion in completions {
             let outcome = result.as_ref().map(|_| ()).map_err(|err| match err {

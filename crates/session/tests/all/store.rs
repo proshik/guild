@@ -26,6 +26,37 @@ struct ProcessSnapshot {
 impl guild_session::store::Normalise for ProcessSnapshot {}
 
 #[test]
+fn queued_encoding_does_not_run_on_the_submitting_thread() {
+    #[derive(Default, Clone, serde::Deserialize)]
+    struct Witness {
+        #[serde(skip)]
+        sender: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
+    }
+    impl guild_session::store::Normalise for Witness {}
+    impl serde::Serialize for Witness {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.sender
+                .as_ref()
+                .unwrap()
+                .send(std::thread::current().id())
+                .unwrap();
+            serializer.serialize_unit()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let path = dir.path().join("snapshot");
+    Store::new(path.clone())
+        .save_soon(&Witness {
+            sender: Some(sender),
+        })
+        .unwrap();
+    guild_session::flush();
+    assert_eq!(std::fs::read(path).unwrap(), b"null");
+    assert_ne!(receiver.try_recv().unwrap(), std::thread::current().id());
+}
+
+#[test]
 fn a_save_leaves_another_writers_scratch_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let foreign = dir.path().join("workspace.json.tmp");

@@ -1614,7 +1614,7 @@ impl Root {
         }
 
         if identity_changed {
-            self.write();
+            self.write_placement();
         }
         // **A worktree removed outside the window is closed by it** — a tool
         // outside Guild removing worktrees left the column drawing rows for

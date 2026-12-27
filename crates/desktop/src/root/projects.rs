@@ -199,7 +199,7 @@ impl Root {
         self.branch_read = None;
         // The active tab becomes one of this project's, not another's.
         self.come_back();
-        self.save();
+        self.save_front();
         cx.notify();
     }
 
@@ -446,6 +446,8 @@ impl Root {
             return;
         }
         self.restored_moved_seats.remove(&seat);
+        self.saved_strips.get_mut().remove(&seat);
+        self.prepared_seats.remove(&seat);
         let holders = self.desk.holders(project);
         let released = holders.len() <= 1;
         let path = self

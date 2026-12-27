@@ -112,6 +112,11 @@ impl DesktopStartup {
         })
     }
 
+    /// Hold the same writer generation until the final state queue has drained.
+    pub fn writer_guard(&self) -> Arc<DesktopWriter> {
+        self.writer.clone()
+    }
+
     /// Install the chosen backend before any restored body can start a process.
     pub fn install(mut self, cx: &mut App) {
         let (worker, error) = match &self.mode {
@@ -277,17 +282,13 @@ pub(crate) fn quit_after_backend_cleanup(cx: &mut App) -> bool {
 fn finish_backend_quit(cx: &mut App) {
     cx.defer(|cx| {
         let Some(finish) = drain_backend(cx) else {
-            crate::system::allow_termination();
-            cx.quit();
+            crate::flush_then_quit(cx);
             return;
         };
         let task = cx.background_executor().spawn(async move { finish() });
         cx.spawn(async move |cx| {
             task.await;
-            cx.update(|cx| {
-                crate::system::allow_termination();
-                cx.quit();
-            });
+            cx.update(crate::flush_then_quit);
         })
         .detach();
     });

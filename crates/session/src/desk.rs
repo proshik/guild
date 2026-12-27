@@ -1094,6 +1094,13 @@ impl Desk {
         self.with_session(id, |session| session.had_turn = true);
     }
 
+    pub(crate) fn placement(&mut self) -> Self {
+        let records = self.take_sessions();
+        let placement = self.clone();
+        self.sessions = records;
+        placement
+    }
+
     /// Take the sessions out, leaving the projects behind.
     ///
     /// For the split between what is written globally and what is written

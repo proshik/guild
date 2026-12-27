@@ -596,8 +596,8 @@ and after Desktop exited. Measured from the request, the IDE exited at
 Desktop. The runtime witness was zero bytes and no test processes remained.
 
 This was a termination request, not Cmd+Q or a click. The Mac was locked
-(Cua reported `screen_locked`); no input was sent. Live gestures, focus,
-Open Guild, Stop server and visual comparison remain unverified.
+(Cua reported `screen_locked`); no input was sent. That trial did not cover
+live gestures, focus, Open Guild, Stop server or visual comparison.
 
 The full `just check` on `33f1ef8` recorded 3,744 passed, 0 failed and
 376 ignored across 28 suites.
@@ -625,8 +625,67 @@ The peer checked every command, sequence and token and saw no replay. In a
 fresh signed copy the bundled Rust server launched the windowless Swift
 probe, which obtained a launch ticket, checked its pending state, inspected
 empty work and received Stop confirmation. The server retired cleanly.
-No Desktop was launched. Reopening the actual menu and exercising Open and
-Stop after the fix still require native verification.
+No Desktop was launched in that protocol check.
+
+### Continued native acceptance and diagnostic corrections (2026-12-27)
+
+The integration owner observed the following in isolated signed trials:
+
+- **Terminal settings (`45d7257`).** The default was 1 minute and the menu
+  offered all five choices. Custom 0 showed validation, disabled Apply and
+  wrote nothing on Enter. Escape restored 1 minute. Selecting Hours then
+  pressing Enter saved 12 hours. Switching to Days did not write until Apply
+  saved 12 days. Never persisted. At window width 1000 the controls wrapped.
+  After the stalled test helper was terminated, the server replaced it on
+  the same boot.
+- **Repeated Open (`6462009`).** Only Desktop was replaced in a fresh signed
+  diagnostic copy; the other five executables matched the bundle. After AX
+  minimized the test window, Open Guild via `AXExtrasMenuBar` restored the
+  same window ID and PID, cleared minimization and returned focus. The
+  server, IDE and helper stayed in place. Both commands were available on
+  reopening the menu. Stop with no work showed the 400 × 148 panel with
+  Cancel focused. Escape closed it without stopping the server, and another
+  Open worked. The invisible helper still held focus 10 s after Escape.
+- **Detached work (`6462009`).** Never was selected in Terminal settings.
+  The Pi stand-in failed its first version check for an undetermined reason;
+  local `--version` reported `99.0.0` and the second launch succeeded without
+  changes. No Pi timeout was adjusted. Fixture witnesses and the server
+  showed Pi Working and Claude Waiting (Question), while the preview showed
+  both idle and had not saved the bindings before quit.
+- **Process and protocol evidence.** After the Mac locked again there was no
+  further UI input. SIGTERM simulated loss of the test Desktop, not Cmd+Q.
+  For over 60 s without Desktop or its writer, `kqueue` showed the same server,
+  IDE, helper and two agents surviving; `pmset` showed one idle sleep assertion.
+  A one-off local Rust `Client::connect_only` verified the peer and boot,
+  original conversations, Working before Waiting and Never. A fixture file
+  advanced Claude to Done. `guarded_stop` rejected revision 28 with both
+  sessions alive, then accepted the fresh revision 29. `kqueue` confirmed
+  all five exits, the assertion disappeared and the runtime witness was empty.
+  This was neither a menu Stop with active work nor UI Open without a window.
+
+**Corrections and checks.** `3bf8d51` limits the additional watch step to the
+manual preview. A GPUI test first saw Idle instead of Working. With a parked
+connection worker it now observes Working, Waiting (Question) and Done on
+successive ticks and reloads the exact binding from disk before quit. It
+checks that no completion acknowledgement is queued, no sound plays and the
+Dock badge stays at zero with external integrations disabled. The production
+status loop is unchanged.
+
+`e83270a` retains the prior running application while the panel changes and
+requests focus back only on explicit dismissal, when the helper is still
+frontmost and the previous application has not terminated. Open discards the
+target. The windowless `MENU_PREVIEW` dismissal check went from zero to one
+activation request for cancellation and none for repeat dismissal, lost focus,
+termination, programmatic discard or a submitted Stop. It uses a counter, not
+OS activation. The seven socket-pair checks and signed Rust/Swift trial passed.
+
+The isolated `just check` on `e83270a` passed: 3,745 passed, 0 failed and
+376 ignored across 28 suites. A separate strict Clippy run with the optional
+`native-policy-probe` feature reported two pre-existing lints in the automated
+preview path (`let_unit_value` and `needless_update`); that path was not edited.
+Native verification of focus return and the corrected preview's live statuses
+and bindings after Open remains outstanding, as do UI Open without Desktop,
+menu Stop with work, Cmd+Q and full visual comparison.
 
 ## Checks
 

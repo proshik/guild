@@ -169,23 +169,25 @@ impl Root {
                 title,
                 Text::PanelLogEmpty,
                 self.render_git_tool(window, cx),
-                // What is being read, when it is not every branch.
-                // Nothing says it otherwise, and a log of one branch
-                // looks exactly like the log of all of them.
-                match self.log_scope() {
-                    crate::git::Scope::All => None,
-                    crate::git::Scope::Head => Some(self.ui().text(Text::LogHead).to_owned()),
-                    crate::git::Scope::Named(name) => Some(name),
-                }
-                .map(|reference| {
-                    div()
-                        .flex_none()
-                        .px(theme::space::CARD_GAP)
-                        .text_size(theme::size::EYEBROW)
-                        .text_color(rgb(self.theme.accent.brass))
-                        .child(reference)
-                        .into_any_element()
-                }),
+                if self.git_face() == guild_session::GitFace::Log {
+                    self.render_log_controls(window, self.git_head_slot(dock), cx)
+                } else {
+                    match self.log_scope() {
+                        crate::git::Scope::All => None,
+                        crate::git::Scope::Head => Some(self.ui().text(Text::LogHead).to_owned()),
+                        crate::git::Scope::Named(name) => Some(name),
+                    }
+                    .map(|reference| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .px(theme::space::CARD_GAP)
+                            .text_size(theme::size::EYEBROW)
+                            .text_color(rgb(self.theme.accent.brass))
+                            .child(reference)
+                            .into_any_element()
+                    })
+                },
             ),
             Some(Tool::Output) => (title, Text::PanelOutputEmpty, self.render_run(cx), None),
             Some(Tool::Terminal) => (
@@ -534,6 +536,10 @@ impl Root {
         let shown = self.tool_shown(dock);
         let menu_open = self.dock_menu_open(dock);
         let head_at = self.dock_head_at.clone();
+        let git = shown == Some(Tool::Git);
+        let slot = git.then(|| self.git_head_slot(dock)).flatten();
+        let tight = slot.is_some()
+            && f32::from(self.side_dock_width(dock)) < self.rem_px(theme::space::LOG_FIELD);
 
         div()
             .relative()
@@ -544,6 +550,7 @@ impl Root {
             .h(theme::space::PANEL_HEAD)
             .pl(theme::space::CARD_PADDING)
             .pr(theme::space::CARD_GAP)
+            .when(tight, |head| head.px(theme::space::STATUS_BUTTON_GAP))
             .text_size(theme::size::EYEBROW)
             .text_color(rgb(theme.text.faint))
             // Where the head itself ended up, for the `⋮`'s menu to hang
@@ -582,6 +589,7 @@ impl Root {
                 div()
                     .flex()
                     .flex_1()
+                    .when(git, |naming| naming.flex_auto().flex_shrink(0.))
                     .min_w_0()
                     .overflow_hidden()
                     .items_center()
@@ -611,6 +619,7 @@ impl Root {
                         // ellipsis rather than mid-word.
                         Some(tool) => div()
                             .id(("dock-title", dock as usize))
+                            .when(tight, |name| name.hidden())
                             .flex_none()
                             .max_w_full()
                             .min_w_0()
@@ -644,9 +653,7 @@ impl Root {
                     .when(shown == Some(Tool::Terminal), |naming| {
                         naming.children(self.render_terminal_panel_tabs(cx))
                     })
-                    .when(shown == Some(Tool::Git), |naming| {
-                        naming.child(self.render_git_tabs(cx))
-                    })
+                    .when(git, |naming| naming.child(self.render_git_tabs(slot, cx)))
                     // The Find tool's searches, a tab each with its cross —
                     // *feign.Contract in Project Files ×*. M8.15.
                     .when(shown == Some(Tool::Find), |naming| {
@@ -929,33 +936,47 @@ impl Root {
             }))
     }
 
-    /// The border between two columns of a tool.
-    ///
-    /// The same three pixels as `render_grip`, and the same two gestures:
-    /// drag to size, double click to put it back where the design system
-    /// had it. Drawn by the tool that has the columns.
+    /// The line lies on the boundary; the hit area overlaps both neighbours.
     pub(crate) fn render_column_grip(
         &self,
         column: Column,
+        distance: f32,
         cx: &mut Context<Root>,
     ) -> gpui::AnyElement {
-        // The message's border lies across the column rather than down
-        // it: it sets a height, and a hand reaching for it comes from
-        // above or below.
         let across = column == Column::LogMessage;
-
-        // Nothing is drawn: the columns' own dividers are the border, and
-        // the cursor is what says it can be dragged — 2026-09-18, when the
-        // patina that lit under the hand was taken off every handle.
+        let offset = px(distance - GRIP_REACH / 2.);
+        let ink = if across {
+            crate::theme::card_outline(self.theme)
+        } else {
+            rgb(self.theme.surface.divider)
+        };
+        let active = self.theme.accent.patina;
         div()
             .id(column.grip_id())
             .debug_selector(move || column.grip_id().into())
-            .flex_none()
+            .absolute()
+            .occlude()
+            .group("log-grip")
             .flex()
             .items_center()
             .justify_center()
-            .when(!across, |grip| grip.w(px(GRIP_REACH)).h_full())
-            .when(across, |grip| grip.h(px(GRIP_REACH)).w_full())
+            .map(|grip| match column {
+                Column::LogBranches => grip.left(offset).top_0().w(px(GRIP_REACH)).h_full(),
+                Column::LogDetails => grip.right(offset).top_0().w(px(GRIP_REACH)).h_full(),
+                Column::LogMessage => grip.bottom(offset).left_0().h(px(GRIP_REACH)).w_full(),
+            })
+            .child(
+                div()
+                    .bg(ink)
+                    .group_hover("log-grip", move |s| s.bg(rgb(active)))
+                    .map(|line| {
+                        if across {
+                            line.h(px(1.)).w_full()
+                        } else {
+                            line.w(px(1.)).h_full()
+                        }
+                    }),
+            )
             .cursor(if across {
                 CursorStyle::ResizeUpDown
             } else {

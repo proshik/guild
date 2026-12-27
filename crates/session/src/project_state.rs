@@ -501,6 +501,47 @@ impl Default for Columns {
     }
 }
 
+/// Project-local Log preferences, in base-scale points. The window still owns
+/// the dock itself and Push retains its own column in `Panels`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogPreferences {
+    /// Preferred width beside history.
+    pub branches: f32,
+    /// Shared width of files and message.
+    pub details: f32,
+    /// Preferred height below the tree.
+    pub message: f32,
+    /// Hide the scope tree, not the branch filter.
+    pub hide_branches: bool,
+    /// Hide the commit list while inspecting a selection.
+    pub hide_history: bool,
+    /// Hide changed paths without discarding their folds.
+    pub hide_files: bool,
+    /// Hide the commit message without losing the selected revision.
+    pub hide_message: bool,
+}
+
+impl Default for LogPreferences {
+    fn default() -> Self {
+        Columns::default().into()
+    }
+}
+
+impl From<Columns> for LogPreferences {
+    fn from(columns: Columns) -> Self {
+        Self {
+            branches: columns.branches,
+            details: columns.details,
+            message: columns.message,
+            hide_branches: false,
+            hide_history: false,
+            hide_files: false,
+            hide_message: false,
+        }
+    }
+}
+
 /// What a project has been asked to run. M8.4.
 ///
 /// The line the Run button repeats, and a short history for the list to
@@ -1021,6 +1062,9 @@ pub struct ProjectState {
     /// Which panels were showing, and how big.
     #[serde(default)]
     pub panels: Panels,
+    /// Absent until this project first overrides the window's legacy Log sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<LogPreferences>,
     /// Which directories of the tree were expanded, relative to the
     /// project, shallowest first. A person opens `crates/desktop/src` in
     /// the repository they read, and finds it open the next time.

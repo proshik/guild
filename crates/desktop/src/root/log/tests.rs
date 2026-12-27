@@ -5,11 +5,7 @@ use gpui::TestAppContext;
 fn isolated_log_tree_state() {
     let state = tempfile::tempdir().unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "root::log::tests::commit_and_project_scope",
-            "--ignored",
-            "--test-threads=1",
-        ])
+        .args(["root::log::", "--ignored", "--test-threads=1"])
         .env("GUILD_STATE_DIR", state.path())
         .env("GUILD_LOG_TREE_TEST", "1")
         .output()

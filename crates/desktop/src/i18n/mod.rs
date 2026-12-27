@@ -1087,7 +1087,13 @@ labels! {
     /// The filter matched nothing — which is not the same as an empty log.
     LogNoMatches,
     LogLocal,
-    LogSelectCommit,
+    LogHistory,
+    LogMessage,
+    LogPanels,
+    LogFilters,
+    LogAnyBranch,
+    LogAnyDate,
+    LogCopySelection,
     // The diff view
     DiffViewTitle,
     DiffViewHint,
@@ -2401,6 +2407,21 @@ impl Ui {
             (Language::Russian, 1) => format!("Вчера {clock}"),
             _ => numeric_date(at + offset),
         }
+    }
+
+    pub(crate) fn revision_date(self, at: i64, offset: i64) -> String {
+        let local = at.saturating_add(offset);
+        let months = match self.0 {
+            Language::English => &MONTHS_EN,
+            Language::Russian => &MONTHS_RU,
+        };
+        let time = local.rem_euclid(86_400);
+        format!(
+            "{}, {:02}:{:02}",
+            date(local, months),
+            time / 3600,
+            time % 3600 / 60
+        )
     }
 
     /// *In 2 branches: main, m8-3-4-git-tool.*

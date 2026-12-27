@@ -153,6 +153,9 @@ impl Root {
         guild_session::persist::resolve_seat_move(&self.desk, &mut state);
         // What it was last asked to run comes back with it, so the Run
         // button means something the moment the project is open.
+        if let Some(view) = state.log {
+            self.log_views.insert(project, view);
+        }
         self.commands.insert(project, state.commands);
 
         if state.sessions.is_empty() {

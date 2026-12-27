@@ -654,12 +654,13 @@ pub mod space {
     /// `guild_session::Columns` — one place, as `Panels::default` has
     /// held the panels' since M5.7.
     pub const LOG_WIDE: Rems = from_px(700.0);
-    /// A log row — two lines — and how tall the opened commit below the
-    /// list may grow. Section 6.13.
+    /// One line per commit. Section 6.13.
     pub const LOG_ROW: Rems = from_px(26.0);
     /// The author's column in the log, wide enough for a full name and
     /// no wider: past this the summary is what a person is reading.
-    pub const LOG_AUTHOR: Rems = from_px(160.0);
+    pub const LOG_AUTHOR: Rems = from_px(96.0);
+    pub const LOG_FILTERS_WIDE: Rems = from_px(400.0);
+    pub const LOG_COPY_WIDE: Rems = from_px(860.0);
     /// The dot that says *a commit is here*, and the ring that says the
     /// commit here is a merge.
     pub const LOG_DOT: Rems = from_px(7.0);
@@ -870,6 +871,7 @@ pub mod alpha {
     /// are elsewhere — decision 54.
     pub const SELECTION_INACTIVE: f32 = 0.14;
     const _: () = assert!(ROW_HOVER < SELECTION_INACTIVE, "the hover stays softer");
+    pub const LOG_SELECTION: f32 = 0.46;
     /// Source diff replacement emphasis, section 6.10.
     pub const DIFF_INTRALINE: f32 = 0.24;
     /// Source diff selection is painted below glyphs, section 6.10.

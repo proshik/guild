@@ -2438,6 +2438,51 @@ fn fixed_resize_docks_and_layouts(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
+    root.update(cx, |r, cx| {
+        r.move_tool(Tool::Git, guild_session::Dock::Left, cx);
+        r.with_panels(|p| p.left.size = 700.);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let start = cx.debug_bounds("grip-log-branches").unwrap().center();
+    let left = cx.debug_bounds("upper-work-surface").unwrap().left() + px(1.);
+    assert_eq!(
+        start.x - left,
+        px(140.),
+        "the visible border, not the saved width"
+    );
+    assert_eq!(
+        cx.debug_bounds("grip-log-details").unwrap().center().x - start.x,
+        px(240.)
+    );
+    let end = start - gpui::point(px(2.), px(0.));
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("grip-log-branches").unwrap().center().x,
+        end.x,
+        "the first two points move the visible border"
+    );
+    let beyond = start + gpui::point(px(80.), px(0.));
+    cx.simulate_mouse_move(beyond, gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(
+        beyond - gpui::point(px(2.), px(0.)),
+        gpui::MouseButton::Left,
+        Default::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("grip-log-branches").unwrap().center().x,
+        end.x,
+        "reverse on release without a dead zone"
+    );
+    root.update(cx, |r, cx| {
+        r.move_tool(Tool::Git, guild_session::Dock::Bottom, cx);
+        r.with_panels(|p| p.left.open = false);
+        cx.notify();
+    });
+    cx.run_until_parked();
     for (column, selector) in [
         (
             crate::view::panels::Column::LogBranches,
@@ -2447,7 +2492,7 @@ fn fixed_resize_docks_and_layouts(cx: &mut TestAppContext) {
         (crate::view::panels::Column::LogMessage, "grip-log-message"),
     ] {
         let value = |r: &Root| {
-            let columns = r.panels().columns;
+            let columns = r.log_preferences();
             match column {
                 crate::view::panels::Column::LogBranches => columns.branches,
                 crate::view::panels::Column::LogDetails => columns.details,

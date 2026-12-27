@@ -53,6 +53,47 @@ fn aliased_starts_have_one_writer_and_successor_reads_flushed_state() {
 }
 
 #[test]
+fn server_lifetime_round_trips_the_choice_without_changing_mode() {
+    use guild_session::server::lifetime::{Choice, Unit};
+    let temp = tempfile::tempdir().unwrap();
+    let state = StateDirectory::open(temp.path()).unwrap();
+    let writer = state.writer().unwrap();
+    assert_eq!(
+        state
+            .lifetime()
+            .unwrap()
+            .choice
+            .duration()
+            .unwrap()
+            .as_secs(),
+        60
+    );
+    for (choice, seconds) in [
+        (Choice::Minute, Some(60)),
+        (Choice::Hour, Some(3600)),
+        (Choice::Day, Some(86400)),
+        (Choice::Never, None),
+        (Choice::custom("24", Unit::Hours).unwrap(), Some(86400)),
+        (Choice::custom("2", Unit::Days).unwrap(), Some(172800)),
+    ] {
+        let record = writer.set_lifetime(choice).unwrap();
+        assert_eq!(record.choice.duration().map(|d| d.as_secs()), seconds);
+        assert_eq!(state.lifetime().unwrap(), record);
+        assert_eq!(record.choice, choice);
+    }
+    for invalid in ["", "-1", "0", "1.5", "1e2", "+2", "18446744073709551615"] {
+        assert!(Choice::custom(invalid, Unit::Minutes).is_none());
+    }
+    assert_eq!(writer.mode().unwrap(), Mode::Standalone);
+    let path = temp.path().join("server-lifetime.json");
+    fs::write(&path, b"invalid").unwrap();
+    assert!(state.lifetime().is_err());
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(writer.set_lifetime(Choice::Never).is_err());
+}
+
+#[test]
 fn only_clean_runtime_retirement_allows_replacement() {
     let temp = tempfile::tempdir().unwrap();
     let state = StateDirectory::open(temp.path()).unwrap();

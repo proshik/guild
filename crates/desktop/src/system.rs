@@ -936,6 +936,31 @@ mod tests {
         assert!(!natural_of(Some(0)));
     }
 
+    #[gpui::test]
+    fn manual_server_preview_routes_quit_on_its_first_watch_tick(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::manual_server_preview_routes_quit_on_its_first_watch_tick"
+        )) {
+            return;
+        }
+        let root =
+            cx.new(|cx| crate::Root::diagnostic(Default::default(), crate::paths::state_dir(), cx));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        set_quit_needs_routing(true);
+        window
+            .update(cx, |_, window, cx| {
+                root.update(cx, |root, cx| root.watch_manual_server(window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !QUIT_NEEDS_ROUTING.load(Ordering::SeqCst),
+            "an empty preview never checked for quit"
+        );
+    }
+
     /// **A quit from outside the window asks only when something is at
     /// stake, and never twice.** The Dock's Quit, a logout or a restart
     /// reaches `applicationShouldTerminate:` with nothing of Guild's having

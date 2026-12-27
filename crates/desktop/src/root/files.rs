@@ -658,6 +658,11 @@ impl Root {
         if self.asking {
             return false;
         }
+        if super::server::writing_lifetime(cx) {
+            self.warn(self.ui().text(Text::LifetimeSaving).into());
+            cx.notify();
+            return false;
+        }
         if self.dirty_scratches(cx, |_| true) {
             self.flush_scratches(
                 window,

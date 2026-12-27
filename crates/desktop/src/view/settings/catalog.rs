@@ -24,6 +24,7 @@ pub(crate) enum Setting {
     ActionBarOrder,
     OpenInApps,
     TerminalMode,
+    Lifetime,
     TerminalFont,
     TerminalSize,
     Copy,
@@ -77,6 +78,7 @@ impl Setting {
         Self::ActionBarOrder,
         Self::OpenInApps,
         Self::TerminalMode,
+        Self::Lifetime,
         Self::TerminalFont,
         Self::TerminalSize,
         Self::Copy,
@@ -254,6 +256,12 @@ impl Setting {
                 Text::TerminalMode,
                 Text::TerminalMode,
                 "terminal_mode",
+            ),
+            Self::Lifetime => (
+                Section::Terminal,
+                Text::TerminalMode,
+                Text::Lifetime,
+                "server_lifetime",
             ),
             Self::TerminalFont => (
                 Section::Terminal,
@@ -675,6 +683,25 @@ mod tests {
         }
     }
     #[test]
+    fn lifetime_is_searchable_immediately_after_terminal_mode() {
+        let at = Setting::ALL
+            .iter()
+            .position(|row| row.info().3 == "terminal_mode")
+            .unwrap();
+        let row = Setting::ALL[at + 1];
+        assert_eq!(row.info().3, "server_lifetime");
+        assert_eq!(row.info().0, Section::Terminal);
+        assert_eq!(row.info().1, Text::TerminalMode);
+        for (lang, title) in [
+            (guild_session::Language::English, "Stop server after"),
+            (guild_session::Language::Russian, "Остановить сервер через"),
+        ] {
+            assert_eq!(Ui(lang).text(row.info().2), title);
+            assert!(row.matches(title, "", Ui(lang)));
+        }
+    }
+
+    #[test]
     fn every_existing_setting_has_one_home_and_a_unique_search_key() {
         let keys: std::collections::BTreeSet<_> =
             Setting::ALL.iter().map(|row| row.info().3).collect();
@@ -683,8 +710,8 @@ mod tests {
             // 44 with Customize theme; 45 with the
             // Sessions mode's Settled threshold; 46 with GitLab merge
             // requests, GLD-063; 47 with Pi launch command, GLD-097;
-            // 48 with Terminal mode, GLD-011.
-            48 + usize::from(cfg!(all(
+            // 48 with Terminal mode, 49 with server lifetime.
+            49 + usize::from(cfg!(all(
                 target_os = "macos",
                 feature = "adaptive-terminal-refresh"
             )))

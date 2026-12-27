@@ -281,6 +281,7 @@ pub struct Root {
     /// Until M5.11 it did not, and the Keymap — one row per action — ran
     /// past the bottom of the window with its last rows out of reach.
     settings_group_positions: std::rc::Rc<std::cell::RefCell<Vec<(i18n::Text, gpui::Pixels)>>>,
+    lifetime: view::settings::Lifetime,
     settings_query: String,
     settings_modified: bool,
     settings_width: std::rc::Rc<std::cell::Cell<f32>>,
@@ -1369,6 +1370,7 @@ impl Root {
             scratches: Default::default(),
             settings_group_positions: Default::default(),
             network_check: Default::default(),
+            lifetime: Default::default(),
             settings_query: String::new(),
             settings_modified: false,
             settings_width: Default::default(),

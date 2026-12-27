@@ -150,6 +150,7 @@ impl Root {
             },
         };
         *current = section;
+        self.lifetime.draft = None;
         self.scoped_settings
             .targets
             .insert(host, super::repository_settings::Target::Global(section));
@@ -163,6 +164,7 @@ impl Root {
     /// gives the body back to the hints.
     pub(crate) fn close_settings(&mut self, host: SettingsHost, cx: &mut Context<Root>) {
         self.network_check.invalidate();
+        self.lifetime.draft = None;
         self.scoped_settings.targets.remove(&host);
         let prefix = format!("{host:?}:");
         self.scoped_settings

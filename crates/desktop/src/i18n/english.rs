@@ -527,8 +527,31 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::TerminalModeNext => "Next launch",
         Text::TerminalModeUnknown => "Unavailable",
         Text::TerminalModeLimit => {
-            "Server mode keeps agent tabs running across a window restart. Automated agent input, terminal jobs, and workflows that need them are unavailable."
+            "In server mode, agents and terminals can keep running after you quit Guild. Run and the Terminal panel still require Standalone."
         }
+        Text::Lifetime => "Stop server after",
+        Text::LifetimeHint => {
+            "The timer starts when the last client disconnects. Reconnecting cancels it."
+        }
+        Text::LifetimeNext => "Reopen Guild in server mode to change this setting.",
+        Text::LifetimeIndefinite => {
+            "Agents and terminals keep running until you stop the server from the menu bar."
+        }
+        Text::LifetimeEdit => "Press Enter to save or Escape to cancel.",
+        Text::LifetimeInvalid => "Enter a whole number greater than zero.",
+        Text::LifetimeSaving => "Saving the new timeout…",
+        Text::LifetimeOffline => "Reconnect to the session server to change this setting.",
+        Text::LifetimePending => {
+            "Saved, but the server hasn’t confirmed the new timeout. The previous one may still apply."
+        }
+        Text::LifetimeMinute => "1 minute",
+        Text::LifetimeHour => "1 hour",
+        Text::LifetimeDay => "1 day",
+        Text::LifetimeCustom => "Custom",
+        Text::LifetimeNever => "Never",
+        Text::LifetimeMinutes => "Minutes",
+        Text::LifetimeHours => "Hours",
+        Text::LifetimeDays => "Days",
         Text::TerminalSwitchServer => "Switch to Experimental server?",
         Text::TerminalSwitchStandalone => "Switch to Standalone?",
         Text::TerminalSwitchEmbeddedHint => {

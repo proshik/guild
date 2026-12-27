@@ -78,7 +78,45 @@ f.read(1)
         let mut desktop = connect(socket);
         managed_hello(&mut desktop);
         let attached = desktop_attachment(&mut desktop, writer.generation());
+        let shell = fixture_shell(&mut desktop, &attached, dir.path(), "read line");
         wait_for_file(&state.path().join("connected"));
+        fs::write(state.path().join("announce"), []).unwrap();
+        wait_for_file(&state.path().join("announced"));
+        let mut observer = connect(socket);
+        managed_hello(&mut observer);
+        let before = result(call(&mut observer, 2, "session.list", json!({})));
+        let mut params = launch(&attached);
+        let request = json!({"jsonrpc":"2.0","id":3,"method":"agent.open","params":params});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        let until = std::time::Instant::now() + GRACE;
+        while result(call(&mut observer, 3, "session.list", json!({})))["inventory_revision"]
+            == before["inventory_revision"]
+        {
+            assert!(std::time::Instant::now() < until);
+        }
+        drop(desktop);
+        fs::write(state.path().join("apply"), []).unwrap();
+        let again = desktop_attachment(&mut observer, writer.generation());
+        params["attachment"] = again["attachment"].clone();
+        let reply = call(&mut observer, 4, "agent.receipt", params);
+        assert_eq!(
+            reply["error"]["code"],
+            guild_session::server::rpc::NOT_QUALIFIED,
+            "{reply}"
+        );
+        let list = result(call(&mut observer, 5, "session.list", json!({})));
+        assert_eq!(list["sessions"], before["sessions"]);
+        assert_eq!(list["sessions"][0]["terminal"], shell);
+        assert_eq!(list["sessions"][0]["running"], true);
+        assert!(!launches.exists());
+    });
+    with_adapter(Some(&adapter), |state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        wait_for_file(&state.path().join("connected"));
+        let empty = result(call(&mut desktop, 10, "session.list", json!({})));
         let params = launch(&attached);
         let request = json!({"jsonrpc":"2.0","id":3,"method":"agent.open","params":params});
         write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
@@ -96,8 +134,17 @@ f.read(1)
                 "Claude launched before {phase}: {:?}",
                 fs::read_to_string(&launches)
             );
+            let pending_work = result(call(&mut observer, 3, "session.list", json!({})));
+            assert_ne!(
+                pending_work["inventory_revision"], empty["inventory_revision"],
+                "an admitted launch must invalidate the old confirmation before spawn"
+            );
             assert!(pending, "Claude launch answered before {phase}");
             assert!(!launches.exists());
+            if phase == "apply" {
+                let next = json!({"jsonrpc":"2.0","id":11,"method":"session.list","params":{}});
+                write_frame(desktop.get_mut(), &serde_json::to_vec(&next).unwrap()).unwrap();
+            }
             fs::write(state.path().join(phase), []).unwrap();
             if phase == "announce" {
                 wait_for_file(&state.path().join("announced"));
@@ -109,6 +156,10 @@ f.read(1)
             .unwrap();
         let opened =
             result(serde_json::from_slice(&read_frame(&mut desktop).unwrap().unwrap()).unwrap());
+        let next: Value =
+            serde_json::from_slice(&read_frame(&mut desktop).unwrap().unwrap()).unwrap();
+        assert_eq!(next["id"], 11);
+        assert_eq!(result(next)["sessions"][0]["terminal"], opened["terminal"]);
         assert_eq!(
             result(call(&mut desktop, 4, "agent.receipt", params.clone())),
             opened
@@ -593,6 +644,12 @@ while IFS= read -r line; do printf '%s\n' "$line" >> submitted; done
         );
         drop(foreign_holder);
         assert!(!cwd.join("submitted").exists());
+        let before_turn = result(call(
+            &mut desktop,
+            22,
+            "server.work",
+            json!({"attachment":attachment["attachment"]}),
+        ));
         let delivered = loop {
             let reply = call(&mut desktop, 19, "agent.submit", request.clone());
             if reply["result"]["delivery"] == "written" {
@@ -605,6 +662,20 @@ while IFS= read -r line; do printf '%s\n' "$line" >> submitted; done
             );
             std::thread::sleep(Duration::from_millis(25));
         };
+        let stale = call(
+            &mut desktop,
+            23,
+            "server.stop",
+            json!({
+                "attachment":attachment["attachment"], "operation":operation(&attachment),
+                "boot":before_turn["boot"], "inventory_revision":before_turn["inventory_revision"]
+            }),
+        );
+        assert_eq!(
+            stale["error"]["code"],
+            guild_session::server::rpc::INVENTORY_CHANGED,
+            "a newly submitted turn must invalidate Stop even before Working"
+        );
         assert_eq!(
             result(call(&mut desktop, 13, "agent.delivery", delivered))["delivery"],
             "written"
@@ -619,12 +690,21 @@ while IFS= read -r line; do printf '%s\n' "$line" >> submitted; done
             "\u{1b}[200~followup λ\u{1b}[201~\n"
         );
     }
+    let latest = result(call(
+        &mut desktop,
+        4,
+        "server.work",
+        json!({"attachment":attachment["attachment"]}),
+    ));
+    if codex && startup {
+        assert_ne!(listed["inventory_revision"], latest["inventory_revision"]);
+    }
     result(call(
         &mut desktop,
         5,
         "server.stop",
         json!({"attachment":attachment["attachment"],
-        "operation":operation(&attachment),"boot":listed["boot"],"inventory_revision":listed["inventory_revision"]}),
+        "operation":operation(&attachment),"boot":latest["boot"],"inventory_revision":latest["inventory_revision"]}),
     ));
     drop(desktop);
     assert!(server.0.wait().unwrap().success());
@@ -1022,6 +1102,28 @@ sys.stdin.readline()
         inventory["sessions"][0]["agent"]["conversation"],
         report["id"]
     );
+    assert_eq!(inventory["sessions"][0]["running"], true);
+    let legacy = call(
+        &mut desktop,
+        10,
+        "server.stop",
+        json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "boot": inventory["boot"], "inventory_revision": inventory["inventory_revision"]
+        }),
+    );
+    assert_eq!(
+        legacy["error"]["code"],
+        guild_session::server::rpc::INVENTORY_CHANGED,
+        "{legacy}"
+    );
+    let inventory = result(call(
+        &mut desktop,
+        11,
+        "server.work",
+        json!({"attachment":attached["attachment"]}),
+    ));
+    assert_eq!(inventory["affected_work"].as_array().unwrap().len(), 1);
     result(call(
         &mut desktop,
         5,
@@ -1043,6 +1145,147 @@ sys.stdin.readline()
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "observes macOS power assertions by the real server PID"]
+fn only_working_agents_hold_one_assertion_even_while_detached() {
+    use std::{process::Command, time::Instant};
+    let root = tempfile::tempdir().unwrap();
+    let state = StateDirectory::open(root.path()).unwrap();
+    let writer = state.writer().unwrap();
+    writer
+        .set_lifetime(guild_session::server::lifetime::Choice::Never)
+        .unwrap();
+    let socket = SocketPath::new(&state, std::path::Path::new("/tmp")).unwrap();
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if self.0.try_wait().unwrap().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_guild-server"))
+            .arg("--state-dir")
+            .arg(state.path())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = server.0.id();
+    let observe = |expected| {
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let out = Command::new("/usr/bin/pmset")
+                .args(["-g", "assertions"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let count = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| {
+                    line.contains(&format!("pid {pid}("))
+                        && line.contains("PreventUserIdleSystemSleep")
+                })
+                .count();
+            if count == expected {
+                eprintln!("guild-server pid {pid}: {count} idle sleep assertions");
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "server {pid}: {count} assertions, expected {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut desktop = connect_starting_server(&socket, Duration::from_secs(3));
+    managed_hello(&mut desktop);
+    let attached = desktop_attachment(&mut desktop, writer.generation());
+    observe(0);
+    for (end, action) in [
+        (
+            "rest",
+            r"printf '\033]7501;state=blocked:kind=question\007'; read line",
+        ),
+        ("exit", "exit 0"),
+    ] {
+        let session = guild_session::SessionId::new();
+        let script = format!(
+            r"printf ready; read line; printf accepted; while [ ! -f start ]; do sleep .02; done; printf '\033]7501;state=working\007'; while [ ! -f {end} ]; do sleep .02; done; {action}"
+        );
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment": attached["attachment"], "operation":operation(&attached),
+                "command":{"name":end,"session":session,"program":"/bin/sh","cwd":state.path(),"geometry":[40,10],"args":["-c",script]},
+                "agent":{"harness":"claude","conversation":session.to_string(),"workspace":Uuid::new_v4(),"resume":false}
+            }),
+        ));
+        let target = json!({"attachment":attached["attachment"],"terminal":opened["terminal"]});
+        wait_for_screen(&mut desktop, &target, "ready");
+        send_projection_input(&mut desktop, &target, &attached);
+        wait_for_screen(&mut desktop, &target, "accepted");
+    }
+    observe(0);
+    std::fs::write(state.path().join("start"), []).unwrap();
+    let snapshot = |desktop: &mut BufReader<UnixStream>, id: &Value| {
+        result(call(
+            desktop,
+            4,
+            "server.work",
+            json!({"attachment":id["attachment"]}),
+        ))
+    };
+    let until = Instant::now() + Duration::from_secs(3);
+    let before = loop {
+        let cut = snapshot(&mut desktop, &attached);
+        if cut["affected_work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["state"] == "working")
+            .count()
+            == 2
+        {
+            break cut;
+        }
+        assert!(Instant::now() < until, "{cut}");
+    };
+    observe(1);
+    drop(desktop);
+    std::fs::write(state.path().join("rest"), b"").unwrap();
+    let mut observer = connect(&socket);
+    managed_hello(&mut observer);
+    let until = Instant::now() + Duration::from_secs(3);
+    while !result(call(&mut observer, 6, "agent.status", json!({})))["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["status"].get("waiting").is_some())
+    {
+        assert!(Instant::now() < until);
+    }
+    observe(1);
+    std::fs::write(state.path().join("exit"), b"").unwrap();
+    observe(0);
+    let attached = desktop_attachment(&mut observer, writer.generation());
+    let after = snapshot(&mut observer, &attached);
+    assert_eq!(after["boot"], before["boot"]);
+    assert_ne!(after["inventory_revision"], before["inventory_revision"]);
+    result(call(
+        &mut observer,
+        7,
+        "server.stop",
+        json!({"attachment":attached["attachment"],"operation":operation(&attached),"boot":after["boot"],"inventory_revision":after["inventory_revision"]}),
+    ));
+    assert!(server.0.wait().unwrap().success());
+    observe(0);
 }
 
 #[test]
@@ -1683,6 +1926,65 @@ fn fixture_job(
         "caller":caller,"owner":caller["session"],"project":Uuid::new_v4(),
         "spec":{"version":1,"request_id":id,"program":"/bin/sh","cwd":cwd,
             "title":id,"target":{"kind":"session","id":caller["session"]},"args":["-c",script]}})
+}
+
+#[test]
+fn eof_before_the_job_reservation_is_saved_refuses_only_the_new_job() {
+    use std::{fs, os::unix::fs::OpenOptionsExt, time::Instant};
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let cwd = state.path();
+        let shell = fixture_shell(&mut desktop, &attached, cwd, "read line");
+        let mut params = fixture_job(
+            &attached,
+            &shell,
+            cwd,
+            "pending",
+            "touch unexpected; read line",
+        );
+        // With a backup present the ordered writer reads the previous bytes before rename.
+        let fifo = cwd.join("server-jobs.json");
+        fs::write(cwd.join("server-jobs.json.bak"), []).unwrap();
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let request = json!({"jsonrpc":"2.0","id":4,"method":"job.start","params":params});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        let gate = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(gate) => break gate,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < until => {
+                    std::thread::yield_now()
+                }
+                Err(e) => panic!("reservation never reached the writer: {e}"),
+            }
+        };
+        drop(desktop);
+        fs::remove_file(&fifo).unwrap();
+        drop(gate);
+        let mut second = connect(socket);
+        managed_hello(&mut second);
+        let again = desktop_attachment(&mut second, writer.generation());
+        params["attachment"] = again["attachment"].clone();
+        let reply = call(&mut second, 5, "job.receipt", params);
+        assert_eq!(
+            reply["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED,
+            "{reply}"
+        );
+        let list = result(call(&mut second, 6, "session.list", json!({})));
+        assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(list["sessions"][0]["terminal"], shell);
+        assert_eq!(list["sessions"][0]["running"], true);
+        assert!(!cwd.join("unexpected").exists());
+    });
 }
 
 #[test]
@@ -2359,6 +2661,36 @@ fn signed_bundled_processes_hold_the_same_installation_until_both_exit() {
         fs::copy(env!("CARGO_BIN_EXE_guild-server"), &path).unwrap();
         sign(&path);
     }
+    let helper = bin.join("guild-menu");
+    let source = root.path().join("menu.c");
+    fs::write(
+        &source,
+        r#"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 4 || chdir(argv[2])) return 1;
+    dprintf(0, "{\"op\":\"work\",\"seq\":1,\"boot\":\"%s\"}\n", argv[1]);
+    char reply[256];
+    if (!fgets(reply, sizeof reply, stdin) || !strstr(reply, "\"rows\":[]")) return 2;
+    FILE *w = fopen("menu-boots", "a");
+    if (!w) return 3;
+    fprintf(w, "%s\n", argv[1]);
+    fclose(w);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    bundle::tool(
+        "/usr/bin/clang",
+        &[source.as_os_str(), "-o".as_ref(), helper.as_os_str()],
+        &cancel,
+    )
+    .unwrap();
+    fs::write(resources.join("session-menu"), b"1\n").unwrap();
+    sign(&helper);
     sign(&app);
     let server = bundle::verified_server(&app, &cancel).unwrap();
     let prepare = |name: &str| {
@@ -2406,14 +2738,33 @@ fn signed_bundled_processes_hold_the_same_installation_until_both_exit() {
     let (mut first, mut first_client, _first_writer) = launch("first");
     let (mut second, mut second_client, _second_writer) = launch("second");
     assert_ne!(first_client.endpoint().boot, second_client.endpoint().boot);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (name, boot) in [
+        ("first", first_client.endpoint().boot),
+        ("second", second_client.endpoint().boot),
+    ] {
+        loop {
+            let boots =
+                fs::read_to_string(root.path().join(name).join("menu-boots")).unwrap_or_default();
+            if boots.lines().count() >= 2 {
+                assert!(boots.lines().all(|line| line == boot.to_string()));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "accessory was not relaunched for {name}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     assert!(installation::Replacement::acquire(&app).is_err());
-    let inventory = first_client.inventory().unwrap();
+    let inventory = first_client.work().unwrap();
     first_client
         .guarded_stop(inventory.boot, inventory.inventory_revision)
         .unwrap();
     assert!(first.exit().success());
     assert!(installation::Replacement::acquire(&app).is_err());
-    let inventory = second_client.inventory().unwrap();
+    let inventory = second_client.work().unwrap();
     second_client
         .guarded_stop(inventory.boot, inventory.inventory_revision)
         .unwrap();
@@ -2427,6 +2778,127 @@ fn signed_bundled_processes_hold_the_same_installation_until_both_exit() {
         installation::Replacement::acquire(&app),
         Err(installation::Blocked::RestartMac)
     ));
+}
+
+#[test]
+fn a_saved_lifetime_applies_to_this_boot_and_survives_desktop_loss() {
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = hello(&mut desktop);
+        let boot = &welcome["endpoint"]["boot"];
+        let attached = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({"writer": writer.generation()}),
+        )["result"]
+            .clone();
+        let params = json!({"attachment":attached["attachment"], "boot":boot});
+        let initial = call(&mut desktop, 3, "server.lifetime", params.clone());
+        assert_eq!(initial["result"]["choice"], "minute", "{initial}");
+        let saved = json!({"revision":Uuid::new_v4(),"choice":"never"});
+        std::fs::write(state.path().join("server-lifetime.json"), saved.to_string()).unwrap();
+        let change = json!({"attachment":attached["attachment"],"boot":boot,"operation":operation(&attached),"saved":saved});
+        let reply = call(&mut desktop, 4, "server.applyLifetime", change.clone());
+        assert_eq!(reply["result"], saved, "{reply}");
+        assert_eq!(
+            call(&mut desktop, 5, "server.applyLifetime", change)["result"],
+            saved
+        );
+        drop(desktop);
+        assert_eq!(
+            ended.recv_timeout(GRACE * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let mut desktop = connect(socket);
+        assert_eq!(hello(&mut desktop)["endpoint"]["boot"], *boot);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        // Lose the response to a different durable choice, then detach again
+        // immediately after rename, before the owner has received Never.
+        let hour = writer
+            .set_lifetime(guild_session::server::lifetime::Choice::Hour)
+            .unwrap();
+        let request = json!({"jsonrpc":"2.0","id":6,"method":"server.applyLifetime","params":{
+            "attachment":attached["attachment"],"boot":boot,"operation":operation(&attached),"saved":hour
+        }});
+        write_frame(desktop.get_mut(), &serde_json::to_vec(&request).unwrap()).unwrap();
+        assert!(!std::io::BufRead::fill_buf(&mut desktop).unwrap().is_empty());
+        drop(desktop);
+        let mut desktop = connect(socket);
+        assert_eq!(hello(&mut desktop)["endpoint"]["boot"], *boot);
+        let again = desktop_attachment(&mut desktop, writer.generation());
+        let observed = result(call(
+            &mut desktop,
+            7,
+            "server.lifetime",
+            json!({"attachment":again["attachment"],"boot":boot}),
+        ));
+        assert_eq!(observed, json!(hour));
+        let committed = writer
+            .set_lifetime(guild_session::server::lifetime::Choice::Never)
+            .unwrap();
+        drop(desktop);
+        assert_eq!(
+            ended.recv_timeout(GRACE * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let mut desktop = connect(socket);
+        assert_eq!(hello(&mut desktop)["endpoint"]["boot"], *boot);
+        assert_eq!(state.lifetime().unwrap(), committed);
+        let attached = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({"writer": writer.generation()}),
+        )["result"]
+            .clone();
+        assert_eq!(
+            result(call(
+                &mut desktop,
+                8,
+                "server.lifetime",
+                json!({"attachment":attached["attachment"], "boot":boot})
+            )),
+            json!(committed)
+        );
+        let inventory = result(call(
+            &mut desktop,
+            3,
+            "server.work",
+            json!({"attachment":attached["attachment"]}),
+        ));
+        let reply = call(
+            &mut desktop,
+            4,
+            "server.stop",
+            json!({"attachment":attached["attachment"],"operation":operation(&attached),"boot":boot,"inventory_revision":inventory["inventory_revision"]}),
+        );
+        assert_eq!(reply["result"]["stopping"], true, "{reply}");
+        ended.recv_timeout(Duration::from_secs(3)).unwrap();
+    });
+}
+
+#[test]
+fn a_forged_menu_ticket_cannot_attach_or_extend_the_server_clock() {
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = hello(&mut desktop);
+        let reply = call(
+            &mut desktop,
+            2,
+            "desktop.attach",
+            json!({
+                "writer": writer.generation(), "boot": welcome["endpoint"]["boot"], "ticket": Uuid::new_v4()
+            }),
+        );
+        assert_eq!(
+            reply["error"]["code"],
+            guild_session::server::rpc::NOT_QUALIFIED
+        );
+        ended.recv_timeout(GRACE * 3).unwrap();
+    });
 }
 
 #[test]
@@ -3563,6 +4035,112 @@ fn disconnect_revokes_server_input_even_while_the_pty_writer_is_full() {
 }
 
 #[test]
+fn stop_after_manual_enter_requires_new_consent_before_working() {
+    stop_after_manual_input(false);
+}
+
+#[test]
+fn stop_after_staged_paste_requires_new_consent_only_once_complete() {
+    stop_after_manual_input(true);
+}
+
+fn stop_after_manual_input(paste: bool) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use guild_session::server::{handshake::PASTE_PART_BYTES, rpc};
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        result(call(
+            &mut desktop,
+            1,
+            "hello",
+            json!({"generations":[1],"build":"fixture",
+            "capabilities":["agent.runtime.v1","terminal.paste.parts.v1"]}),
+        ));
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let attachment = &attached["attachment"];
+        let opened = result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment":attachment,"operation":operation(&attached),
+                "command":{"session":guild_session::SessionId::new(),"name":"Waiting","program":"/bin/sh",
+                    "cwd":state.path(),"geometry":[80,24],"args":["-c","stty -echo; printf ready; while read -r line; do :; done"]},
+                "agent":{"harness":"codex","workspace":Uuid::new_v4(),"resume":false}
+            }),
+        ));
+        let terminal = &opened["terminal"];
+        let target = json!({"attachment":attachment,"terminal":terminal});
+        let work = |desktop: &mut BufReader<UnixStream>| {
+            result(call(
+                desktop,
+                4,
+                "server.work",
+                json!({"attachment":attachment}),
+            ))
+        };
+        let stop = |desktop: &mut BufReader<UnixStream>, snapshot: &Value| {
+            call(
+                desktop,
+                5,
+                "server.stop",
+                json!({
+                    "attachment":attachment,"operation":operation(&attached),"boot":snapshot["boot"],"inventory_revision":snapshot["inventory_revision"]
+                }),
+            )
+        };
+        let before = work(&mut desktop);
+        let enter = || json!({"attachment":attachment,"terminal":terminal,"operation":operation(&attached),"bytes":STANDARD.encode(b"\r")});
+        assert!(call(&mut desktop, 6, "terminal.input", enter())["error"].is_object());
+        wait_for_screen(&mut desktop, &target, "ready");
+        let (method, request) = if paste {
+            let begun = result(call(
+                &mut desktop,
+                7,
+                "terminal.paste.begin",
+                json!({"attachment":attachment,"terminal":terminal,"total":PASTE_PART_BYTES+1}),
+            ));
+            let part = |offset, bytes: &[u8]| json!({"attachment":attachment,"transfer":begun["transfer"],"offset":offset,"bytes":STANDARD.encode(bytes)});
+            assert_eq!(
+                result(call(
+                    &mut desktop,
+                    8,
+                    "terminal.paste.part",
+                    part(0, &vec![b'x'; PASTE_PART_BYTES])
+                ))["accepted"],
+                false
+            );
+            ("terminal.paste.part", part(PASTE_PART_BYTES, b"\r"))
+        } else {
+            ("terminal.input", enter())
+        };
+        assert_eq!(
+            work(&mut desktop),
+            before,
+            "refusal or staging changed the inventory"
+        );
+        assert_eq!(
+            result(call(&mut desktop, 9, method, request.clone()))["accepted"],
+            true
+        );
+        let stale = stop(&mut desktop, &before);
+        assert_eq!(stale["error"]["code"], rpc::INVENTORY_CHANGED, "{stale}");
+        let after = work(&mut desktop);
+        assert_eq!(after["affected_work"], before["affected_work"]);
+        assert_ne!(after["inventory_revision"], before["inventory_revision"]);
+        let replay = call(&mut desktop, 10, method, request);
+        if paste {
+            assert!(replay["error"].is_object());
+        } else {
+            assert_eq!(result(replay)["accepted"], true);
+        }
+        assert_eq!(result(stop(&mut desktop, &after))["stopping"], true);
+        ended.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+}
+
+#[test]
 fn managed_input_epoch_counts_bytes_started_by_the_writer_not_queued_requests() {
     blocked_writer(true);
 }
@@ -3662,6 +4240,68 @@ fn wait_for_file(path: &std::path::Path) {
 }
 
 #[test]
+fn stop_rechecks_a_new_job_and_saves_its_final_receipt() {
+    with_server(|state, socket, ended| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let proof = json!({"attachment":attached["attachment"]});
+        let owner = guild_session::SessionId::new();
+        let cwd = state.path();
+        let caller=result(call(&mut desktop,3,"terminal.open",json!({"attachment":attached["attachment"],"operation":operation(&attached),"command":{"name":"Owner","session":owner,"program":"/bin/sh","cwd":cwd,"geometry":[40,10],"args":["-c","echo $$ > shell-pid; read line"]}})))["terminal"].clone();
+        let before = result(call(&mut desktop, 4, "server.work", proof.clone()));
+        assert_eq!(before["affected_work"].as_array().unwrap().len(), 1);
+        let job = result(call(
+            &mut desktop,
+            5,
+            "job.start",
+            json!({"attachment":attached["attachment"],"operation":operation(&attached),"owner":owner,"caller":caller,"project":Uuid::new_v4(),"spec":{"program":"/bin/sh","version":1,"request_id":"stop-job","cwd":cwd,"title":"Build","target":{"kind":"session","id":owner},"args":["-c","echo $$ > job-pid; read line"]}}),
+        ));
+        let stop = |inventory: &Value| json!({"attachment":attached["attachment"],"operation":operation(&attached),"boot":inventory["boot"],"inventory_revision":inventory["inventory_revision"]});
+        let stale = call(&mut desktop, 6, "server.stop", stop(&before));
+        assert_eq!(
+            stale["error"]["code"],
+            guild_session::server::rpc::INVENTORY_CHANGED
+        );
+        let pids = ["shell-pid", "job-pid"].map(|file| {
+            wait_for_file(&cwd.join(file));
+            std::fs::read_to_string(cwd.join(file))
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap()
+        });
+        for pid in pids {
+            assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        }
+        let legacy = result(call(&mut desktop, 7, "session.list", json!({})));
+        assert_eq!(
+            call(&mut desktop, 8, "server.stop", stop(&legacy))["error"]["code"],
+            guild_session::server::rpc::INVENTORY_CHANGED
+        );
+        let current = result(call(&mut desktop, 7, "server.work", proof));
+        let rows = current["affected_work"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().any(|r| r["id"] == job["receipt"]["id"]
+            && r["name"] == "Build"
+            && r["state"] == "running"));
+        assert_eq!(
+            result(call(&mut desktop, 8, "server.stop", stop(&current)))["stopping"],
+            true
+        );
+        ended.recv_timeout(Duration::from_secs(5)).unwrap();
+        for pid in pids {
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        }
+        let final_book: Value =
+            serde_json::from_slice(&std::fs::read(cwd.join("server-jobs.json")).unwrap()).unwrap();
+        assert_eq!(final_book["jobs"][0]["id"], job["receipt"]["id"]);
+        assert_eq!(final_book["jobs"][0]["state"], "exited");
+    });
+}
+
+#[test]
 fn stopping_requires_the_displayed_inventory_and_reaps_the_owned_job() {
     with_server(|state, socket, ended| {
         let fixture = tempfile::tempdir().unwrap();
@@ -3712,6 +4352,19 @@ fn stopping_requires_the_displayed_inventory_and_reaps_the_owned_job() {
         assert_eq!(unsafe { libc::kill(job, 0) }, 0);
         let inventory = result(call(&mut desktop, 6, "session.list", json!({})));
         assert_eq!(inventory["sessions"][0]["name"], "Background job");
+        stop["operation"] = operation(&attached);
+        stop["inventory_revision"] = inventory["inventory_revision"].clone();
+        assert_eq!(
+            call(&mut desktop, 7, "server.stop", stop.clone())["error"]["code"],
+            -32010
+        );
+        let inventory = result(call(
+            &mut desktop,
+            8,
+            "server.work",
+            json!({"attachment":attached["attachment"]}),
+        ));
+        assert_eq!(inventory["affected_work"][0]["name"], "Background job");
         stop["operation"] = operation(&attached);
         stop["inventory_revision"] = inventory["inventory_revision"].clone();
         assert_eq!(
@@ -4170,7 +4823,7 @@ fn release_cat_and_build_log_throughput() {
             resync.get()
         );
     }
-    let inventory = client.inventory().unwrap();
+    let inventory = client.work().unwrap();
     client
         .guarded_stop(inventory.boot, inventory.inventory_revision)
         .unwrap();

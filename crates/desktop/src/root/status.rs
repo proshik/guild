@@ -242,6 +242,17 @@ impl Root {
 
     pub(crate) fn capture_server_bindings(&mut self, cx: &gpui::App) -> bool {
         let mut records_changed = false;
+        for (boot, terminal) in self.tabs.iter().flat_map(Tab::bodies).filter_map(|body| {
+            let Body::Terminal { session, view, .. } = body else {
+                return None;
+            };
+            view.read(cx)
+                .server_view()?
+                .admission()
+                .filter(|(_, t)| t.session == *session)
+        }) {
+            records_changed |= self.desk.record_server_admission(boot, terminal);
+        }
         for binding in self
             .tabs
             .iter()

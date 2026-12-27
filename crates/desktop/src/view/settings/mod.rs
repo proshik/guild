@@ -17,6 +17,8 @@ mod catalog;
 pub(crate) mod choices;
 mod customizer;
 mod keymap;
+mod lifetime;
+pub(crate) use lifetime::Lifetime;
 mod network;
 mod open_in;
 pub(crate) use open_in::AppPicker;

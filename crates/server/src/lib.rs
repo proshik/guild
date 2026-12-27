@@ -3,12 +3,17 @@
 mod hooks;
 mod ide_adapter;
 mod jobs;
+mod lifetime;
 mod managed_input;
+mod menu;
 mod overlays;
 mod peer;
+#[cfg(target_os = "macos")]
+mod power;
 mod recovery;
 mod terminals;
 mod viewing;
+mod work;
 
 use base64::Engine as _;
 use guild_session::server::{
@@ -48,7 +53,7 @@ pub fn serve(
     endpoint: Endpoint,
     grace: Duration,
 ) -> io::Result<()> {
-    serve_owned(listener, state, endpoint, grace, None)
+    serve_owned(listener, state, endpoint, grace, None, None)
 }
 
 /// Serve the local endpoint and supervise its bundled loopback IDE process.
@@ -59,7 +64,8 @@ pub fn serve_with_local_ide(
     grace: Duration,
     binary: &std::path::Path,
 ) -> io::Result<()> {
-    serve_owned(listener, state, endpoint, grace, Some(binary))
+    let menu = menu::Menu::start(state.path(), endpoint.boot);
+    serve_owned(listener, state, endpoint, grace, Some(binary), menu)
 }
 
 fn serve_owned(
@@ -68,6 +74,7 @@ fn serve_owned(
     endpoint: Endpoint,
     grace: Duration,
     ide_binary: Option<&std::path::Path>,
+    menu: Option<menu::Menu>,
 ) -> io::Result<()> {
     let ide = ide_binary.and_then(|binary| {
         ide_adapter::Adapter::start(binary, state.path(), endpoint.boot)
@@ -95,19 +102,23 @@ fn serve_owned(
             .with_reserve(Pool::Control, 64, 128 * 1024)
             .with_reserve(Pool::Input, 4096, 2 * 1024 * 1024),
         endpoint,
-        grace,
-        deadline: listener.published_at() + grace,
+        clock: lifetime::Clock::new(state, grace, listener.published_at()),
         interactive: None,
+        opening: None,
+        menu_revision: None,
         terminals: terminals::Terminals::default(),
         ide_enabled: ide_binary.is_some(),
         ide,
         overlays: overlays::Overlays::default(),
         jobs: jobs::Jobs::load(state.path()),
         pending_job: None,
+        preparing: None,
         paste: None,
         managed: Vec::new(),
         stopping: None,
     };
+    #[cfg(target_os = "macos")]
+    let mut power = power::Power::default();
     let run = loop {
         if owner.ide.as_mut().is_some_and(ide_adapter::Adapter::exited) {
             owner.ide = None;
@@ -117,11 +128,9 @@ fn serve_owned(
             owner.paste = None;
         }
         owner.overlays.expire();
-        owner.terminals.tick(|session| {
-            owner.overlays.close_session(session);
-            owner.jobs.sync_presentation(&owner.overlays);
-        });
-        owner.jobs.tick(&mut owner.terminals, &mut owner.overlays);
+        owner.observe_work();
+        #[cfg(target_os = "macos")]
+        power.reconcile(owner.stopping.is_none() && owner.terminals.working());
         owner.settle_live();
         if let Some(attachment) = owner.interactive
             && !state
@@ -147,8 +156,16 @@ fn serve_owned(
             if now >= expires || !peers.iter().any(|current| current.id == peer) {
                 break Ok(());
             }
-        } else if owner.interactive.is_none() && now >= owner.deadline {
+        } else if owner.clock.poll(state, now) {
             break Ok(());
+        }
+        if let Some(menu) = &menu
+            && owner.stopping.is_none()
+        {
+            menu.poll(&mut owner, &peers);
+            if owner.stopping.is_some() {
+                break Ok(());
+            }
         }
         let mut accept_error = None;
         for (source, hook_only) in std::iter::once((&listener, false))
@@ -193,12 +210,15 @@ fn serve_owned(
         if let Some(error) = accept_error {
             break Err(error);
         }
-        let wait = if owner.interactive.is_some() || owner.stopping.is_some() {
+        let wait = if owner.stopping.is_some() || owner.clock.expired(now) {
             CONTROL_TICK
         } else {
-            CONTROL_TICK.min(owner.deadline.saturating_duration_since(now))
+            CONTROL_TICK.min(owner.clock.remaining(now).unwrap_or(CONTROL_TICK))
         };
         if let Ok(call) = inbox.recv_timeout(wait) {
+            if owner.stopping.is_none() && owner.clock.poll(state, Instant::now()) {
+                break Ok(());
+            }
             if Instant::now() >= call.expires {
                 continue;
             }
@@ -233,13 +253,33 @@ fn serve_owned(
                         hook_reply(owner.terminals.bind_codex(binding))
                     }
                 };
-                if call.response.try_send(decision).is_err() {
+                if let Some((ack, _)) = owner.stopping {
+                    if let Some(menu) = &menu {
+                        menu.seal();
+                    }
+                    for peer in &peers {
+                        peer.revoke_input();
+                        if peer.id != ack {
+                            peer.cancel();
+                        }
+                    }
+                }
+                if call.response.try_send(decision).is_err()
+                    && let Some(peer) = peers.iter().find(|p| p.id == call.peer)
+                {
                     owner.detach(peer.id);
                     peer.cancel();
                 }
             }
         }
     };
+    if let Some(menu) = &menu {
+        menu.seal();
+    }
+    #[cfg(target_os = "macos")]
+    drop(power);
+    owner.cancel_preparation();
+    owner.terminals.clear_views();
     drop(inbox);
     for peer in &peers {
         peer.cancel();
@@ -247,7 +287,8 @@ fn serve_owned(
     drop(peers);
     let closed = listener.close();
     let hooks_closed = hook_listener.map_or(Ok(()), LocalListener::close);
-    let cleanup = owner.terminals.stop();
+    let cleanup = owner.jobs.shutdown(&mut owner.terminals);
+    drop(menu);
     run.and(closed).and(hooks_closed).and(cleanup)
 }
 
@@ -265,9 +306,10 @@ struct Owner<'a> {
     hook_socket: Option<PathBuf>,
     state: &'a StateDirectory,
     endpoint: Endpoint,
-    grace: Duration,
-    deadline: Instant,
+    clock: lifetime::Clock,
     interactive: Option<Attachment>,
+    opening: Option<menu::Opening>,
+    menu_revision: Option<u64>,
     receipts: Receipts,
     terminals: terminals::Terminals,
     ide_enabled: bool,
@@ -275,6 +317,7 @@ struct Owner<'a> {
     overlays: overlays::Overlays,
     jobs: jobs::Jobs,
     pending_job: Option<PendingJob>,
+    preparing: Option<work::Preparing>,
     paste: Option<Paste>,
     managed: Vec<PendingDelivery>,
     stopping: Option<(Uuid, Instant)>,
@@ -315,6 +358,7 @@ struct Attachment {
     peer: Uuid,
     pid: u32,
     writer: Uuid,
+    work_revision: Option<u64>,
     id: Uuid,
 }
 
@@ -450,6 +494,8 @@ struct Notification {
 #[derive(Deserialize)]
 struct DesktopProof {
     writer: Uuid,
+    boot: Option<Uuid>,
+    ticket: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -517,13 +563,15 @@ impl Owner<'_> {
             .is_some_and(|attachment| attachment.peer == peer)
         {
             self.interactive = None;
+            self.opening = None;
+            self.cancel_preparation();
             self.paste = None;
             self.overlays.detach();
             if let Some(ide) = self.ide.as_mut() {
                 ide.detach();
             }
             self.terminals.clear_views();
-            self.deadline = Instant::now() + self.grace;
+            self.clock.detach(Instant::now());
             true
         } else {
             false
@@ -593,6 +641,7 @@ impl Owner<'_> {
                             "ide.answer",
                             "desktop.attach",
                             "desktop.detach",
+                            "desktop.activation",
                             "desktop.epoch",
                             "terminal.open",
                             "terminal.close",
@@ -606,7 +655,10 @@ impl Owner<'_> {
                             "terminal.delta",
                             "terminal.detach",
                             "terminal.effects",
+                            "server.work",
                             "server.stop",
+                            "server.lifetime",
+                            "server.applyLifetime",
                         ],
                     )
                     .map(|welcome| {
@@ -635,6 +687,48 @@ impl Owner<'_> {
         let params = request.params;
         let method = request.method.as_str();
         match method {
+            "server.lifetime" | "server.applyLifetime" => {
+                let checked = (|| {
+                    let attachment = self.qualified(peer, parse(params["attachment"].clone())?)?;
+                    if parse::<Uuid>(params["boot"].clone())? != self.endpoint.boot {
+                        return Err((rpc::NOT_QUALIFIED, "server boot changed"));
+                    }
+                    Ok(attachment.writer)
+                })();
+                let writer = match checked {
+                    Ok(w) => w,
+                    Err(err) => return Decision::Reply(answer(id, Err(err)), false),
+                };
+                if method == "server.lifetime" {
+                    return Decision::Reply(answer(id, Ok(json!(self.clock.saved))), false);
+                }
+                #[derive(Deserialize)]
+                struct Apply {
+                    operation: OperationId,
+                    saved: guild_session::server::lifetime::Saved,
+                }
+                let apply: Apply = match parse(params) {
+                    Ok(req) => req,
+                    Err(err) => return Decision::Reply(answer(id, Err(err)), false),
+                };
+                let saved = apply.saved;
+                let intent = serde_json::to_vec(&(method, self.endpoint.boot, saved)).unwrap();
+                let reply = self.mutate(
+                    id,
+                    writer,
+                    apply.operation,
+                    &intent,
+                    Pool::Control,
+                    |owner| {
+                        if saved.revision.is_nil() {
+                            return Err((-32602, "missing saved revision"));
+                        }
+                        owner.clock.set(saved, Instant::now());
+                        Ok(json!(saved))
+                    },
+                );
+                return Decision::Reply(reply, false);
+            }
             "server.stop" => {
                 let reply = self.stop(peer, id, params);
                 return Decision::Reply(reply, self.stopping.is_some());
@@ -720,6 +814,13 @@ impl Owner<'_> {
             "agent.seen" | "agent.notified" if peer.agent_runtime => {
                 self.advance_agent_cursor(peer, params, method == "agent.notified")
             }
+            "server.work" => (|| {
+                let proof: AttachmentProof = parse(params)?;
+                self.qualified(peer, proof.attachment)?;
+                let cut = self.work()?;
+                self.interactive.as_mut().unwrap().work_revision = Some(cut.inventory_revision);
+                Ok(json!(cut))
+            })(),
             "session.list" => Ok(json!({
                 "boot": self.endpoint.boot,
                 "inventory_revision": self.terminals.revision,
@@ -731,6 +832,16 @@ impl Owner<'_> {
                     "agent_bound": entry.agent.as_ref().is_some_and(|agent| agent.bound),
                 })).collect::<Vec<_>>()
             })),
+            "desktop.activation" => (|| {
+                #[derive(Deserialize)]
+                struct Poll {
+                    attachment: Uuid,
+                    ack: Option<Uuid>,
+                }
+                let poll: Poll = parse(params)?;
+                self.qualified(peer, poll.attachment)?;
+                Ok(self.activation(poll.attachment, poll.ack))
+            })(),
             "desktop.attach" => self.attach(peer, params),
             "desktop.epoch" => self.refresh_epoch(peer, params),
             "desktop.detach" => {
@@ -887,6 +998,7 @@ impl Owner<'_> {
         match delivery {
             Ok(delivery) => {
                 let (reply, wait) = mpsc::sync_channel(1);
+                self.terminals.revision += 1;
                 self.managed.push(PendingDelivery {
                     id,
                     operation: input.operation,
@@ -924,6 +1036,7 @@ impl Owner<'_> {
                 }
             };
             let pending = self.managed.swap_remove(index);
+            self.terminals.revision += 1;
             if let Ok(terminal) = self.terminals.get(pending.terminal) {
                 terminal.settle_managed(outcome);
             }
@@ -1136,11 +1249,11 @@ impl Owner<'_> {
             .filter(|attachment| {
                 attachment.peer == peer.id
                     && attachment.id == id
-                    && !peer.ended()
                     && self
                         .state
                         .qualifies_desktop(peer.pid, attachment.writer)
                         .unwrap_or(false)
+                    && peer.connected()
             })
             .ok_or((
                 rpc::NOT_QUALIFIED,
@@ -1375,6 +1488,8 @@ impl Owner<'_> {
             self.paste = Some(paste);
         } else if !entry.send_input(&paste.bytes, grant) {
             return Err((rpc::ADMISSION_REFUSED, "terminal paste was not queued"));
+        } else {
+            self.terminals.revision += 1;
         }
         Ok(json!({"accepted": complete}))
     }
@@ -1419,6 +1534,7 @@ impl Owner<'_> {
                 if !entry.send_input(&bytes, grant) {
                     return Err((rpc::ADMISSION_REFUSED, "terminal input was not queued"));
                 }
+                owner.terminals.revision += 1;
                 Ok(json!({"accepted": true}))
             },
         )
@@ -1441,19 +1557,7 @@ impl Owner<'_> {
             stop.operation,
             &intent,
             Pool::Control,
-            |owner| {
-                if stop.boot != owner.endpoint.boot
-                    || stop.inventory_revision != owner.terminals.revision
-                {
-                    return Err((
-                        rpc::INVENTORY_CHANGED,
-                        "session server or terminal inventory changed",
-                    ));
-                }
-                owner.stopping = Some((peer.id, Instant::now() + peer::IO_TIMEOUT));
-                owner.terminals.clear_views();
-                Ok(json!({"stopping": true}))
-            },
+            |owner| owner.begin_stop(peer.id, stop.boot, stop.inventory_revision),
         )
     }
 
@@ -1604,6 +1708,7 @@ impl Owner<'_> {
             .filter(|_| open.uses_ide())
             .and_then(|adapter| adapter.wait_for(open.attachment));
         if stopped.is_some() || ide.is_some() {
+            self.prepare(&open, &id);
             return Decision::PrepareLaunch(Box::new(PendingLaunch {
                 id,
                 open,
@@ -1626,6 +1731,9 @@ impl Owner<'_> {
             id, open, stopped, ..
         } = launch;
         let operation = open.operation;
+        if !self.finish_preparation(operation) {
+            return answer(id, Err(recovery::UNPROVEN));
+        }
         let result = inspected.and_then(|boundary| {
             self.qualified(peer, open.attachment)?;
             if self.stopping.is_some() {
@@ -1733,7 +1841,7 @@ impl Owner<'_> {
                 "an interactive Desktop is already attached",
             ));
         }
-        if Instant::now() >= self.deadline {
+        if self.clock.expired(Instant::now()) {
             return Err((rpc::ADMISSION_REFUSED, "session server is closing"));
         }
         let (epoch, admission) = self
@@ -1741,10 +1849,18 @@ impl Owner<'_> {
             .issue_with_lifetime(proof.writer, Instant::now(), peer::IO_TIMEOUT * 2)
             .map_err(|_| (rpc::ADMISSION_REFUSED, "admission unavailable"))?;
         let id = Uuid::new_v4();
+        if proof.boot.is_some_and(|boot| boot != self.endpoint.boot)
+            || proof.ticket.is_some() && proof.boot.is_none()
+        {
+            return Err((rpc::NOT_QUALIFIED, "session server boot changed"));
+        }
+        self.admit_open(proof.ticket, id)?;
+        self.clock.attach();
         self.interactive = Some(Attachment {
             peer: peer.id,
             pid: peer.pid,
             writer: proof.writer,
+            work_revision: None,
             id,
         });
         peer.mark_attached();

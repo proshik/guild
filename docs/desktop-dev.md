@@ -206,6 +206,55 @@ not evidence that the native menu or Cmd+Q delivered these gestures. This
 fixture does not qualify any real CLI. At the end, close the fixture tabs and
 quit its Desktop; leave the user's other windows and processes alone.
 
+### Experimental server: menu and lifetime
+
+Use `just bundle` for signature checks. Do not run the production window
+against a personal login for an offline trial: a private HOME alone does not
+isolate Keychain. Build `cargo build --locked -p guild-desktop --features
+native-policy-probe --example session-server-preview`. In a disposable **copy**
+of the signed bundle, replace only `Contents/MacOS/guild-desktop` with this
+example, sign the copy ad hoc and verify it with `codesign --verify --deep
+--strict`. Keep the server, IDE and menu siblings and both declarations. Never
+replace a running app or an installed copy.
+
+Use a fresh canonical state directory under `/private/tmp`, with `fixture/`,
+`home/`, `zdot/` and a private `bin/` containing the four verified stand-ins
+above. Set `experimental-server` to `experimental-server` plus a newline,
+`.owned-session-server-preview` to `Guild isolated session server preview`
+plus a newline, and create empty `manual-menu` and
+`fixture/.owned-gld-012-fixture` files. Start the example directly from
+`fixture/` with `env -i`, private HOME (`state/home`), CODEX_HOME, ZDOTDIR,
+`SHELL=/bin/sh`, `GUILD_STATE_DIR`, `GUILD_NO_GLOBAL_HOOKS=1`, USER and
+`PATH=state/bin:/usr/bin:/bin:/usr/sbin:/sbin` (absolute paths). This manual
+trial does not start login PATH discovery. Check all four inherited commands
+resolve to the fixture scripts. The same diagnostic entry handles menu Open;
+it does not start Usage, update polling, screen capture or input automation.
+Use only the fixture project and no real agents. Manual mode starts the watch
+clock at window creation for activation and quit, independently of first paint.
+
+For a check of the menu data **without opening a window or creating a status
+item**, run the following in an isolated shell with a fresh private HOME. The
+export reads the checkout's theme files only. The test builds native menus
+and decodes the marks in memory, not the interactive Stop panel.
+
+```bash
+set -eo pipefail
+python3 -I scripts/penpot-tokens.py . | python3 -I scripts/session-menu-assets.py > "$HOME/MenuAssets.swift"
+cp crates/desktop/src/system/session_menu.swift "$HOME/main.swift"
+xcrun --no-cache swiftc -warnings-as-errors -D MENU_PREVIEW -target arm64-apple-macos13.0 \
+  "$HOME/main.swift" "$HOME/MenuAssets.swift" -o "$HOME/menu-check"
+"$HOME/menu-check" "$(uuidgen)" unused "$$"
+true  # Keep the shell alive as the expected parent.
+```
+
+In the trial window, check Terminal settings, Apply/Enter and Escape, then
+choose Never. Compare the menu tooltip's boot prefix, the server PID and the
+stand-in witnesses before and after minimizing, Open, Cmd+Q and Open again.
+Keep a second agent working between Stop and confirmation to exercise the
+changed list. Stop only the matching trial server. For the separate headless
+power test run `cargo test -p guild-server --test control only_working_agents
+-- --ignored --nocapture` in an isolated environment. It reads `pmset` only.
+
 ### Compact controls
 
 The `tooltip-preview` example (feature `native-preview`) uses the production

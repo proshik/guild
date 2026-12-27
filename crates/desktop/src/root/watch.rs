@@ -14,6 +14,15 @@ impl Root {
     /// Start asking the watchers, on the window's clock. Once, from the
     /// first render: applying a batch to a file tab needs the window.
     pub(crate) fn start_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_window(window, cx, false);
+    }
+
+    #[cfg(any(test, feature = "native-policy-probe"))]
+    pub(crate) fn watch_manual_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_window(window, cx, true);
+    }
+
+    fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>, manual: bool) {
         if self.watching {
             return;
         }
@@ -23,8 +32,16 @@ impl Root {
             .spawn(cx, async move |cx| {
                 loop {
                     let alive = cx.update(|window, cx| {
-                        root.update(cx, |root, cx| root.apply_batches(window, cx))
-                            .is_ok()
+                        root.update(cx, |root, cx| {
+                            root.apply_batches(window, cx);
+                            // Diagnostic roots skip the production integration loop, including quit.
+                            if manual {
+                                #[cfg(any(test, feature = "native-policy-probe"))]
+                                root.project_manual_server(cx);
+                                root.settle_quit(window, cx);
+                            }
+                        })
+                        .is_ok()
                     });
                     if !matches!(alive, Ok(true)) {
                         return;
@@ -35,7 +52,47 @@ impl Root {
             .detach();
     }
 
+    #[cfg(any(test, feature = "native-policy-probe"))]
+    fn project_manual_server(&mut self, cx: &mut Context<Self>) {
+        // poll_status also acknowledges completions, plays sounds and updates the Dock.
+        let mut save = self.capture_server_bindings(cx);
+        let mut changed = false;
+        for body in self.tabs.iter().flat_map(crate::Tab::bodies) {
+            let Body::Terminal {
+                session,
+                view,
+                facts,
+                ..
+            } = body
+            else {
+                continue;
+            };
+            let Some(remote) = view.read(cx).server_view() else {
+                continue;
+            };
+            let status = remote.agent_status();
+            if remote.exited() && facts.set_exited() {
+                gpui::App::notify(cx, view.entity_id());
+                changed = true;
+            }
+            if let Some(status) = status.filter(|s| s.terminal.session == *session) {
+                changed |= self.board.project(*session, status.status, status.observed);
+                if status.turns > 0 && self.desk.session(*session).is_some_and(|s| !s.had_turn) {
+                    self.desk.mark_turn(*session);
+                    save = true;
+                }
+            }
+        }
+        if save {
+            self.save();
+        }
+        if changed || save {
+            cx.notify();
+        }
+    }
+
     pub(super) fn poll_integrations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        super::server::activate(window, cx);
         self.poll_workflows(cx);
         if self.network_check.poll() {
             cx.notify();

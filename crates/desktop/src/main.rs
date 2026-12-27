@@ -28,9 +28,11 @@ fn main() -> anyhow::Result<()> {
     if let Ok(executable) = std::env::current_exe() {
         guild_desktop::register_pi_launch_helper(executable);
     }
-    if std::env::args_os()
-        .skip(1)
-        .any(|arg| !arg.to_string_lossy().starts_with("-psn_"))
+    let from_menu = private_args.len() == 1 && private_args[0] == "--guild-open";
+    if !from_menu
+        && std::env::args_os()
+            .skip(1)
+            .any(|arg| !arg.to_string_lossy().starts_with("-psn_"))
     {
         let cli = std::env::current_exe()?.with_file_name("guild");
         anyhow::bail!(
@@ -43,8 +45,12 @@ fn main() -> anyhow::Result<()> {
     // Before anything opens a file it keeps: the Dock gives 256, and thirty
     // agent sessions use them up. After logging, so a refusal is written down.
     guild_desktop::system::open_files::raise();
-    let startup = guild_desktop::DesktopStartup::qualify(&paths::state_dir())
-        .map_err(|error| anyhow::anyhow!("Desktop state is unavailable: {error}"))?;
+    let startup = if from_menu {
+        guild_desktop::DesktopStartup::from_menu(&paths::state_dir())
+    } else {
+        guild_desktop::DesktopStartup::qualify(&paths::state_dir())
+    }
+    .map_err(|error| anyhow::anyhow!("Desktop state is unavailable: {error}"))?;
     // Cache this instance's identity before any window can initiate another update.
     let update_startup =
         match guild_session::update::transaction::Startup::capture(paths::state_dir()) {

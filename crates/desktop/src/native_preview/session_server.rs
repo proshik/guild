@@ -9,7 +9,7 @@ use guild_session::{
 };
 use std::time::{Duration, Instant};
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run(from_menu: bool) -> anyhow::Result<()> {
     let state = crate::paths::state_dir();
     let fixture = state.join("fixture");
     ensure!(
@@ -24,8 +24,10 @@ pub fn run() -> anyhow::Result<()> {
                 == "Guild isolated session server preview\n",
         "Use a marked disposable state, project, home and shell"
     );
+    let manual = state.join("manual-menu").is_file();
+    ensure!(!from_menu || manual, "Open requires the manual menu trial");
     let survey = state.join("survey").is_file();
-    if !survey {
+    if !survey && !from_menu {
         let writer = StateDirectory::open(&state)?.writer()?;
         ensure!(
             writer.mode()? == Mode::ExperimentalServer,
@@ -33,10 +35,10 @@ pub fn run() -> anyhow::Result<()> {
         );
     }
     ensure!(
-        crate::system::window_probe::permissions() == (true, true),
+        manual || crate::system::window_probe::permissions() == (true, true),
         "Screen Recording and Accessibility are required"
     );
-    let updater = if state.join("probe-update").is_file() {
+    let updater = if !manual && state.join("probe-update").is_file() {
         let executable = std::env::current_exe()?;
         let app = crate::update::running_bundle(&executable)
             .context("updater preview requires a bundle")?;
@@ -48,8 +50,14 @@ pub fn run() -> anyhow::Result<()> {
     } else {
         None
     };
-    let startup = DesktopStartup::qualify(&state).map_err(|error| anyhow::anyhow!(error))?;
-    let restore_layout = state.join("restore-layout").is_file();
+    let startup = if from_menu {
+        DesktopStartup::from_menu(&state)
+    } else {
+        DesktopStartup::qualify(&state)
+    }
+    .map_err(|error| anyhow::anyhow!(error))?;
+    let restore_layout = state.join("restore-layout").is_file()
+        || manual && crate::paths::workspace_file().is_file();
     let (desk, project) = if restore_layout {
         let desk = crate::load_desk();
         let project = desk.active_project().context("saved active project")?;
@@ -76,6 +84,9 @@ pub fn run() -> anyhow::Result<()> {
             crate::actions::install(cx);
             let root = cx.new(|cx| {
                 let mut root = Root::diagnostic(desk, state.clone(), cx);
+                if manual {
+                    crate::menu::install(crate::i18n::Ui(root.settings.language), &[], cx);
+                }
                 root.settings.copy_on_select = false;
                 if restore_layout {
                     root.restore_tabs(cx);
@@ -108,9 +119,41 @@ pub fn run() -> anyhow::Result<()> {
                         }),
                         ..Default::default()
                     },
-                    |window, cx| cx.new(|cx| gpui_component::Root::new(root.clone(), window, cx)),
+                    |window, cx| {
+                        if manual {
+                            root.update(cx, |root, cx| root.watch_manual_server(window, cx));
+                            let asking = root.clone();
+                            window.on_window_should_close(cx, move |window, cx| {
+                                asking.update(cx, |root, cx| root.may_close_window(window, cx))
+                            });
+                        }
+                        cx.new(|cx| gpui_component::Root::new(root.clone(), window, cx))
+                    },
                 )
                 .unwrap();
+            if manual {
+                let quitting = root.clone();
+                cx.on_action(move |_: &crate::actions::Quit, cx: &mut App| {
+                    let quitting = quitting.clone();
+                    cx.defer(move |cx| {
+                        if handle
+                            .update(cx, |_, window, cx| {
+                                quitting.update(cx, |root, cx| root.may_close_window(window, cx))
+                            })
+                            .unwrap_or(true)
+                        {
+                            crate::quit(cx);
+                        }
+                    });
+                });
+                cx.on_window_closed(move |cx, _| {
+                    if cx.windows().is_empty() {
+                        crate::quit(cx);
+                    }
+                })
+                .detach();
+                return;
+            }
             let handle = gpui::AnyWindowHandle::from(handle);
             let observer = handle
                 .update(cx, |_, window, _| Observer::new(window).unwrap())

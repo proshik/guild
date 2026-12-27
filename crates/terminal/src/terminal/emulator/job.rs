@@ -201,6 +201,18 @@ pub(super) fn session_groups(leader: libc::pid_t) -> Option<Vec<libc::pid_t>> {
     Some(groups)
 }
 
+fn publish(
+    completed: &Mutex<Completion>,
+    status: Result<ExitStatus, String>,
+    graceful: Result<(), String>,
+    finish: impl FnOnce(bool),
+) {
+    let verified = status.is_ok();
+    let status = status.and_then(|status| graceful.map(|()| status));
+    *completed.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
+    finish(verified);
+}
+
 impl Job {
     pub(super) fn start(
         child: Box<dyn Child + Send + Sync>,
@@ -241,13 +253,11 @@ impl Job {
                     }
                 }
                 let status = owner.finish(receipt.is_some());
-                if let Some(receipt) = receipt {
-                    receipt.finished(status.is_ok());
-                }
-                let status = status.and_then(|status| graceful.map(|()| status));
-                if let Ok(mut slot) = completed.lock() {
-                    *slot = Some(status);
-                }
+                publish(&completed, status, graceful, |verified| {
+                    if let Some(receipt) = receipt {
+                        receipt.finished(verified);
+                    }
+                });
                 signal.notify_one();
             })?;
         Ok((
@@ -291,6 +301,33 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_observers_already_have_the_job_result() {
+        for graceful in [Ok(()), Err("HUP failed".to_owned())] {
+            let slot = Mutex::new(None);
+            let expected = graceful.clone().map(|()| 7);
+            publish(
+                &slot,
+                Ok(ExitStatus::with_exit_code(7)),
+                graceful,
+                |verified| {
+                    assert!(verified);
+                    let result = slot
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("missing result at cleanup");
+                    assert_eq!(result.map(|status| status.exit_code()), expected);
+                },
+            );
+        }
+        let slot = Mutex::new(None);
+        publish(&slot, Err("unverified".into()), Ok(()), |verified| {
+            assert!(!verified);
+            assert!(matches!(*slot.lock().unwrap(), Some(Err(_))));
+        });
+    }
 
     #[test]
     fn terminal_job_signal_failure_is_reported_without_reaping_the_child() {

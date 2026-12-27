@@ -94,7 +94,7 @@ fn answer(requested: bool, question_up: bool) -> Answer {
 /// `activateIgnoringOtherApps:` and brings back a hidden application;
 /// GPUI's `activate_window` is `makeKeyAndOrderFront:` alone, which is
 /// why the window is deminiaturised by `system` first.
-fn bring_forward(window: &mut Window, cx: &mut Context<Root>) {
+pub(super) fn bring_forward(window: &mut Window, cx: &mut Context<Root>) {
     cx.activate(true);
     system::deminiaturize(window);
     window.activate_window();

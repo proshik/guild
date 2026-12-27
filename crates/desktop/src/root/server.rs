@@ -8,10 +8,11 @@ use guild_session::{
         client::{
             AgentDelivery, AgentNotification, AgentReceipt, AgentReconnect, AgentSnapshot,
             AgentStatus, AgentSubmission, Client, Command, Display, Error, Inventory, JobArchive,
-            JobScope, JobStart, JobView, ManagedAgent, TerminalId,
+            JobScope, JobStart, JobView, ManagedAgent, TerminalId, WorkSnapshot,
         },
         handshake::Endpoint,
         ide::Event,
+        lifetime::{Choice as LifetimeChoice, Saved},
         local::{DesktopWriter, LeaseError, Mode, RuntimeLease, StateDirectory},
         receipts::OperationId,
         rpc,
@@ -43,8 +44,13 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
 const CLOSE_UNKNOWN: &str = "The session server could not confirm that the terminal closed.";
 const BUNDLE_REPLACEMENT_WAIT: Duration = Duration::from_secs(75);
 
+type InitialConnection = (Client, Arc<Stop>);
+
 /// State qualification takes place before reading any writable preferences.
 pub struct DesktopStartup {
+    connected: Option<InitialConnection>,
+    next_mode: Option<Mode>,
+    initial_lifetime: LifetimeChoice,
     state: StateDirectory,
     writer: Arc<DesktopWriter>,
     mode: Result<Mode, io::Error>,
@@ -54,12 +60,52 @@ pub struct DesktopStartup {
 impl DesktopStartup {
     /// Take the Desktop writer before loading settings or layouts.
     pub fn qualify(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::prepare(path, None)
+    }
+
+    pub fn from_menu(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+            return Err("Open Guild requires a private ticket".into());
+        }
+        let mut bytes = [0; 72];
+        std::io::stdin().read_exact(&mut bytes)?;
+        let boot = Uuid::try_parse_ascii(&bytes[..36])?;
+        let ticket = Uuid::try_parse_ascii(&bytes[36..])?;
+        Self::prepare(path, Some((boot, ticket)))
+    }
+
+    fn prepare(
+        path: &Path,
+        menu: Option<(Uuid, Uuid)>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let state = StateDirectory::open(path)?;
         let writer = state.writer()?;
-        let mode = writer.mode();
+        let saved = writer.mode();
+        let next_mode = saved.as_ref().ok().copied();
+        let (mode, connected) = if let Some((boot, ticket)) = menu {
+            let stop = Stop::new()?;
+            let socket = SocketPath::new(&state, Path::new("/tmp"))?;
+            let expected = Endpoint::local(&state, env!("CARGO_PKG_VERSION"))?;
+            let client = Client::connect_only(
+                &socket,
+                &expected.identity,
+                writer.generation(),
+                stop.clone(),
+                Some(boot),
+                Some(ticket),
+            )?;
+            (Ok(Mode::ExperimentalServer), Some((client, stop)))
+        } else {
+            (saved, None)
+        };
+        let initial_lifetime = state.lifetime().unwrap_or_default().choice;
         let runtime = matches!(mode, Ok(Mode::Standalone)).then(|| state.runtime());
         Ok(Self {
             state,
+            initial_lifetime,
+            connected,
+            next_mode,
             writer: Arc::new(writer),
             mode,
             runtime,
@@ -71,7 +117,11 @@ impl DesktopStartup {
         let (worker, error) = match &self.mode {
             Ok(Mode::Standalone) => (None, None),
             Ok(Mode::ExperimentalServer) => {
-                match Worker::start(self.state.clone(), self.writer.generation()) {
+                match Worker::start(
+                    self.state.clone(),
+                    self.writer.generation(),
+                    self.connected.take(),
+                ) {
                     Ok(worker) => (Some(worker), None),
                     Err(error) => (None, Some(error.to_string())),
                 }
@@ -87,7 +137,7 @@ impl DesktopStartup {
             tracing::warn!(%error, "terminal backend is unavailable");
         }
         crate::system::set_quit_needs_routing(runtime.is_some() || worker.is_some());
-        let next_mode = self.mode.as_ref().ok().copied();
+        let next_mode = self.next_mode;
         cx.set_global(Backend {
             startup: self,
             next_mode,
@@ -210,6 +260,9 @@ pub(crate) fn needs_quit_cleanup(cx: &App) -> bool {
 pub(crate) fn quit_after_backend_cleanup(cx: &mut App) -> bool {
     if !needs_quit_cleanup(cx) {
         return false;
+    }
+    if writing_lifetime(cx) {
+        return true;
     }
     let backend = cx.global_mut::<Backend>();
     if !backend.draining {
@@ -365,6 +418,7 @@ impl ManagedLaunch {
 }
 
 pub(crate) enum ManagedOpen {
+    Admitted(Uuid, TerminalId, HarnessKind, guild_session::WorkspaceId),
     Launch(Box<ManagedLaunch>),
     Reconnect(AgentReconnect),
 }
@@ -390,6 +444,17 @@ impl crate::Root {
         let open = self.desk.session(id).and_then(|record| {
             let harness = record.runs.harness()?;
             if restore {
+                if let Some((boot, terminal)) = record.server_admission
+                    && terminal.session == id
+                    && record.server_runtime.is_none()
+                {
+                    return Some(ManagedOpen::Admitted(
+                        boot,
+                        terminal,
+                        harness,
+                        record.workspace,
+                    ));
+                }
                 let target = record.server_runtime.as_ref()?;
                 if target.terminal.session != id
                     || target.workspace != record.workspace
@@ -660,7 +725,117 @@ type JobInventory = Arc<Mutex<Option<JobSnapshot>>>;
 type NotificationPermit = mpsc::Sender<std::convert::Infallible>;
 type NotificationGate = Arc<Mutex<Option<NotificationPermit>>>;
 
+pub(crate) fn initial_lifetime(cx: &App) -> LifetimeChoice {
+    cx.try_global::<Backend>()
+        .map(|b| b.startup.initial_lifetime)
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct LifetimeState {
+    writing: bool,
+    pending: Option<Saved>,
+    effective: Option<(Uuid, Saved)>,
+}
+
+impl LifetimeState {
+    fn observe(&mut self, effective: Option<(Uuid, Saved)>) {
+        self.effective = effective;
+        if effective.is_some_and(|(_, saved)| self.pending == Some(saved)) {
+            self.pending = None;
+        }
+    }
+}
+
+type EffectiveLifetime = Arc<Mutex<LifetimeState>>;
+
+fn lifetime_state(cx: &App) -> Option<std::sync::MutexGuard<'_, LifetimeState>> {
+    Some(
+        cx.try_global::<Backend>()?
+            .worker
+            .as_ref()?
+            .lifetime
+            .lock()
+            .unwrap(),
+    )
+}
+
+pub(super) fn writing_lifetime(cx: &App) -> bool {
+    lifetime_state(cx).is_some_and(|state| state.writing)
+}
+
+pub(crate) fn pending_lifetime(cx: &App) -> Option<Saved> {
+    lifetime_state(cx)?.pending
+}
+
+pub(crate) fn effective_lifetime(cx: &App) -> Option<(Uuid, Saved)> {
+    let (boot, saved) = lifetime_state(cx)?.effective?;
+    matches!(connection(cx), Some(Connection::Running { boot: current }) if current == boot)
+        .then_some((boot, saved))
+}
+
+pub(crate) fn save_lifetime(
+    cx: &App,
+    choice: LifetimeChoice,
+) -> Result<gpui::Task<Result<Saved, String>>, String> {
+    effective_lifetime(cx).ok_or(UNAVAILABLE)?;
+    let backend = cx.global::<Backend>();
+    let lifetime = backend.worker.as_ref().ok_or(UNAVAILABLE)?.lifetime.clone();
+    let mut state = lifetime.lock().unwrap();
+    if backend.draining || state.writing || state.pending.is_some() {
+        return Err(UNAVAILABLE.into());
+    }
+    state.writing = true;
+    drop(state);
+    let writer = backend.startup.writer.clone();
+    let directory = backend.startup.state.clone();
+    Ok(cx.background_executor().spawn(async move {
+        let result = writer.set_lifetime(choice);
+        // A directory sync can fail after rename. Never repeat the write.
+        let published = result
+            .as_ref()
+            .ok()
+            .copied()
+            .or_else(|| directory.lifetime().ok().filter(|s| s.choice == choice));
+        let mut state = lifetime.lock().unwrap();
+        state.writing = false;
+        state.pending =
+            published.filter(|s| !state.effective.is_some_and(|(_, current)| current == *s));
+        result.map_err(|e| e.to_string())
+    }))
+}
+
+struct Activation {
+    boot: Uuid,
+    token: Uuid,
+    deadline: Instant,
+    handled: bool,
+}
+type ActivationSlot = Arc<Mutex<Option<Activation>>>;
+
+pub(super) fn activate(window: &mut gpui::Window, cx: &mut gpui::Context<crate::Root>) {
+    let Some(backend) = cx.try_global::<Backend>().filter(|b| !b.draining) else {
+        return;
+    };
+    let Some(worker) = &backend.worker else {
+        return;
+    };
+    let slot = worker.activation.clone();
+    let mut pending = slot.lock().unwrap();
+    if let Some(open) = pending.as_mut()
+        && !open.handled
+        && Instant::now() < open.deadline
+        && matches!(*worker.status.borrow(),Connection::Running{boot} if boot==open.boot)
+    {
+        open.handled = true;
+        drop(pending);
+        super::quit::bring_forward(window, cx);
+    }
+}
+
 struct Worker {
+    activation: ActivationSlot,
+    lifetime: EffectiveLifetime,
     notifications: NotificationGate,
     notifications_drained: Option<mpsc::Receiver<std::convert::Infallible>>,
     jobs: JobInventory,
@@ -673,7 +848,23 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(state: StateDirectory, writer: Uuid) -> io::Result<Self> {
+    fn start(
+        state: StateDirectory,
+        writer: Uuid,
+        connected: Option<InitialConnection>,
+    ) -> io::Result<Self> {
+        let (worker, actor) = Self::pair(state, writer, connected);
+        std::thread::Builder::new()
+            .name("guild-desktop-session-server".into())
+            .spawn(move || actor.run())?;
+        Ok(worker)
+    }
+
+    fn pair(
+        state: StateDirectory,
+        writer: Uuid,
+        connected: Option<InitialConnection>,
+    ) -> (Self, Actor) {
         let (requests, inbox) = mpsc::sync_channel(128);
         let stopping = Arc::new(AtomicBool::new(false));
         let connection = Arc::new(Mutex::new(None));
@@ -682,7 +873,13 @@ impl Worker {
         let jobs = Arc::new(Mutex::new(None));
         let (permit, drained) = mpsc::channel();
         let notifications = Arc::new(Mutex::new(Some(permit)));
+        let lifetime = EffectiveLifetime::default();
+        let activation = ActivationSlot::default();
         let worker = Actor {
+            activation: activation.clone(),
+            pinned: connected.as_ref().map(|(c, _)| c.endpoint().boot),
+            connected,
+            lifetime: lifetime.clone(),
             notifications: notifications.clone(),
             jobs: jobs.clone(),
             jobs_at: None,
@@ -699,10 +896,9 @@ impl Worker {
             live_lookups: Vec::new(),
             ide: ide.clone(),
         };
-        std::thread::Builder::new()
-            .name("guild-desktop-session-server".into())
-            .spawn(move || worker.run())?;
-        Ok(Self {
+        let handle = Self {
+            activation,
+            lifetime,
             notifications,
             notifications_drained: Some(drained),
             jobs,
@@ -712,7 +908,8 @@ impl Worker {
             ide,
             stopping,
             connection,
-        })
+        };
+        (handle, worker)
     }
 
     fn open(&self, session: SessionId, command: Option<Command>) -> Result<Remote, String> {
@@ -746,18 +943,18 @@ type ResultSender<T> = oneshot::Sender<Result<T, String>>;
 
 pub(crate) enum Restarted {
     Replacing,
-    Changed(Inventory),
+    Changed(WorkSnapshot),
 }
 
 pub(crate) fn request_inventory(
     cx: &App,
-) -> Result<oneshot::Receiver<Result<Inventory, String>>, String> {
+) -> Result<oneshot::Receiver<Result<WorkSnapshot, String>>, String> {
     request(cx, Request::Inventory)
 }
 
 pub(crate) fn request_restart(
     cx: &App,
-    inventory: &Inventory,
+    inventory: &WorkSnapshot,
 ) -> Result<oneshot::Receiver<Result<Restarted, String>>, String> {
     request(cx, |answer| {
         Request::Restart(inventory.boot, inventory.inventory_revision, answer)
@@ -875,7 +1072,7 @@ enum Request {
     Job(Uuid, JobRequest, JobAnswer),
     JobScreen(Uuid, TerminalId, Arc<Slot>),
     Overlay(TextOverlay, CommandAnswer),
-    Inventory(ResultSender<Inventory>),
+    Inventory(ResultSender<WorkSnapshot>),
     Restart(Uuid, u64, ResultSender<Restarted>),
     Open(SessionId, Option<Command>, Arc<Slot>),
     Managed(ManagedOpen, Arc<Slot>),
@@ -990,6 +1187,7 @@ enum CloseState {
 
 #[derive(Default)]
 struct Slot {
+    admission: Mutex<Option<(Uuid, TerminalId)>>,
     active: Mutex<Option<(Uuid, TerminalId)>>,
     overlays: Mutex<Option<Vec<guild_session::overlay::Overlay>>>,
     agent_status: Mutex<Option<AgentStatus>>,
@@ -1041,6 +1239,9 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    pub(super) fn admission(&self) -> Option<(Uuid, TerminalId)> {
+        *self.slot.admission.lock().unwrap()
+    }
     pub(super) fn active(&self) -> Option<(Uuid, TerminalId)> {
         *self.slot.active.lock().unwrap()
     }
@@ -1313,6 +1514,7 @@ struct Attachment {
 }
 
 enum AgentLookup {
+    Admitted(Uuid, TerminalId),
     Receipt(Box<AgentReceipt>),
     Reconnect(AgentReconnect),
 }
@@ -1478,7 +1680,6 @@ impl Attachment {
                 view.generation = view.generation.wrapping_add(1);
                 self.slot.changed.notify_one();
             }
-            return;
         }
         let Some((harness, workspace)) = self.agent else {
             return;
@@ -1502,6 +1703,38 @@ impl Attachment {
             return Ok(());
         };
         let result = match lookup {
+            AgentLookup::Admitted(boot, terminal) => {
+                let (harness, workspace) = self.agent.expect("managed attachment");
+                let inventory = client.inventory()?;
+                let entry = inventory.sessions.iter().find(|e| {
+                    inventory.boot == *boot
+                        && e.terminal == *terminal
+                        && !e.closing
+                        && !e.cleanup_unverified
+                        && e.agent
+                            .as_ref()
+                            .is_some_and(|a| a.harness == harness && a.workspace == workspace)
+                });
+                if entry.is_some_and(|e| !e.agent_bound) {
+                    // A CLI can need manual input before it binds. Admission proves only the PTY.
+                    Ok(*terminal)
+                } else if let Some(conversation) = entry
+                    .filter(|e| e.agent_bound)
+                    .and_then(|e| e.agent.as_ref()?.conversation.clone())
+                {
+                    client
+                        .reconnect_agent(&AgentReconnect {
+                            boot: *boot,
+                            terminal: *terminal,
+                            workspace,
+                            harness,
+                            conversation,
+                        })
+                        .map(|a| a.terminal)
+                } else {
+                    Err(Error::AgentRuntimeChanged)
+                }
+            }
             AgentLookup::Receipt(receipt) => client.agent_receipt(receipt),
             AgentLookup::Reconnect(target) => {
                 client.reconnect_agent(target).map(|agent| agent.terminal)
@@ -1510,6 +1743,7 @@ impl Attachment {
         match result {
             Ok(terminal) => {
                 self.terminal = Some((client.endpoint().boot, terminal));
+                *self.slot.admission.lock().unwrap() = self.terminal;
                 self.finish_startup(StartupOutcome::Launched);
             }
             Err(error) if !error.definite_refusal() && !error.code(rpc::UNKNOWN_OUTCOME) => {
@@ -1535,6 +1769,10 @@ impl Attachment {
 }
 
 struct Actor {
+    activation: ActivationSlot,
+    pinned: Option<Uuid>,
+    connected: Option<InitialConnection>,
+    lifetime: EffectiveLifetime,
     notifications: NotificationGate,
     jobs: JobInventory,
     jobs_at: Option<(Uuid, u64)>,
@@ -1558,7 +1796,7 @@ impl Actor {
         let expected = Endpoint::local(&self.state, env!("CARGO_PKG_VERSION"));
         let mut client = None;
         let mut next_connect = Instant::now();
-        let mut launch = true;
+        let mut launch = self.pinned.is_none();
         let mut launch_until = Instant::now() + BUNDLE_REPLACEMENT_WAIT;
         let mut heartbeat = Instant::now();
         let mut next_ide_poll = Instant::now();
@@ -1573,6 +1811,7 @@ impl Actor {
             }
             if self.restart {
                 self.restart = false;
+                self.pinned = None;
                 client = None;
                 diagnostic = None;
                 self.stale(None);
@@ -1674,7 +1913,38 @@ impl Actor {
             }
             if let Some(connected) = client.as_mut() {
                 let checked = (|| {
+                    let pending = {
+                        let state = self.lifetime.lock().unwrap();
+                        state.effective.and(state.pending)
+                    };
+                    if let Some(saved) = pending {
+                        connected.apply_lifetime(saved)?;
+                        self.lifetime
+                            .lock()
+                            .unwrap()
+                            .observe(Some((connected.endpoint().boot, saved)));
+                        self.report.send_modify(|_| {});
+                    }
                     if Instant::now() >= heartbeat {
+                        let ack = self
+                            .activation
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .filter(|a| a.handled)
+                            .map(|a| a.token);
+                        let sent = Instant::now();
+                        let next = connected.activation(ack)?;
+                        let mut slot = self.activation.lock().unwrap();
+                        if next.as_ref().map(|a| a.token) != slot.as_ref().map(|a| a.token) {
+                            *slot = next.map(|a| Activation {
+                                boot: connected.endpoint().boot,
+                                token: a.token,
+                                deadline: sent + Duration::from_millis(a.remaining_ms.min(15000)),
+                                handled: false,
+                            });
+                        }
+                        drop(slot);
                         let inventory = connected.inventory()?;
                         self.refresh_overlays(connected)?;
                         self.refresh_jobs(connected)?;
@@ -1743,6 +2013,8 @@ impl Actor {
     }
 
     fn stale(&mut self, diagnostic: Option<String>) {
+        *self.activation.lock().unwrap() = None;
+        self.lifetime.lock().unwrap().observe(None);
         self.ide.lock().unwrap().disconnect();
         for view in &mut self.views {
             *view.slot.active.lock().unwrap() = None;
@@ -1763,15 +2035,49 @@ impl Actor {
     ) -> Result<Client, Error> {
         let mut waiting_until = None;
         loop {
-            let stop = Stop::new()?;
+            let initial = self.connected.take();
+            let stop = match &initial {
+                Some((_, stop)) => stop.clone(),
+                None => Stop::new()?,
+            };
             *self.connection.lock().unwrap() = Some(stop.clone());
             if self.stopping.load(Ordering::Acquire) {
                 return Err(io::Error::from(io::ErrorKind::Interrupted).into());
             }
-            match Client::connect(socket, &expected.identity, self.writer, stop) {
-                Ok(client) => return Ok(client),
+            let connected = match initial {
+                Some((client, _)) => Ok(client),
+                None => Client::connect_only(
+                    socket,
+                    &expected.identity,
+                    self.writer,
+                    stop,
+                    self.pinned,
+                    None,
+                ),
+            };
+            match connected {
+                Ok(mut client) => {
+                    let effective = if let Some(mut current) = client.lifetime()? {
+                        match self.state.lifetime() {
+                            Ok(saved) if !saved.revision.is_nil() && saved != current => {
+                                client.apply_lifetime(saved)?;
+                                current = saved;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error,"could not read saved server lifetime")
+                            }
+                            _ => {}
+                        }
+                        Some((client.endpoint().boot, current))
+                    } else {
+                        None
+                    };
+                    self.lifetime.lock().unwrap().observe(effective);
+                    return Ok(client);
+                }
                 Err(Error::Io(error))
                     if may_launch
+                        && self.pinned.is_none()
                         && waiting_until.is_none()
                         && error.kind() == io::ErrorKind::NotFound =>
                 {
@@ -2085,7 +2391,7 @@ impl Actor {
             }
             Request::Inventory(answer) => {
                 if let Some(client) = client.as_mut() {
-                    match client.inventory() {
+                    match client.work() {
                         Ok(inventory) => {
                             let _ = answer.send(Ok(inventory));
                         }
@@ -2171,6 +2477,9 @@ impl Actor {
                     return Ok(());
                 }
                 let (session, harness, workspace) = match &open {
+                    ManagedOpen::Admitted(_, terminal, harness, workspace) => {
+                        (terminal.session, *harness, *workspace)
+                    }
                     ManagedOpen::Launch(plan) => (
                         plan.record.id,
                         plan.record
@@ -2197,6 +2506,9 @@ impl Actor {
                     fit: None,
                 };
                 match open {
+                    ManagedOpen::Admitted(boot, terminal, ..) => {
+                        attachment.lookup = Some(AgentLookup::Admitted(boot, terminal));
+                    }
                     ManagedOpen::Reconnect(target) => {
                         attachment.lookup = Some(AgentLookup::Reconnect(target));
                     }
@@ -2239,6 +2551,8 @@ impl Actor {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {
                                     attachment.terminal = Some((client.endpoint().boot, terminal));
+                                    *attachment.slot.admission.lock().unwrap() =
+                                        attachment.terminal;
                                     attachment.finish_startup(StartupOutcome::Launched);
                                 }
                                 Err(error) if !error.definite_refusal() => {
@@ -2405,13 +2719,13 @@ impl Actor {
         revision: u64,
     ) -> Result<Restarted, Error> {
         if client.endpoint().boot != boot {
-            return client.inventory().map(Restarted::Changed);
+            return client.work().map(Restarted::Changed);
         }
         let exit = ProcessExit::observe(client.peer_pid())?;
         match client.guarded_stop(boot, revision) {
             Ok(()) => {}
             Err(error) if error.code(rpc::INVENTORY_CHANGED) => {
-                return client.inventory().map(Restarted::Changed);
+                return client.work().map(Restarted::Changed);
             }
             Err(error) => return Err(error),
         }
@@ -2645,6 +2959,377 @@ mod tests {
     use crate::terminal::view::{self, Look};
     use portable_pty::CommandBuilder;
 
+    fn parked_server(state: &StateDirectory) -> (Backend, Actor, Uuid) {
+        state
+            .writer()
+            .unwrap()
+            .set_mode(Mode::ExperimentalServer)
+            .unwrap();
+        let startup = DesktopStartup::qualify(state.path()).unwrap();
+        let (worker, actor) = Worker::pair(state.clone(), startup.writer.generation(), None);
+        let boot = Uuid::new_v4();
+        actor.report.send_replace(Connection::Running { boot });
+        let backend = Backend {
+            startup,
+            next_mode: Some(Mode::ExperimentalServer),
+            writing_mode: false,
+            checking_runtime: false,
+            worker: Some(worker),
+            error: None,
+            runtime: None,
+            receipts: vec![],
+            views: vec![],
+            draining: false,
+        };
+        (backend, actor, boot)
+    }
+
+    #[gpui::test]
+    fn manual_server_watch_projects_bindings_and_activity_without_acknowledging(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use guild_session::{
+            Desk, Runs, SessionMode,
+            status::{Status, Why},
+        };
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::manual_server_watch_projects_bindings_and_activity_without_acknowledging"
+        )) {
+            return;
+        }
+        let state = StateDirectory::open(&crate::paths::state_dir()).unwrap();
+        let (backend, actor, boot) = parked_server(&state);
+        cx.update(|cx| cx.set_global(backend));
+        let checkout = state.path().join("fixture");
+        std::fs::create_dir(&checkout).unwrap();
+        let mut desk = Desk::default();
+        let project = desk.open_in(desk.active_workspace(), &checkout);
+        desk.look_at(Some(project), None);
+        let session = desk.add_session(SessionRecord::new(
+            "Pi".into(),
+            project,
+            checkout.clone(),
+            Runs::Pi(SessionMode::Terminal),
+        ));
+        let terminal = TerminalId {
+            session,
+            generation: Uuid::new_v4(),
+        };
+        assert!(desk.record_server_admission(boot, terminal));
+        let root = cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx));
+        root.update(cx, |root, cx| {
+            root.set_sound_player(|_| panic!("manual preview played a sound"));
+            root.restore_tab(session, cx);
+        });
+        let Request::Managed(ManagedOpen::Admitted(owner, requested, harness, workspace), slot) =
+            actor.inbox.try_recv().unwrap()
+        else {
+            panic!("expected the original PTY")
+        };
+        assert_eq!(
+            (owner, requested, harness),
+            (boot, terminal, HarnessKind::Pi)
+        );
+        let target = AgentReconnect {
+            boot,
+            terminal,
+            workspace,
+            harness,
+            conversation: Uuid::new_v4().to_string(),
+        };
+        *slot.binding.lock().unwrap() = Some(target.clone());
+        slot.publish(None, true, None, vec![]);
+        let report = |status| {
+            *slot.agent_status.lock().unwrap() = Some(AgentStatus {
+                terminal,
+                identity: ManagedAgent {
+                    harness: target.harness,
+                    workspace,
+                    conversation: Some(target.conversation.clone()),
+                    resume: false,
+                },
+                status,
+                observed: true,
+                turns: 1,
+                completion: u64::from(status == Status::Done),
+                seen: 0,
+                notified: 0,
+                lost_reports: 0,
+                pi_status: None,
+                input: Default::default(),
+            });
+        };
+        report(Status::Working);
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, cx| {
+                root.update(cx, |root, cx| root.watch_manual_server(window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            root.read_with(cx, |root, _| root.status_of(session)),
+            Status::Working
+        );
+        guild_session::flush();
+        assert!(checkout.join(".guild/state.json").is_file());
+        let saved = guild_session::persist::load(&state.path().join("workspace.json"));
+        assert_eq!(
+            saved.session(session).unwrap().server_runtime.as_ref(),
+            Some(&target)
+        );
+        for status in [Status::Waiting(Why::Question), Status::Done] {
+            report(status);
+            cx.executor().advance_clock(crate::watch::LATENCY);
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.status_of(session), status);
+                assert!(
+                    !root.integrations.external() && root.hooks.is_none() && root.ide.is_none()
+                );
+                assert_eq!(root.dock_badge, 0);
+            });
+            assert!(slot.agent_ack.lock().unwrap().is_none());
+        }
+    }
+
+    #[gpui::test]
+    fn deferred_quit_rechecks_lifetime_after_saving_quick_note(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::deferred_quit_rechecks_lifetime_after_saving_quick_note"
+        )) {
+            return;
+        }
+        let state = StateDirectory::open(&crate::paths::state_dir()).unwrap();
+        let (backend, actor, _) = parked_server(&state);
+        let checkout = tempfile::tempdir().unwrap();
+        let mut desk = guild_session::Desk::default();
+        let project = desk.open_in(desk.active_workspace(), checkout.path());
+        desk.look_at(Some(project), None);
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            crate::editor::init(cx);
+            crate::actions::install(cx);
+            cx.set_global(backend);
+        });
+        let root = cx.new(|cx| {
+            let mut root = crate::Root::diagnostic(desk, state.path().into(), cx);
+            root.active_project = Some(project);
+            root.isolated_render = true;
+            root
+        });
+        let (_, cx) = cx.add_window_view(|w, cx| gpui_component::Root::new(root.clone(), w, cx));
+        cx.update(|w, cx| {
+            w.activate_window();
+            w.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-cmd-n");
+        cx.run_until_parked();
+        let note = state
+            .path()
+            .join("scratches")
+            .join(crate::scratch::NOTE.to_string());
+        let quits = std::rc::Rc::new(std::cell::Cell::new(0));
+        for (writing, expected) in [(true, "x"), (false, "xx")] {
+            cx.simulate_keystrokes("x");
+            cx.update(|w, cx| {
+                root.update(cx, |root, cx| {
+                    assert!(root.dirty_scratches(cx, |_| true));
+                    let count = quits.clone();
+                    assert!(!root.may_quit_then(w, cx, move |_| count.set(count.get() + 1)));
+                    assert!(root.asking);
+                    actor.lifetime.lock().unwrap().writing = writing;
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), expected);
+            assert_eq!(
+                quits.get(),
+                usize::from(!writing),
+                "deferred Quit while writing={writing}"
+            );
+            root.read_with(cx, |root, cx| {
+                assert!(!root.asking && !root.dirty_scratches(cx, |_| true));
+                if writing {
+                    let saving = root.ui().text(crate::i18n::Text::LifetimeSaving);
+                    assert!(root.notices.visible().any(|(_, n)| n.text == saving));
+                }
+            });
+            actor.lifetime.lock().unwrap().writing = false;
+        }
+    }
+
+    #[gpui::test]
+    fn custom_lifetime_keys_and_quit_with_a_stalled_connection(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, px};
+        use guild_session::server::lifetime::Unit;
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::custom_lifetime_keys_and_quit_with_a_stalled_connection"
+        )) {
+            return;
+        }
+        let state = StateDirectory::open(&crate::paths::state_dir()).unwrap();
+        let (backend, actor, boot) = parked_server(&state);
+        actor
+            .lifetime
+            .lock()
+            .unwrap()
+            .observe(Some((boot, Saved::default())));
+        let mut root = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            crate::editor::init(cx);
+            crate::actions::install(cx);
+            cx.set_global(backend);
+            let entity =
+                cx.new(|cx| crate::Root::diagnostic(Default::default(), state.path().into(), cx));
+            entity.update(cx, |root, cx| {
+                root.isolated_render = true;
+                root.open_settings_at(crate::view::settings::Section::Terminal, cx);
+            });
+            root = Some(entity.clone());
+            gpui_component::Root::new(entity, window, cx)
+        });
+        let root = root.unwrap();
+        cx.simulate_resize(gpui::size(px(1160.), px(900.)));
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            cx.run_until_parked();
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        };
+        let draft = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| root.read(cx).lifetime.draft.clone())
+        };
+        use crate::view::settings::choices::Value as Setting;
+        cx.update(|_, cx| {
+            root.update(cx, |root, cx| {
+                assert_eq!(root.settings_choices(Setting::Lifetime(None)).len(), 5);
+                root.take_setting(Setting::Lifetime(None), cx);
+                root.take_setting(Setting::LifetimeUnit(Unit::Hours), cx);
+                assert_eq!(root.lifetime.draft, Some(("1".into(), Unit::Hours)));
+                assert_eq!(
+                    state.lifetime().unwrap(),
+                    Saved::default(),
+                    "editing is not Apply"
+                );
+                root.take_setting(Setting::Lifetime(Some(LifetimeChoice::Hour)), cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(draft(cx), None);
+        let hour = state.lifetime().unwrap();
+        assert_eq!(hour.choice, LifetimeChoice::Hour);
+        actor.lifetime.lock().unwrap().observe(Some((boot, hour)));
+        actor.report.send_modify(|_| {});
+        click(cx, "setting-lifetime");
+        click(cx, "menu-item-3");
+        cx.simulate_keystrokes("cmd-a 0 enter");
+        assert_eq!(draft(cx), Some(("0".into(), Unit::Hours)));
+        cx.simulate_keystrokes("cmd-a 1 2 escape");
+        assert_eq!(draft(cx), None);
+        click(cx, "setting-lifetime");
+        click(cx, "menu-item-3");
+        cx.simulate_keystrokes("cmd-a 2 4");
+        click(cx, "lifetime-unit");
+        click(cx, "menu-item-2");
+        assert_eq!(draft(cx), Some(("24".into(), Unit::Days)));
+        assert_eq!(state.lifetime().unwrap(), hour);
+        assert!(
+            cx.update(|window, cx| crate::text_field::focused(window, cx)),
+            "field lost focus"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let saved = state.lifetime().unwrap();
+        assert_eq!(Some(saved.choice), LifetimeChoice::custom("24", Unit::Days));
+        assert_eq!(draft(cx), None);
+        assert_eq!(cx.update(|_, cx| pending_lifetime(cx)), Some(saved));
+        let observe = |observed: Option<Saved>| {
+            actor
+                .lifetime
+                .lock()
+                .unwrap()
+                .observe(observed.map(|saved| (boot, saved)));
+            actor.report.send_replace(if observed.is_some() {
+                Connection::Running { boot }
+            } else {
+                Connection::Connecting
+            });
+        };
+        observe(Some(saved));
+        observe(None);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| pending_lifetime(cx)),
+            None,
+            "an ACK followed by disconnect is not pending"
+        );
+        observe(Some(saved));
+        let file = state.path().join("server-lifetime.json");
+        let previous = file.with_extension("previous");
+        std::fs::rename(&file, &previous).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let never = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                root.update(cx, |root, cx| {
+                    root.take_setting(
+                        crate::view::settings::choices::Value::Lifetime(Some(
+                            LifetimeChoice::Never,
+                        )),
+                        cx,
+                    );
+                    assert!(writing_lifetime(cx));
+                    assert!(
+                        !root.may_close_window(window, cx),
+                        "quit accepted an unsaved timeout"
+                    );
+                    assert!(quit_after_backend_cleanup(cx));
+                    assert!(!cx.global::<Backend>().draining);
+                })
+            });
+            cx.run_until_parked();
+            assert!(!cx.update(|_, cx| writing_lifetime(cx)));
+        };
+        never(cx);
+        assert_eq!(cx.update(|_, cx| pending_lifetime(cx)), None);
+        assert_eq!(
+            cx.update(|_, cx| effective_lifetime(cx)),
+            Some((boot, saved))
+        );
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&previous, &file).unwrap();
+        assert_eq!(state.lifetime().unwrap(), saved);
+        never(cx);
+        let committed = state.lifetime().unwrap();
+        assert_eq!(committed.choice, LifetimeChoice::Never);
+        observe(None);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| pending_lifetime(cx)), Some(committed));
+        assert!(
+            cx.update(|window, cx| root.update(cx, |root, cx| root.may_close_window(window, cx)))
+        );
+        observe(Some(committed));
+        assert_eq!(cx.update(|_, cx| pending_lifetime(cx)), None);
+        assert_eq!(state.lifetime().unwrap(), committed);
+        cx.run_until_parked();
+        click(cx, "setting-lifetime");
+        click(cx, "menu-item-3");
+        cx.simulate_keystrokes("cmd-a 4 2");
+        click(cx, "apply-lifetime");
+        assert_eq!(
+            Some(state.lifetime().unwrap().choice),
+            LifetimeChoice::custom("42", Unit::Minutes)
+        );
+    }
+
     #[test]
     fn an_unconfirmed_open_reconciles_only_its_own_session_on_the_original_boot() {
         use guild_session::server::client::Entry;
@@ -2690,7 +3375,7 @@ mod tests {
             false,
         ));
         attachment.reconcile(&inventory(boot, terminal, true));
-        let managed: Inventory = serde_json::from_value(serde_json::json!({
+        let mut managed: Inventory = serde_json::from_value(serde_json::json!({
             "boot": boot, "inventory_revision": 1,
             "sessions": [{"terminal": terminal, "name": "Claude", "running": true,
                 "closing": false, "cleanup_unverified": false, "agent": {
@@ -2699,6 +3384,27 @@ mod tests {
                 }}]
         }))
         .unwrap();
+        let final_screen = &mut managed;
+        final_screen.sessions[0].running = false;
+        final_screen.sessions[0].agent_bound = true;
+        let agent = final_screen.sessions[0].agent.as_ref().unwrap();
+        attachment.agent = Some((agent.harness, agent.workspace));
+        attachment.terminal = Some((boot, terminal));
+        attachment.record_binding(final_screen);
+        assert_eq!(
+            attachment
+                .slot
+                .binding
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|b| b.terminal),
+            Some(terminal),
+            "a first observation after exit still qualifies the exact final screen"
+        );
+        attachment.terminal = None;
+        attachment.agent = None;
+        attachment.slot = Arc::new(Slot::default());
         attachment.reconcile(&managed);
         assert!(
             attachment.terminal.is_none(),
@@ -2881,10 +3587,7 @@ mod tests {
         let mut desk = Desk::default();
         let project = desk.open_in(desk.active_workspace(), &checkout);
         desk.look_at(Some(project), None);
-        let first = cx.update(|cx| {
-            DesktopStartup::qualify(state.path()).unwrap().install(cx);
-            cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
-        });
+        cx.update(|cx| DesktopStartup::qualify(state.path()).unwrap().install(cx));
         let boot = until(
             || {
                 cx.update(|cx| match connection(cx) {
@@ -2894,16 +3597,33 @@ mod tests {
             },
             "Desktop did not attach to the fixture server",
         );
+        // Run the deterministic disk task before Root subscribes to the OS worker's watch.
+        let write = cx.update(|cx| save_lifetime(cx, LifetimeChoice::Hour).unwrap());
+        cx.run_until_parked();
+        let saved = until(
+            || {
+                cx.update(|cx| {
+                    effective_lifetime(cx)
+                        .filter(|(id, saved)| *id == boot && saved.choice == LifetimeChoice::Hour)
+                })
+            },
+            "lifetime not acknowledged",
+        )
+        .1;
+        drop(write);
+        assert_eq!(state.lifetime().unwrap(), saved);
+        let first = cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx));
         let runs = [
             Runs::Claude(SessionMode::Terminal),
             Runs::Codex(SessionMode::Terminal),
             Runs::OpenCode(SessionMode::Terminal),
             Runs::Pi(SessionMode::Terminal),
         ];
-        first.update(cx, |root, cx| {
+        let mut starting = first.update(cx, |root, cx| {
             for runs in runs {
                 root.open_tab(project, runs, cx);
             }
+            root.desk.clone()
         });
         let saved = until(
             || {
@@ -3060,7 +3780,18 @@ mod tests {
             });
             desktop
         };
-        let second = restore(desk, cx);
+        // Simulate the first quit before Desktop received any conversation bindings.
+        for target in &saved {
+            assert!(starting.record_server_admission(boot, target.terminal));
+            assert!(
+                starting
+                    .session(target.terminal.session)
+                    .unwrap()
+                    .server_runtime
+                    .is_none()
+            );
+        }
+        let second = restore(starting, cx);
         until(
             || {
                 second.read_with(cx, |root, cx| {
@@ -4107,6 +4838,303 @@ mod tests {
             );
             assert!(client.reconnect_agent(target).is_err());
         }
+        let mut unbound = Desk::default();
+        let project = unbound.open_in(unbound.active_workspace(), &checkout);
+        unbound.look_at(Some(project), None);
+        let id = unbound.add_session(guild_session::SessionRecord::new(
+            "Codex".into(),
+            project,
+            checkout.clone(),
+            Runs::Codex(SessionMode::Terminal),
+        ));
+        let terminal = client
+            .open_agent(
+                Command {
+                    name: "Codex".into(),
+                    session: Some(id),
+                    program: "/bin/sh".into(),
+                    path: None,
+                    args: vec![
+                        "-c".into(),
+                        "echo once >> unbound-starts; echo unbound-final; exit 7".into(),
+                    ],
+                    cwd: checkout.clone(),
+                    geometry: [40, 10],
+                    display: Display::default(),
+                    proxy: None,
+                },
+                ManagedAgent {
+                    harness: HarnessKind::Codex,
+                    workspace: unbound.active_workspace(),
+                    conversation: None,
+                    resume: false,
+                },
+            )
+            .unwrap()
+            .outcome
+            .unwrap();
+        until(
+            || {
+                client
+                    .inventory()
+                    .unwrap()
+                    .sessions
+                    .into_iter()
+                    .find(|e| e.terminal == terminal && !e.running && !e.agent_bound)
+            },
+            "fixture unexpectedly bound",
+        );
+        assert!(unbound.record_server_admission(boot, terminal));
+        let waiting_dir = checkout.join("waiting");
+        std::fs::create_dir(&waiting_dir).unwrap();
+        std::fs::write(waiting_dir.join(".owned-gld-012-fixture"), []).unwrap();
+        let waiting = unbound.add_session(guild_session::SessionRecord::new(
+            "Waiting".into(),
+            project,
+            waiting_dir.clone(),
+            Runs::Codex(SessionMode::Terminal),
+        ));
+        let workspace = unbound.active_workspace();
+        let approval = r#"
+            echo once >> starts
+            echo waiting-for-approval
+            read -r answer
+            test "$answer" = approve || exit 1
+            exec /usr/bin/python3 "$1" --no-daemon
+        "#;
+        let live = client
+            .open_agent(
+                Command {
+                    name: "Waiting".into(),
+                    session: Some(waiting),
+                    program: "/bin/sh".into(),
+                    path: None,
+                    args: vec![
+                        "-c".into(),
+                        approval.into(),
+                        "fixture".into(),
+                        dir.join("scripts/codex").to_str().unwrap().into(),
+                    ],
+                    cwd: waiting_dir.clone(),
+                    geometry: [40, 10],
+                    display: Display::default(),
+                    proxy: None,
+                },
+                ManagedAgent {
+                    harness: HarnessKind::Codex,
+                    workspace,
+                    conversation: None,
+                    resume: false,
+                },
+            )
+            .unwrap()
+            .outcome
+            .unwrap();
+        assert!(unbound.record_server_admission(boot, live));
+        let guessed = AgentReconnect {
+            boot,
+            terminal: live,
+            harness: HarnessKind::Codex,
+            workspace,
+            conversation: Uuid::new_v4().to_string(),
+        };
+        assert!(client.reconnect_agent(&guessed).is_err());
+        client.detach().unwrap();
+        drop(writer);
+        for opening in 0..2 {
+            let restored = cx.update(|cx| {
+                DesktopStartup::qualify(state.path()).unwrap().install(cx);
+                cx.new(|cx| crate::Root::diagnostic(unbound, state.path().into(), cx))
+            });
+            restored.update(cx, |root, cx| root.restore_tab(id, cx));
+            until(
+                || {
+                    restored.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let remote = root
+                            .tabs
+                            .iter()
+                            .flat_map(crate::Tab::bodies)
+                            .find_map(|body| match body {
+                                crate::Body::Terminal { session, view, .. } if *session == id => {
+                                    view.read(cx).server_view()
+                                }
+                                _ => None,
+                            })
+                            .expect("managed tab did not restore");
+                        let screen = remote.snapshot();
+                        assert!(
+                            screen.problem.is_none(),
+                            "unbound restore: {:?}",
+                            screen.problem
+                        );
+                        if !screen.live
+                            || !screen
+                                .screen?
+                                .rows
+                                .iter()
+                                .any(|r| r.plain_text().contains("unbound-final"))
+                        {
+                            return None;
+                        }
+                        assert!(
+                            screen.exited
+                                && remote.binding().is_none()
+                                && remote.active().is_none()
+                        );
+                        assert_eq!(remote.admission(), Some((boot, terminal)));
+                        assert!(!remote.send(b"no"));
+                        assert!(remote.paste(b"no".to_vec()).is_err());
+                        let record = root.desk.session(id).unwrap();
+                        assert!(
+                            record.harness_session.is_none() && record.server_runtime.is_none()
+                        );
+                        Some(())
+                    })
+                },
+                "unbound final screen never arrived",
+            );
+            let view = restored.update(cx, |root, cx| {
+                root.restore_tab(waiting, cx);
+                root.tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == waiting => {
+                            Some(view.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            });
+            until(
+                || {
+                    restored.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let remote = view.read(cx).server_view().unwrap();
+                        let screen = remote.snapshot();
+                        assert!(
+                            screen.problem.is_none(),
+                            "waiting restore: {:?}",
+                            screen.problem
+                        );
+                        if !screen.live
+                            || !screen
+                                .screen?
+                                .rows
+                                .iter()
+                                .any(|r| r.plain_text().contains("waiting-for-approval"))
+                        {
+                            return None;
+                        }
+                        assert_eq!(remote.active(), Some((boot, live)));
+                        assert_eq!(remote.admission(), Some((boot, live)));
+                        assert!(!screen.exited && remote.binding().is_none());
+                        let record = root.desk.session(waiting).unwrap();
+                        assert!(
+                            record.server_runtime.is_none() && record.harness_session.is_none()
+                        );
+                        Some(())
+                    })
+                },
+                "live unbound screen never arrived",
+            );
+            if opening == 0 {
+                for (owner, target, harness, space) in [
+                    (Uuid::new_v4(), live, HarnessKind::Codex, workspace),
+                    (
+                        boot,
+                        TerminalId {
+                            generation: Uuid::new_v4(),
+                            ..live
+                        },
+                        HarnessKind::Codex,
+                        workspace,
+                    ),
+                    (boot, live, HarnessKind::Claude, workspace),
+                    (
+                        boot,
+                        live,
+                        HarnessKind::Codex,
+                        guild_session::WorkspaceId::new(),
+                    ),
+                ] {
+                    let wrong = cx.update(|cx| {
+                        super::agent(cx, ManagedOpen::Admitted(owner, target, harness, space))
+                            .unwrap()
+                    });
+                    until(
+                        || wrong.snapshot().problem,
+                        "mismatched admission not refused",
+                    );
+                    assert!(wrong.snapshot().screen.is_none() && wrong.active().is_none());
+                    assert!(wrong.binding().is_none() && !wrong.send(b"no"));
+                }
+            } else {
+                let mut reply = view.read_with(cx, |view, _| {
+                    view.server_view()
+                        .unwrap()
+                        .submit_live(
+                            guessed.clone(),
+                            0,
+                            "automatic".into(),
+                            Instant::now() + Duration::from_secs(4),
+                        )
+                        .unwrap()
+                });
+                assert!(
+                    matches!(until(|| reply.try_recv().ok(), "missing managed refusal"), LiveOutcome::Refused(reason) if reason == LIVE_NOT_READY)
+                );
+                assert!(
+                    view.read_with(cx, |view, _| view.server_view().unwrap().send(b"approve\r"))
+                );
+                let bound = until(
+                    || {
+                        restored.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            root.desk.session(waiting)?.server_runtime.clone()
+                        })
+                    },
+                    "manual approval did not lead to binding",
+                );
+                let marker: serde_json::Value = until(
+                    || {
+                        serde_json::from_slice(
+                            &std::fs::read(waiting_dir.join(".gld012-codex.json")).ok()?,
+                        )
+                        .ok()
+                    },
+                    "missing conversation marker after binding",
+                );
+                assert_eq!(
+                    (bound.boot, bound.terminal, bound.workspace, bound.harness),
+                    (boot, live, workspace, HarnessKind::Codex)
+                );
+                assert_eq!(marker["conversation"], bound.conversation);
+            }
+            drop(view);
+            unbound = restored.update(cx, |root, cx| {
+                root.stop_every_process(cx);
+                root.desk.clone()
+            });
+            drop(restored);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        }
+        assert_eq!(
+            std::fs::read_to_string(waiting_dir.join("starts")).unwrap(),
+            "once\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("unbound-starts")).unwrap(),
+            "once\n"
+        );
+        let writer = state.writer().unwrap();
+        let mut client = connect(&writer);
+        assert!(
+            client
+                .resize(terminal, [2, 1], &Display::default())
+                .is_err()
+        );
         let running = client
             .job_page(None, 0)
             .unwrap()
@@ -4145,7 +5173,7 @@ mod tests {
                 .count(),
             1
         );
-        let inventory = client.inventory().unwrap();
+        let inventory = client.work().unwrap();
         client
             .guarded_stop(inventory.boot, inventory.inventory_revision)
             .unwrap();

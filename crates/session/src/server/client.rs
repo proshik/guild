@@ -234,6 +234,54 @@ pub struct Display {
     pub colours: Vec<[u8; 3]>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    Shell,
+    Agent(crate::HarnessKind),
+    Job,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkState {
+    Starting,
+    Running,
+    Working,
+    Waiting,
+    Idle,
+    Failed,
+    Closing,
+    Unverified,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Work {
+    pub id: Uuid,
+    pub session: Option<SessionId>,
+    pub name: String,
+    pub kind: WorkKind,
+    pub state: WorkState,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkSnapshot {
+    pub boot: Uuid,
+    pub inventory_revision: u64,
+    pub affected_work: Vec<Work>,
+}
+impl WorkSnapshot {
+    pub fn valid(&self) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        self.affected_work.len() <= 66
+            && self.affected_work.iter().all(|row| {
+                row.name.len() <= 512
+                    && !row.name.chars().any(char::is_control)
+                    && ids.insert(row.id)
+            })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Inventory {
     pub boot: Uuid,
@@ -312,6 +360,12 @@ impl Error {
     }
 }
 
+#[derive(Deserialize)]
+pub struct Activation {
+    pub token: Uuid,
+    pub remaining_ms: u64,
+}
+
 pub struct Client {
     wire: Wire,
     endpoint: Endpoint,
@@ -326,6 +380,8 @@ pub struct Client {
     jobs: bool,
     agent_live: bool,
     agent_reconnect: bool,
+    activation: bool,
+    lifetime: bool,
     agent_projection: bool,
     agent_notification_receipts: bool,
     ide: bool,
@@ -364,6 +420,17 @@ impl Client {
         writer: Uuid,
         stop: Arc<Stop>,
     ) -> Result<Self, Error> {
+        Self::connect_only(socket, expected, writer, stop, None, None)
+    }
+
+    pub fn connect_only(
+        socket: &SocketPath,
+        expected: &Identity,
+        writer: Uuid,
+        stop: Arc<Stop>,
+        boot: Option<Uuid>,
+        ticket: Option<Uuid>,
+    ) -> Result<Self, Error> {
         let stream = socket.connect(IO_TIMEOUT)?;
         let peer_pid = super::socket::qualify_peer(&stream)?;
         let mut wire = Wire::new(stream, stop)?;
@@ -386,6 +453,9 @@ impl Client {
         if welcome.generation != GENERATION
             || welcome.endpoint.identity != *expected
             || welcome.endpoint.boot.is_nil()
+            || boot.is_some_and(|id| id != welcome.endpoint.boot)
+            || ticket.is_some()
+                && (boot.is_none() || !welcome.methods.iter().any(|m| m == "desktop.activation"))
             || welcome.limits != Limits::V1
             || !welcome.capabilities.contains(&Capability::TerminalScreenV1)
             || ![
@@ -404,7 +474,12 @@ impl Client {
         }
         wire.request_bytes = welcome.limits.request_bytes;
         let sent_at = Instant::now();
-        let attached: Attached = wire.call("desktop.attach", json!({"writer": writer}), None)?;
+        let mut proof = json!({"writer":writer});
+        if let Some(boot) = boot {
+            proof["boot"] = json!(boot);
+            proof["ticket"] = json!(ticket);
+        }
+        let attached: Attached = wire.call("desktop.attach", proof, None)?;
         let accept_until = attached.issued.deadline(sent_at);
         Ok(Self {
             wire,
@@ -450,6 +525,10 @@ impl Client {
                 .all(|method| welcome.methods.iter().any(|m| m == method)),
             agent_reconnect: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && welcome.methods.iter().any(|m| m == "agent.reconnect"),
+            activation: welcome.methods.iter().any(|m| m == "desktop.activation"),
+            lifetime: ["server.lifetime", "server.applyLifetime"]
+                .iter()
+                .all(|m| welcome.methods.iter().any(|name| name == m)),
             agent_projection: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && ["agent.status", "agent.seen", "agent.notified"]
                     .iter()
@@ -687,6 +766,29 @@ impl Client {
             json!({"attachment":self.attached.attachment,"since":since,"offset":offset}),
             None,
         )
+    }
+
+    pub fn activation(&mut self, ack: Option<Uuid>) -> Result<Option<Activation>, Error> {
+        if !self.activation {
+            return Ok(None);
+        }
+        self.wire.call(
+            "desktop.activation",
+            json!({"attachment":self.attached.attachment,"ack":ack}),
+            None,
+        )
+    }
+
+    pub fn work(&mut self) -> Result<WorkSnapshot, Error> {
+        let list: WorkSnapshot = self.wire.call(
+            "server.work",
+            json!({"attachment":self.attached.attachment}),
+            None,
+        )?;
+        if list.boot != self.endpoint.boot || !list.valid() {
+            return Err(Error::Protocol);
+        }
+        Ok(list)
     }
 
     pub fn inventory(&mut self) -> Result<Inventory, Error> {
@@ -1061,6 +1163,28 @@ impl Client {
         Ok(())
     }
 
+    pub fn lifetime(&mut self) -> Result<Option<super::lifetime::Saved>, Error> {
+        if !self.lifetime {
+            return Ok(None);
+        }
+        self.wire
+            .call(
+                "server.lifetime",
+                json!({"attachment": self.attached.attachment,"boot":self.endpoint.boot}),
+                None,
+            )
+            .map(Some)
+    }
+
+    pub fn apply_lifetime(&mut self, saved: super::lifetime::Saved) -> Result<(), Error> {
+        if !self.lifetime {
+            return Err(Error::Protocol);
+        }
+        let operation = self.operation()?;
+        let applied:super::lifetime::Saved=self.wire.call("server.applyLifetime",json!({"attachment":self.attached.attachment,"operation":operation,"boot":self.endpoint.boot,"saved":saved}),None)?;
+        (applied == saved).then_some(()).ok_or(Error::Protocol)
+    }
+
     pub fn guarded_stop(&mut self, boot: Uuid, inventory_revision: u64) -> Result<(), Error> {
         #[derive(Deserialize)]
         struct Stopping {
@@ -1320,6 +1444,8 @@ mod tests {
                 jobs: false,
                 agent_live: false,
                 agent_reconnect: false,
+                activation: false,
+                lifetime: false,
                 agent_projection: false,
                 agent_notification_receipts: false,
                 ide: false,

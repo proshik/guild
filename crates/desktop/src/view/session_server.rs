@@ -11,7 +11,7 @@ use gpui_component::{
     Disableable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
 };
-use guild_session::server::{client::Inventory, local::Mode};
+use guild_session::server::{client::WorkSnapshot, local::Mode};
 
 pub(crate) fn mode_label(mode: Option<Mode>, ui: Ui) -> &'static str {
     ui.text(match mode {
@@ -39,7 +39,7 @@ pub(crate) struct Prompt {
 enum Phase {
     Checking(Option<Mode>),
     Mode(Mode, Vec<String>),
-    Restart(Inventory),
+    Restart(WorkSnapshot),
     Restarting,
 }
 
@@ -187,19 +187,14 @@ impl Root {
         }
     }
 
-    fn affected(
-        &self,
-        inventory: &Inventory,
-        include_unverified: bool,
-        cx: &Context<Self>,
-    ) -> Vec<String> {
+    fn affected(&self, inventory: &WorkSnapshot, cx: &Context<Self>) -> Vec<String> {
         inventory
-            .sessions
+            .affected_work
             .iter()
-            .filter(|entry| include_unverified || entry.running || entry.closing)
-            .map(|entry| {
-                self.terminal_work_name(entry.terminal.session, cx)
-                    .unwrap_or_else(|| entry.name.clone())
+            .map(|row| {
+                row.session
+                    .and_then(|id| self.terminal_work_name(id, cx))
+                    .unwrap_or_else(|| row.name.clone())
             })
             .collect()
     }
@@ -296,7 +291,7 @@ impl Root {
                 match result {
                     Ok(Ok(inventory)) => {
                         let phase = if let Some(mode) = mode {
-                            let names = root.affected(&inventory, false, cx);
+                            let names = root.affected(&inventory, cx);
                             if names.is_empty() {
                                 root.close_server_prompt(window, cx);
                                 root.save_next_terminal_mode(mode, cx);
@@ -498,7 +493,7 @@ impl Root {
             Phase::Restart(inventory) => (
                 Text::ServerRestartTitle,
                 Text::ServerRestartHint,
-                self.affected(inventory, true, cx),
+                self.affected(inventory, cx),
                 matches!(server::connection(cx), Some(Connection::Running { .. }))
                     .then_some((Text::ServerRestart, palette.accent.rust)),
             ),

@@ -196,6 +196,12 @@ pub fn opened_in(group: &Group) -> impl Iterator<Item = ProjectId> + '_ {
 /// opened, and a group of one per directory outside git.
 pub fn groups(roots: &[Opened<'_>], lists: &HashMap<PathBuf, Vec<Worktree>>) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
+    let mut members = HashMap::<&Path, Vec<&Opened<'_>>>::new();
+    for root in roots {
+        if let Some(common) = root.repository {
+            members.entry(common).or_default().push(root);
+        }
+    }
     for root in roots {
         match root.repository {
             None => groups.push(Group {
@@ -216,13 +222,9 @@ pub fn groups(roots: &[Opened<'_>], lists: &HashMap<PathBuf, Vec<Worktree>>) -> 
                 }],
             }),
             Some(common) => {
-                if groups
-                    .iter()
-                    .any(|group| group.repository.as_deref() == Some(common))
-                {
-                    continue;
+                if let Some(roots) = members.remove(common) {
+                    groups.push(repository(common, &roots, lists.get(common)));
                 }
-                groups.push(repository(common, roots, lists.get(common)));
             }
         }
     }
@@ -236,16 +238,13 @@ pub fn groups(roots: &[Opened<'_>], lists: &HashMap<PathBuf, Vec<Worktree>>) -> 
 ///
 /// Opened roots stay listed even if a volume is disconnected. Their seat
 /// may hold unsaved buffers; only the person can decide to close it.
-fn repository(common: &Path, roots: &[Opened<'_>], list: Option<&Vec<Worktree>>) -> Group {
+fn repository(common: &Path, members: &[&Opened<'_>], list: Option<&Vec<Worktree>>) -> Group {
     let name = repository_name(common);
-    let is_primary = |path: &Path| is_primary_checkout(path, Some(common));
-    let members: Vec<&Opened<'_>> = roots
-        .iter()
-        .filter(|root| root.repository == Some(common))
-        .collect();
-
+    let primary = main_root(common);
+    let is_primary = |path: &Path| primary.as_deref() == Some(path);
+    let by_path: HashMap<_, _> = members.iter().rev().map(|p| (p.path, p)).collect();
     let mut rows = Vec::new();
-    let mut placed = Vec::new();
+    let mut placed = std::collections::HashSet::new();
     for worktree in list
         .into_iter()
         .flatten()
@@ -257,9 +256,9 @@ fn repository(common: &Path, roots: &[Opened<'_>], list: Option<&Vec<Worktree>>)
             is_primary(&worktree.path),
             worktree.branch.as_deref(),
         );
-        match members.iter().find(|root| root.path == worktree.path) {
+        match by_path.get(worktree.path.as_path()) {
             Some(root) => {
-                placed.push(root.project);
+                placed.insert(root.project);
                 rows.push(Row::Opened {
                     project: root.project,
                     title,

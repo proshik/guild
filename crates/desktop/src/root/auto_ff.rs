@@ -98,8 +98,9 @@ impl Schedule {
     /// one is due at once; one no longer open stops being scheduled, and
     /// its run, if any, is cancelled and kept until it lands.
     pub fn reconcile(&mut self, open: &[PathBuf], now: Instant) {
+        let retained: std::collections::HashSet<_> = open.iter().collect();
         self.repositories.retain(|common, repository| {
-            if open.contains(common) {
+            if retained.contains(common) {
                 return true;
             }
             repository.due = None;
@@ -378,6 +379,7 @@ impl Root {
     /// opened roots in that order.
     fn open_repositories(&self) -> Vec<(PathBuf, Vec<(ProjectId, PathBuf)>)> {
         let mut open: Vec<(PathBuf, Vec<(ProjectId, PathBuf)>)> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
         for project in self.desk.projects() {
             // A project group's folder: nothing of git but its branch label
             // runs for it — GLD-055 decision 7.
@@ -387,10 +389,11 @@ impl Root {
             let Some(common) = &project.repository else {
                 continue;
             };
-            match open.iter_mut().find(|(seen, _)| seen == common) {
-                Some((_, roots)) => roots.push((project.id, project.path.clone())),
-                None => open.push((common.clone(), vec![(project.id, project.path.clone())])),
-            }
+            let index = positions.entry(common).or_insert_with(|| {
+                open.push((common.clone(), Vec::new()));
+                open.len() - 1
+            });
+            open[*index].1.push((project.id, project.path.clone()));
         }
         open
     }

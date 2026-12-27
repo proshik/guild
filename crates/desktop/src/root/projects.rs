@@ -143,6 +143,7 @@ impl Root {
     /// which is every project at startup — `persist::load` did it there.
     pub(crate) fn adopt_project(&mut self, project: ProjectId) {
         if self.desk.sessions_of(project).next().is_some() {
+            guild_session::persist::read_project(&mut self.desk, project);
             return;
         }
         let Some(path) = self.desk.project(project).map(|p| p.path.clone()) else {
@@ -158,7 +159,8 @@ impl Root {
         }
         self.commands.insert(project, state.commands);
 
-        if state.sessions.is_empty() {
+        guild_session::persist::read_project(&mut self.desk, project);
+        if state.sessions.is_empty() || !self.desk.holders(project).is_empty() {
             return;
         }
 

@@ -12,18 +12,14 @@ pub enum Insertion {
 
 /// Apply remembered paths to current membership, keeping the primary first.
 pub fn apply(current: &[PathBuf], saved: &[PathBuf], primary: Option<&Path>) -> Vec<PathBuf> {
-    let mut ordered = Vec::with_capacity(current.len());
-    for path in primary
+    let mut remaining: std::collections::HashSet<_> =
+        current.iter().map(PathBuf::as_path).collect();
+    primary
         .into_iter()
+        .chain(saved.iter().chain(current).map(PathBuf::as_path))
+        .filter(|path| remaining.remove(*path))
         .map(Path::to_path_buf)
-        .chain(saved.iter().cloned())
-        .chain(current.iter().cloned())
-    {
-        if current.contains(&path) && !ordered.contains(&path) {
-            ordered.push(path);
-        }
-    }
-    ordered
+        .collect()
 }
 
 /// Return a changed order for a valid linked-row move; stale and no-op drops fail.

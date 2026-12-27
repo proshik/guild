@@ -593,6 +593,19 @@ mod tests {
                 .workspace,
             target
         );
+        root.update(cx, |root, cx| {
+            let (id, _) = root
+                .find_showing(new, |body| matches!(body, crate::Body::File { .. }))
+                .unwrap();
+            root.close_tab(id, cx);
+        });
+        guild_session::flush();
+        assert!(
+            project_state::load(&checkout)
+                .seat(target, source)
+                .tabs
+                .is_empty()
+        );
     }
 
     #[gpui::test]

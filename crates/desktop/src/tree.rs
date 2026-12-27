@@ -370,6 +370,18 @@ impl Tree {
         }
     }
 
+    pub(crate) fn merge_reveal(&mut self, prepared: Self) {
+        debug_assert_eq!(self.root, prepared.root);
+        debug_assert_eq!(self.scope, prepared.scope);
+        for (dir, listing) in prepared.dirs {
+            self.dirs.entry(dir).or_insert(listing);
+        }
+        for (dir, rules) in prepared.ignores {
+            self.ignores.entry(dir).or_insert(rules);
+        }
+        self.expanded.extend(prepared.expanded);
+    }
+
     /// Expand every directory on the way to a file and answer its row —
     /// or `None`, and nothing expanded, when the file is not there.
     pub fn reveal(&mut self, file: &Path) -> Option<usize> {

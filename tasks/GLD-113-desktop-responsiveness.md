@@ -9,6 +9,11 @@ depends_on: []
 touches:
   - crates/desktop/src/**
   - crates/desktop/tests/all/watch.rs
+  - crates/desktop/tests/all/forge.rs
+  - crates/session/tests/all/store.rs
+  - crates/session/tests/all/workspace.rs
+  - crates/session/tests/all/project_state.rs
+  - CHANGELOG.md
   - crates/session/src/**
   - docs/decisions.md
   - docs/traps.md
@@ -24,12 +29,12 @@ Remove periodic work proportional to the entire desk from the input path. Aim fo
 
 ## Acceptance
 
-- [ ] WHEN the settled desk is quiet through old cadence and activation cycles THEN no Git process is launched by observation; a change, command or write in one repository starts none in another. Edits need no branch source enumeration. Visible work takes priority without starving old requests.
-- [ ] WHEN linked checkouts are added, moved, locked, unlocked or removed externally, refs, config, HEAD, index or files change, or observation is interrupted THEN the affected snapshots catch up. Linked statuses stay local. An unchanged worktree list is not proof of unchanged counts or destinations.
-- [ ] WHEN writes complete, fail or race a captured read, or a root disappears THEN CLI settlement, forge, auto fast-forward, hunk barriers and checkout turns still use authoritative results. A removed subscriber cannot publish into a replacement. Repeated notifications coalesce without cancelling progress indefinitely.
-- [ ] WHEN hundreds of roots are retained THEN Git scheduling uses at most four execution threads, one runnable token per lane and one shared read plus one follow-up per common directory. Watch registrations share one batch owner and a bounded number of native streams, not a pair of threads per project. Background reconciliation advances a limited slice, not a simultaneous sweep.
-- [ ] WHEN switching tabs, sessions, projects or restored workspaces THEN the window neither probes transcripts or Git on disk nor reads/encodes every project's file. The last front per area and per workspace, hidden records and seen state survive a flush and reload. Closing, unmounted and unread seats, interrupted moves, error reporting and quit retain their guards.
-- [ ] WHEN retained terminals are hidden THEN display work follows visibility, without changing runtime identity, generation, output or input ownership. Large column and switch fixtures exercise inactive seats; actual display tails are reported only if measured.
+- [x] WHEN the settled desk is quiet through old cadence and activation cycles THEN no Git process is launched by observation; a change, command or write in one repository starts none in another. Edits need no branch source enumeration. Visible work takes priority without starving old requests.
+- [x] WHEN linked checkouts are added, moved, locked, unlocked or removed externally, refs, config, HEAD, index or files change, or observation is interrupted THEN the affected snapshots catch up. Linked statuses stay local. An unchanged worktree list is not proof of unchanged counts or destinations.
+- [x] WHEN writes complete, fail or race a captured read, or a root disappears THEN CLI settlement, forge, auto fast-forward, hunk barriers and checkout turns still use authoritative results. A removed subscriber cannot publish into a replacement. Repeated notifications coalesce without cancelling progress indefinitely.
+- [x] WHEN hundreds of roots are retained THEN Git scheduling uses at most four execution threads, one runnable token per lane and one shared read plus one follow-up per common directory. Watch registrations share one batch owner and a bounded number of native streams, not a pair of threads per project. Background reconciliation advances a limited slice, not a simultaneous sweep.
+- [x] WHEN switching tabs, sessions, projects or restored workspaces THEN the window neither probes transcripts or Git on disk nor reads/encodes every project's file. The last front per area and per workspace, hidden records and seen state survive a flush and reload. Closing, unmounted and unread seats, interrupted moves, error reporting and quit retain their guards.
+- [x] WHEN retained terminals are hidden THEN display work follows visibility, without changing runtime identity, generation, output or input ownership. Large column and switch fixtures exercise inactive seats; actual display tails are reported only if measured.
 
 ## Design
 
@@ -46,7 +51,7 @@ Each code step starts with a failing behavior check, ends with targeted green ch
 
 - [x] In `root/git/shared_tests.rs` and `tests/all/watch.rs` reproduce idle and unrelated launches, metadata gaps and burst pressure. Change `root/git.rs`, `root/git/shared.rs`, `watch.rs`, `root/watch.rs`, activation and CLI callers. Exercise real linked Git, slow/current vs revoked replies, closure, failed writes and worker replacement. Compare actual launches and retained resources.
 - [x] Pin switch and flush behavior, unread records, writer ordering and terminal probe freshness. Change `session/{store,persist,desk,project_state}.rs`, Desktop `lib.rs`, `root/{tabs,workspaces,projects,sessions}.rs` and affected callers. Exercise restore, moves, quit and server bindings. Measure many repeated switches including non-front workspaces.
-- [ ] Measure and constrain retained work in `column.rs`, `root/column.rs`, `root/terminal_visibility.rs` and affected rendering. Exercise the production Root and visibility regressions. Run isolated optimized probes, independent code review, verify findings before changes and repeat affected checks.
+- [x] Measure and constrain retained work in `column.rs`, `root/column.rs`, `root/terminal_visibility.rs` and affected rendering. Exercise the production Root and visibility regressions. Run isolated optimized probes, independent code review, verify findings before changes and repeat affected checks.
 - [ ] Record enduring rules in `AGENTS.md`, `docs/decisions.md`, `docs/traps.md`, add the Fixed line, record evidence and run isolated `just check` and `git diff --check`.
 
 ### Spec review decisions
@@ -56,6 +61,65 @@ Keep the pool: a descriptor permit does not bound retained threads. Adaptive vis
 ## Checks
 
 Use a private target and GUILD_STATE_DIR, GUILD_NO_GLOBAL_HOOKS=1, no GUILD_USER_STATUSLINE or connection to an existing window. Disposable Git repositories and synthetic records only. Ordinary tests enforce counts, isolation and ordering, not machine-dependent frame times. Compare release distributions (median, tails and max), process counts, bounded queues and thread ownership before/after. Hidden native windows must not take focus; an occluded window or GPUI test frame cannot qualify physical input-to-display timing.
+
+### Engineering rulings and reproduction (2026-12-28)
+
+- Keep the existing notify backend and Store rather than a new runtime, polling service or database. The desktop owns these resources in either mode. Checkout identity remains separate from a project ID. There is one event owner, a 4,096-event channel, a one-batch channel per subscription and a 2,048-path spill to rescan. Rotate over four local stamps per turn. Advance one of at most four shared directory cursors by at most 128 entries per turn, without sorting a wide ref directory. A large scan can take more than one reconciliation period. Git workers consume one runnable token per lane, with at most three priority choices in a row. Four is the observation executor limit, not a claim about every subprocess in Desktop.
+- The first version of the placement fast path still entered the old all-project synchronous save on an empty checkpoint and an agent update. A test holding the real writer found `.guild` created before release. Submit checkout record patches and a shared recovery set to that same writer instead. The window's checkpoint does not call the synchronous `save_checkouts`. A placement that supersedes an agent update must still carry its fallback. A second test unplugged the unchanged project, changed another one, switched and reloaded. The follow-up navigation-only case showed that availability can change between two placements. Recheck on the writer for each global snapshot actually encoded after coalescing, not on submission or pending read-back. Resolve unread ownership on open/restore, not while observing changes in unrelated agents.
+- Keep explicit fresh group validation separate from background group labels. Use the first startup read for both menu and dormant strips, invalidate on edits behind the current workspace and transfers. Do not invent an asynchronously empty strip. First visits still adopt actual GPUI bodies; warm selection uses already adopted views. A transcript probe is single-flight, takes up to 16 requests plus any remaining panes in the last tab and checks the live view, offset and server identity at publication. A late answer and a truncated synthetic transcript are exercised with a local PTY.
+- One target directory inside this worktree. Set `GUILD_STATE_DIR` and `ZDOTDIR` to fresh private directories, `GUILD_NO_GLOBAL_HOOKS=1`, `CARGO_TARGET_DIR=$PWD/target`, unset `GUILD_USER_STATUSLINE`, `GUILD_SESSION` and `GUILD_SOCKET`. For synthetic Git measurements use `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null`. No account, provider or installed window is needed.
+- Build `cargo build --release --locked -p guild-desktop --features native-preview --example runtime-remediation-worktrees`. In a new private directory create an empty `.owned-runtime-worktrees` and `root-0` through `root-99`, each `git init -qb main` and `git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm initial`. Run the example with `GUILD_WORKTREES_FIXTURE` set to that absolute directory and `GUILD_WORKTREES_ROOTS=100`. Repeat with `GUILD_WORKTREES_WATCH=1` for physical registrations and 400 project selections on this branch. Count children with a fresh local `GIT_TRACE2_EVENT` file, pair start/exit by sid, sample only the example PID (`ps -M`, `ps -o rss=`). The hidden trial drives Git, not the whole interactive integration loop. Setup and cleanup are outside 20 measured intervals.
+- Run `cargo test --release --locked -p guild-desktop --lib retained_navigation_distribution -- --ignored --nocapture` (copy the same fixture to the baseline for comparison). It uses 200 held roots, 200 loaded workspaces, 800 synthetic session bodies, 400 warm session selections and a physical flush/reload. The baseline intentionally fails the unrelated-file invariant after printing times. For the GPUI test window use `BENCH_REPOS=70 BENCH_WT=3 BENCH_TABS=2 cargo test --release --locked -p guild-desktop --lib column_frame_cost_at_scale -- --ignored --nocapture` and repeat with `BENCH_EXPANDED=1`. This is 350 rows, 210 open roots and two pages of 420 synthetic tabs. A simulated event may run more than one draw. Do not interpret a hidden or simulated frame as input-to-display latency.
+
+### Independent code review and correction evidence
+
+One independent whole-branch code review after implementation found six issues. Each failed on the reviewed code and passed after correction:
+
+- A moved strip was initially right but closing its tab in an already visited destination did not stick. `cli_group_move_keeps_an_unvisited_source_strip_in_the_active_destination` now closes and reloads. Carry unread destination history from successful background preparation before granting write ownership.
+- `navigation_alone_keeps_a_disconnected_checkout` lost the absent root on reload. Checking availability only after structural edits was insufficient; the extra cost is a directory check per saved root per emitted placement on the writer.
+- `manual_server_watch_projects_bindings_and_activity_without_acknowledging` saw the old conversation on disk behind a 350 ms writer. Keep the asynchronous pre-drain, then drain synchronously after final binding capture only at irrevocable shutdown. This can extend quit on a slow filesystem, not normal navigation.
+- `blocked_commits_leave_room_for_an_unrelated_status` blocked a fifth checkout behind four real commit hooks. Reserve one of four executors for read batches and recheck after dequeue. A fourth concurrent write waits; writes are never timed out or reordered to free a slot.
+- `an_unopened_linked_checkout_reports_staged_and_unstaged_counts` timed out with an old count. Keep a shared-owner subscription per shown, unopened checkout and recalculate that row without a status lane or new list. This adds subscription memory and one initial registration repair per such checkout.
+- `cold_explorer_follows_the_active_file_after_installation` found no selection, then exposed synchronous directory loading during follow. Re-evaluate on installation and prepare missing paths off-thread, retaining current selection and tree ownership guards.
+
+The focused runs passed (135 session tests, one ignored; 21 desktop tests; then 37 desktop and seven integration checks for Explorer, watch and shared reads). Registration before the first Git read now repairs only the file tree; a read already started still gets a rotating repair. The earlier full run caught a stationary edge-drag failure with narrower overscan. Keep full overscan while dragging. The isolated two-direction gesture passed after correction.
+
+### Optimized measurements (Darwin arm64, 2026-12-28)
+
+**Real Git, hidden native window.** The untraced d471bf2 run launched 2,000 lists over 60.814 s (20 old intervals). Trace2 changes timings; compare the following two traced trials. Both used the same 100 synthetic repositories and had zero unfinished Git processes. The new trial additionally drained real watch batches and selected 400 projects. The default driver without these explicit selections also returned zero additional lists. These are not measurements of 0b7c7e3 or a provider session.
+
+| Quantity | d471bf2 | GLD-113 with watch delivery |
+| --- | ---: | ---: |
+| Setup seconds, including settle | 7.695 | 7.526 |
+| Setup lists / status calls | 101 / 100 | 105 / 104 |
+| Additional lists in 60.8 s | 1,507 | 0 |
+| All Trace2 starts / exits, including setup | 3,709 / 3,709 | 2,158 / 2,158 |
+| Concurrent Git peak in trace | 4 | 4 |
+| Sampled peak threads, excluding ps header | 312 | 17 |
+| Sampled peak RSS, KiB | 130,976 | 120,112 |
+| Measured own CPU user / system, s | 1.984 / 1.359 | 1.280 / 0.683 |
+| Measured child CPU user / system, s | 5.846 / 7.177 | 0 / 0 |
+
+On this branch the last Git start was 5.183 s after the first. Whole-run command counts: 508 each of symbolic-ref and for-each-ref, 413 rev-parse, 208 remote, 105 worktree and 104 each of status, show, merge-base and diff. All 100 statuses, groups and watch registrations were ready before measurement; close left zero roots, groups and watchers. The first implementation did 200 statuses at setup; check whether the lane had actually begun before repairing an arm gap. Sampled peaks (about twice per second) are lower bounds. Four Git executors do not cap independent auto-update operations, explicit commands or other applications. The five-minute auto fast-forward policy and forge requests are separate from observation and were not exercised over their full periods.
+
+**Warm handlers, microseconds, 400 selections each.** The synthetic session test includes workspace changes, not actual terminal execution. It checks the active session, counts and physical file sentinel after flush. The project test uses the native hidden window, not a rendered frame.
+
+| Case | p50 | p95 | p99 | max |
+| --- | ---: | ---: | ---: | ---: |
+| Session and workspace, d471bf2 | 37,458 | 43,844 | 56,784 | 78,516 |
+| Session and workspace, GLD-113 | 99 | 163 | 211 | 706 |
+| Project, GLD-113 | 8 | 52 | 85 | 317 |
+
+**GPUI test window, ms, median / p90 / max.** Forty samples per operation, sixty scrolls. The 8.33 ms goal is not met for all simulated gestures. The initial expanded-to-folded swipe reached 112.80 ms before the last change: reuse measured ungrouped row geometry only when the tab lists' pitch and gap change it by whole device pixels. A test checks positions and heights of every item, including off-screen cards with varying tab counts, against full layout. Mismatched shapes, grouping, renames or fractional deltas can still require a full layout.
+
+| Operation | d471bf2 folded | GLD-113 folded | GLD-113 expanded |
+| --- | --- | --- | --- |
+| Root notification | 11.35 / 11.88 / 12.79 | 6.12 / 6.17 / 6.18 | 7.01 / 7.08 / 7.15 |
+| Scroll | 22.43 / 25.71 / 27.00 | 12.25 / 14.91 / 15.67 | 14.06 / 14.36 / 15.08 |
+| Column notification | 11.52 / 13.26 / 15.48 | 6.10 / 6.16 / 6.41 | 7.05 / 7.17 / 7.30 |
+| Build only | 3.23 / 3.49 / 4.74 | 0.99 / 1.02 / 1.08 | 2.31 / 2.34 / 2.37 |
+| Swipe forward | 17.21 / 19.88 / 110.97 | 11.58 / 11.74 / 23.30 | 10.93 / 11.14 / 21.97 |
+| Swipe back | 16.63 / 17.38 / 33.10 | 11.91 / 12.59 / 24.57 | 11.26 / 11.79 / 23.61 |
 
 ## Limits / non-goals
 

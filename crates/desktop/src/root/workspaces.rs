@@ -237,6 +237,9 @@ impl Root {
         // within the same workspace, which it would not have. M12.7 final
         // fix.
         self.close_menu_for_switch();
+        if self.active_project != Some(seat.project) {
+            self.branch_read = None;
+        }
         self.active_project = Some(seat.project);
         self.desk.look_at(Some(seat.project), self.active_session());
         self.come_back();
@@ -327,21 +330,34 @@ impl Root {
 
     pub(crate) fn workspace_activity(
         &self,
-        workspace: WorkspaceId,
-    ) -> guild_session::status::Activity {
-        let sessions: Vec<_> = self
+    ) -> std::collections::HashMap<WorkspaceId, guild_session::status::Activity> {
+        let held: std::collections::HashSet<_> = self
             .desk
-            .projects_of(workspace)
-            .flat_map(|project| {
-                self.desk
-                    .sessions_of(Seat {
-                        workspace,
-                        project: project.id,
-                    })
-                    .map(|record| record.id)
+            .workspaces()
+            .iter()
+            .flat_map(|w| {
+                w.projects.iter().map(|&project| Seat {
+                    workspace: w.id,
+                    project,
+                })
             })
             .collect();
-        self.board.summary(sessions)
+        let mut sessions = std::collections::HashMap::<_, Vec<_>>::new();
+        for record in self.desk.sessions() {
+            if held.contains(&Seat {
+                workspace: record.workspace,
+                project: record.project,
+            }) {
+                sessions
+                    .entry(record.workspace)
+                    .or_default()
+                    .push(record.id);
+            }
+        }
+        sessions
+            .into_iter()
+            .map(|(workspace, ids)| (workspace, self.board.summary(ids)))
+            .collect()
     }
 
     /// Feed one precise wheel event from the sidebar into the measured

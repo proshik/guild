@@ -1333,7 +1333,27 @@ pub fn save_layout(
     if !removing.is_empty() && removing.contains(&removal_key(root)) {
         return Err(removal_busy(root));
     }
-    crate::store::layout(path, change).map(|_| true)
+    crate::store::patch(path, crate::store::Change::Layout(Box::new(change))).map(|_| true)
+}
+
+pub(crate) fn save_records(
+    root: &Path,
+    change: std::sync::Arc<crate::persist::Records>,
+) -> Result<(), StoreError> {
+    let path = file(root);
+    if move_buffers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&path)
+    {
+        // The move publishes its own snapshot and replays the latest desk at settlement.
+        return Ok(());
+    }
+    let removing = removals().lock().unwrap_or_else(|e| e.into_inner());
+    if !removing.is_empty() && removing.contains(&removal_key(root)) {
+        return Err(removal_busy(root));
+    }
+    crate::store::patch(path, crate::store::Change::Records(change))
 }
 
 pub(crate) fn prepare_layout(path: &Path) -> Result<(), StoreError> {

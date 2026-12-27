@@ -35,6 +35,14 @@ const FILL: f32 = 25.0;
 /// connector crosses it.
 const GAP: f32 = 3.0 - (ROW - FILL) / 2.0;
 
+pub(super) fn list_height(count: usize) -> f32 {
+    if count == 0 {
+        0.
+    } else {
+        GAP + ROW * count as f32
+    }
+}
+
 impl Root {
     /// The opened worktree's tabs as the column lists them; nothing for an
     /// unopened worktree, which has no tabs.
@@ -59,10 +67,14 @@ impl Root {
         element: impl IntoElement,
         cx: &mut Context<Root>,
     ) -> gpui::Div {
-        let tabs = self.worktree_tab_rows(workspace, row, cx);
         let folded = self
             .column_row_path(row)
             .is_some_and(|path| self.desk.worktree_tabs_folded(workspace, &path));
+        let tabs = if folded {
+            Vec::new()
+        } else {
+            self.worktree_tab_rows(workspace, row, cx)
+        };
         let count = tabs.len();
         let line = rgb(self.theme.surface.divider);
         div()

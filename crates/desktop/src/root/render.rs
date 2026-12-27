@@ -75,8 +75,8 @@ impl Render for Root {
             match self.tool_shown(*dock) {
                 Some(guild_session::Tool::Git) if !self.integrations.external() => {}
                 Some(guild_session::Tool::Explorer) => {
-                    self.ensure_active_tree(cx);
-                    self.follow_active_file_in_tree();
+                    self.request_active_tree(cx);
+                    self.follow_active_file_in_tree(cx);
                 }
                 Some(guild_session::Tool::Commit) => self.ensure_message_box(window, cx),
                 Some(guild_session::Tool::Git) => {
@@ -123,8 +123,7 @@ impl Render for Root {
         self.fit_frame_panels();
         self.fullscreen = window.is_fullscreen();
         // Leave AppKit's fullscreen title-bar reveal under native control.
-        self.refresh_branch();
-        self.refresh_group_reads(false);
+        self.request_branch(cx);
         // A group that went because its last member left hands its folder
         // over; its root is closed after this frame — GLD-055 decision 18.
         let released = self.desk.take_released_group_folders();
@@ -1202,6 +1201,17 @@ mod tests {
             !render.contains("sync_from_views("),
             "the views are synced on the watch loop's clock, not on a frame's"
         );
+
+        for blocking in [
+            "self.refresh_group_reads(",
+            "self.refresh_branch();",
+            "self.ensure_active_tree(",
+        ] {
+            assert!(
+                !render.contains(blocking),
+                "a paint calls a disk reader: {blocking}"
+            );
+        }
 
         // The two a frame asks for every tab cannot reach an entity at all:
         // they are given no `App` to read one with.

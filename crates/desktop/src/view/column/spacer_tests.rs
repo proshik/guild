@@ -962,3 +962,100 @@ fn column_spacers_another_rows_spacer_keeps_the_tooltip(cx: &mut TestAppContext)
         "another row's spacer leaves this one's tooltip"
     );
 }
+
+#[gpui::test]
+fn a_cold_swipe_with_matching_row_geometry_does_not_build_the_far_end(cx: &mut TestAppContext) {
+    if !crate::root::isolation::isolated_test(concat!(
+        module_path!(),
+        "::a_cold_swipe_with_matching_row_geometry_does_not_build_the_far_end"
+    )) {
+        return;
+    }
+    let f = mount_with(cx, &[], |desk, _, commons| {
+        let neighbour = desk.add_workspace("second", None).unwrap();
+        for common in commons {
+            desk.open_in(neighbour, common.parent().unwrap());
+        }
+    });
+    let before = blank();
+    f.root.update(f.cx, |root, cx| {
+        root.workspace_swipe_offset = -100.;
+        cx.notify();
+    });
+    assert!(f.cx.debug_bounds(header(&f.commons[0])).is_some());
+    assert!(
+        f.cx.debug_bounds(header(f.commons.last().unwrap()))
+            .is_none(),
+        "cold neighbour rebuilt every row"
+    );
+    f.root.read_with(f.cx, |r, _| {
+        let a = r.project_drag.scroll(f.workspace);
+        let b = r.project_drag.scroll(r.desk.workspaces()[1].id);
+        assert_eq!(a.children_count(), REPOS);
+        assert_eq!(a.children_count(), b.children_count());
+        for i in 0..REPOS {
+            assert_eq!(
+                a.bounds_for_item(i).unwrap().size.height,
+                b.bounds_for_item(i).unwrap().size.height
+            );
+        }
+    });
+    let measured = f.root.read_with(f.cx, |r, _| {
+        let scroll = r.project_drag.scroll(f.workspace);
+        (0..REPOS)
+            .map(|i| scroll.bounds_for_item(i).unwrap())
+            .collect::<Vec<_>>()
+    });
+    f.root.update(f.cx, |r, cx| {
+        r.workspace_swipe_offset = 0.;
+        r.column_spacers.clear();
+        r.project_drag = Default::default();
+        for (i, &project) in f.mains.iter().enumerate() {
+            let seat = Seat {
+                workspace: f.workspace,
+                project,
+            };
+            let path = r.desk.project(project).unwrap().path.clone();
+            r.desk.toggle_worktree_tabs(f.workspace, &path);
+            for _ in 0..=i % 3 {
+                let session = r.desk.add_session(SessionRecord::new(
+                    "test".into(),
+                    seat,
+                    path.clone(),
+                    Runs::Shell,
+                ));
+                r.adopt(
+                    seat,
+                    project,
+                    crate::Body::Broken {
+                        session,
+                        reason: "fixture".into(),
+                    },
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    });
+    f.cx.run_until_parked();
+    f.root.update(f.cx, |r, cx| {
+        r.workspace_swipe_offset = -100.;
+        cx.notify();
+    });
+    assert!(
+        f.cx.debug_bounds(header(f.commons.last().unwrap()))
+            .is_none(),
+        "expanded source forced a full cold build"
+    );
+    f.root.read_with(f.cx, |r, _| {
+        let b = r.project_drag.scroll(r.desk.workspaces()[1].id);
+        for (i, expected) in measured.iter().enumerate() {
+            let actual = b.bounds_for_item(i).unwrap();
+            assert_eq!(
+                (actual.top(), actual.size.height),
+                (expected.top(), expected.size.height)
+            );
+        }
+    });
+    assert_eq!(blank(), before);
+}

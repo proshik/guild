@@ -391,7 +391,11 @@ impl Root {
             .flat_map(|section| section.repositories)
             .collect();
         let mut pinned = Vec::new();
-        if let Some(saved) = self.desk.workspace(workspace) {
+        if let Some(saved) = self
+            .desk
+            .workspace(workspace)
+            .filter(|w| !w.pinned_worktrees.is_empty())
+        {
             // One path per row, looked up per pinned path: a swipe draws two
             // pages a frame, and `column_row_path` clones a PathBuf each call.
             let mut spots: std::collections::HashMap<std::path::PathBuf, Vec<(usize, usize)>> =
@@ -446,6 +450,7 @@ impl Root {
                 self.column_frame(),
                 shapes,
                 self.workspace_swipe_offset != 0.,
+                self.project_drag.active.is_some(),
             )
         });
         // A row drawn last frame and a spacer now never hears its pointer
@@ -823,6 +828,7 @@ impl Root {
             .map(|workspace| (workspace.id, workspace.name.clone(), workspace.icon.clone()))
             .collect();
 
+        let activity_by_workspace = self.workspace_activity();
         let legacy = workspaces.len() > guild_session::workspace::CREATION_LIMIT;
         let buttons = div()
             .flex()
@@ -835,7 +841,7 @@ impl Root {
             .gap(theme::space::STATUS_BUTTON_GAP)
             .children(workspaces.into_iter().map(|(id, name, icon)| {
                 let selected = id == self.active_workspace;
-                let activity = self.workspace_activity(id);
+                let activity = activity_by_workspace.get(&id).copied().unwrap_or_default();
                 let hint = self.ui().activity_counts(&name, activity);
                 let asset = icon.as_deref().and_then(crate::icons::workspace_path);
                 div()

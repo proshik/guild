@@ -15,7 +15,11 @@
 //! its own sessions beside itself, in `<project>/.guild/`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 use crate::desk::Desk;
 use crate::project_state;
@@ -130,13 +134,30 @@ pub fn load_with_projects(
 /// away, or a file that will not read, leaves its seats unread: [`save`]
 /// keeps their records on disk.
 pub fn read_unread(desk: &mut Desk) {
+    read_matching(desk, |_, _| true);
+}
+
+/// Adopt only seats opened for this root. Unrelated unavailable volumes
+/// must not participate in an explicit open.
+pub fn read_project(desk: &mut Desk, id: ProjectId) {
+    read_matching(desk, |_, project| project == id);
+}
+
+/// Retry late reads only for the workspace whose strips are about to be restored.
+pub fn read_workspace(desk: &mut Desk, workspace: WorkspaceId) {
+    read_matching(desk, |id, _| id == workspace);
+}
+
+fn read_matching(desk: &mut Desk, include: impl Fn(WorkspaceId, ProjectId) -> bool) {
     let mut unread = HashMap::<ProjectId, Vec<WorkspaceId>>::new();
     for holder in desk.workspaces() {
         for &project in &holder.projects {
-            if !desk.loaded.contains(&Seat {
-                workspace: holder.id,
-                project,
-            }) {
+            if include(holder.id, project)
+                && !desk.loaded.contains(&Seat {
+                    workspace: holder.id,
+                    project,
+                })
+            {
                 unread.entry(project).or_default().push(holder.id);
             }
         }
@@ -223,6 +244,7 @@ pub struct WorkspaceMove {
     group: Option<ProjectGroupId>,
     transfer: uuid::Uuid,
     first: WorkspaceId,
+    earlier: HashMap<ProjectId, Vec<crate::SessionRecord>>,
 }
 
 impl WorkspaceMove {
@@ -230,6 +252,18 @@ impl WorkspaceMove {
     pub fn apply(&self, desk: &mut Desk) -> Result<(), String> {
         if !desk.move_projects_with_group(self.from, self.to, &self.roots, self.group) {
             return Err("the source or destination changed before the move".into());
+        }
+        for (&project, earlier) in &self.earlier {
+            let records = earlier
+                .iter()
+                .filter(|s| desk.session(s.id).is_none() && !desk.removed.contains(&s.id))
+                .cloned()
+                .collect();
+            desk.absorb_earlier(project, records);
+            desk.loaded.insert(Seat {
+                project,
+                workspace: self.to,
+            });
         }
         desk.seat_move_receipts
             .extend(self.roots.iter().map(|id| (*id, self.transfer)));
@@ -324,7 +358,8 @@ pub fn prepare_workspace_move(
     let prior = store.load().map_err(|err| err.to_string())?;
     let transfer = uuid::Uuid::new_v4();
     let mut validated = desk.clone();
-    let operation = WorkspaceMove {
+    let mut operation = WorkspaceMove {
+        earlier: HashMap::new(),
         from,
         to,
         roots: roots.to_vec(),
@@ -369,6 +404,22 @@ pub fn prepare_workspace_move(
                 && !desk.removed.contains(&session.id)
                 && !mine.iter().any(|current| current.id == session.id)
         });
+        // A previously closed destination may still own history on disk.
+        // Only this successful read grants the new seat permission to write.
+        operation.earlier.insert(
+            id,
+            state
+                .sessions
+                .iter()
+                .filter(|s| s.workspace.is_nil() || s.workspace == from || s.workspace == to)
+                .cloned()
+                .map(|mut s| {
+                    s.project = id;
+                    s.workspace = to;
+                    s
+                })
+                .collect(),
+        );
         state.sessions.extend(mine);
         state.prepared_seat_move = Some(project_state::PreparedSeatMove {
             id: transfer,
@@ -424,52 +475,194 @@ pub fn save(desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
     Store::new(global.to_path_buf()).save_owned(global_state)
 }
 
-/// The fallback is part of every subsequent placement, even if no checkout
-/// changed. Only a full save may retire it after a successful read and write.
+/// Desktop checkpoints submit owned record patches; only the writer opens
+/// checkout files. A placement keeps sharing unchanged recovery records.
 #[derive(Default)]
 pub struct Checkpoint {
-    previous: HashMap<ProjectId, SavedRecords>,
-    fallback: Option<Fallback>,
+    previous: HashMap<ProjectId, Arc<Records>>,
+    recovery: Option<Arc<Recovery>>,
 }
 
-struct Fallback {
-    records: Vec<crate::SessionRecord>,
-    away: Vec<(WorkspaceId, ProjectId)>,
-}
+const QUEUED: u8 = 0;
+const SAVED: u8 = 1;
+const FAILED: u8 = 2;
 
-struct SavedRecords {
+pub(crate) struct Records {
+    path: PathBuf,
+    project: ProjectId,
     holders: Vec<WorkspaceId>,
+    read: Vec<WorkspaceId>,
     records: Vec<crate::SessionRecord>,
+    removed: Arc<HashSet<crate::SessionId>>,
+    receipt: Option<uuid::Uuid>,
+    outcome: AtomicU8,
+}
+
+impl Records {
+    pub(crate) fn finish(&self, saved: bool) {
+        self.outcome
+            .store(if saved { SAVED } else { FAILED }, Ordering::Release);
+    }
+
+    pub(crate) fn same_owners(&self, other: &Self) -> bool {
+        self.holders == other.holders && self.read == other.read && self.receipt == other.receipt
+    }
+
+    pub(crate) fn apply(&self, state: &mut crate::ProjectState) {
+        resolve_receipt(self.receipt, state);
+        let replaced: HashSet<_> = self.records.iter().map(|s| s.id).collect();
+        state.sessions.retain(|s| {
+            let workspace = if s.workspace.is_nil() {
+                self.holders.first().copied().unwrap_or(s.workspace)
+            } else {
+                s.workspace
+            };
+            !self.read.contains(&workspace)
+                && !self.removed.contains(&s.id)
+                && !replaced.contains(&s.id)
+        });
+        state.sessions.extend(self.records.iter().cloned());
+    }
+}
+
+#[derive(Default)]
+struct Recovery {
+    roots: Vec<Arc<Records>>,
+    homeless: Vec<crate::SessionRecord>,
+}
+
+pub(crate) struct Placement {
+    desk: Desk,
+    recovery: Arc<Recovery>,
+}
+impl Placement {
+    // Only the writer checks each emitted placement: the volume may have
+    // disappeared since the structural checkpoint. Pending reads stay in memory.
+    pub(crate) fn check_availability(&self) {
+        for root in &self.recovery.roots {
+            if root.outcome.load(Ordering::Acquire) == SAVED && !root.path.is_dir() {
+                root.finish(false);
+            }
+        }
+    }
+    pub(crate) fn materialize(&self) -> Desk {
+        let mut result = self.desk.clone();
+        result.read_away.clear();
+        for root in &self.recovery.roots {
+            // An in-flight or refused checkout must not retire the global copy.
+            if root.outcome.load(Ordering::Acquire) != SAVED {
+                result
+                    .read_away
+                    .extend(root.read.iter().map(|&w| (w, root.project)));
+                result.absorb_sessions(root.records.iter().cloned());
+            }
+        }
+        result.absorb_sessions(self.recovery.homeless.iter().cloned());
+        result
+    }
 }
 
 impl Checkpoint {
-    /// Save changed checkout records and remember global recovery ownership.
-    pub fn save(&mut self, desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
-        let snapshot = collect(desk, Some(&mut self.previous));
-        self.fallback = Some(Fallback {
-            records: snapshot.sessions().cloned().collect(),
-            away: snapshot.read_away.clone(),
-        });
-        Store::new(global.to_owned()).save_owned(snapshot)
+    /// Queue only the records that changed. During receipt publication the
+    /// placement is owned exclusively by the move, not this checkpoint.
+    pub fn queue_checkouts(&mut self, desk: &Desk) {
+        let mut by_root = HashMap::<ProjectId, Vec<&crate::SessionRecord>>::new();
+        for record in desk.sessions() {
+            by_root.entry(record.project).or_default().push(record);
+        }
+        let mut owners = HashMap::<ProjectId, Vec<WorkspaceId>>::new();
+        for holder in desk.workspaces() {
+            for &project in &holder.projects {
+                owners.entry(project).or_default().push(holder.id);
+            }
+        }
+        let removed = Arc::new(desk.removed.clone());
+        let mut recovery = Recovery::default();
+        self.previous.retain(|id, _| owners.contains_key(id));
+        for project in desk.projects() {
+            let id = project.id;
+            let holders = owners.remove(&id).unwrap_or_default();
+            let read: Vec<_> = holders
+                .iter()
+                .copied()
+                .filter(|&workspace| {
+                    desk.loaded.contains(&Seat {
+                        workspace,
+                        project: id,
+                    })
+                })
+                .collect();
+            let sessions = by_root.remove(&id).unwrap_or_default();
+            let receipt = desk.seat_move_receipts.get(&id).copied();
+            if let Some(previous) = self.previous.get(&id)
+                && previous.outcome.load(Ordering::Acquire) != FAILED
+                && previous.holders == holders
+                && previous.read == read
+                && previous.receipt == receipt
+                && previous.records.iter().eq(sessions.iter().copied())
+                && (read.len() == holders.len() || previous.removed == removed)
+            {
+                recovery.roots.push(previous.clone());
+                continue;
+            }
+            let records = sessions
+                .into_iter()
+                .filter(|s| holders.contains(&s.workspace))
+                .cloned()
+                .collect();
+            let change = Arc::new(Records {
+                path: project.path.clone(),
+                project: id,
+                holders,
+                read,
+                records,
+                removed: removed.clone(),
+                receipt,
+                outcome: AtomicU8::new(QUEUED),
+            });
+            if let Err(err) = project_state::save_records(&change.path, change.clone()) {
+                change.finish(false);
+                tracing::debug!(%err,"project records retained globally");
+            }
+            self.previous.insert(id, change.clone());
+            recovery.roots.push(change);
+        }
+        recovery.homeless.extend(
+            desk.sessions()
+                .filter(|s| by_root.contains_key(&s.project))
+                .cloned(),
+        );
+        self.recovery = Some(Arc::new(recovery));
     }
 
-    /// Save placement alone. False requests the first full snapshot or a late read.
+    /// Save changed checkout records and global recovery ownership.
+    pub fn save(&mut self, desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
+        self.queue_checkouts(desk);
+        self.publish(desk, global)
+    }
+
+    fn publish(&self, desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
+        crate::store::placement(
+            global.to_owned(),
+            Placement {
+                desk: desk.placement(),
+                recovery: self.recovery.as_ref().unwrap().clone(),
+            },
+        )
+    }
+
+    /// Save placement alone. False requests the first checkpoint or a newly opened seat.
     pub fn navigation(&self, desk: &mut Desk, global: &Path) -> Result<bool, StoreError> {
-        let Some(Fallback { records, away }) = &self.fallback else {
-            return Ok(false);
-        };
-        if let Some(project) = desk.active_project()
-            && !desk.loaded.contains(&Seat {
-                project,
-                workspace: desk.active_workspace(),
+        if self.recovery.is_none()
+            || desk.active_project().is_some_and(|id| {
+                self.previous
+                    .get(&id)
+                    .is_none_or(|p| !p.holders.contains(&desk.active_workspace()))
             })
         {
             return Ok(false);
         }
-        let mut state = desk.placement();
-        state.absorb_sessions(records.iter().cloned());
-        state.read_away.clone_from(away);
-        Store::new(global.to_owned()).save_owned(state)?;
+        self.publish(desk, global)?;
         Ok(true)
     }
 
@@ -481,10 +674,6 @@ impl Checkpoint {
 
 /// Save checkout-owned records without publishing a workspace snapshot.
 pub fn save_checkouts(desk: &mut Desk) -> Desk {
-    collect(desk, None)
-}
-
-fn collect(desk: &mut Desk, mut previous: Option<&mut HashMap<ProjectId, SavedRecords>>) -> Desk {
     read_unread(desk);
     let mut global_state = desk.placement();
     let mut by_root = HashMap::<ProjectId, Vec<&crate::SessionRecord>>::new();
@@ -499,9 +688,6 @@ fn collect(desk: &mut Desk, mut previous: Option<&mut HashMap<ProjectId, SavedRe
     }
     let mut homeless = Vec::new();
     global_state.read_away.clear();
-    if let Some(cache) = previous.as_mut() {
-        cache.retain(|id, _| owners.contains_key(id));
-    }
     for project in desk.projects() {
         let holders = owners.remove(&project.id).unwrap_or_default();
         let read: HashSet<_> = holders
@@ -523,16 +709,6 @@ fn collect(desk: &mut Desk, mut previous: Option<&mut HashMap<ProjectId, SavedRe
             .iter()
             .filter(|w| read.contains(w))
             .map(|&workspace| (workspace, project.id));
-        if let Some(cache) = previous.as_mut() {
-            if cache.get(&project.id).is_some_and(|saved| {
-                saved.holders == holders && saved.records.iter().eq(sessions.iter().copied())
-            }) && read.len() == holders.len()
-                && project.path.is_dir()
-            {
-                continue;
-            }
-            cache.remove(&project.id);
-        }
         let Some(mut state) = project_state::load_for_change(&project.path) else {
             global_state.read_away.extend(whole);
             homeless.extend(sessions.into_iter().cloned());
@@ -567,16 +743,6 @@ fn collect(desk: &mut Desk, mut previous: Option<&mut HashMap<ProjectId, SavedRe
             }
             global_state.read_away.extend(whole);
             homeless.extend(sessions.into_iter().cloned());
-        } else if let Some(cache) = previous.as_mut()
-            && read.len() == holders.len()
-        {
-            cache.insert(
-                project.id,
-                SavedRecords {
-                    holders,
-                    records: sessions.into_iter().cloned().collect(),
-                },
-            );
         }
     }
     homeless.extend(

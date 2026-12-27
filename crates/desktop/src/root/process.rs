@@ -568,7 +568,6 @@ impl Root {
         if association_changed {
             // Restored views may learn ownership without another layout gesture.
             // Persist placement metadata through the existing view-state owner.
-            guild_session::persist::read_unread(&mut self.desk);
             self.store_tabs();
         }
         let linked: Vec<_> = self

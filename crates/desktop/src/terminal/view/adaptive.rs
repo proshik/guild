@@ -146,6 +146,11 @@ impl TerminalTab {
         let Some(demand) = self.emulator.visual_demand() else {
             return true;
         };
+        if self.adaptive.shown == Some(false) {
+            demand.policy(false, false);
+            self.painted = false;
+            return false;
+        }
         let state = crate::system::terminal_power::state(window);
         let native = state.map(|s| s.0);
         // Unknown hosts retain Current. A known hidden host never paints.

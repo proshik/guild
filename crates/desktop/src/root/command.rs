@@ -948,6 +948,7 @@ impl Root {
         }
         let project = self.desk.open_in(target, worktree);
         self.know_repository(project);
+        guild_session::persist::read_project(&mut self.desk, project);
         self.command_session_start(
             target, project, worktree, prompt, front, harness, selection, cx,
         )
@@ -1128,7 +1129,7 @@ impl Root {
                 (target, groups)
             }
         };
-        self.refresh_group_reads(true);
+        self.refresh_group_reads();
         let groups = groups
             .iter()
             .map(|group| {
@@ -1499,14 +1500,18 @@ impl Root {
                     {
                         true
                     } else if std::time::Instant::now() >= *by
-                        || !self
-                            .desk
-                            .projects()
-                            .any(|p| p.repository.as_ref() == Some(common))
+                        || !self.desk.projects().any(|p| {
+                            p.repository.as_ref() == Some(common)
+                                || self
+                                    .repository_identity(p.id)
+                                    .is_some_and(|r| &r.key == common)
+                        })
                         || *confirmed
                     {
                         self.pending_tasks.retain(|(p, _)| p != path);
-                        let _ = answer.send(Answer::Refused { because:"Git finished but its result could not be confirmed; check the worktree list".into() });
+                        let _ = answer.send(Answer::Refused {
+                            because: "Git finished but its result could not be confirmed; check the worktree list".into(),
+                        });
                         continue;
                     } else {
                         false
@@ -1657,6 +1662,7 @@ impl Root {
         }
         let project = self.desk.open_in(target, path);
         self.know_repository(project);
+        guild_session::persist::read_project(&mut self.desk, project);
         if target == self.active_workspace && self.active_project != Some(project) {
             self.select_project(project, cx);
         }

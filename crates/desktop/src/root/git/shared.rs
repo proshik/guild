@@ -5,15 +5,17 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
 
 type List = Result<(PathBuf, Vec<git::worktrees::Worktree>), GitError>;
 pub(super) type ReadReply = (Counted, Option<List>);
 
+pub(super) type Identity = Result<(PathBuf, PathBuf), GitError>;
+
 struct Subscriber {
     worker: u64,
     common: Option<PathBuf>,
-    identity: Option<mpsc::Receiver<Result<PathBuf, GitError>>>,
+    checkout: Option<PathBuf>,
+    identity: Option<mpsc::Receiver<Identity>>,
     requested: Option<Refresh>,
 }
 
@@ -46,14 +48,33 @@ struct Repository {
     dirty: HashSet<PathBuf>,
     counted: Counted,
     active: Option<Active>,
-    retry: Option<Instant>,
+    shown: HashSet<PathBuf>,
+    unopened: HashMap<PathBuf, crate::watch::Watcher>,
+    membership_changed: bool,
 }
 
 impl Repository {
+    fn sync_watches(&mut self, subscribers: &HashMap<ProjectId, Subscriber>) {
+        let opened: HashSet<_> = self
+            .members
+            .iter()
+            .filter_map(|id| subscribers[id].checkout.as_ref())
+            .collect();
+        self.unopened
+            .retain(|path, _| self.shown.contains(path) && !opened.contains(path));
+        for path in &self.shown {
+            if !opened.contains(path) {
+                self.unopened
+                    .entry(path.clone())
+                    .or_insert_with(|| crate::watch::Watcher::start(path));
+            }
+        }
+        self.membership_changed = false;
+    }
+
     fn request(&mut self, kind: Refresh) {
         if kind == Refresh::Force || self.active.is_none() {
             self.failed.clear();
-            self.retry = None;
             if let Some(active) = &self.active {
                 active.cancelled.store(true, Ordering::Release);
             }
@@ -110,14 +131,17 @@ impl Coordinator {
             self.subscribers.entry(*id).or_insert_with(|| Subscriber {
                 worker: worker.serial,
                 common: None,
+                checkout: None,
                 identity: None,
                 requested: Some(Refresh::Metadata),
             });
         }
         self.repositories.retain(|common, repo| {
+            let before = repo.members.len();
             repo.members.retain(|id| {
                 self.subscribers.get(id).and_then(|s| s.common.as_ref()) == Some(common)
             });
+            repo.membership_changed |= repo.members.len() != before;
             if let Some(active) = &repo.active
                 && (!repo.members.contains(&active.representative)
                     || workers[&active.representative].serial != active.serial)
@@ -139,9 +163,11 @@ impl Coordinator {
             }
             if let Some(rx) = &s.identity {
                 match rx.try_recv() {
-                    Ok(Ok(common)) => {
+                    Ok(Ok((common, checkout))) => {
                         let repo = self.repositories.entry(common.clone()).or_default();
                         repo.members.push(*id);
+                        repo.membership_changed = true;
+                        s.checkout = Some(checkout);
                         s.common = Some(common);
                         s.identity = None;
                     }
@@ -163,6 +189,19 @@ impl Coordinator {
             }
         }
         for (common, repo) in &mut self.repositories {
+            if repo.membership_changed {
+                repo.sync_watches(&self.subscribers);
+            }
+            let mut changed = false;
+            for (path, watch) in &repo.unopened {
+                if watch.try_recv().is_some() {
+                    repo.dirty.insert(path.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                repo.request(Refresh::Files);
+            }
             if let Some(active) = &repo.active {
                 let reply = match active.reply.try_recv() {
                     Ok(reply) => reply,
@@ -181,14 +220,19 @@ impl Coordinator {
                     } else {
                         repo.preferred = Some(active.representative);
                         if let Some(result) = result {
+                            if let Ok((_, list)) = &result {
+                                repo.shown = list
+                                    .iter()
+                                    .filter(|w| w.shown())
+                                    .map(|w| w.path.clone())
+                                    .collect();
+                                repo.sync_watches(&self.subscribers);
+                            }
                             answers.push((repo.members.clone(), result));
                         }
                     }
                 }
                 repo.active = None;
-            }
-            if repo.retry.is_some_and(|at| Instant::now() >= at) {
-                repo.request(Refresh::Metadata);
             }
             let Some(kind) = repo.pending.take() else {
                 continue;
@@ -200,9 +244,8 @@ impl Coordinator {
                     .copied()
                     .find(|id| !repo.failed.contains(id))
             }) else {
-                if repo.retry.is_none() {
-                    repo.retry = Some(Instant::now() + Duration::from_secs(1));
-                }
+                // All representatives refused. A new event or explicit request
+                // reopens admission, not a timer on an unchanged repository.
                 continue;
             };
             let (tx, rx) = mpsc::channel();

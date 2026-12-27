@@ -249,6 +249,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cold_explorer_follows_the_active_file_after_installation(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("project");
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::create_dir_all(path.join("other")).unwrap();
+        std::fs::write(path.join("other/next.txt"), "next").unwrap();
+        let file = std::path::Path::new("src/local.txt");
+        std::fs::write(path.join(file), "fixture").unwrap();
+        let mut desk = guild_session::Desk::default();
+        let project = desk.open_in(desk.active_workspace(), &path);
+        desk.look_at(Some(project), None);
+        let root = cx.new(|cx| Root::diagnostic(desk, state.path().into(), cx));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, cx| {
+                root.update(cx, |root, cx| {
+                    root.open_file(file, window, cx);
+                    root.request_active_tree(cx);
+                    root.follow_active_file_in_tree(cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        root.update(cx, |root, cx| {
+            root.follow_active_file_in_tree(cx);
+            assert_eq!(root.tree().unwrap().selected.as_deref(), Some(file));
+        });
+        let next = std::path::Path::new("other/next.txt");
+        window
+            .update(cx, |_, window, cx| {
+                root.update(cx, |root, cx| {
+                    root.open_file(next, window, cx);
+                    root.follow_active_file_in_tree(cx);
+                    assert!(
+                        !root
+                            .tree()
+                            .unwrap()
+                            .tree
+                            .is_loaded(std::path::Path::new("other")),
+                        "loaded a new directory in paint"
+                    );
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.tree().unwrap().selected.as_deref(), Some(next))
+        });
+    }
+
+    #[gpui::test]
     fn diagnostic_root_retains_local_tree_and_file_watch(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
         let project_path = state.path().join("project");

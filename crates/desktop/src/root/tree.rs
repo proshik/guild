@@ -75,7 +75,7 @@ pub(crate) struct TreeState {
 }
 
 impl TreeState {
-    fn navigation_tree(&self, origin: crate::Origin) -> Option<&Tree> {
+    pub(super) fn navigation_tree(&self, origin: crate::Origin) -> Option<&Tree> {
         match origin {
             crate::Origin::Project => Some(&self.tree),
             crate::Origin::External(at) => self.library_trees.get(&at),
@@ -476,6 +476,57 @@ fn step_for(
 
 impl Root {
     /// The active project's tree, read the first time the panel shows it.
+    pub(crate) fn request_active_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(seat) = self.active_seat() else {
+            return;
+        };
+        if self.trees.contains_key(&seat) || self.tree_probe.is_some() {
+            return;
+        }
+        let Some(path) = self.desk.project(seat.project).map(|p| p.path.clone()) else {
+            return;
+        };
+        self.tree_probe = Some((
+            seat,
+            cx.spawn(async move |root, cx| {
+                let source = path.clone();
+                let mut stored = cx
+                    .background_executor()
+                    .spawn(async move { guild_session::project_state::load(&source) })
+                    .await;
+                let Ok(expanded) = root.update(cx, |root, _| {
+                    guild_session::persist::resolve_seat_move(&root.desk, &mut stored);
+                    let first = root
+                        .desk
+                        .workspaces()
+                        .first()
+                        .map_or(seat.workspace, |w| w.id);
+                    stored.seat(seat.workspace, first).expanded
+                }) else {
+                    return;
+                };
+                let tree = cx
+                    .background_executor()
+                    .spawn(async move { Tree::with_expanded(&path, &expanded) })
+                    .await;
+                let _ = root.update(cx, |root, cx| {
+                    root.tree_probe = None;
+                    if root.active_seat() == Some(seat)
+                        && !root.trees.contains_key(&seat)
+                        && root
+                            .desk
+                            .project(seat.project)
+                            .is_some_and(|p| p.path == tree.root())
+                    {
+                        root.install_tree(seat, tree, cx);
+                        root.follow_active_file_in_tree(cx);
+                    }
+                    cx.notify();
+                });
+            }),
+        ));
+    }
+
     pub(crate) fn ensure_active_tree(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.active_project else {
             return;
@@ -497,6 +548,11 @@ impl Root {
             .unwrap_or(self.active_workspace);
         let expanded = stored.seat(self.active_workspace, first).expanded;
         let tree = Tree::with_expanded(&path, &expanded);
+        self.install_tree(seat, tree, cx);
+    }
+
+    fn install_tree(&mut self, seat: guild_session::Seat, tree: Tree, cx: &mut Context<Self>) {
+        let project = seat.project;
         // The roots this project has already landed in, so the section
         // under the tree has something to list on the first frame. Neither
         // for a project group's folder — GLD-055 decision 12: they serve
@@ -510,6 +566,7 @@ impl Root {
         if tooling {
             self.ask_dependencies(project);
         }
+        self.tree_followed = None;
         self.trees.insert(
             seat,
             TreeState {

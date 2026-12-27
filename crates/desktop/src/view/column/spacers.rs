@@ -23,7 +23,7 @@
 //! tab — everything is drawn, because every position after it may have
 //! moved. A [`Frame`] that changed — the column's width, the interface's
 //! size, font or language — draws everything too, and so does a list never
-//! painted.
+//! painted, unless a neighbouring page already measured its fixed-height prefix.
 //!
 //! **And the frame checks itself.** After the list's prepaint, a measure
 //! beside it ([`Spacers::verify`]) looks at what was laid out: a spacer the
@@ -78,6 +78,30 @@ impl Shape {
         }
     }
 
+    // Ungrouped cards with the same row count differ only by their fixed
+    // tab lists. A fractional device pixel can change edge rounding below it.
+    fn peer_delta(&self, other: &Self, scale: f32) -> Option<Pixels> {
+        let layout = |shape: &Shape| match shape {
+            Shape::Repository {
+                grouped: false,
+                renaming: false,
+                rows,
+                ..
+            } => {
+                let height = rows
+                    .iter()
+                    .map(|r| super::worktree_tabs::list_height(r.tabs.unwrap_or_default()))
+                    .sum::<f32>();
+                Some((rows.len(), height))
+            }
+            _ => None,
+        };
+        let (rows, height) = layout(self)?;
+        let (old_rows, old_height) = layout(other)?;
+        let delta = height - old_height;
+        (rows == old_rows && (delta * scale).fract() == 0.).then_some(px(delta))
+    }
+
     /// An item that must be drawn wherever it is.
     fn pinned(&self) -> bool {
         matches!(self, Shape::Repository { renaming: true, .. })
@@ -116,6 +140,7 @@ pub(crate) struct Frame {
 
 /// What a frame's list looked like, kept for the next one.
 struct Page {
+    handle: ScrollHandle,
     frame: Frame,
     shapes: Vec<Shape>,
     /// Which of them were spacers.
@@ -131,6 +156,7 @@ struct Page {
 #[derive(Default, Clone)]
 pub(crate) struct Spacers {
     pages: Rc<RefCell<HashMap<WorkspaceId, Page>>>,
+    last: Rc<std::cell::Cell<Option<WorkspaceId>>>,
 }
 
 /// What one frame decided: an item's spacer height, or `None` to draw it.
@@ -283,11 +309,8 @@ impl Spacers {
     }
 
     /// This frame's spacers for one page, kept as the next frame's past.
-    /// A swipe frame passes `swipe`: the pages slide horizontally and the
-    /// list's vertical offset cannot move, so the one-viewport margin the
-    /// plan keeps for the offsets a prepaint can settle at is kept at
-    /// nothing — only the rows in view are drawn, and the gesture's frames
-    /// cost their visible rows alone.
+    /// The plan already covers every possible clamp and reveal. A vertical
+    /// scroll keeps a small overscan; a horizontal swipe needs none.
     pub fn plan(
         &self,
         workspace: WorkspaceId,
@@ -295,26 +318,68 @@ impl Spacers {
         frame: Frame,
         shapes: Vec<Shape>,
         swipe: bool,
+        dragging: bool,
     ) -> Plan {
         let mut pages = self.pages.borrow_mut();
         let page = pages.remove(&workspace);
-        let bounds = |index: usize| handle.bounds_for_item(index);
+        // A new page starts at the top, with no reveal or scroll history.
+        let previous = self.last.replace(Some(workspace));
+        let peer = previous
+            .and_then(|id| pages.get(&id))
+            .filter(|p| page.is_none() && handle.children_count() == 0 && p.frame == frame);
+        let mut prefix = Vec::new();
+        if let Some(peer) = peer {
+            let mut shift = px(0.);
+            for (i, (now, old)) in shapes.iter().zip(&peer.shapes).enumerate() {
+                let Some(delta) = now.peer_delta(old, frame.scale) else {
+                    break;
+                };
+                let Some(mut rect) = peer.handle.bounds_for_item(i) else {
+                    break;
+                };
+                rect.origin.y += shift;
+                rect.size.height += delta;
+                prefix.push(rect);
+                shift += delta;
+            }
+        }
+        let bounds = |index: usize| {
+            if peer.is_some() {
+                prefix.get(index).copied()
+            } else {
+                handle.bounds_for_item(index)
+            }
+        };
         let laid = Laid {
-            view: handle.bounds(),
+            view: peer.map_or(handle, |p| &p.handle).bounds(),
             offset: handle.offset().y,
             max_offset: handle.max_offset().y,
             bounds: &bounds,
         };
-        let margin = if swipe { px(0.) } else { laid.view.size.height };
-        let mut plan = plan(
+        let margin = if dragging {
+            laid.view.size.height
+        } else if swipe {
+            px(0.)
+        } else {
+            laid.view.size.height / 8.0
+        };
+        let past = if let Some(peer) = peer {
+            Some((&peer.frame, &shapes[..prefix.len()], peer.spaced.as_slice()))
+        } else {
             page.as_ref()
-                .map(|page| (&page.frame, page.shapes.as_slice(), page.spaced.as_slice())),
+                .map(|p| (&p.frame, p.shapes.as_slice(), p.spaced.as_slice()))
+        };
+        let mut plan = plan(
+            past,
             &frame,
             &shapes,
             &laid,
-            page.as_ref().and_then(|page| page.reveal),
+            page.as_ref().and_then(|p| p.reveal),
             margin,
         );
+        if peer.is_some() {
+            plan.discarded.clear();
+        }
         plan.discarded_rows = plan
             .discarded
             .iter()
@@ -323,6 +388,7 @@ impl Spacers {
         pages.insert(
             workspace,
             Page {
+                handle: handle.clone(),
                 frame,
                 shapes,
                 spaced: plan.heights.iter().map(Option::is_some).collect(),
@@ -416,7 +482,8 @@ impl Root {
             let title = match row {
                 Row::Opened { title, .. } | Row::Unopened { title, .. } => title,
             };
-            matches!(title.name.as_str(), "main" | "master")
+            pinned.is_empty()
+                || matches!(title.name.as_str(), "main" | "master")
                 || !self
                     .column_row_path(row)
                     .is_some_and(|path| pinned.contains(&path))
@@ -437,9 +504,10 @@ impl Root {
     }
 
     fn row_shape(&self, workspace: WorkspaceId, row: &Row, counts: &TabCounts) -> RowShape {
-        let folded = self
-            .column_row_path(row)
-            .is_none_or(|path| self.desk.worktree_tabs_folded(workspace, &path));
+        let path = self.column_row_path(row);
+        let folded = path
+            .as_ref()
+            .is_none_or(|path| self.desk.worktree_tabs_folded(workspace, path));
         // An unopened worktree has no tabs; an opened one lists what
         // `column_tabs` would, counted once for every row — `column_tab_counts`.
         let listed = match row {
@@ -455,7 +523,7 @@ impl Root {
         RowShape {
             key: crate::column::row_key(workspace, row),
             tabs: (!folded).then_some(listed),
-            path: self.column_row_path(row),
+            path,
             project: match row {
                 Row::Opened { project, .. } => Some(*project),
                 Row::Unopened { .. } => None,

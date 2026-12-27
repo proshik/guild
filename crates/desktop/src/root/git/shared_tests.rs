@@ -313,6 +313,25 @@ fn named_writes_refresh_shared_repository_after_completion(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn an_unopened_linked_checkout_reports_staged_and_unstaged_counts(cx: &mut TestAppContext) {
+    let f = fixture();
+    let linked = f.path().join("linked");
+    let r = root(cx, &[f.path().join("repo")]);
+    settle(cx, &r, 1);
+    std::fs::write(linked.join("tracked"), "one\n").unwrap();
+    git::run(&linked, &["add", "tracked"]).unwrap();
+    let counts = |r: &Root, added| {
+        r.worktrees
+            .values()
+            .flatten()
+            .any(|w| w.path.ends_with("linked") && w.lines == Some((added, 0)))
+    };
+    wait(cx, &r, |r| counts(r, 1));
+    std::fs::write(linked.join("tracked"), "one\ntwo\n").unwrap();
+    wait(cx, &r, |r| counts(r, 2));
+}
+
+#[gpui::test]
 fn dirty_count_refresh_is_shared_without_reusing_stale_numbers(cx: &mut TestAppContext) {
     let f = fixture();
     let repo = f.path().join("repo");

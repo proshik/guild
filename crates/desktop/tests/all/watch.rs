@@ -282,3 +282,33 @@ fn a_linked_worktree_hears_its_commits_and_the_shared_refs() {
 
     drop(watcher);
 }
+
+#[test]
+fn an_absent_non_git_root_becomes_ready_only_when_it_can_report_files() {
+    let dir = temp("late-root");
+    let root = dir.join("away");
+    let absent = Watcher::start_without_git(&root);
+    let existing = Watcher::start_without_git(&dir);
+    let until = Instant::now() + Duration::from_secs(30);
+    while !existing.is_ready() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !absent.is_ready(),
+        "missing registration advertised as ready"
+    );
+    std::fs::create_dir(&root).unwrap();
+    while !absent.is_ready() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(root.join("arrived"), "ok").unwrap();
+    while !absent
+        .try_recv()
+        .is_some_and(|b| b.files().iter().any(|p| p == Path::new("arrived")))
+    {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

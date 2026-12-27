@@ -376,6 +376,8 @@ pub struct Root {
     overlays: guild_session::overlay::Board,
     // A server job can target a pane before the first job inventory reaches the window.
     retain_single_pane_ids: bool,
+    #[cfg(feature = "adaptive-terminal-refresh")]
+    terminal_visibility: std::collections::HashMap<gpui::EntityId, bool>,
     terminal_jobs: terminal_job::LiveJobs,
     pending_server_jobs: Vec<root::terminal_jobs::PendingServerJob>,
     review_activity: review_activity::Activity,
@@ -926,6 +928,10 @@ pub struct Root {
     /// a person changes it, not sixty times a second.
     branch: Option<String>,
     branch_read: Option<Instant>,
+    branch_probe: Option<gpui::Task<()>>,
+    branch_project: Option<ProjectId>,
+    group_probe: Option<gpui::Task<()>>,
+    tree_probe: Option<(Seat, gpui::Task<()>)>,
     /// The window's own focus.
     ///
     /// Without it, a window showing a panel instead of a tab has nothing
@@ -1263,6 +1269,9 @@ impl Root {
         if desk.workspaces().is_empty() {
             desk.normalise();
         }
+        if projects.is_empty() {
+            guild_session::persist::read_unread(&mut desk);
+        }
         // Read before `settings` is moved into the struct below.
         let language = settings.language;
         // The system is read before Guild's mode is handed to AppKit:
@@ -1585,6 +1594,8 @@ impl Root {
             overlays: Default::default(),
             retain_single_pane_ids: root::server::modes(cx).0
                 == Some(guild_session::server::local::Mode::ExperimentalServer),
+            #[cfg(feature = "adaptive-terminal-refresh")]
+            terminal_visibility: Default::default(),
             terminal_jobs: terminal_job::LiveJobs::load(state_dir.join("terminal-jobs.json")),
             pending_server_jobs: Vec::new(),
             review_activity: review_activity::Activity::new(
@@ -1629,6 +1640,10 @@ impl Root {
             },
             branch: None,
             branch_read: None,
+            branch_probe: None,
+            branch_project: None,
+            group_probe: None,
+            tree_probe: None,
             focus: cx.focus_handle(),
             dock_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             activating: None,
@@ -1673,6 +1688,9 @@ impl Root {
             if root.capture_server_bindings(cx) {
                 root.write();
             }
+            // AppKit can exit without returning from run. A last admission after
+            // the asynchronous drain must outlive GPUI's 200 ms future budget.
+            guild_session::flush();
             root.stop_every_process(cx);
             // The merge requests' refreshes are aborted — their glab
             // children asked to end with SIGTERM — and their threads waited
@@ -1829,7 +1847,7 @@ impl Root {
             || !self.desk.recovering_workspace_receipt().is_empty()
         {
             self.checkpoint.invalidate();
-            guild_session::persist::save_checkouts(&mut self.desk);
+            self.checkpoint.queue_checkouts(&self.desk);
             return;
         }
         if let Err(err) = self.checkpoint.save(
@@ -2124,29 +2142,47 @@ pub(crate) enum Kind {
     Annotate,
 }
 impl Root {
-    /// Re-read the active project's branch, now and then.
-    ///
-    /// From disk, so not every frame: a file read sixty times a second for
-    /// something that changes when a person changes it is work nobody
-    /// asked for. The same two seconds the transcript probe uses — a
-    /// branch switched in a terminal shows up about as fast as one would
-    /// look up at the title bar.
-    fn refresh_branch(&mut self) {
+    fn request_branch(&mut self, cx: &mut Context<Self>) {
         if !self.integrations.external() {
             return;
         }
-        let due = self
-            .branch_read
-            .is_none_or(|read| read.elapsed() >= BRANCH_PROBE);
-        if !due {
+        let project = self.active_project;
+        if project != self.branch_project {
+            self.branch_project = project;
+            if self.branch_read.is_none() || self.branch_probe.is_some() || project.is_none() {
+                self.branch = None;
+            }
+        }
+        if self.branch_probe.is_some()
+            || self
+                .branch_read
+                .is_some_and(|at| at.elapsed() < BRANCH_PROBE)
+        {
             return;
         }
-
-        self.branch_read = Some(Instant::now());
-        self.branch = self
-            .active_project
+        let Some(path) = project
             .and_then(|id| self.desk.project(id))
-            .and_then(|project| git::branch(&project.path));
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+        self.branch_read = Some(Instant::now());
+        self.branch_probe = Some(cx.spawn(async move |root, cx| {
+            let branch = cx
+                .background_executor()
+                .spawn(async move { git::branch(&path) })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.branch_probe = None;
+                if root.active_project != project || root.branch_read.is_none() {
+                    root.branch_read = None;
+                    root.request_branch(cx);
+                } else if branch != root.branch {
+                    root.branch = branch;
+                    cx.notify();
+                }
+            });
+        }));
     }
 }
 

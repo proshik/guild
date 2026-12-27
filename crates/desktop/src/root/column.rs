@@ -171,18 +171,22 @@ impl Root {
         }
         if let Some(workspace) = self.desk.workspace(workspace) {
             for group in &mut found {
-                let paths = self.column_row_paths(group);
-                let saved = workspace
+                let Some(saved) = workspace
                     .worktree_order
                     .get(&group.key)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
+                    .filter(|order| !order.is_empty())
+                else {
+                    continue;
+                };
+                let paths = self.column_row_paths(group);
                 let primary = column::main_root(&group.key);
                 let ordered =
                     guild_session::worktree_order::apply(&paths, saved, primary.as_deref());
-                group.rows.sort_by_key(|row| {
+                let rank: std::collections::HashMap<_, _> =
+                    ordered.iter().enumerate().map(|(i, p)| (p, i)).collect();
+                group.rows.sort_by_cached_key(|row| {
                     self.column_row_path(row)
-                        .and_then(|path| ordered.iter().position(|item| item == &path))
+                        .and_then(|path| rank.get(&path).copied())
                         .unwrap_or(ordered.len())
                 });
             }
@@ -657,6 +661,7 @@ impl Root {
                 self.fail(error.to_string());
             }
         }
+        self.checkpoint.invalidate();
         // Persist the latest desk, never the worker's older copy.
         self.save();
         if result.is_err() {
@@ -2101,20 +2106,49 @@ pub(crate) struct GroupReads {
 }
 
 impl Root {
-    /// Re-read the bound folders' branches and the canonical paths the
-    /// match compares — every [`crate::BRANCH_PROBE`], or `now`.
-    pub(crate) fn refresh_group_reads(&mut self, now: bool) {
-        if !self.integrations.external() {
-            return;
-        }
-        let due = now
+    pub(crate) fn request_group_reads(&mut self, cx: &mut Context<Self>) {
+        if self.group_probe.is_some()
             || self
                 .group_reads
                 .read
-                .is_none_or(|read| read.elapsed() >= crate::BRANCH_PROBE);
-        if !due {
+                .is_some_and(|at| at.elapsed() < crate::BRANCH_PROBE)
+        {
             return;
         }
+        let inputs = self.group_inputs();
+        if inputs.0.is_empty() {
+            self.group_reads = GroupReads {
+                read: Some(std::time::Instant::now()),
+                ..Default::default()
+            };
+            return;
+        }
+        self.group_probe = Some(cx.spawn(async move |root, cx| {
+            let reads = cx
+                .background_executor()
+                .spawn(async move { GroupReads::load(inputs) })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.group_probe = None;
+                let changed = root.group_reads.branches != reads.branches
+                    || root.group_reads.canonical != reads.canonical;
+                root.group_reads = reads;
+                if changed {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    // Explicit group validation must supersede a background sample.
+    pub(crate) fn refresh_group_reads(&mut self) {
+        if self.integrations.external() {
+            self.group_probe = None;
+            self.group_reads = GroupReads::load(self.group_inputs());
+        }
+    }
+
+    fn group_inputs(&self) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
         let mut folders = Vec::new();
         let mut paths = Vec::new();
         for holder in self.desk.workspaces() {
@@ -2131,24 +2165,33 @@ impl Root {
                 }
             }
         }
-        let reads = &mut self.group_reads;
-        reads.read = Some(std::time::Instant::now());
-        reads.branches = folders
+        (folders, paths)
+    }
+}
+impl GroupReads {
+    fn load((folders, paths): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)) -> Self {
+        let branches = folders
             .into_iter()
             .map(|folder| {
                 let branch = crate::git::branch(&folder);
                 (folder, branch)
             })
             .collect();
-        reads.canonical = paths
+        let canonical = paths
             .into_iter()
             .filter_map(|path| {
                 let canonical = std::fs::canonicalize(&path).ok()?;
                 Some((path, canonical))
             })
             .collect();
+        Self {
+            read: Some(std::time::Instant::now()),
+            branches,
+            canonical,
+        }
     }
-
+}
+impl Root {
     /// What a group folder's row is called — decision 13: its branch when
     /// it is a git repository, its folder's name otherwise.
     pub(crate) fn group_folder_label(&self, folder: &std::path::Path) -> String {
@@ -2306,7 +2349,7 @@ impl Root {
         self.know_repository(root);
         self.adopt_project(root);
         self.drop_group_root_tooling(root, cx);
-        self.refresh_group_reads(true);
+        self.refresh_group_reads();
         self.save();
         self.rebuild_menu(cx);
         let old_root = old.and_then(|old| {
@@ -2468,7 +2511,7 @@ impl Root {
         cx: &mut Context<Root>,
     ) {
         self.move_repository_to_group(workspace, key, Some(id), cx);
-        self.refresh_group_reads(true);
+        self.refresh_group_reads();
     }
 
     /// The roots of groups that went because their last member left —

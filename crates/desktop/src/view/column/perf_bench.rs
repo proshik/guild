@@ -314,8 +314,14 @@ fn measure_column_frames(cx: &mut TestAppContext) {
             root.forge_model_mut().set_enabled(true, clock);
             root.forge_reconcile();
             let model = root.forge_model_mut();
-            for ask in model.take_due(clock) {
-                model.land(answer(&ask, 1), clock);
+            loop {
+                let due = model.take_due(clock);
+                if due.is_empty() {
+                    break;
+                }
+                for ask in due {
+                    model.land(answer(&ask, 1), clock);
+                }
             }
             cx.notify();
         });

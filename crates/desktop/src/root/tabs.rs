@@ -1063,7 +1063,7 @@ impl Root {
         // A seat held but never read — a root opened again by a command,
         // a folder away when the desk was read — has its records read now,
         // so that its strip finds them (GLD-060).
-        guild_session::persist::read_unread(&mut self.desk);
+        guild_session::persist::read_workspace(&mut self.desk, self.active_workspace);
         let workspace = self.active_workspace;
         let projects: Vec<(ProjectId, PathBuf)> = self
             .desk

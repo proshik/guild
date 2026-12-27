@@ -3094,6 +3094,37 @@ mod tests {
             });
             assert!(slot.agent_ack.lock().unwrap().is_none());
         }
+
+        #[derive(Clone, Default, serde::Deserialize)]
+        struct Slow;
+        impl guild_session::store::Normalise for Slow {}
+        impl serde::Serialize for Slow {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                serializer.serialize_unit()
+            }
+        }
+        guild_session::flush();
+        let mut late = target.clone();
+        late.conversation = Uuid::new_v4().to_string();
+        *slot.binding.lock().unwrap() = Some(late.clone());
+        guild_session::Store::new(state.path().join("slow.json"))
+            .save_soon(&Slow)
+            .unwrap();
+        cx.quit();
+        let physical: guild_session::project_state::ProjectState =
+            serde_json::from_slice(&std::fs::read(checkout.join(".guild/state.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            physical
+                .sessions
+                .iter()
+                .find(|s| s.id == session)
+                .unwrap()
+                .server_runtime
+                .as_ref(),
+            Some(&late)
+        );
     }
 
     #[gpui::test]

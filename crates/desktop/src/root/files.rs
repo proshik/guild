@@ -1249,52 +1249,130 @@ impl Root {
     /// The tree's selection follows the tab in front: when a file tab
     /// becomes active, the way to it is opened and its row brought into
     /// view. Asked on every render and cheap when nothing changed.
-    pub(crate) fn follow_active_file_in_tree(&mut self) {
+    pub(crate) fn follow_active_file_in_tree(&mut self, cx: &mut Context<Self>) {
         let active = self.active_tab;
-        if active == self.tree_followed {
+        if active == self.tree_followed || self.tree_probe.is_some() {
             return;
         }
         self.tree_followed = active;
-        // A dependency's file is followed into External Libraries too —
-        // since 2026-09-28. M8.8.3 kept
-        // the selection where it was, when the section had no rows to
-        // light; it has had them since M8.14.
-        let path = match self.active_body() {
-            Some(Body::File {
-                path,
-                origin: crate::Origin::Project,
-                ..
-            }) => path.clone(),
-            Some(Body::File {
-                path,
-                origin: crate::Origin::External(at),
-                ..
-            }) => {
-                let (at, path) = (*at, path.clone());
-                self.reveal_in_library(at, &path);
-                return;
-            }
-            _ => return,
-        };
-        let Some(project) = self.active_project else {
+        let Some(Body::File { path, origin, .. }) = self.active_body() else {
             return;
         };
-        let seat = self.seat_for_project(project);
-        let Some(state) = self.trees.get_mut(&seat) else {
+        let (path, origin) = (path.clone(), *origin);
+        let Some(seat) = self.active_seat() else {
             return;
         };
-        if let Some(row) = state.tree.reveal(&path) {
-            let key = (crate::Origin::Project, path.clone());
-            if !state.files.contains(&key) {
-                state
-                    .files
-                    .click(&key, std::slice::from_ref(&key), false, false);
-                state.selected = Some(path);
-                state.library_selected = None;
+        let Some(state) = self.trees.get(&seat) else {
+            return;
+        };
+        if let Some(row) = state
+            .navigation_tree(origin)
+            .and_then(|t| t.row_covering(&path))
+        {
+            self.follow_row(origin, path, row);
+            return;
+        }
+        let source = match origin {
+            crate::Origin::Outside => return,
+            crate::Origin::Project => crate::deps::Source::Dir(state.tree.root().into()),
+            crate::Origin::External(at) => {
+                let Some(root) = self.libraries.of(seat.project).get(at) else {
+                    return;
+                };
+                self.library_source(seat.project, root)
             }
+        };
+        let selection = (state.selected.clone(), state.library_selected.clone());
+        let follow = cx.spawn(async move |root, cx| {
+            let file = path.clone();
+            let read = source.clone();
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut tree = read.open_tree()?;
+                    tree.reveal(&file)?;
+                    Some(tree)
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.tree_probe = None;
+                cx.notify();
+                let Some(tree) = prepared else { return };
+                let Some(Body::File {
+                    path: current,
+                    origin: kind,
+                    ..
+                }) = root.active_body()
+                else {
+                    return;
+                };
+                if root.active_seat() != Some(seat)
+                    || root.active_tab != active
+                    || current != &path
+                    || *kind != origin
+                {
+                    return;
+                }
+                if let crate::Origin::External(at) = origin
+                    && !root
+                        .libraries
+                        .of(seat.project)
+                        .get(at)
+                        .is_some_and(|p| root.library_source(seat.project, p) == source)
+                {
+                    return;
+                }
+                let Some(state) = root.trees.get_mut(&seat) else {
+                    return;
+                };
+                if state.selected != selection.0 || state.library_selected != selection.1 {
+                    return;
+                }
+                match origin {
+                    crate::Origin::Project if tree.root() == state.tree.root() => {
+                        state.tree.merge_reveal(tree)
+                    }
+                    crate::Origin::External(at) => {
+                        if let Some(current) = state.library_trees.get_mut(&at) {
+                            current.merge_reveal(tree);
+                        } else {
+                            state.library_trees.insert(at, tree);
+                        }
+                    }
+                    _ => return,
+                }
+                if let Some(row) = state
+                    .navigation_tree(origin)
+                    .and_then(|t| t.row_covering(&path))
+                {
+                    root.follow_row(origin, path, row);
+                }
+            });
+        });
+        self.tree_probe = Some((seat, follow));
+    }
+
+    fn follow_row(&mut self, origin: crate::Origin, path: PathBuf, row: usize) {
+        let Some(state) = self.tree_mut() else { return };
+        let key = (origin, path.clone());
+        if !state.files.contains(&key) {
             state
-                .scroll
-                .scroll_to_item(row, gpui::ScrollStrategy::Center);
+                .files
+                .click(&key, std::slice::from_ref(&key), false, false);
+            state.selected = Some(path.clone());
+            state.library_selected = None;
+        }
+        let scroll = state.scroll.clone();
+        let row = if let crate::Origin::External(at) = origin {
+            state.libraries_open = true;
+            state.selected = None;
+            state.library_selected = Some((at, path.clone()));
+            self.library_row_index(at, &path)
+        } else {
+            Some(row)
+        };
+        if let Some(row) = row {
+            scroll.scroll_to_item(row, gpui::ScrollStrategy::Center);
         }
     }
 }

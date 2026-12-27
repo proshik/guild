@@ -26,7 +26,7 @@ use gpui::prelude::*;
 pub(crate) enum Ask {
     #[cfg(feature = "native-preview")]
     DiagnosticFence(mpsc::Sender<()>),
-    Common(mpsc::Sender<Result<PathBuf, GitError>>),
+    Common(mpsc::Sender<shared::Identity>),
     SharedWorktrees {
         counted: Counted,
         dirty: std::collections::HashSet<PathBuf>,
@@ -301,9 +301,16 @@ impl StatusWorker {
 
     /// Open a serial mailbox and ask once.
     pub(crate) fn start(root: PathBuf) -> Self {
+        Self::start_observing(root, None)
+    }
+
+    fn start_observing(
+        root: PathBuf,
+        initial_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
         let shown = root.to_string_lossy().into_owned();
         let (answers_tx, answers_rx) = mpsc::channel();
-        let asks_tx = pool::Mailbox::new(root.clone(), answers_tx);
+        let asks_tx = pool::Mailbox::new(root.clone(), answers_tx, initial_read);
         let _ = asks_tx.send(Ask::Walk);
         Self {
             serial: {
@@ -561,24 +568,32 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
 
 #[derive(Default)]
 struct Execution {
+    initial_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)]
     worktrees: Counted,
     unsettled: bool,
 }
 
+impl Ask {
+    fn observation(&self) -> bool {
+        !matches!(
+            self,
+            Self::Run(_)
+                | Self::UpdateBranch(..)
+                | Self::PreparedCommit { .. }
+                | Self::FastForward { .. }
+        )
+    }
+}
+
 impl Execution {
     fn batch(&mut self, root: &Path, batch: Vec<Ask>, answers: &mpsc::Sender<Answer>) -> bool {
+        if let Some(started) = self.initial_read.take() {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let _budget = batch
             .iter()
-            .all(|ask| {
-                !matches!(
-                    ask,
-                    Ask::Run(_)
-                        | Ask::UpdateBranch(..)
-                        | Ask::PreparedCommit { .. }
-                        | Ask::FastForward { .. }
-                )
-            })
+            .all(Ask::observation)
             .then(git::Observation::start);
         let mut identity = false;
         let mut walk = false;
@@ -609,7 +624,9 @@ impl Execution {
                             GitError::Failed(format!("canonical common Git directory: {e}"))
                         })
                     });
-                    let _ = reply.send(result);
+                    let _ = reply.send(result.map(|common| {
+                        (common, root.canonicalize().unwrap_or_else(|_| root.into()))
+                    }));
                     continue;
                 }
                 Ask::SharedWorktrees {
@@ -1292,8 +1309,11 @@ impl Root {
         let mut started = Vec::new();
         for (id, path) in &projects {
             if !self.status_workers.contains_key(id) {
-                self.status_workers
-                    .insert(*id, StatusWorker::start(path.clone()));
+                let initial_read = self.watchers.get(id).map(|w| w.initial_read.clone());
+                self.status_workers.insert(
+                    *id,
+                    StatusWorker::start_observing(path.clone(), initial_read),
+                );
                 started.push(*id);
             }
         }
@@ -2890,6 +2910,68 @@ mod tests {
     /// line and a `#` line intact, which is what `-F` and the whitespace
     /// cleanup are for — answers its short hash and summary, and the walk
     /// after it shows nothing staged.
+    #[test]
+    fn blocked_commits_leave_room_for_an_unrelated_status() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::blocked_commits_leave_room_for_an_unrelated_status"
+        )) {
+            return;
+        }
+        let other = scratch("reader");
+        let mut writers = Vec::new();
+        for _ in 0..4 {
+            let folder = scratch("writer");
+            let dir = folder.path().join("repo");
+            git::run(&dir, &["config", "user.name", "Fixture"]).unwrap();
+            git::run(&dir, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+            git::run(&dir, &["config", "core.hooksPath", ".git/hooks"]).unwrap();
+            let hook = dir.join(".git/hooks/pre-commit");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(&hook, "#!/bin/sh\ntouch entered\ni=0\nwhile [ ! -f release ] && [ $i -lt 300 ]; do sleep .05; i=$((i+1)); done\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.join("message"), "fixture").unwrap();
+            git::run(&dir, &["add", "message"]).unwrap();
+            let worker = StatusWorker::start(dir);
+            next(&worker);
+            writers.push((folder, worker));
+        }
+        for (_, worker) in &writers {
+            worker.run(Write::Commit {
+                message_file: "message".into(),
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writers
+            .iter()
+            .filter(|(f, _)| f.path().join("repo/entered").exists())
+            .count()
+            < 3
+        {
+            assert!(Instant::now() < deadline, "hooks did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reader = StatusWorker::start(other.path().join("repo"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let read = loop {
+            if let Some(map) = reader.take().map {
+                break map.is_ok();
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for (f, _) in &writers {
+            std::fs::write(f.path().join("repo/release"), "").unwrap();
+        }
+        for (_, worker) in &writers {
+            assert!(!next(worker).refused.is_empty());
+        }
+        assert!(read, "four writes starved the unrelated checkout");
+    }
+
     #[test]
     fn a_commit_lands_with_its_message_intact() {
         let folder = scratch("commit");

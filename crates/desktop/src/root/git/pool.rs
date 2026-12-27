@@ -29,7 +29,7 @@ struct State {
 
 #[derive(Default)]
 struct Ready {
-    queue: VecDeque<Weak<Lane>>,
+    queue: VecDeque<(Weak<Lane>, bool)>,
     priority: usize,
 }
 
@@ -41,10 +41,11 @@ struct Pool {
 
 static POOL: LazyLock<Option<Pool>> = LazyLock::new(|| {
     let mut started = false;
-    for _ in 0..THREADS {
+    for index in 0..THREADS {
+        let reads_only = started && index == THREADS - 1;
         match std::thread::Builder::new()
             .name("guild-git-status".into())
-            .spawn(run)
+            .spawn(move || run(reads_only))
         {
             Ok(_) => started = true,
             Err(err) => tracing::warn!(%err, "could not start Git executor"),
@@ -54,7 +55,11 @@ static POOL: LazyLock<Option<Pool>> = LazyLock::new(|| {
 });
 
 impl Mailbox {
-    pub fn new(root: PathBuf, answers: mpsc::Sender<Answer>) -> Self {
+    pub fn new(
+        root: PathBuf,
+        answers: mpsc::Sender<Answer>,
+        initial_read: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self::Live(Arc::new(Lane {
             root,
             visible: AtomicBool::new(false),
@@ -62,7 +67,10 @@ impl Mailbox {
                 scheduled: false,
                 pending: Vec::new(),
                 answers: POOL.is_some().then_some(answers),
-                execution: Execution::default(),
+                execution: Execution {
+                    initial_read,
+                    ..Default::default()
+                },
             }),
         }))
     }
@@ -85,7 +93,14 @@ impl Mailbox {
         if state.answers.is_none() {
             return Err(());
         }
-        if let Some(previous) = state.pending.last_mut() {
+        // Only collapse the trailing observations. A write, fence or explicit
+        // request in between must still see the state on its side of the barrier.
+        for previous in state
+            .pending
+            .iter_mut()
+            .rev()
+            .take_while(|p| matches!(p, Ask::Walk | Ask::FilesChanged | Ask::UpdateSources))
+        {
             match (&*previous, &ask) {
                 (Ask::Walk, Ask::Walk | Ask::FilesChanged)
                 | (Ask::FilesChanged, Ask::FilesChanged)
@@ -100,32 +115,41 @@ impl Mailbox {
         state.pending.push(ask);
         if !state.scheduled {
             state.scheduled = true;
-            schedule(lane);
+            schedule(lane, &state.pending);
         }
         Ok(())
     }
 }
 
-fn schedule(lane: &Arc<Lane>) {
+fn schedule(lane: &Arc<Lane>, pending: &[Ask]) {
     let pool = POOL.as_ref().unwrap();
     pool.ready
         .lock()
         .unwrap()
         .queue
-        .push_back(Arc::downgrade(lane));
-    pool.wake.notify_one();
+        .push_back((Arc::downgrade(lane), pending.iter().all(Ask::observation)));
+    pool.wake.notify_all();
 }
 
-fn run() {
+fn run(reads_only: bool) {
     let pool = POOL.as_ref().unwrap();
     loop {
         let lane = {
-            let ready = pool.ready.lock().unwrap();
-            let mut ready = pool.wake.wait_while(ready, |r| r.queue.is_empty()).unwrap();
+            let mut ready = pool.ready.lock().unwrap();
+            let eligible = |(_, reads): &(Weak<Lane>, bool)| !reads_only || *reads;
+            let first = loop {
+                if let Some(first) = ready.queue.iter().position(eligible) {
+                    break first;
+                }
+                ready = pool.wake.wait(ready).unwrap();
+            };
             let position = if ready.priority < PRIORITY_BURST {
-                ready.queue.iter().position(|l| {
-                    l.upgrade()
-                        .is_some_and(|l| l.visible.load(Ordering::Relaxed))
+                ready.queue.iter().position(|token| {
+                    eligible(token)
+                        && token
+                            .0
+                            .upgrade()
+                            .is_some_and(|l| l.visible.load(Ordering::Relaxed))
                 })
             } else {
                 None
@@ -135,11 +159,21 @@ fn run() {
             } else {
                 0
             };
-            ready.queue.remove(position.unwrap_or(0)).unwrap().upgrade()
+            ready
+                .queue
+                .remove(position.unwrap_or(first))
+                .unwrap()
+                .0
+                .upgrade()
         };
         let Some(lane) = lane else { continue };
         let (batch, mut execution, answers) = {
             let mut state = lane.state.lock().unwrap();
+            // A write can join a runnable lane after its token was queued.
+            if reads_only && !state.pending.iter().all(Ask::observation) {
+                schedule(&lane, &state.pending);
+                continue;
+            }
             (
                 std::mem::take(&mut state.pending),
                 std::mem::take(&mut state.execution),
@@ -156,10 +190,39 @@ fn run() {
             state.pending.clear();
         } else if !state.pending.is_empty() {
             state.execution = execution;
-            schedule(&lane);
+            schedule(&lane, &state.pending);
         } else {
             state.execution = execution;
             state.scheduled = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_backlogged_lane_holds_one_observation_of_each_kind() {
+        let (send, _rx) = mpsc::channel();
+        let mail = Mailbox::new(PathBuf::new(), send, None);
+        let Mailbox::Live(lane) = &mail else {
+            unreachable!()
+        };
+        // Stand in for the worker owning its turn, before it comes back for more.
+        lane.state.lock().unwrap().scheduled = true;
+        for _ in 0..1000 {
+            mail.send(Ask::FilesChanged).unwrap();
+            mail.send(Ask::UpdateSources).unwrap();
+            mail.send(Ask::Walk).unwrap();
+        }
+        let state = lane.state.lock().unwrap();
+        assert_eq!(state.pending.len(), 2);
+        assert!(state.pending.iter().any(|a| matches!(a, Ask::Walk)));
+        assert!(
+            state
+                .pending
+                .iter()
+                .any(|a| matches!(a, Ask::UpdateSources))
+        );
     }
 }

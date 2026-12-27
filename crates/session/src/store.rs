@@ -418,6 +418,7 @@ enum Snapshot {
     Encoded(String),
     Owned(Box<dyn Value>),
     Layout(Layout),
+    Placement(Box<crate::persist::Placement>),
 }
 
 impl Snapshot {
@@ -426,11 +427,16 @@ impl Snapshot {
             Self::Encoded(text) => Ok(text.clone()),
             Self::Owned(value) => value.encode(),
             Self::Layout(layout) => layout.materialize()?.encode(),
+            Self::Placement(placement) => {
+                placement.check_availability();
+                placement.materialize().encode()
+            }
         }
     }
     fn copy<T: 'static>(&self) -> Option<T> {
         let owned = match self {
             Self::Owned(value) => value.copy(),
+            Self::Placement(placement) => Box::new(placement.materialize()),
             Self::Layout(layout) => Box::new(layout.materialize().ok()?) as Box<dyn std::any::Any>,
             Self::Encoded(_) => return None,
         };
@@ -448,6 +454,7 @@ struct LayoutBase {
 #[derive(Clone)]
 struct Layout {
     base: Arc<LayoutBase>,
+    records: Option<Arc<crate::persist::Records>>,
     changes:
         std::collections::BTreeMap<crate::WorkspaceId, Arc<crate::project_state::LayoutChange>>,
 }
@@ -481,6 +488,9 @@ impl Layout {
             path: path.clone(),
             reason,
         })?;
+        if let Some(records) = &self.records {
+            records.apply(&mut state);
+        }
         for change in self.changes.values() {
             change.apply(&mut state);
         }
@@ -488,15 +498,28 @@ impl Layout {
     }
 }
 
-pub(crate) fn layout(
+pub(crate) fn placement(
     path: PathBuf,
-    change: crate::project_state::LayoutChange,
+    placement: crate::persist::Placement,
 ) -> Result<(), StoreError> {
+    writer().queue(path, |_| Snapshot::Placement(Box::new(placement)), None)
+}
+
+pub(crate) enum Change {
+    Layout(Box<crate::project_state::LayoutChange>),
+    Records(Arc<crate::persist::Records>),
+}
+
+pub(crate) fn patch(path: PathBuf, change: Change) -> Result<(), StoreError> {
     writer().queue(
         path.clone(),
         |previous| {
+            let compatible = |layout: &Layout| match (&change, &layout.records) {
+                (Change::Records(new), Some(old)) => new.same_owners(old),
+                _ => true,
+            };
             let mut layout = match previous.as_deref() {
-                Some(Snapshot::Layout(layout)) => layout.clone(),
+                Some(Snapshot::Layout(layout)) if compatible(layout) => layout.clone(),
                 _ => Layout {
                     base: Arc::new(LayoutBase {
                         path,
@@ -504,9 +527,15 @@ pub(crate) fn layout(
                         state: OnceLock::new(),
                     }),
                     changes: Default::default(),
+                    records: None,
                 },
             };
-            layout.changes.insert(change.workspace, Arc::new(change));
+            match change {
+                Change::Layout(change) => {
+                    layout.changes.insert(change.workspace, Arc::from(change));
+                }
+                Change::Records(records) => layout.records = Some(records),
+            }
             Snapshot::Layout(layout)
         },
         None,
@@ -821,6 +850,11 @@ fn run() {
             }
             write_atomically(&path, &text)
         });
+        if let Snapshot::Layout(layout) = &*snapshot
+            && let Some(records) = &layout.records
+        {
+            records.finish(result.is_ok());
+        }
         let mut queue = writer.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.notices.retain(|(pending, _)| *pending != path);
         if let Err(err) = &result {

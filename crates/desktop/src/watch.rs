@@ -165,7 +165,11 @@ impl Batch {
 
     /// Nothing the window needs to hear.
     pub fn is_empty(&self) -> bool {
-        self.directories.is_empty() && self.files.is_empty() && !self.git() && !self.dependencies
+        !self.rescan
+            && self.directories.is_empty()
+            && self.files.is_empty()
+            && !self.git()
+            && !self.dependencies
     }
 
     /// Whether this batch invalidates dependency discovery, including exact
@@ -229,10 +233,12 @@ impl DependencyInputs {
 pub struct Watcher {
     batches: mpsc::Receiver<Batch>,
     ready: Arc<AtomicBool>,
+    pub(crate) initial_read: Arc<AtomicBool>,
     dependency_inputs: mpsc::Sender<DependencyInputs>,
 }
 
 struct Registration {
+    initial_read: Arc<AtomicBool>,
     path: PathBuf,
     git: bool,
     ready: Weak<AtomicBool>,
@@ -253,16 +259,21 @@ static SERVICE: LazyLock<mpsc::Sender<Registration>> = LazyLock::new(|| {
 
 impl Watcher {
     pub fn start(root: &Path) -> Self {
-        Self::register(root, true)
+        Self::register(root, true, true)
+    }
+    pub(crate) fn before_git(root: &Path) -> Self {
+        Self::register(root, true, false)
     }
     pub fn start_without_git(root: &Path) -> Self {
-        Self::register(root, false)
+        Self::register(root, false, true)
     }
-    fn register(root: &Path, git: bool) -> Self {
+    fn register(root: &Path, git: bool, already_read: bool) -> Self {
         let (send, batches) = mpsc::sync_channel(1);
         let (dependency_inputs, inputs) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(false));
+        let initial_read = Arc::new(AtomicBool::new(already_read));
         let _ = SERVICE.send(Registration {
+            initial_read: initial_read.clone(),
             path: root.into(),
             git,
             ready: Arc::downgrade(&ready),
@@ -270,6 +281,7 @@ impl Watcher {
             inputs,
         });
         Self {
+            initial_read,
             batches,
             ready,
             dependency_inputs,
@@ -331,6 +343,9 @@ struct Subscription {
     dependencies: Option<DependencyInputs>,
     check: Instant,
     private_stamp: u64,
+    identity: Option<(u64, u64)>,
+    retry_at: Option<Instant>,
+    tree_gap: bool,
     lost: bool,
 }
 
@@ -362,38 +377,60 @@ fn local_stamp(dirs: &Option<GitDirs>) -> u64 {
     hash.finish()
 }
 
-// No object database, logs, checkout scan or Git child in the idle sweep.
-fn shared_stamp(common: &Path) -> u64 {
-    use std::hash::Hasher;
-    let mut hash = std::hash::DefaultHasher::new();
-    for name in ["HEAD", "config", "packed-refs"] {
-        stamp(&common.join(name), &mut hash);
-    }
-    for entry in ignore::WalkBuilder::new(common.join("refs"))
-        .standard_filters(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .build()
-        .flatten()
-    {
-        if entry.file_type().is_some_and(|t| t.is_file())
-            && entry.path().extension().is_none_or(|ext| ext != "lock")
-        {
-            stamp(entry.path(), &mut hash);
+// Native events are primary. Reconciliation yields even inside one repository;
+// sorting all the entries of a wide directory would defeat the slice limit.
+struct SharedScan {
+    refs: ignore::Walk,
+    linked: Option<std::fs::ReadDir>,
+    hash: u64,
+}
+
+impl SharedScan {
+    fn new(common: &Path) -> Self {
+        use std::hash::Hasher;
+        let mut hash = std::hash::DefaultHasher::new();
+        for name in ["HEAD", "config", "packed-refs"] {
+            stamp(&common.join(name), &mut hash);
+        }
+        Self {
+            refs: ignore::WalkBuilder::new(common.join("refs"))
+                .standard_filters(false)
+                .build(),
+            linked: std::fs::read_dir(common.join("worktrees")).ok(),
+            hash: hash.finish(),
         }
     }
-    let mut linked = std::fs::read_dir(common.join("worktrees"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .collect::<Vec<_>>();
-    linked.sort_unstable();
-    for entry in linked {
-        for name in ["HEAD", "gitdir", "locked", "config.worktree"] {
-            stamp(&entry.join(name), &mut hash);
+
+    fn step(&mut self) -> Option<u64> {
+        use std::hash::Hasher;
+        for _ in 0..128 {
+            let mut part = std::hash::DefaultHasher::new();
+            if let Some(entry) = self.refs.next() {
+                let Ok(entry) = entry else { continue };
+                if !entry.file_type().is_some_and(|t| t.is_file())
+                    || entry.path().extension().is_some_and(|ext| ext == "lock")
+                {
+                    continue;
+                }
+                stamp(entry.path(), &mut part);
+            } else if let Some(entry) = self.linked.as_mut().and_then(Iterator::next) {
+                let Ok(entry) = entry else { continue };
+                for name in ["HEAD", "gitdir", "locked", "config.worktree"] {
+                    stamp(&entry.path().join(name), &mut part);
+                }
+            } else {
+                return Some(self.hash);
+            }
+            self.hash = self.hash.wrapping_add(part.finish());
         }
+        None
     }
-    hash.finish()
+}
+
+fn directory_id(root: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = root.metadata().ok()?;
+    metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
 }
 
 impl Subscription {
@@ -407,13 +444,27 @@ impl Subscription {
         let batch = Batch::new(&rules(&root));
         Self {
             registration,
+            identity: directory_id(&root),
+            retry_at: None,
             root,
             dirs,
             private_stamp,
             batch,
             dependencies: None,
             check: Instant::now(),
+            tree_gap: false,
             lost: false,
+        }
+    }
+
+    fn repair(&mut self) {
+        if std::mem::take(&mut self.tree_gap) {
+            self.batch.rescan = true;
+        }
+        if std::mem::take(&mut self.lost) {
+            self.batch.rescan = true;
+            self.batch.git |= self.registration.git;
+            self.batch.note_directory(Path::new(""));
         }
     }
 
@@ -432,11 +483,12 @@ impl Subscription {
             self.lost = true;
             return;
         }
-        if self.batch.files.len() + self.batch.directories.len() >= 2048 {
-            self.lost = true;
+        if self.batch.note_git(relative) || self.batch.under_ignored(relative) {
             return;
         }
-        if self.batch.note_git(relative) || self.batch.under_ignored(relative) {
+        // Leave room for the file, its parent and the repair's root marker.
+        if self.batch.files.len() + self.batch.directories.len() + 3 > 2048 {
+            self.lost = true;
             return;
         }
         if matches!(
@@ -475,7 +527,7 @@ impl Subscription {
 
 type Events = mpsc::SyncSender<notify::Result<notify::Event>>;
 fn arm(
-    roots: &[Subscription],
+    roots: &mut [Subscription],
     events: Events,
     lost: Arc<AtomicBool>,
 ) -> notify::Result<notify::RecommendedWatcher> {
@@ -485,22 +537,43 @@ fn arm(
         }
     })?;
     let mut paths = watcher.paths_mut();
-    let mut watched = HashSet::new();
-    for root in roots {
+    let mut watched = HashMap::new();
+    let mut registered = Vec::new();
+    for root in roots.iter() {
+        let mut ok = root.identity.is_some();
         for path in std::iter::once(&root.root).chain(root.dirs.iter().map(|d| &d.common)) {
-            if path.to_str().is_none() || !watched.insert(path) {
-                continue;
-            }
-            if let Err(err) = paths.add(path, RecursiveMode::Recursive) {
-                tracing::warn!(%err,"directory is not watched");
-            }
+            ok &= *watched.entry(path).or_insert_with(|| {
+                if path.to_str().is_none() || !path.is_dir() {
+                    return false;
+                }
+                match paths.add(path, RecursiveMode::Recursive) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::warn!(%err,"directory is not watched");
+                        false
+                    }
+                }
+            });
         }
+        registered.push(ok);
     }
     paths.commit()?;
-    for s in roots {
+    for (s, ok) in roots.iter_mut().zip(registered) {
         if let Some(ready) = s.registration.ready.upgrade() {
-            ready.store(true, Ordering::Release);
+            if ok && !ready.swap(true, Ordering::AcqRel) {
+                // Edits between the initial snapshot and native registration
+                // have no event. Admit this repair through the rotating budget.
+                if s.registration.initial_read.load(Ordering::SeqCst) {
+                    s.lost = true;
+                } else {
+                    s.tree_gap = true;
+                }
+            } else if !ok {
+                ready.store(false, Ordering::Release);
+            }
         }
+        s.retry_at =
+            (!ok && s.identity.is_some()).then(|| Instant::now() + Duration::from_secs(10));
     }
     Ok(watcher)
 }
@@ -511,7 +584,8 @@ fn run(registrations: mpsc::Receiver<Registration>) {
     let mut roots = Vec::<Subscription>::new();
     let mut platform = None;
     let mut repositories = VecDeque::new();
-    let mut stamps = HashMap::<PathBuf, u64>::new();
+    let mut stamps = HashMap::<PathBuf, Option<u64>>::new();
+    let mut scanning = VecDeque::<(PathBuf, SharedScan)>::new();
     let mut routes: HashMap<PathBuf, Vec<usize>> = HashMap::new();
     let mut cursor = 0;
     let mut rearm = false;
@@ -567,23 +641,28 @@ fn run(registrations: mpsc::Receiver<Registration>) {
             cursor %= roots.len();
             let s = &mut roots[cursor];
             cursor += 1;
-            if s.lost {
-                s.lost = false;
-                s.batch.rescan = true;
-                s.batch.git = s.registration.git;
-                s.batch.note_directory(Path::new(""));
-            }
+            s.repair();
             let root = s
                 .registration
                 .path
                 .canonicalize()
                 .unwrap_or_else(|_| s.registration.path.clone());
             let dirs = s.registration.git.then(|| GitDirs::find(&root)).flatten();
-            if dirs != s.dirs || root != s.root {
+            let identity = directory_id(&root);
+            if s.retry_at.is_some_and(|at| Instant::now() >= at) {
+                rearm = true;
+            }
+            if dirs != s.dirs || root != s.root || identity != s.identity {
+                s.identity = identity;
+                s.batch.ignore = rules(&root);
+                s.lost = true;
+                if let Some(ready) = s.registration.ready.upgrade() {
+                    ready.store(false, Ordering::Release);
+                }
                 s.root = root;
                 s.dirs = dirs;
-                s.batch.rediscover = true;
-                s.batch.git = true;
+                s.batch.rediscover = s.registration.git;
+                s.batch.git = s.registration.git;
                 rearm = true;
             }
             let stamp = local_stamp(&s.dirs);
@@ -606,14 +685,15 @@ fn run(registrations: mpsc::Receiver<Registration>) {
             }
             stamps.retain(|key, _| commons.contains(key));
             repositories.retain(|key| commons.contains(key));
+            scanning.retain(|(key, _)| commons.contains(key));
             for common in commons {
-                if !stamps.contains_key(&common) {
-                    repositories.push_back(common.clone());
-                    stamps.insert(common.clone(), shared_stamp(&common));
-                }
+                stamps.entry(common).or_insert_with_key(|key| {
+                    repositories.push_back(key.clone());
+                    None
+                });
             }
             if !roots.is_empty() {
-                match arm(&roots, tx.clone(), lost.clone()) {
+                match arm(&mut roots, tx.clone(), lost.clone()) {
                     Ok(next) => {
                         platform = Some(next);
                         rearm = false;
@@ -623,21 +703,113 @@ fn run(registrations: mpsc::Receiver<Registration>) {
             }
         }
         if Instant::now() >= next_round
+            && scanning.len() < 4
             && let Some(common) = repositories.pop_front()
         {
-            next_round = Instant::now() + Duration::from_secs(3) / (1 + repositories.len() as u32);
-            let stamp = shared_stamp(&common);
-            if stamps.insert(common.clone(), stamp) != Some(stamp) {
-                for s in &mut roots {
-                    if s.dirs.as_ref().is_some_and(|d| d.common == common) {
-                        s.batch.git = true;
+            next_round = Instant::now() + Duration::from_secs(3) / stamps.len() as u32;
+            let scan = SharedScan::new(&common);
+            scanning.push_back((common, scan));
+        }
+        if let Some((common, mut scan)) = scanning.pop_front() {
+            if let Some(stamp) = scan.step() {
+                if stamps
+                    .insert(common.clone(), Some(stamp))
+                    .flatten()
+                    .is_some_and(|before| before != stamp)
+                {
+                    for s in &mut roots {
+                        if s.dirs.as_ref().is_some_and(|d| d.common == common) {
+                            s.batch.git = true;
+                        }
                     }
                 }
+                repositories.push_back(common);
+            } else {
+                scanning.push_back((common, scan));
             }
-            repositories.push_back(common);
         }
         for s in &mut roots {
             s.publish();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_full_channel_keeps_the_overflow_repair_within_the_path_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (batches, rx) = mpsc::sync_channel(1);
+        let mut sub = Subscription::new(Registration {
+            path: root.clone(),
+            git: true,
+            initial_read: Arc::new(AtomicBool::new(true)),
+            ready: Weak::new(),
+            batches,
+            inputs: mpsc::channel().1,
+        });
+        sub.event(&root.join("first"), EventKind::Any);
+        sub.publish();
+        for i in 0..2046 {
+            sub.event(&root.join(format!("file-{i}")), EventKind::Any);
+        }
+        sub.event(&root.join("another/last"), EventKind::Any);
+        sub.publish();
+        assert!(sub.batch.files.len() + sub.batch.directories.len() <= 2048);
+        assert!(sub.lost);
+        sub.repair();
+        sub.publish();
+        assert!(
+            rx.try_recv()
+                .unwrap()
+                .files()
+                .contains(&PathBuf::from("first"))
+        );
+        sub.publish();
+        let repair = rx.try_recv().unwrap();
+        assert!(repair.rescan && repair.git());
+        assert!(repair.files().len() + repair.directories().len() <= 2048);
+        assert!(repair.directories().contains(&PathBuf::new()));
+        sub.repair();
+        sub.publish();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn registration_before_the_first_git_read_only_repairs_the_file_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch = Watcher::before_git(dir.path());
+        let batch = watch.batches.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(batch.rescan);
+        assert!(
+            !batch.git() && batch.directories().is_empty(),
+            "duplicated the pending initial Git read"
+        );
+    }
+
+    #[test]
+    fn a_large_ref_tree_yields_before_it_can_hold_up_another_registration() {
+        let base = tempfile::tempdir().unwrap();
+        let common = base.path().join(".git");
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        for n in 0..1024 {
+            std::fs::write(common.join(format!("refs/heads/r-{n}")), b"one").unwrap();
+        }
+        let stamp = || {
+            let mut scan = SharedScan::new(&common);
+            assert!(
+                scan.step().is_none(),
+                "a single tick exhausted all 1024 refs"
+            );
+            (0..20)
+                .find_map(|_| scan.step())
+                .expect("audit made no progress")
+        };
+        let before = stamp();
+        assert_eq!(before, stamp());
+        std::fs::write(common.join("refs/heads/r-1023"), b"changed").unwrap();
+        assert_ne!(before, stamp());
     }
 }

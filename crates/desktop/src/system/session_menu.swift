@@ -135,7 +135,31 @@ private func workLabels(_ rows: [Object]) -> [String] {
     }
 }
 
+private struct FocusReturn {
+    let helperActive: () -> Bool
+    let previousTerminated: () -> Bool
+    let activate: () -> Void
+
+    static func capture() -> FocusReturn? {
+        guard let previous = NSWorkspace.shared.frontmostApplication,
+              previous != NSRunningApplication.current else { return nil }
+        return FocusReturn(
+            helperActive: { NSApp.isActive && NSWorkspace.shared.frontmostApplication == NSRunningApplication.current },
+            previousTerminated: { previous.isTerminated },
+            activate: {
+                if #available(macOS 14, *) {
+                    NSApp.yieldActivation(to: previous)
+                    previous.activate(from: .current, options: [])
+                } else {
+                    previous.activate(options: [])
+                }
+            }
+        )
+    }
+}
+
 private final class Accessory: NSObject {
+    private var focusReturn: FocusReturn?
     private var item: NSStatusItem!
     private var card: Card?
     private var revision: NSNumber?
@@ -221,7 +245,7 @@ private final class Accessory: NSObject {
 
     @objc private func openWindow() {
         guard !busy && !submitted else { return }
-        dismiss()
+        discardCard()
         busy = true
         control.async {
             let success = (try? openGuild()) != nil
@@ -234,6 +258,15 @@ private final class Accessory: NSObject {
 
     @objc func dismiss() {
         guard !submitted else { return }
+        let target = focusReturn
+        discardCard()
+        if let target, target.helperActive(), !target.previousTerminated() {
+            target.activate()
+        }
+    }
+
+    private func discardCard() {
+        focusReturn = nil
         query += 1
         card?.orderOut(nil)
         card = nil
@@ -242,7 +275,8 @@ private final class Accessory: NSObject {
 
     @objc private func checkWork() {
         guard !busy && !submitted else { return }
-        dismiss()
+        query += 1
+        revision = nil
         show("checking")
         ask("work", [:])
     }
@@ -399,8 +433,11 @@ private final class Accessory: NSObject {
         panel.defaultButtonCell = nil
         panel.initialFirstResponder = cancel
         panel.center()
-        if card == nil { NSApp.activate(ignoringOtherApps: true) }
-        panel.makeKeyAndOrderFront(nil)
+        if card == nil {
+            focusReturn = FocusReturn.capture()
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        }
         panel.makeFirstResponder(cancel)
         card = panel
     }
@@ -429,6 +466,41 @@ control.sync {
     }
 }
 #elseif MENU_PREVIEW
+private extension Accessory {
+    func checkDismissal() -> Bool {
+        var activations = 0
+        var active = true
+        var terminated = false
+        let target = FocusReturn(helperActive: { active }, previousTerminated: { terminated },
+                                 activate: { activations += 1 })
+        focusReturn = target
+        dismiss()
+        dismiss()
+        print("focus returns after cancel=\(activations)")
+        guard activations == 1 else { return false }
+
+        focusReturn = target
+        active = false
+        dismiss()
+        active = true
+        dismiss()
+        focusReturn = target
+        terminated = true
+        dismiss()
+        terminated = false
+        focusReturn = target
+        discardCard()
+        dismiss()
+        focusReturn = target
+        submitted = true
+        dismiss()
+        submitted = false
+        discardCard()
+        print("additional focus returns=\(activations - 1)")
+        return activations == 1
+    }
+}
+
 private func checkPresentation() throws -> Bool {
     try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: state) }
@@ -455,7 +527,7 @@ private func checkPresentation() throws -> Bool {
         print("\(language): \(observed ?? "missing")")
         if observed != title { valid = false }
     }
-    return valid
+    return accessory.checkDismissal() && valid
 }
 exit(try checkPresentation() ? 0 : 1)
 #else

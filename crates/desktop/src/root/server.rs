@@ -2959,6 +2959,142 @@ mod tests {
     use crate::terminal::view::{self, Look};
     use portable_pty::CommandBuilder;
 
+    fn parked_server(state: &StateDirectory) -> (Backend, Actor, Uuid) {
+        state
+            .writer()
+            .unwrap()
+            .set_mode(Mode::ExperimentalServer)
+            .unwrap();
+        let startup = DesktopStartup::qualify(state.path()).unwrap();
+        let (worker, actor) = Worker::pair(state.clone(), startup.writer.generation(), None);
+        let boot = Uuid::new_v4();
+        actor.report.send_replace(Connection::Running { boot });
+        let backend = Backend {
+            startup,
+            next_mode: Some(Mode::ExperimentalServer),
+            writing_mode: false,
+            checking_runtime: false,
+            worker: Some(worker),
+            error: None,
+            runtime: None,
+            receipts: vec![],
+            views: vec![],
+            draining: false,
+        };
+        (backend, actor, boot)
+    }
+
+    #[gpui::test]
+    fn manual_server_watch_projects_bindings_and_activity_without_acknowledging(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use guild_session::{
+            Desk, Runs, SessionMode,
+            status::{Status, Why},
+        };
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::manual_server_watch_projects_bindings_and_activity_without_acknowledging"
+        )) {
+            return;
+        }
+        let state = StateDirectory::open(&crate::paths::state_dir()).unwrap();
+        let (backend, actor, boot) = parked_server(&state);
+        cx.update(|cx| cx.set_global(backend));
+        let checkout = state.path().join("fixture");
+        std::fs::create_dir(&checkout).unwrap();
+        let mut desk = Desk::default();
+        let project = desk.open_in(desk.active_workspace(), &checkout);
+        desk.look_at(Some(project), None);
+        let session = desk.add_session(SessionRecord::new(
+            "Pi".into(),
+            project,
+            checkout.clone(),
+            Runs::Pi(SessionMode::Terminal),
+        ));
+        let terminal = TerminalId {
+            session,
+            generation: Uuid::new_v4(),
+        };
+        assert!(desk.record_server_admission(boot, terminal));
+        let root = cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx));
+        root.update(cx, |root, cx| {
+            root.set_sound_player(|_| panic!("manual preview played a sound"));
+            root.restore_tab(session, cx);
+        });
+        let Request::Managed(ManagedOpen::Admitted(owner, requested, harness, workspace), slot) =
+            actor.inbox.try_recv().unwrap()
+        else {
+            panic!("expected the original PTY")
+        };
+        assert_eq!(
+            (owner, requested, harness),
+            (boot, terminal, HarnessKind::Pi)
+        );
+        let target = AgentReconnect {
+            boot,
+            terminal,
+            workspace,
+            harness,
+            conversation: Uuid::new_v4().to_string(),
+        };
+        *slot.binding.lock().unwrap() = Some(target.clone());
+        slot.publish(None, true, None, vec![]);
+        let report = |status| {
+            *slot.agent_status.lock().unwrap() = Some(AgentStatus {
+                terminal,
+                identity: ManagedAgent {
+                    harness: target.harness,
+                    workspace,
+                    conversation: Some(target.conversation.clone()),
+                    resume: false,
+                },
+                status,
+                observed: true,
+                turns: 1,
+                completion: u64::from(status == Status::Done),
+                seen: 0,
+                notified: 0,
+                lost_reports: 0,
+                pi_status: None,
+                input: Default::default(),
+            });
+        };
+        report(Status::Working);
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, cx| {
+                root.update(cx, |root, cx| root.watch_manual_server(window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            root.read_with(cx, |root, _| root.status_of(session)),
+            Status::Working
+        );
+        guild_session::flush();
+        assert!(checkout.join(".guild/state.json").is_file());
+        let saved = guild_session::persist::load(&state.path().join("workspace.json"));
+        assert_eq!(
+            saved.session(session).unwrap().server_runtime.as_ref(),
+            Some(&target)
+        );
+        for status in [Status::Waiting(Why::Question), Status::Done] {
+            report(status);
+            cx.executor().advance_clock(crate::watch::LATENCY);
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.status_of(session), status);
+                assert!(
+                    !root.integrations.external() && root.hooks.is_none() && root.ide.is_none()
+                );
+                assert_eq!(root.dock_badge, 0);
+            });
+            assert!(slot.agent_ack.lock().unwrap().is_none());
+        }
+    }
+
     #[gpui::test]
     fn custom_lifetime_keys_and_quit_with_a_stalled_connection(cx: &mut gpui::TestAppContext) {
         use gpui::{AppContext as _, px};
@@ -2970,15 +3106,7 @@ mod tests {
             return;
         }
         let state = StateDirectory::open(&crate::paths::state_dir()).unwrap();
-        state
-            .writer()
-            .unwrap()
-            .set_mode(Mode::ExperimentalServer)
-            .unwrap();
-        let startup = DesktopStartup::qualify(state.path()).unwrap();
-        let (worker, actor) = Worker::pair(state.clone(), startup.writer.generation(), None);
-        let boot = Uuid::new_v4();
-        actor.report.send_replace(Connection::Running { boot });
+        let (backend, actor, boot) = parked_server(&state);
         actor
             .lifetime
             .lock()
@@ -2988,18 +3116,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             crate::editor::init(cx);
             crate::actions::install(cx);
-            cx.set_global(Backend {
-                startup,
-                next_mode: Some(Mode::ExperimentalServer),
-                writing_mode: false,
-                checking_runtime: false,
-                worker: Some(worker),
-                error: None,
-                runtime: None,
-                receipts: vec![],
-                views: vec![],
-                draining: false,
-            });
+            cx.set_global(backend);
             let entity =
                 cx.new(|cx| crate::Root::diagnostic(Default::default(), state.path().into(), cx));
             entity.update(cx, |root, cx| {

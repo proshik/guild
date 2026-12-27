@@ -53,6 +53,58 @@ fn settle(cx: &mut TestAppContext, root: &Entity<Root>, groups: usize) {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+#[gpui::test]
+fn quiet_focus_ticks_and_local_edits_have_a_process_budget(cx: &mut TestAppContext) {
+    let a = fixture();
+    let b = fixture();
+    let repo = a.path().join("repo");
+    let r = root(cx, &[repo.clone(), b.path().join("repo")]);
+    settle(cx, &r, 2);
+    // Newly discovered repositories get an independent initial auto-ff check.
+    wait(cx, &r, |r| r.auto_ff.in_flight() == 0);
+    let calls = |dir: &Path| git::ran_under(dir, &dir.canonicalize().unwrap());
+    let quiet = calls(b.path());
+    let start = calls(a.path()).len();
+    cx.update(|cx| {
+        r.update(cx, |r, cx| {
+            r.prioritize_git();
+            r.poll_git(cx);
+        })
+    });
+    settle(cx, &r, 2);
+    assert_eq!(
+        calls(b.path()),
+        quiet,
+        "quiet observation must launch nothing"
+    );
+    assert_eq!(calls(a.path()).len(), start);
+    std::fs::write(repo.join("ordinary"), "change").unwrap();
+    cx.update(|cx| {
+        r.update(cx, |r, cx| {
+            let id = r.desk.projects().find(|p| p.path == repo).unwrap().id;
+            for _ in 0..100 {
+                r.ask_git(id, false, cx);
+            }
+        })
+    });
+    wait(cx, &r, |r| {
+        r.worktree_reads.idle()
+            && r.git_status
+                .values()
+                .any(|s| s.as_ref().is_ok_and(|m| !m.is_empty()))
+    });
+    assert_eq!(calls(b.path()), quiet);
+    let ran = calls(a.path());
+    let edit = &ran[start..];
+    assert!(
+        !edit
+            .iter()
+            .any(|a| a[0] == "for-each-ref" || a[0] == "remote"),
+        "{edit:?}"
+    );
+    assert!(edit.len() <= 8, "{edit:?}");
+}
+
 fn lists(folder: &Path) -> usize {
     git::ran_under(folder, &folder.canonicalize().unwrap())
         .iter()
@@ -640,7 +692,7 @@ fn exhausted_dead_worker_keeps_its_error_but_sibling_completes_full_refresh(
             let serial = worker.serial;
             let (asks, closed) = mpsc::channel();
             drop(closed);
-            worker.asks = asks;
+            worker.asks = pool::Mailbox::Fixture(asks);
             let (answer, answers) = mpsc::channel();
             answer.send(Answer::Map(Err(failure.clone()))).unwrap();
             drop(answer);
@@ -660,7 +712,13 @@ fn exhausted_dead_worker_keeps_its_error_but_sibling_completes_full_refresh(
             r.update(cx, |r, _| {
                 r.worktrees.clear();
                 r.pending_settle.push((
-                    crate::root::command::Settles::Listed(path),
+                    crate::root::command::Settles::Worktree {
+                        common: path.join(".git"),
+                        path,
+                        listed: true,
+                        confirmed: false,
+                        by: Instant::now() + Duration::from_secs(10),
+                    },
                     receipt,
                     guild_session::command::Answer::Done,
                 ));

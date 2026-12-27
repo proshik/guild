@@ -77,12 +77,33 @@ fn git_command() -> std::process::Command {
 pub fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     run_with_env(root, args, None)
 }
+
+thread_local! {
+    static OBSERVE_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// A lane's entire background batch shares one deadline, including nested
+/// enrichment reads. Never apply a read deadline to an admitted write.
+pub(crate) struct Observation;
+impl Observation {
+    pub fn start() -> Self {
+        OBSERVE_UNTIL.set(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        ));
+        Self
+    }
+}
+impl Drop for Observation {
+    fn drop(&mut self) {
+        OBSERVE_UNTIL.set(None);
+    }
+}
 pub(crate) fn run_with_env(
     root: &Path,
     args: &[&str],
     invocation: Option<&std::process::Command>,
 ) -> Result<Vec<u8>, GitError> {
-    run_before(root, args, invocation, None)
+    run_before(root, args, invocation, OBSERVE_UNTIL.get())
 }
 
 fn run_before(
@@ -110,10 +131,20 @@ fn run_before(
             }
         }
     }
+    // Let Git change directory after spawn. A pre-spawn chdir can force a
+    // threaded macOS client down the allocator-locking fork path.
+    if args.first() == Some(&"status") {
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    let directory = invocation.and_then(|c| c.get_current_dir()).unwrap_or(root);
+    if directory.as_os_str().is_empty() {
+        return Err(GitError::NoRepository);
+    }
     command
+        .arg("-C")
+        .arg(directory)
         .args(["-c", "core.quotePath=false"])
         .args(args)
-        .current_dir(invocation.and_then(|c| c.get_current_dir()).unwrap_or(root))
         .stdin(std::process::Stdio::null());
     if until.is_some() {
         command.env("GIT_NO_LAZY_FETCH", "1");
@@ -145,8 +176,7 @@ fn git_output(
     let Some(until) = until else {
         return command.output().map_err(start_error);
     };
-    let timed_out =
-        || GitError::Failed("Git timed out while preparing the conflict resolution.".into());
+    let timed_out = || GitError::Failed("Git operation timed out.".into());
     if resolution_stopping() {
         return Err(GitError::Failed("Guild is quitting.".into()));
     }
@@ -174,7 +204,7 @@ fn git_output(
         }
         if resolution_stopping() || std::time::Instant::now() >= until {
             if let Err(error) = process.terminate(std::time::Duration::from_millis(75)) {
-                tracing::warn!(%error, "a conflict resolution Git process could not be ended");
+                tracing::warn!(%error, "a Git process could not be ended");
             }
             return Err(if resolution_stopping() {
                 GitError::Failed("Guild is quitting.".into())
@@ -203,7 +233,7 @@ fn drain_git_output(
             Ok(count) if output.len() + count <= limit => output.extend_from_slice(&chunk[..count]),
             Ok(_) => {
                 return Err(GitError::Failed(
-                    "Git output exceeded the conflict resolution limit.".into(),
+                    "Git output exceeded the operation limit.".into(),
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
@@ -1759,7 +1789,7 @@ pub fn branch(dir: &Path) -> Option<String> {
 /// answer winning** — git's own discovery. A project opened on a folder
 /// of its repository has no `.git` of its own, and its title bar was
 /// empty while every git command in it worked. Decision 18 of M5.11.
-fn git_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn git_dir(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find_map(git_dir_here)
 }
 

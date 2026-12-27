@@ -105,6 +105,21 @@ fn a_batch_that_saw_the_index_says_git_and_names_no_file() {
     assert!(!ordinary.is_empty(), "but the window does hear about it");
 }
 
+#[test]
+fn external_topology_and_destination_changes_are_news_without_a_ref_move() {
+    for path in [
+        ".git/config",
+        ".git/worktrees/x/locked",
+        ".git/worktrees/x/gitdir",
+        ".git/worktrees/x/HEAD",
+        ".git/worktrees/x",
+    ] {
+        let mut batch = Batch::new(&Gitignore::empty());
+        batch.push(Path::new(path));
+        assert!(batch.git() && batch.files().is_empty(), "{path}");
+    }
+}
+
 /// A real watcher on a real directory: a file written appears in a batch
 /// within a second, relative to the root, with its directory; a file
 /// under `.git` does not. Several things per watcher, on purpose.
@@ -250,6 +265,16 @@ fn a_linked_worktree_hears_its_commits_and_the_shared_refs() {
     );
     std::thread::sleep(Duration::from_millis(200));
     while watcher.try_recv().is_some() {}
+
+    git(&repo, &["worktree", "lock", "../wt"]);
+    assert!(heard_git(&watcher), "a lock changes no HEAD or ref");
+    git(&repo, &["worktree", "unlock", "../wt"]);
+    assert!(heard_git(&watcher));
+    git(
+        &repo,
+        &["config", "remote.origin.url", "example.invalid:fixture"],
+    );
+    assert!(heard_git(&watcher), "a destination changes no ref");
 
     // And the worktree's own `HEAD`: a switch writes it.
     git(&worktree, &["switch", "-q", "--detach"]);

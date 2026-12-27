@@ -1785,6 +1785,7 @@ fn cached_column_removal_actual_delete_keep_and_partial_failure_reach_the_git_wo
         let (cli_send, cli_receive) = std::sync::mpsc::channel();
         root.update(cx, |r, _| {
             r.pending_writes.push((
+                project,
                 crate::git::Write::WorktreeRemove(target.path.clone()),
                 cli_send,
             ));

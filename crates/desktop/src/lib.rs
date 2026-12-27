@@ -541,20 +541,9 @@ pub struct Root {
     /// What the column draws its rows from; a repository nobody has
     /// opened a root of is not in it.
     worktrees: std::collections::HashMap<std::path::PathBuf, Vec<git::worktrees::Worktree>>,
-    /// When the worktrees were last asked for. A window nobody is looking
-    /// at asks for nothing, and one that is asks every
-    /// `root::git::WORKTREES_EVERY` — for the list alone, since
-    /// 2026-09-24.
-    worktrees_asked: Option<std::time::Instant>,
     worktree_reads: root::git::WorktreeReads,
     /// Hunk writes in flight per project, and a commit held for them.
     hunk_flights: std::collections::HashMap<ProjectId, root::hunks::Flight>,
-    /// The projects whose disk moved since the last ask, which the next
-    /// one asks to count again: an edit changes a row's `+N −M` and not
-    /// the list, so the cheap poll alone would never see it. Asked on the
-    /// cadence rather than per batch, which the watcher sends ten times a
-    /// second while an agent writes.
-    worktrees_stale: std::collections::HashSet<guild_session::ProjectId>,
     /// The hidden column is out because the pointer is at the edge — M12
     /// task 10.
     ///
@@ -588,6 +577,7 @@ pub struct Root {
     /// given up is still answered when git finishes; the send simply goes
     /// nowhere, which is the right end for a question nobody is waiting on.
     pending_writes: Vec<(
+        ProjectId,
         crate::git::Write,
         std::sync::mpsc::Sender<guild_session::command::Answer>,
     )>,
@@ -1336,10 +1326,8 @@ impl Root {
             next_codex_read: None,
             dock_badge: 0,
             worktrees: std::collections::HashMap::new(),
-            worktrees_asked: None,
             worktree_reads: Default::default(),
             hunk_flights: Default::default(),
-            worktrees_stale: std::collections::HashSet::new(),
             column_peeking: false,
             worktree_dragging: false,
             project_drag: Default::default(),

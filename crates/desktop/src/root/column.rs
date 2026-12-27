@@ -1598,7 +1598,9 @@ impl Root {
             branch: name.to_owned(),
             base,
         };
-        self.run_git_write(project, write.clone());
+        if !self.status_workers[&project].try_run(write.clone()) {
+            return Err("Git worker unavailable".into());
+        }
         Ok(write)
     }
 

@@ -519,14 +519,29 @@ impl Forge {
         }
         let generation = self.generation;
         let mut asks = Vec::new();
+        let room = 4usize.saturating_sub(
+            self.repos
+                .values()
+                .filter(|r| r.in_flight.is_some())
+                .count(),
+        );
+        if room == 0 {
+            return asks;
+        }
+        let mut due = Vec::new();
         for (repo, state) in &mut self.repos {
             if state.hidden || !state.pending || state.in_flight.is_some() || state.awaiting {
                 continue;
             }
-            state.pending = false;
             if state.candidates.is_empty() {
-                continue;
+                state.pending = false;
+            } else {
+                due.push((repo, state));
             }
+        }
+        due.sort_by_key(|(_, state)| state.last);
+        for (repo, state) in due.into_iter().take(room) {
+            state.pending = false;
             state.in_flight = Some((generation, state.epoch));
             state.last = Some(now);
             asks.push(Ask {

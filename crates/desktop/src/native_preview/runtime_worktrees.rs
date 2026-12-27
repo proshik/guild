@@ -4,7 +4,6 @@ use gpui::{App, AppContext, Entity};
 use std::{
     path::{Path, PathBuf},
     sync::mpsc,
-    time::Instant,
 };
 
 pub fn root(fixture: &Path, count: usize, cx: &mut App) -> Entity<Root> {
@@ -44,7 +43,7 @@ pub fn fence(root: &Entity<Root>, cx: &mut App) -> Vec<mpsc::Receiver<()>> {
 }
 pub fn begin(root: &Entity<Root>, cx: &mut App) {
     root.update(cx, |r, _| {
-        r.worktrees_asked = Some(Instant::now());
+        r.prioritize_git();
     });
 }
 pub fn close(root: &Entity<Root>, cx: &mut App) {
@@ -63,7 +62,7 @@ pub fn snapshot(root: &Entity<Root>, cx: &App) -> serde_json::Value {
 
 pub fn cadence(root: &Entity<Root>, cx: &mut App) {
     root.update(cx, |r, cx| {
-        r.diagnostic_worktree_cadence();
+        r.prioritize_git();
         r.poll_git(cx);
     });
 }

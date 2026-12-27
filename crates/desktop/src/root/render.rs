@@ -1016,10 +1016,7 @@ impl Root {
                 root.autosave_files(crate::autosave::Trigger::Deactivate, cx);
                 return;
             }
-            // Coming back is where a worktree made in another window — or
-            // by an agent in a terminal — is noticed at once rather than
-            // within the three seconds of the cadence. M12.
-            root.ask_worktrees();
+            root.prioritize_git();
             // …and the merge requests not asked lately (GLD-063).
             root.forge_focused();
         }));

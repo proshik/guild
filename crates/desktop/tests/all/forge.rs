@@ -29,6 +29,32 @@ fn candidate(worktree: &str, branch: &str) -> Candidate {
     }
 }
 
+#[test]
+fn refresh_waves_bound_children_and_drain_older_repositories_first() {
+    let now = Instant::now();
+    let mut forge = Forge::new(true);
+    for i in 0..100 {
+        forge.inputs(
+            Path::new(&format!("repo-{i}")),
+            vec![candidate("wt", "topic")],
+            now,
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..25 {
+        let wave = forge.take_due(now + Duration::from_secs(i));
+        assert_eq!(wave.len(), 4);
+        assert!(forge.take_due(now).is_empty());
+        for ask in wave {
+            assert!(seen.insert(ask.repo.clone()));
+            forge.land(answer(&ask, &[("topic", None)]), now);
+            forge.wrote(&ask.repo, now);
+            forge.snapshot_landed(&ask.repo);
+        }
+    }
+    assert_eq!(seen.len(), 100);
+}
+
 fn mr(iid: u64) -> MergeRequest {
     MergeRequest {
         iid,

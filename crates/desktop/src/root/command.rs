@@ -373,7 +373,7 @@ impl Root {
                 if let (crate::git::Write::WorktreeAdd { path, .. }, Some(task)) = (&write, task) {
                     self.pending_tasks.push((path.clone(), task));
                 }
-                self.pending_writes.push((write, answer));
+                self.pending_writes.push((project, write, answer));
             }
             Err(because) => {
                 let _ = answer.send(Answer::Refused { because });
@@ -1268,8 +1268,17 @@ impl Root {
                             root.close_worktree_now(project, cx);
                         }
                         let write = crate::git::Write::WorktreeRemove(path);
-                        root.run_git_write(runner, write.clone());
-                        root.pending_writes.push((write, answer));
+                        if root
+                            .status_workers
+                            .get(&runner)
+                            .is_some_and(|w| w.try_run(write.clone()))
+                        {
+                            root.pending_writes.push((runner, write, answer));
+                        } else {
+                            let _ = answer.send(Answer::Refused {
+                                because: "Git worker unavailable".into(),
+                            });
+                        }
                         cx.notify();
                     }
                 }
@@ -1347,15 +1356,19 @@ impl Root {
     /// A refusal carries git's own words — `fatal: a branch named 'x'
     /// already exists` is what a person or an agent can act on, and it is
     /// what the Console shows too.
-    pub(crate) fn answer_pending_write(&mut self, line: &crate::console::Line) {
+    pub(crate) fn answer_pending_write(
+        &mut self,
+        project: guild_session::ProjectId,
+        line: &crate::console::Line,
+    ) {
         let Some(at) = self
             .pending_writes
             .iter()
-            .position(|(write, _)| write.args() == line.argv)
+            .position(|(owner, write, _)| *owner == project && write.args() == line.argv)
         else {
             return;
         };
-        let (write, answer) = self.pending_writes.remove(at);
+        let (_, write, answer) = self.pending_writes.remove(at);
         if line.failed {
             if let crate::git::Write::WorktreeAdd { path, .. } = &write {
                 self.pending_tasks.retain(|(folder, _)| folder != path);
@@ -1367,13 +1380,34 @@ impl Root {
             let _ = answer.send(Answer::Refused { because });
             return;
         }
+        let Some(common) = self
+            .repository_identity(project)
+            .map(|r| r.key.clone())
+            .or_else(|| self.repository_of(project))
+        else {
+            if let crate::git::Write::WorktreeAdd { path, .. } = &write {
+                self.pending_tasks.retain(|(p, _)| p != path);
+            }
+            let _ = answer.send(Answer::Refused {
+                because:
+                    "Git finished but the repository is no longer open; check the worktree list"
+                        .into(),
+            });
+            return;
+        };
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(60);
         match write {
             // Held until the list the other commands read has it — see
             // `pending_settle`.
             crate::git::Write::WorktreeAdd { path, branch, base } => {
-                self.ask_worktrees();
                 self.pending_settle.push((
-                    Settles::Listed(path.clone()),
+                    Settles::Worktree {
+                        common,
+                        path: path.clone(),
+                        listed: true,
+                        confirmed: false,
+                        by,
+                    },
                     answer,
                     Answer::Created {
                         path,
@@ -1385,15 +1419,47 @@ impl Root {
             }
             // Held until the list no longer has it, for the same reason.
             crate::git::Write::WorktreeRemove(path) => {
-                self.ask_worktrees();
                 self.pending_settle.push((
-                    Settles::Unlisted(path.clone()),
+                    Settles::Worktree {
+                        common,
+                        path: path.clone(),
+                        listed: false,
+                        confirmed: false,
+                        by,
+                    },
                     answer,
                     Answer::Removed { path },
                 ));
             }
             _ => {
                 let _ = answer.send(Answer::Done);
+            }
+        }
+    }
+
+    pub(super) fn refuse_lost_writes(&mut self, gone: &[guild_session::ProjectId]) {
+        self.pending_writes.retain(|(id, write, answer)| {
+            if self.status_workers.contains_key(id) && !gone.contains(id) {
+                return true;
+            }
+            if let crate::git::Write::WorktreeAdd { path, .. } = write {
+                self.pending_tasks.retain(|(p, _)| p != path);
+            }
+            let _ = answer.send(Answer::Refused {
+                because: "Git worker stopped; check the worktree list before retrying".into(),
+            });
+            false
+        });
+    }
+
+    pub(super) fn confirm_worktree_reads(&mut self, repository: &std::path::Path) {
+        for (settles, _, _) in &mut self.pending_settle {
+            if let Settles::Worktree {
+                common, confirmed, ..
+            } = settles
+                && common == repository
+            {
+                *confirmed = true;
             }
         }
     }
@@ -1418,16 +1484,34 @@ impl Root {
                     }
                     false
                 }
-                Settles::Listed(path) => self
-                    .worktrees
-                    .values()
-                    .flatten()
-                    .any(|tree| &tree.path == path),
-                Settles::Unlisted(path) => !self
-                    .worktrees
-                    .values()
-                    .flatten()
-                    .any(|tree| &tree.path == path),
+                Settles::Worktree {
+                    common,
+                    path,
+                    listed,
+                    confirmed,
+                    by,
+                } => {
+                    if *confirmed
+                        && self
+                            .worktrees
+                            .get(common)
+                            .is_some_and(|rows| rows.iter().any(|row| &row.path == path) == *listed)
+                    {
+                        true
+                    } else if std::time::Instant::now() >= *by
+                        || !self
+                            .desk
+                            .projects()
+                            .any(|p| p.repository.as_ref() == Some(common))
+                        || *confirmed
+                    {
+                        self.pending_tasks.retain(|(p, _)| p != path);
+                        let _ = answer.send(Answer::Refused { because:"Git finished but its result could not be confirmed; check the worktree list".into() });
+                        continue;
+                    } else {
+                        false
+                    }
+                }
             };
             if !shown {
                 still.push((settles, answer, reply));
@@ -1747,10 +1831,13 @@ const OPENCODE_FLOOR: &str = "OpenCode v2 is required — please update OpenCode
 
 /// What has to be true of the window before a held answer may go.
 pub(crate) enum Settles {
-    /// git's list of worktrees has this folder in it.
-    Listed(std::path::PathBuf),
-    /// git's list of worktrees no longer has this folder in it.
-    Unlisted(std::path::PathBuf),
+    Worktree {
+        common: std::path::PathBuf,
+        path: std::path::PathBuf,
+        listed: bool,
+        confirmed: bool,
+        by: std::time::Instant,
+    },
     /// A message typed into this session has begun a turn — its
     /// `UserPromptSubmit` has arrived — before `by`.
     Began {
@@ -1765,7 +1852,7 @@ impl Settles {
     pub(super) fn session(&self) -> Option<guild_session::SessionId> {
         match self {
             Self::Began { session, .. } => Some(*session),
-            Self::Listed(_) | Self::Unlisted(_) => None,
+            Self::Worktree { .. } => None,
         }
     }
 }
@@ -3019,7 +3106,13 @@ mod background_launch_tests {
                 ));
                 let (answer, received) = std::sync::mpsc::channel();
                 root.pending_settle.push((
-                    Settles::Listed(fixture.worktree.clone()),
+                    Settles::Worktree {
+                        common: fixture.b1.clone(),
+                        path: fixture.worktree.clone(),
+                        listed: true,
+                        confirmed: true,
+                        by: std::time::Instant::now(),
+                    },
                     answer,
                     Answer::Created {
                         path: fixture.worktree.clone(),

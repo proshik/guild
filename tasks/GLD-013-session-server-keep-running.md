@@ -10,6 +10,7 @@ touches:
   - crates/server/**
   - scripts/bundle.sh
   - scripts/session-menu-assets.py
+  - scripts/test-session-menu.py
   - crates/terminal/src/terminal/emulator/job.rs
   - crates/session/src/desk.rs
   - crates/session/src/server.rs
@@ -600,6 +601,32 @@ Open Guild, Stop server and visual comparison remain unverified.
 
 The full `just check` on `33f1ef8` recorded 3,744 passed, 0 failed and
 376 ignored across 28 suites.
+
+### Native Open follow-up (2026-12-27)
+
+After unlock, the first Open Guild through `AXExtrasMenuBar` activated the
+existing window, but both actions were still disabled when the menu reopened
+more than 200 s later. All 886 samples of the test helper's control queue
+showed `request` blocked in the Foundation file read. The server had already
+acted. On a persistent socket pair the unmodified Swift reader missed the
+three-second test deadline for sending `check` after a short `activate` reply.
+
+`776965e` reads available fragments with `recv` on the same serial queue.
+Only LF completes a reply. The 256 KiB limit includes that delimiter. A frame
+at the limit without LF also used to wait for another byte; it now fails immediately.
+Only an interrupted read is retried, never the command. The private protocol,
+server deadlines and Open polling interval are unchanged.
+
+After `just bundle`, run `python3 -I scripts/test-session-menu.py` from the
+checkout in the isolated environment above. Seven socket-pair trials passed:
+short replies, fragments with a separate LF, the exact limit, overflow, EOF,
+a Stop reply missing LF at EOF and a full unterminated frame without EOF.
+The peer checked every command, sequence and token and saw no replay. In a
+fresh signed copy the bundled Rust server launched the windowless Swift
+probe, which obtained a launch ticket, checked its pending state, inspected
+empty work and received Stop confirmation. The server retired cleanly.
+No Desktop was launched. Reopening the actual menu and exercising Open and
+Stop after the fix still require native verification.
 
 ## Checks
 

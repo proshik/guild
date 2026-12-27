@@ -708,9 +708,46 @@ The windowless Swift check reproduced one reveal for two explicit Stop
 selections. It now observes two. Each selection captures the current return
 target and requests fresh work. Asynchronous work and changed-list replies
 neither raise the retained panel nor replace that target. The check uses
-counters, not OS activation. Native confirmation of the repeat Stop fix,
-sustained focus after Escape, confirmed menu shutdown with live work and
-full visual comparison remain outstanding.
+counters, not OS activation.
+
+### Final native acceptance (2026-12-27)
+
+The integration owner used isolated, signed diagnostic Desktop copies with
+stand-in agents, not the installed application.
+
+- **Two reopens and Stop without Desktop (`0487801`).** Twice, an orderly
+  Quit followed by Open Guild from the system menu with no window running
+  started a replacement Desktop. Pi and Claude kept their PIDs and start
+  times. The server, menu helper, IDE and IDE port stayed the same. Both
+  conversation bindings and PTY generations matched on disk. Working and
+  Waiting were visible, and both terminal screens differed only in cursor
+  blink. After the next Quit, confirming Stop from the menu without Desktop
+  ended both agents, the IDE, helper and server. The runtime witness was
+  empty and `pmset` no longer showed the server's sleep assertion.
+- **Panel reopening and stale consent (`2affa16`).** In a fresh diagnostic
+  copy the other five executables matched the bundle byte for byte. Switching
+  to the test Desktop hid the Stop panel from both `AXWindows` and the
+  on-screen `CGWindowList`. Selecting Stop again via `AXExtrasMenuBar` brought
+  back the same panel. It showed Pi Working and Claude Waiting. Claude
+  finished its turn while the panel was open. Pressing the old Stop showed
+  “Review changes before stopping” with Working and Idle. Both agent PIDs
+  remained live and Cancel had focus. Cancel closed the panel. After a direct
+  `AXPress` on Cancel without Cua, the test Desktop was frontmost at every
+  sample for 12.6 s. This does not resolve the earlier Escape observation.
+- **Localization and Stop with Desktop attached (`2affa16`).** With Russian,
+  the light theme and font size 13.5 selected in a 1000 × 640 window, Never
+  appeared as “Никогда”. The first menu opening was already in Russian. The
+  light Stop panel showed the expected Russian labels and statuses. After
+  confirmation, `kqueue` observed both agents, the IDE, helper and server
+  exit. The runtime witness was empty, the sleep assertion was released and
+  no restart occurred. The timeout control became unavailable and Desktop
+  reported an unconfirmed connection.
+
+**Limits.** After that disconnect the diagnostic client retained the last
+counts (one working, one unread) and Quit asked about sessions again. The
+trial window was closed. This does not establish production Desktop behavior.
+The trials did not cover every combination of jobs, long lists, wrapping
+and notifications or a full visual comparison.
 
 ## Checks
 

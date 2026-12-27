@@ -65,6 +65,7 @@ pub(crate) struct Open {
 
 /// Which popup is up.
 pub(crate) enum Holds {
+    Scratch(Box<super::scratches::Popup>),
     /// The directories opened before — M5.8.
     RecentProjects,
     /// The files and the places lately — `cmd-e` and `cmd-shift-e`, M8.8.2.
@@ -350,6 +351,7 @@ impl Root {
             open.picker.point_at(row, &rows);
         }
         match self.picker.as_ref().map(|open| &open.holds) {
+            Some(Holds::Scratch(_)) => self.scratch_take(row, window, cx),
             Some(Holds::RecentProjects) => self.recent_projects_take(row, take, window, cx),
             Some(Holds::RecentFiles(_)) => self.recent_files_take(row, take, window, cx),
             Some(Holds::Run) => self.run_take(row, take, window, cx),
@@ -366,7 +368,13 @@ impl Root {
         let changed = match self.picker.as_ref().map(|open| &open.holds) {
             // None of these has a thread of its own: the branch lists land
             // through `poll_git`, which settles the popup itself.
-            Some(Holds::RecentProjects | Holds::Run | Holds::Branches(_) | Holds::Fonts(..))
+            Some(
+                Holds::Scratch(_)
+                | Holds::RecentProjects
+                | Holds::Run
+                | Holds::Branches(_)
+                | Holds::Fonts(..),
+            )
             | None => false,
             Some(Holds::RecentFiles(_)) => self.recent_files_poll(),
             Some(Holds::Everywhere(_)) => self.everywhere_poll(cx),
@@ -387,7 +395,8 @@ impl Root {
             // The run list's declared commands are asked again by
             // `rediscover`, and the branches by the watcher's `.git` rule.
             Some(
-                Holds::RecentProjects
+                Holds::Scratch(_)
+                | Holds::RecentProjects
                 | Holds::RecentFiles(_)
                 | Holds::Run
                 | Holds::Branches(_)
@@ -410,6 +419,7 @@ impl Root {
     /// The popup's rows, as far as lighting them goes.
     pub(crate) fn picker_lit(&self) -> Vec<Lit> {
         match self.picker.as_ref().map(|open| &open.holds) {
+            Some(Holds::Scratch(p)) => vec![Lit::Row; p.rows.len()],
             Some(Holds::RecentProjects) => self.recent_projects_lit(),
             Some(Holds::RecentFiles(_)) => self.recent_files_lit(),
             Some(Holds::Run) => vec![Lit::Row; self.run_rows().len()],
@@ -436,7 +446,8 @@ impl Root {
             Some(Holds::Fonts(..)) => self.font_list_drawn(),
             // The two of M8.9 float; they hang from nothing.
             Some(
-                Holds::RecentProjects
+                Holds::Scratch(_)
+                | Holds::RecentProjects
                 | Holds::RecentFiles(_)
                 | Holds::Everywhere(_)
                 | Holds::FindInFiles(_),
@@ -494,7 +505,7 @@ impl Root {
             Some(Holds::Branches(_)) => self.branches_key(key, window, cx),
             // The run list's typed first row is a row of `run::rows`, not
             // a key; the font list has none either.
-            Some(Holds::Run | Holds::Fonts(..)) => false,
+            Some(Holds::Scratch(_) | Holds::Run | Holds::Fonts(..)) => false,
             Some(Holds::Everywhere(_)) => self.everywhere_key(key, window, cx),
             Some(Holds::FindInFiles(_)) => self.find_in_files_key(key, stroke, window, cx),
             None => false,
@@ -504,6 +515,7 @@ impl Root {
     /// What an edit of the query does beyond narrowing.
     pub(crate) fn holds_edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.picker.as_ref().map(|open| &open.holds) {
+            Some(Holds::Scratch(_)) => self.scratch_edited(window, cx),
             Some(Holds::RecentProjects) => self.recent_projects_edited(window, cx),
             Some(Holds::RecentFiles(_)) => self.recent_files_edited(window, cx),
             Some(Holds::Branches(_)) => self.branches_edited(window, cx),
@@ -521,7 +533,8 @@ impl Root {
                 self.update_sources_opening()
             }
             Some(
-                Holds::RecentProjects
+                Holds::Scratch(_)
+                | Holds::RecentProjects
                 | Holds::Run
                 | Holds::Branches(_)
                 | Holds::Fonts(..)

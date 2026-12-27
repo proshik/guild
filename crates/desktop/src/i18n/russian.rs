@@ -6,6 +6,62 @@ use super::Text;
 
 pub(super) fn russian(text: Text) -> &'static str {
     match text {
+        Text::NewScratchFile => "Новый черновик…",
+        Text::NewPlainScratch => "Новый текстовый черновик",
+        Text::QuickNote => "Быстрая заметка",
+        Text::ScratchFailure => {
+            "Черновик не сохранён. Проверьте хранилище и повторите или создайте копию"
+        }
+        Text::ScratchUnavailable => {
+            "Хранилище черновиков недоступно. Проверьте доступ и расположение вне Git"
+        }
+        Text::ScratchLanguage => "Поиск языка или расширения",
+        Text::ScratchPlain => "Обычный текст",
+        Text::ScratchRecent => "Недавние",
+        Text::ScratchCreateHint => "↑ ↓  Выбрать язык     ↵  Создать     Esc  Отмена",
+        Text::ScratchNothing => "Нет совпадений",
+        Text::ShowScratchFiles => "Показать черновики",
+        Text::Scratches => "Черновики",
+        Text::ScratchGlobal => "Общие",
+        Text::ScratchChange => "Изменить язык…",
+        Text::ScratchDuplicate => "Дублировать",
+        Text::ScratchPin => "Закрепить",
+        Text::ScratchUnpin => "Открепить",
+        Text::ScratchFolder => "Новая папка…",
+        Text::ScratchRename => "Переименовать…",
+        Text::ScratchDelete => "Удалить…",
+        Text::ScratchBind => "Привязать к",
+        Text::ScratchGlobalize => "Сделать общим…",
+        Text::ScratchMove => "Переместить в папку…",
+        Text::ScratchToggle => "Развернуть или свернуть",
+        Text::ScratchQuery => "Поиск по имени и тексту",
+        Text::ScratchOpenHint => "↑ ↓  Выбрать     ↵  Открыть     Esc  Отмена",
+        Text::ScratchApplyHint => "↑ ↓  Выбрать     ↵  Применить     Esc  Отмена",
+        Text::ScratchName => "Введите имя",
+        Text::ScratchInvalid => "Проверьте имя, папку и область. Имена должны быть уникальными.",
+        Text::ScratchPartial => "Часть файлов недоступна или достигнут лимит поиска",
+        Text::ScratchStale => "Документ изменён. Повторите действие.",
+        Text::ScratchConfirm => "Для всех открытых копий",
+        Text::ScratchDiscard => "Отменить локальные правки…",
+        Text::ScratchLoading => "Поиск…",
+        Text::ScratchFromClipboard => "Черновик из буфера обмена",
+        Text::ScratchFromSelection => "Черновик из выделения",
+        Text::ScratchImportError => "Выделите или скопируйте непустой текст до 20 МБ.",
+        Text::ScratchCompare => "Сравнить с…",
+        Text::ScratchExport => "Сохранить в проект…",
+        Text::ScratchDestination => "Путь от корня текущего проекта",
+        Text::ScratchExportFailed => {
+            "Не удалось создать копию. Проверьте папку и выберите свободное имя."
+        }
+        Text::ScratchExported => "Копия сохранена в проект",
+        Text::ScratchFormat => "Форматировать JSON",
+        Text::ScratchMinify => "Сжать JSON",
+        Text::ScratchValidate => "Проверить JSON",
+        Text::ScratchSql => "Форматировать SQL",
+        Text::ScratchValid => "Корректный JSON",
+        Text::ScratchJsonError => "Ошибка JSON в строке:столбце",
+        Text::ScratchUnsupported => "Форматирование недоступно. Нужен один полный запрос SELECT.",
+        Text::ScratchLimit => "Слишком большой текст для форматирования",
         Text::CommitSelectionChanged => "Выбор изменился. Откройте меню заново для текущей группы.",
         Text::CommitRollbackMixed => {
             "Выберите только отслеживаемые файлы без конфликтов. Ничего не изменено."

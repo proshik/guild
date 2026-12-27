@@ -190,7 +190,7 @@ impl DiffTab {
     /// Ask for the facts of these paths, with the fetch that asks for their
     /// texts.
     pub(super) fn fetch_hunk_facts(&mut self, paths: &[PathBuf], generation: u64) {
-        if view_of(&self.base).is_none() || self.inspection.is_some() {
+        if self.base().and_then(view_of).is_none() || self.inspection.is_some() {
             return;
         }
         for path in paths {
@@ -252,7 +252,11 @@ impl DiffTab {
             self.hunks.facts.insert(path, (generation, facts));
             changed = true;
         }
-        let Some(view) = view_of(&self.base).filter(|_| self.inspection.is_none()) else {
+        let Some(view) = self
+            .base()
+            .and_then(view_of)
+            .filter(|_| self.inspection.is_none())
+        else {
             return changed;
         };
         let paths: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
@@ -364,7 +368,10 @@ impl DiffTab {
         file: usize,
         block: usize,
     ) -> Option<(Action, Result<(), Text>)> {
-        let view = view_of(&self.base).filter(|_| self.inspection.is_none())?;
+        let view = self
+            .base()
+            .and_then(view_of)
+            .filter(|_| self.inspection.is_none())?;
         let path = &self.files.get(file)?.path;
         let document = self.documents.get(path)?;
         let offers = self.hunks.offers.get(path).filter(|o| {
@@ -439,7 +446,9 @@ impl DiffTab {
     }
 
     fn hunk_write(&self, token: &HunkToken, cx: &gpui::App) -> Result<Write, ()> {
-        let view = view_of(&self.base)
+        let view = self
+            .base()
+            .and_then(view_of)
             .filter(|_| self.inspection.is_none())
             .ok_or(())?;
         let file = self

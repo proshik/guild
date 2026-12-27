@@ -60,6 +60,14 @@ impl Root {
             gpui::PromptButton::cancel(self.ui().text(crate::i18n::Text::Cancel)),
         ];
         self.autosave_files(crate::autosave::Trigger::Close, cx);
+        if self.flush_scratches(
+            window,
+            cx,
+            |t, _, _| t.seat.workspace == id,
+            move |root, w, cx| root.delete_workspace_asking(id, w, cx),
+        ) {
+            return;
+        }
         let dirty = self.dirty_workspace_tabs(id, cx);
         let walk = self.walk_dirty(dirty, true, window, cx);
         let root = cx.weak_entity();

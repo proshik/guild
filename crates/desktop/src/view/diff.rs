@@ -184,7 +184,7 @@ impl DiffTab {
     /// what `openDiff` does — so the pair says so, and neither is drawn
     /// anywhere else: on an ordinary diff there is nobody waiting.
     fn render_answers(&self, ui: Ui, cx: &mut Context<DiffTab>) -> Vec<gpui::AnyElement> {
-        if !matches!(self.base(), guild_session::Base::Proposal) {
+        if !matches!(self.base(), Some(guild_session::Base::Proposal)) {
             return Vec::new();
         }
         let theme = self.look().theme;

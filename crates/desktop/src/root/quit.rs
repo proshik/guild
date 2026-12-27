@@ -56,6 +56,7 @@ impl Root {
     fn quit_needs_asking(&self, cx: &Context<Root>) -> bool {
         self.pending_workspace_move.is_some()
             || !self.desk.recovering_workspace_receipt().is_empty()
+            || self.dirty_scratches(cx, |_| true)
             || !self.dirty_file_tabs(None, cx).is_empty()
             || self.running_sessions() > 0
     }

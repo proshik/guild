@@ -390,7 +390,8 @@ pub struct DiffTab {
     /// `None` is the working tree — every changed file.
     target: Option<PathBuf>,
     /// What the two texts are. The working tree's list is always `Head`.
-    base: Base,
+    base: Option<Base>,
+    local_labels: Option<[String; 2]>,
     /// Selected immutable commits in a Push inspector; never persisted.
     inspection: Option<String>,
     /// Two columns or one — the setting when the tab opened, and the
@@ -518,7 +519,9 @@ impl DiffTab {
             self.viewer.focus_requested = true;
         }
         self.root = root.to_path_buf();
-        self.base = Base::Commit(key.split(',').next().unwrap_or_default().to_owned());
+        self.base = Some(Base::Commit(
+            key.split(',').next().unwrap_or_default().to_owned(),
+        ));
         self.inspection = Some(key);
         self.target = Some(path.clone());
         self.authors.entries.clear();
@@ -583,7 +586,8 @@ impl DiffTab {
         let mut tab = Self {
             root: root.to_path_buf(),
             target: Some(path.clone()),
-            base,
+            base: Some(base),
+            local_labels: None,
             inspection,
             mode,
             files: vec![FileDiff::loading(path.clone())],
@@ -647,12 +651,48 @@ impl DiffTab {
         ui: Ui,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::from_snapshots(root, path, old, proposed, None, mode, look, ui, cx)
+    }
+    pub(crate) fn open_pair(
+        labels: [String; 2],
+        texts: [Vec<u8>; 2],
+        mode: DiffView,
+        look: Look,
+        ui: Ui,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let [left, right] = texts;
+        Self::from_snapshots(
+            Path::new(""),
+            PathBuf::from(&labels[1]),
+            Some(left),
+            right,
+            Some(labels),
+            mode,
+            look,
+            ui,
+            cx,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn from_snapshots(
+        root: &Path,
+        path: PathBuf,
+        old: Option<Vec<u8>>,
+        proposed: Vec<u8>,
+        local_labels: Option<[String; 2]>,
+        mode: DiffView,
+        look: Look,
+        ui: Ui,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (asks, answers) = mpsc::channel();
         let (computation, compute_wake, compute_quit) = Self::computation(cx);
         let mut tab = Self {
             root: root.to_path_buf(),
             target: Some(path.clone()),
-            base: Base::Proposal,
+            base: local_labels.is_none().then_some(Base::Proposal),
+            local_labels,
             inspection: None,
             mode,
             files: vec![FileDiff::loading(path.clone())],
@@ -713,7 +753,8 @@ impl DiffTab {
         let mut tab = Self {
             root: root.to_path_buf(),
             target: None,
-            base: Base::Head,
+            base: Some(Base::Head),
+            local_labels: None,
             inspection: None,
             mode,
             files: Vec::new(),
@@ -833,7 +874,7 @@ impl DiffTab {
     /// Live working-tree diffs follow a local move. Historical blobs and agent
     /// proposals keep the paths captured by their immutable comparison.
     pub(crate) fn relocate_paths(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
-        if !matches!(self.base, Base::Head | Base::Unstaged) {
+        if !matches!(self.base, Some(Base::Head | Base::Unstaged)) {
             return;
         }
         if !self.paths().iter().any(|path| path.starts_with(from)) {
@@ -871,6 +912,9 @@ impl DiffTab {
     /// one process per text, but not fifty threads. The answers come to
     /// [`Self::poll`], on the window's clock.
     fn fetch(&mut self, paths: Vec<PathBuf>) {
+        if self.base.is_none() {
+            return;
+        }
         for path in &paths {
             if let Some(input) = self.inputs.get(path).cloned()
                 && let Some(file) = self
@@ -912,7 +956,9 @@ impl DiffTab {
         let root = self.root.clone();
         let asks = self.asks.clone();
         let wake = self.computation.signal();
-        let base = self.base.clone();
+        let Some(base) = self.base.clone() else {
+            return;
+        };
         let key = self.inspection.clone();
         let spawned = std::thread::Builder::new()
             .name("guild-git-show".into())
@@ -1177,7 +1223,7 @@ impl DiffTab {
         if !self.files.iter().any(|f| f.path == path) {
             return;
         }
-        if matches!(self.base, Base::Head | Base::Unstaged) {
+        if matches!(self.base, Some(Base::Head | Base::Unstaged)) {
             if let Some(serialize) = self.buffers.get(path) {
                 let now = serialize(cx);
                 self.next_revision(path);
@@ -1217,12 +1263,15 @@ impl DiffTab {
         // A proposal's new side is the agent's text, which is put in
         // `working` when the tab is made — the same slot the working
         // tree's text uses, because neither is fetched from git.
-        matches!(self.base, Base::Head | Base::Unstaged | Base::Proposal)
+        matches!(
+            self.base,
+            None | Some(Base::Head | Base::Unstaged | Base::Proposal)
+        )
     }
 
     /// What the two texts compare, as the tab was opened.
-    pub fn base(&self) -> &Base {
-        &self.base
+    pub fn base(&self) -> Option<&Base> {
+        self.base.as_ref()
     }
 
     /// Two columns or one.
@@ -1432,7 +1481,10 @@ impl DiffTab {
         let Some(f) = self.files.get(file) else {
             return [String::new(), String::new()];
         };
-        if matches!(self.base, Base::Commit(_)) {
+        if let Some(labels) = &self.local_labels {
+            return labels.clone();
+        }
+        if matches!(self.base, Some(Base::Commit(_))) {
             if f.state == State::Loading {
                 return std::array::from_fn(|_| {
                     self.viewer_label("Loading…", "Загрузка…").to_owned()
@@ -1454,7 +1506,7 @@ impl DiffTab {
                 })
             });
         }
-        match self.base {
+        match self.base.as_ref().unwrap() {
             Base::Head => [
                 "HEAD".into(),
                 self.viewer_label("Working tree", "Рабочее дерево").into(),

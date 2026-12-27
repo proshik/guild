@@ -71,6 +71,38 @@ impl Root {
                 view.read(cx).mark(),
             ));
         }
+        if let Body::ScratchDiff { tab, .. } = face {
+            let names = tab.read(cx).revision_labels(0);
+            return Some((
+                Kind::Diff,
+                Status::Idle,
+                Some(names.join(" ↔ ")),
+                None,
+                None,
+            ));
+        }
+        if let Body::Scratch { id, tab: view } = face {
+            let file = view.read(cx);
+            let name = if *id == crate::scratch::NOTE {
+                ui.text(Text::QuickNote).to_owned()
+            } else {
+                file.name()
+            };
+            let stem = crate::icons::for_file(
+                &format!(
+                    "scratch.{}",
+                    crate::scratch::suffix(file.language().map_or("text", |l| l.name))
+                ),
+                crate::icons::Palette::from(theme.kind),
+            );
+            return Some((
+                Kind::File,
+                Status::Idle,
+                Some(name),
+                Some(stem),
+                file.mark(),
+            ));
+        }
         if let Body::Annotate { path, .. } = face {
             let name = path
                 .file_name()
@@ -157,7 +189,7 @@ impl Root {
         tab: &crate::Tab,
         cx: &Context<Root>,
     ) -> Option<(Kind, Status, String)> {
-        let face = tab.face()?;
+        let face = self.accessible_face(tab)?;
         let (kind, status, named, _, _) = self.strip_face(tab, face, cx)?;
         let status = match self.loudest_body(tab) {
             Some(loud) if !std::ptr::eq(loud, face) => self
@@ -230,7 +262,7 @@ impl Root {
             .filter_map(|tab| {
                 // The strip names a tab by its face — its focused pane's
                 // body, else its first that shows something (M12.8).
-                let face = tab.face()?;
+                let face = self.accessible_face(tab)?;
                 let (kind, status, named, icon, mark) = self.strip_face(tab, face, cx)?;
                 // **The mark is the most urgent pane's** — M12.8's second
                 // window check, O7: an agent working or waiting beside a

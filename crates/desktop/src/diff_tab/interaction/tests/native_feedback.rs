@@ -5,7 +5,7 @@ fn loading_revisions_are_not_reported_as_absent(cx: &mut TestAppContext) {
     let (tab, cx) = fixture(cx, "old\n", "new\n");
     cx.update(|_, cx| {
         tab.update(cx, |t, _| {
-            t.base = guild_session::Base::Commit("fixture-sha".into());
+            t.base = Some(guild_session::Base::Commit("fixture-sha".into()));
             t.old.clear();
             t.working.clear();
             t.fetched.clear();

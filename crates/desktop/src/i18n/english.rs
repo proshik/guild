@@ -10,6 +10,60 @@ use super::Text;
 
 pub(super) fn english(text: Text) -> &'static str {
     match text {
+        Text::NewScratchFile => "New Scratch File…",
+        Text::NewPlainScratch => "New Plain Scratch",
+        Text::QuickNote => "Quick Note",
+        Text::ScratchFailure => "Scratch not saved. Check storage and retry, or duplicate the text",
+        Text::ScratchUnavailable => {
+            "Scratch storage is unavailable. Check access and keep it outside Git"
+        }
+        Text::ScratchLanguage => "Search languages or extensions",
+        Text::ScratchPlain => "Plain Text",
+        Text::ScratchRecent => "Recent",
+        Text::ScratchCreateHint => "↑ ↓  Select language     ↵  Create     Esc  Cancel",
+        Text::ScratchNothing => "No matches",
+        Text::ShowScratchFiles => "Show Scratch Files",
+        Text::Scratches => "Scratches",
+        Text::ScratchGlobal => "Global",
+        Text::ScratchChange => "Change Language…",
+        Text::ScratchDuplicate => "Duplicate",
+        Text::ScratchPin => "Pin",
+        Text::ScratchUnpin => "Unpin",
+        Text::ScratchFolder => "New Folder…",
+        Text::ScratchRename => "Rename…",
+        Text::ScratchDelete => "Delete…",
+        Text::ScratchBind => "Bind to",
+        Text::ScratchGlobalize => "Move to Global…",
+        Text::ScratchMove => "Move to Folder…",
+        Text::ScratchToggle => "Expand or collapse",
+        Text::ScratchQuery => "Search names and contents",
+        Text::ScratchOpenHint => "↑ ↓  Select     ↵  Open     Esc  Cancel",
+        Text::ScratchApplyHint => "↑ ↓  Select     ↵  Apply     Esc  Cancel",
+        Text::ScratchName => "Enter a name",
+        Text::ScratchInvalid => "Check the name, folder and scope. Names must be unique.",
+        Text::ScratchPartial => "Some files could not be searched or the search limit was reached",
+        Text::ScratchStale => "The document changed. Repeat the action.",
+        Text::ScratchConfirm => "Applies to all open copies",
+        Text::ScratchDiscard => "Discard Local Edits…",
+        Text::ScratchLoading => "Searching…",
+        Text::ScratchFromClipboard => "Scratch from Clipboard",
+        Text::ScratchFromSelection => "New Scratch from Selection",
+        Text::ScratchImportError => "Select or copy nonempty text up to 20 MB.",
+        Text::ScratchCompare => "Compare With…",
+        Text::ScratchExport => "Save to Project…",
+        Text::ScratchDestination => "Path relative to the current project",
+        Text::ScratchExportFailed => {
+            "Cannot create this copy. Check the folder and choose an unused name."
+        }
+        Text::ScratchExported => "Copy saved to project",
+        Text::ScratchFormat => "Format JSON",
+        Text::ScratchMinify => "Minify JSON",
+        Text::ScratchValidate => "Validate JSON",
+        Text::ScratchSql => "Format SQL",
+        Text::ScratchValid => "Valid JSON",
+        Text::ScratchJsonError => "Invalid JSON at line:column",
+        Text::ScratchUnsupported => "Unsupported SQL. Use a single complete SELECT query.",
+        Text::ScratchLimit => "Too large to format safely",
         Text::CommitSelectionChanged => {
             "Selection changed. Reopen the menu to act on the current group."
         }

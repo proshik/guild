@@ -954,6 +954,25 @@ fn write_one(root: &Path, write: &Write) -> Result<Said, GitError> {
             "Clone requires its owned staging gateway.".into(),
         ));
     }
+    if let Some(paths) = write
+        .pathspecs()
+        .or_else(|| write.hunk().map(|h| std::slice::from_ref(&h.path)))
+        && let Some(store) = crate::scratch::private_prefix(root)
+        && paths.iter().any(|path| {
+            let path = path.strip_prefix(".").unwrap_or(path);
+            path.starts_with(&store)
+                || store.starts_with(path)
+                || root.join(path).canonicalize().is_ok_and(|p| {
+                    let private = root.join(&store);
+                    p.starts_with(&private) || private.starts_with(p)
+                })
+                || path
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        })
+    {
+        return Err(GitError::Failed("Private scratch storage".into()));
+    }
     if let Some(hunk) = write.hunk() {
         return hunk::write(root, hunk);
     }
@@ -1543,7 +1562,8 @@ pub fn staged_outside(root: &Path) -> Result<Vec<PathBuf>, GitError> {
     let prefix = String::from_utf8_lossy(&prefix)
         .trim_end_matches('\n')
         .to_owned();
-    if prefix.is_empty() {
+    let private = crate::scratch::private_prefix(root);
+    if prefix.is_empty() && private.is_none() {
         return Ok(Vec::new());
     }
     let names = run(
@@ -1563,8 +1583,17 @@ pub fn staged_outside(root: &Path) -> Result<Vec<PathBuf>, GitError> {
         .split(|b| *b == 0)
         .filter(|name| !name.is_empty())
         .map(|name| String::from_utf8_lossy(name).into_owned())
-        .filter(|name| !name.starts_with(&prefix))
-        .map(PathBuf::from)
+        .filter_map(|name| match name.strip_prefix(&prefix) {
+            None => Some(PathBuf::from(name)),
+            Some(path)
+                if private
+                    .as_ref()
+                    .is_some_and(|s| Path::new(path).starts_with(s)) =>
+            {
+                Some("scratches/".into())
+            }
+            _ => None,
+        })
         .collect())
 }
 

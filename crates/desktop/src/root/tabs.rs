@@ -45,7 +45,14 @@ pub(crate) fn restorable(
     let mut kept = Vec::with_capacity(tabs.len());
     let mut dropped = Vec::new();
     let mut front = None;
-    let gone = |shows: &Shows| matches!(shows, Shows::File(path) if !root.join(path).is_file());
+    let gone = |shows: &Shows| match shows {
+        Shows::File(path) if !root.join(path).is_file() => true,
+        Shows::File(path)
+        | Shows::Diff {
+            path: Some(path), ..
+        } => crate::scratch::private_path(&root.join(path)),
+        _ => false,
+    };
     for (index, tab) in tabs.iter().enumerate() {
         let files: Vec<PathBuf> = tab
             .panes_or_one()
@@ -85,6 +92,7 @@ pub(crate) enum Lost {
 /// not written down at all.
 fn shows_of(body: &Body) -> Option<Shows> {
     Some(match body {
+        Body::Scratch { .. } => return None,
         Body::Settings { .. } => Shows::Settings,
         Body::Process { run } => Shows::Process { run: *run },
         // **A tab under a dependency's root is not written down.**
@@ -2203,9 +2211,22 @@ impl Root {
 
     /// Close what `target` names, with no question — the walk has asked.
     pub(crate) fn close_target(&mut self, target: CloseTarget, cx: &mut Context<Root>) {
+        let blanks = self
+            .tabs
+            .iter()
+            .filter(|t| t.id == target.tab())
+            .flat_map(|t| t.panes.bodies())
+            .filter_map(|(pane, body)| match body {
+                Body::Scratch { tab, .. } if target.includes_pane(pane) => Some(tab.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         match target {
             CloseTarget::Tab(tab) => self.close_tab(tab, cx),
             CloseTarget::Pane(tab, pane) => self.close_pane(tab, pane, cx),
+        }
+        for view in blanks {
+            self.remove_blank(&view, cx);
         }
     }
 

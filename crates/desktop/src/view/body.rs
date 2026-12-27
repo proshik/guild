@@ -117,6 +117,9 @@ impl Root {
         cx: &mut Context<Root>,
     ) -> gpui::AnyElement {
         let theme = self.theme;
+        if !self.scratch_accessible(body) {
+            return div().flex_1().into_any_element();
+        }
         let content = match body {
             Body::Process { run } => self.render_process(*run, pane, cx),
             // The right button records the terminal and opens its menu —
@@ -257,7 +260,27 @@ impl Root {
                     ))
                     .into_any_element()
             }
-            Body::Diff { tab: view, .. } => div()
+            Body::Scratch { tab: view, .. } => div()
+                .flex_1()
+                .min_h_0()
+                .child(view.clone())
+                .into_any_element(),
+            Body::ScratchDiff { tab: view, .. } | Body::Diff { tab: view, .. } => div()
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener({
+                        let view = view.clone();
+                        move |r, event: &gpui::MouseDownEvent, window, cx| {
+                            if view.read(cx).selected_source().is_some() {
+                                cx.stop_propagation();
+                                r.note_menu_target(crate::view::menu::Target::DiffSelection(
+                                    tab, pane,
+                                ));
+                                r.open_context_menu(event.position, window, cx);
+                            }
+                        }
+                    }),
+                )
                 .flex_1()
                 .min_h_0()
                 .child(view.clone())

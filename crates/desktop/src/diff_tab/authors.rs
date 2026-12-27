@@ -53,10 +53,10 @@ impl DiffTab {
     }
     pub(crate) fn author_identity(&self, file: usize, side: usize) -> Option<AuthorIdentity> {
         let file = self.files.get(file)?;
-        if matches!(self.base, Base::Proposal) {
+        if matches!(self.base, None | Some(Base::Proposal)) {
             return None;
         }
-        let (revision, path, repository_relative) = if matches!(self.base, Base::Commit(_)) {
+        let (revision, path, repository_relative) = if matches!(self.base, Some(Base::Commit(_))) {
             let identity = self.revisions.get(&file.path)?.get(side)?.as_deref()?;
             let (revision, path) = identity.split_once(':')?;
             (revision.to_owned(), PathBuf::from(path), true)

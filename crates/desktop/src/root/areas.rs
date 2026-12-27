@@ -76,7 +76,9 @@ impl Root {
     /// screen shows (decision 15), and for counting the seat's tabs.
     pub(crate) fn seat_tabs(&self) -> impl Iterator<Item = &Tab> {
         let seat = self.active_seat();
-        self.tabs.iter().filter(move |tab| Some(tab.seat) == seat)
+        self.tabs
+            .iter()
+            .filter(move |tab| Some(tab.seat) == seat && self.accessible_face(tab).is_some())
     }
 
     /// The tabs of one area of the seat in front, in strip order. `None`

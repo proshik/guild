@@ -175,8 +175,8 @@ impl DiffTab {
                     this.open_file_picker(at, window, cx);
                 })),
         );
-        toolbar = toolbar.child(
-            diff_icon_button(
+        if self.base().is_some() {
+            let edit = diff_icon_button(
                 "diff-edit",
                 self.viewer_label("Open workspace source", "Открыть исходный файл"),
                 "ui/menu-rename.svg",
@@ -191,8 +191,9 @@ impl DiffTab {
                         .iter()
                         .all(|f| f.state == crate::diff_tab::State::Loading),
             )
-            .on_click(cx.listener(|this, _, _, cx| this.reveal_source(cx))),
-        );
+            .on_click(cx.listener(|this, _, _, cx| this.reveal_source(cx)));
+            toolbar = toolbar.child(edit);
+        }
         toolbar = toolbar.children(self.render_answers(self.ui(), cx));
         let mut modes = div()
             .ml_auto()
@@ -236,9 +237,11 @@ impl DiffTab {
             .unwrap_or_default();
         let header = |side: usize| {
             let full = labels[side].clone();
-            let (revision, path) = full
-                .split_once(':')
-                .map_or((full.as_str(), fallback.as_str()), |(r, p)| (r, p));
+            let (revision, path) = if self.base().is_none() {
+                ("", full.as_str())
+            } else {
+                full.split_once(':').unwrap_or((&full, &fallback))
+            };
             let hash = revision.trim_end_matches('^');
             let is_hash = hash.len() >= 7 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
             let revision = compact_revision(revision);
@@ -1486,7 +1489,7 @@ impl DiffTab {
     /// The toolbar's button for the current change — GLD-026. Absent where
     /// this diff stages nothing.
     fn render_stage_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        crate::diff_tab::hunk_view_of(self.base()).filter(|_| self.inspection_key().is_none())?;
+        crate::diff_tab::hunk_view_of(self.base()?).filter(|_| self.inspection_key().is_none())?;
         let t = self.look().theme;
         let ui = self.ui();
         let current = self.current_hunk();

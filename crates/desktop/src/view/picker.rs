@@ -78,6 +78,7 @@ impl Root {
         let open = self.picker.as_ref()?;
         let focus = open.focus.clone();
         let card = match open.holds {
+            Holds::Scratch(ref popup) => self.scratch_card(popup, cx),
             Holds::RecentProjects => self.recent_projects_card(cx),
             Holds::RecentFiles(_) => self.recent_files_card(cx),
             Holds::Run => self.run_card(cx),
@@ -459,6 +460,9 @@ impl Root {
                 }),
             )
             .placeholder(placeholder)
+            .when(matches!(open.holds, Holds::Scratch(_)), |field| {
+                field.keep_hint()
+            })
             .focus(&open.focus)
             .selected(open.picker.is_prefilled())
             .list()

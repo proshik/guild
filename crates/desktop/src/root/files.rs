@@ -83,6 +83,13 @@ pub(crate) enum CloseTarget {
 }
 
 impl CloseTarget {
+    pub(crate) fn includes_pane(self, pane: PaneId) -> bool {
+        match self {
+            Self::Tab(_) => true,
+            Self::Pane(_, leaf) => leaf == pane,
+        }
+    }
+
     /// The tab it is, or is in.
     pub(crate) fn tab(self) -> TabId {
         match self {
@@ -283,13 +290,22 @@ impl Root {
 
     /// `cmd-s`: the tab in front, when it is a file.
     pub(crate) fn save_active_file(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab {
+        if let Some(Body::Scratch { tab, .. }) = self.active_body() {
+            tab.update(cx, |file, cx| file.save_scratch(cx));
+        } else if let Some(tab) = self.active_tab {
             let _ = self.save_file(tab, cx);
         }
     }
 
     /// `cmd-alt-s`: every dirty file, each failure its own notice.
     pub(crate) fn save_all_files(&mut self, cx: &mut Context<Self>) {
+        for body in self.tabs.iter().flat_map(Tab::bodies) {
+            if let Body::Scratch { tab, .. } = body
+                && tab.read(cx).is_dirty()
+            {
+                tab.update(cx, |file, cx| file.save_scratch(cx));
+            }
+        }
         for tab in self.dirty_file_tabs(None, cx) {
             for view in self.file_views(tab) {
                 if view.read(cx).is_dirty() {
@@ -513,6 +529,18 @@ impl Root {
         if self.asking {
             return;
         }
+        let targets = tabs.clone();
+        if self.flush_scratches(
+            window,
+            cx,
+            |t, pane, _| {
+                tabs.iter()
+                    .any(|target| target.tab() == t.id && target.includes_pane(pane))
+            },
+            move |root, w, cx| root.close_asking(targets, w, cx),
+        ) {
+            return;
+        }
         let dirty: Vec<Entity<FileTab>> = tabs
             .iter()
             .flat_map(|target| self.target_views(*target))
@@ -618,6 +646,29 @@ impl Root {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut gpui::App) + 'static,
     ) -> bool {
+        self.checked_quit(window, cx, Box::new(then), false)
+    }
+    fn checked_quit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: Box<dyn FnOnce(&mut gpui::App)>,
+        deferred: bool,
+    ) -> bool {
+        if self.asking {
+            return false;
+        }
+        if self.dirty_scratches(cx, |_| true) {
+            self.flush_scratches(
+                window,
+                cx,
+                |_, _, _| true,
+                move |root, w, cx| {
+                    root.checked_quit(w, cx, then, true);
+                },
+            );
+            return false;
+        }
         if self.pending_workspace_move.is_some()
             || !self.desk.recovering_workspace_receipt().is_empty()
         {
@@ -629,7 +680,12 @@ impl Root {
         let dirty = self.dirty_file_tabs(None, cx);
         let running = self.running_sessions();
         match Closing::of(self.asking, !dirty.is_empty(), running > 0) {
-            Closing::Now => return true,
+            Closing::Now => {
+                if deferred {
+                    then(cx);
+                }
+                return true;
+            }
             Closing::AlreadyAsked => return false,
             Closing::Ask => {}
         }
@@ -721,6 +777,9 @@ impl Root {
         let Some(root) = self.root_of(project, crate::Origin::Project) else {
             return;
         };
+        if crate::scratch::private_path(&root.join(path)) {
+            return;
+        }
         let path = path.to_owned();
         let lookup_path = path.clone();
         let lookup = cx
@@ -882,6 +941,9 @@ impl Root {
         let Some(root) = self.root_of(project, origin) else {
             return;
         };
+        if crate::scratch::private_path(&root.join(relative)) {
+            return;
+        }
         // Import watches must exist for editor controls even when Output has
         // never been opened. External library files do not own project tasks.
         if origin == crate::Origin::Project && crate::run::source::Runner::of(relative).is_some() {
@@ -1147,7 +1209,7 @@ impl Root {
         let look = self.file_look();
         let ui = self.ui();
         for body in self.tabs.iter().flat_map(Tab::bodies) {
-            if let Body::File { tab: view, .. } = body {
+            if let Body::File { tab: view, .. } | Body::Scratch { tab: view, .. } = body {
                 let look = look.clone();
                 view.update(cx, |file, cx| file.restyle(look, ui, cx));
             }

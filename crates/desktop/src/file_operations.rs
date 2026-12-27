@@ -515,17 +515,17 @@ pub(crate) fn read_regular_file_up_to(path: &Path, limit: u64) -> Option<Vec<u8>
     Some(bytes)
 }
 
-fn c(name: &OsStr) -> std::io::Result<CString> {
+pub(crate) fn c(name: &OsStr) -> std::io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| invalid("NUL in a path"))
 }
-fn checked(value: libc::c_int) -> std::io::Result<()> {
+pub(crate) fn checked(value: libc::c_int) -> std::io::Result<()> {
     if value == -1 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
     }
 }
-fn open_at(
+pub(crate) fn open_at(
     parent: &File,
     name: &OsStr,
     flags: libc::c_int,
@@ -589,7 +589,12 @@ fn stat(parent: &File, name: &OsStr) -> std::io::Result<libc::stat> {
     })?;
     Ok(unsafe { result.assume_init() })
 }
-fn rename(from: &File, name: &OsStr, dest: &File, target: &OsStr) -> std::io::Result<()> {
+pub(crate) fn rename(
+    from: &File,
+    name: &OsStr,
+    dest: &File,
+    target: &OsStr,
+) -> std::io::Result<()> {
     let name = c(name)?;
     let target = c(target)?;
     // SAFETY: the two pinned parents and strings outlive the no-replace kernel operation.
@@ -738,6 +743,83 @@ fn remove_owned(parent: &File, name: &OsStr) -> std::io::Result<()> {
             if is_dir { libc::AT_REMOVEDIR } else { 0 },
         )
     })
+}
+
+pub(crate) struct ExportRoot {
+    path: PathBuf,
+    pinned: File,
+}
+impl ExportRoot {
+    fn open(path: &Path) -> std::io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+    }
+    pub(crate) fn capture(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            pinned: Self::open(path)?,
+        })
+    }
+    fn destination(&self, parent: &Path) -> std::io::Result<File> {
+        // macOS aliases such as /tmp are valid, but they must still resolve to the pinned root.
+        if fstat(&Self::open(&self.path)?)? != fstat(&self.pinned)? {
+            return Err(invalid("Project changed"));
+        }
+        directory(&self.pinned, parent)
+    }
+}
+pub(crate) fn export_scratch(root: &ExportRoot, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    valid_relative(path, false)?;
+    if path.components().any(|p| {
+        p.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git")
+            || p.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".guild")
+    }) {
+        return Err(invalid("Private destination"));
+    }
+    let target = path.file_name().ok_or_else(|| invalid("Missing name"))?;
+    let parent = path.parent().unwrap();
+    let folder = root.path.join(parent);
+    if crate::scratch::private_path(&folder)
+        || crate::paths::state_dir()
+            .canonicalize()
+            .is_ok_and(|s| folder.canonicalize().is_ok_and(|f| f.starts_with(s)))
+    {
+        return Err(invalid("Private destination"));
+    }
+    let dest = root.destination(parent)?;
+    let name = OsString::from(format!("{STAGING}{}", uuid::Uuid::new_v4()));
+    let _live = LiveStage::hold(name.clone());
+    let mut file = open_at(
+        &dest,
+        &name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )?;
+    let owned = |file: &File| -> std::io::Result<bool> {
+        let current = stat(&dest, &name)?;
+        Ok(fstat(file)? == (current.st_dev as u64, current.st_ino as u64))
+    };
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if fstat(&dest)? != fstat(&root.destination(parent)?)? || !owned(&file)? {
+            return Err(invalid("Destination changed"));
+        }
+        rename(&dest, &name, &dest, target)
+    })();
+    if result.is_err() && owned(&file).unwrap_or(false) {
+        let name = c(&name)?;
+        // SAFETY: only the staged leaf in this pinned directory, never a replacement directory.
+        checked(unsafe { libc::unlinkat(dest.as_raw_fd(), name.as_ptr(), 0) })?;
+    }
+    result?;
+    dest.sync_all()
 }
 fn copy_staged(
     from: &File,

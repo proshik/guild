@@ -29,6 +29,11 @@ pub struct Directory {
 }
 
 pub fn discover_directory(root: &Path, path: &Path) -> Result<Directory, crate::git::GitError> {
+    let private = crate::scratch::private_prefix(root);
+    let hidden = |p: &Path| private.as_ref().is_some_and(|s| p.starts_with(s));
+    if hidden(path) {
+        return Ok(Directory::default());
+    }
     let name = path
         .to_str()
         .ok_or_else(|| crate::git::GitError::Failed("Invalid directory name".into()))?;
@@ -54,6 +59,7 @@ pub fn discover_directory(root: &Path, path: &Path) -> Result<Directory, crate::
                         crate::git::GitError::Failed("Unsupported non-UTF-8 path".into())
                     })
                 })
+                .filter(|p| !p.as_ref().is_ok_and(|p| hidden(p)))
                 .collect::<Result<Vec<_>, _>>()
         })
     };
@@ -64,9 +70,11 @@ pub fn discover_directory(root: &Path, path: &Path) -> Result<Directory, crate::
     let ignored_paths = read(true)?;
     let mut directories = Vec::new();
     let mut empty_directories = HashSet::new();
+    let excluded = private.map(|p| root.join(p));
     for entry in ignore::WalkBuilder::new(root.join(path))
         .hidden(false)
         .follow_links(false)
+        .filter_entry(move |e| !excluded.as_ref().is_some_and(|s| e.path().starts_with(s)))
         .build()
     {
         let entry = entry.map_err(|e| crate::git::GitError::Failed(e.to_string()))?;

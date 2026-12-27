@@ -24,6 +24,7 @@ pub(crate) mod gutter;
 pub mod image;
 mod launch;
 mod read;
+pub(crate) mod scratch;
 pub use blame::{BlameRequest, RevealCommit};
 pub use git_markers::HunkRequest;
 pub use launch::LaunchRun;
@@ -303,6 +304,7 @@ impl gpui::EventEmitter<ResolveConflict> for FileTab {}
 
 /// A file in a tab.
 pub struct FileTab {
+    pub(crate) scratch: Option<scratch::Source>,
     conflict: Option<Conflict>,
     git_markers: git_markers::Tracking,
     image: Option<image::Preview>,
@@ -457,9 +459,21 @@ impl FileTab {
         ui: Ui,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut tab = Self::unloaded(root, relative, look, ui, cx);
+        if tab.image.is_some() {
+            Self::own_image_atlas(cx);
+            tab.load_image(true, cx);
+        } else {
+            tab.load_text(false, None, cx);
+        }
+        tab.discover_tasks(cx);
+        tab
+    }
+    fn unloaded(root: &Path, relative: &Path, look: Look, ui: Ui, cx: &mut Context<Self>) -> Self {
         let language = Language::of(relative);
         let image_format = image::format(relative);
-        let mut tab = Self {
+        Self {
+            scratch: None,
             git_markers: Default::default(),
             image: image_format.map(image::Preview::new),
             loading: Default::default(),
@@ -499,17 +513,7 @@ impl FileTab {
             launch: None,
             launch_arguments: Default::default(),
             blame: Default::default(),
-        };
-        if tab.image.is_some() {
-            Self::own_image_atlas(cx);
         }
-        if tab.image.is_some() {
-            tab.load_image(true, cx);
-        } else {
-            tab.load_text(false, None, cx);
-        }
-        tab.discover_tasks(cx);
-        tab
     }
 
     /// Mark the tab as a dependency's source, read and never written.
@@ -681,7 +685,11 @@ impl FileTab {
     /// The facts the autosave table decides on, at this moment.
     fn facts(&self, trigger: Trigger) -> Facts {
         Facts {
-            enabled: self.look.autosave && self.conflict.is_none(),
+            enabled: self
+                .scratch
+                .as_ref()
+                .map_or(self.look.autosave, |_| self.write_failed.is_none())
+                && self.conflict.is_none(),
             dirty: self.dirty,
             is_text: self.editor.is_some(),
             changed_on_disk: self.changed_on_disk,
@@ -711,7 +719,7 @@ impl FileTab {
     /// Arm the write for [`autosave::PAUSE`] after this change; the next
     /// change disarms it and arms its own.
     fn arm_autosave(&mut self, cx: &mut Context<Self>) {
-        if !self.look.autosave || self.conflict.is_some() {
+        if (self.scratch.is_none() && !self.look.autosave) || self.conflict.is_some() {
             return;
         }
         self.pending_write = Some(cx.spawn(async move |this, cx| {
@@ -747,9 +755,19 @@ impl FileTab {
         self.remap_blame(cx);
         cx.emit(BufferChanged);
         self.discover_tasks(cx);
-        let dirty = editor.read(cx).text() != self.clean.as_str();
+        if let Some(s) = &mut self.scratch {
+            s.revision += 1;
+            s.untouched = false;
+        }
+        let dirty = self
+            .scratch
+            .as_ref()
+            .is_some_and(|s| s.writing || self.write_failed.is_some())
+            || editor.read(cx).text() != self.clean.as_str();
         // A new change is a new chance for a write that failed.
-        self.write_failed = None;
+        if self.scratch.is_none() {
+            self.write_failed = None;
+        }
         if dirty != self.dirty {
             self.dirty = dirty;
             cx.notify();
@@ -788,6 +806,10 @@ impl FileTab {
     /// Write the buffer to disk. A failure comes back in the OS's words
     /// and leaves the tab as it was: dirty, with the text intact.
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.scratch.is_some() {
+            self.save_scratch(cx);
+            return Ok(());
+        }
         if self.read_only || self.relocating {
             return Err(self.ui.text(Label::FileReadOnly).to_owned());
         }
@@ -828,6 +850,9 @@ impl FileTab {
     /// buffer. The caret keeps its row, so a file the agent rewrote under
     /// a reader does not jump to its top.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scratch.is_some() {
+            return;
+        }
         self.refresh_git_baseline(cx);
         if self.image.is_some() {
             self.dirty = false;
@@ -965,7 +990,16 @@ impl FileTab {
         self.refresh_git_baseline(cx);
         self.refresh_blame(cx);
         self.discover_tasks(cx);
-        let language = Language::of(relative);
+        self.apply_language(Language::of(relative), cx);
+        // Reconcile after the move freeze is released, or immediately for a
+        // caller that retargets an unfrozen tab. Never read on the UI thread.
+        if !self.relocating {
+            self.load_text(true, Some(window), cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_language(&mut self, language: Option<&'static Language>, cx: &mut Context<Self>) {
         if self.language.map(|l| l.name) != language.map(|l| l.name) {
             self.language = language;
             if let Some(editor) = &self.editor {
@@ -985,14 +1019,7 @@ impl FileTab {
                 });
             }
         }
-        // Reconcile after the move freeze is released, or immediately for a
-        // caller that retargets an unfrozen tab. Never read on the UI thread.
-        if !self.relocating {
-            self.load_text(true, Some(window), cx);
-        }
-        cx.notify();
     }
-
     /// The path relative to the project.
     pub fn relative(&self) -> &Path {
         &self.relative
@@ -1006,7 +1033,10 @@ impl FileTab {
         self.task_generation += 1;
         self.tasks.clear();
         cx.notify();
-        if self.read_only || crate::run::source::Runner::of(&self.relative).is_none() {
+        if self.scratch.is_some()
+            || self.read_only
+            || crate::run::source::Runner::of(&self.relative).is_none()
+        {
             return;
         }
         let generation = self.task_generation;
@@ -1124,18 +1154,28 @@ impl FileTab {
         if !self.search_text_is(&snapshot.text, cx) {
             return Err("Buffer changed since this search; search again".into());
         }
+        self.apply_edits(editor, &edits, window, cx);
+        Ok(())
+    }
+
+    pub(crate) fn apply_edits(
+        &mut self,
+        editor: Entity<EditorState>,
+        edits: &[crate::document_search::Match],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_write = None;
         if let Some(search) = &self.local_search {
             search.update(cx, |search, cx| {
-                search.apply_document_edits(&edits, window, cx)
+                search.apply_document_edits(edits, window, cx)
             });
         } else {
             editor.update(cx, |editor, cx| {
-                crate::document_search::apply_matches(editor, &edits, window, cx)
+                crate::document_search::apply_matches(editor, edits, window, cx)
             });
         }
         self.changed(&editor, cx);
-        Ok(())
     }
 
     /// The editor, when there is text.
@@ -1175,7 +1215,7 @@ impl FileTab {
         if let Some(search) = &self.local_search {
             search.update(cx, |search, cx| search.restyle(self.look.theme, ui, cx));
         }
-        if !self.look.autosave {
+        if self.scratch.is_none() && !self.look.autosave {
             self.pending_write = None;
         }
         cx.notify();
@@ -1587,7 +1627,7 @@ impl Render for FileTab {
                     .font_family(family)
                     .text_size(self.look.text_size())
                     .line_height(self.look.line_height());
-                if !jumps_to_definitions(self.read_only, self.language) {
+                if self.scratch.is_some() || !jumps_to_definitions(self.read_only, self.language) {
                     // A dependency's file is told to no server, and a
                     // language with none has nobody to ask: there is no
                     // definition to go to from either.

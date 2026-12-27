@@ -250,7 +250,7 @@ fn stale_blob_replies_cannot_replace_labels_or_source_bytes(cx: &mut TestAppCont
     cx.update(|_, cx| {
         tab.update(cx, |t, cx| {
             let path = PathBuf::from("review.txt");
-            t.base = guild_session::Base::Commit("selected".into());
+            t.base = Some(guild_session::Base::Commit("selected".into()));
             t.expected_fetch.borrow_mut().insert(path.clone(), 2);
             for (which, bytes, label) in [
                 (Which::Old, b"before".to_vec(), "parent:old-name.txt"),

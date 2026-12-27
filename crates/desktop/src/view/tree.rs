@@ -214,7 +214,8 @@ impl Root {
             .map(|s| s.query.clone())
             .unwrap_or_default();
         let error = state.tree.error(Path::new("")).map(str::to_owned);
-        let count = rows.len();
+        let scratches = self.scratch_rows();
+        let count = rows.len() + scratches.len();
         let rows = Rc::new(rows);
         let focus = state.focus.clone();
         let row_focus = focus.clone();
@@ -248,6 +249,13 @@ impl Root {
                     let tree_root = _root.project_root();
                     range
                         .map(|index| {
+                            if index >= rows.len() {
+                                return _root.scratch_tree_row(
+                                    &scratches[index - rows.len()],
+                                    focused,
+                                    cx,
+                                );
+                            }
                             let row = &rows[index];
                             let path = row.path.clone();
                             let is_dir = row.is_dir;
@@ -558,6 +566,12 @@ impl Root {
         Some(state.tree.rows().len() + offset)
     }
 
+    pub(crate) fn scratch_tree_offset(&self) -> usize {
+        self.tree().map_or(0, |s| s.tree.rows().len())
+            + self
+                .library_rows(crate::icons::Palette::from(self.theme.kind))
+                .len()
+    }
     fn library_rows(&self, palette: icons::Palette) -> Vec<RowData> {
         let Some(project) = self.active_project else {
             return Vec::new();

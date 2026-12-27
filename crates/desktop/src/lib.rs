@@ -93,6 +93,7 @@ mod review_activity;
 pub mod root;
 pub mod run;
 pub mod scale;
+mod scratch;
 pub mod search;
 pub mod search_tree;
 pub mod session_list;
@@ -274,6 +275,7 @@ pub struct Root {
     /// with nothing typed" are different states, and a flag lets a query
     /// outlive the popup and filter a list the person did not filter.
     picker: Option<root::picker::Open>,
+    scratches: root::scratches::State,
     /// The Settings page's right column, which scrolls.
     ///
     /// Until M5.11 it did not, and the Keymap — one row per action — ran
@@ -1119,6 +1121,14 @@ impl Tab {
 /// Terminal and Broken carry session identity; other content has none.
 /// Asking a pane for its session can therefore honestly answer `None`.
 pub(crate) enum Body {
+    ScratchDiff {
+        ids: [scratch::ScratchId; 2],
+        tab: gpui::Entity<diff_tab::DiffTab>,
+    },
+    Scratch {
+        id: scratch::ScratchId,
+        tab: gpui::Entity<file_tab::FileTab>,
+    },
     /// The real Claude Code in a pseudo-terminal.
     Terminal {
         session: SessionId,
@@ -1356,6 +1366,7 @@ impl Root {
             main_window: None,
             start_size,
             picker: None,
+            scratches: Default::default(),
             settings_group_positions: Default::default(),
             network_check: Default::default(),
             settings_query: String::new(),
@@ -1596,6 +1607,7 @@ impl Root {
             if root.integrations.external() {
                 crate::git::stop_resolution_publication();
             }
+            let scratches = root.finish_scratches(cx);
             let conflict_resolution = cx.background_executor().spawn(async {
                 crate::git::finish_resolution_shutdown();
             });
@@ -1632,6 +1644,7 @@ impl Root {
                     Box::pin(async {})
                 };
             Box::pin(async move {
+                scratches.await;
                 conflict_resolution.await;
                 forge.await;
                 diagram_worker.await;
@@ -1954,14 +1967,7 @@ impl Root {
 
     /// The strip in front: the seat in front's tabs in its focused area.
     fn visible_tabs(&self) -> impl Iterator<Item = &Tab> {
-        let active = self.active_project.map(|project| Seat {
-            workspace: self.active_workspace,
-            project,
-        });
-        let area = self.focused_area();
-        self.tabs
-            .iter()
-            .filter(move |tab| Some(tab.seat) == active && Some(tab.area) == area)
+        self.area_tabs(self.focused_area())
     }
 
     /// Write down the tab in front as its own area's front, and that area
@@ -1986,6 +1992,7 @@ impl Root {
         // What was in front a moment ago is its seat's, even if no save
         // came between it and this.
         self.note_front();
+        self.activate_scratch_seat();
         // The focused area of the seat now in front, and the tab left in
         // front of it — every way into a project comes through here
         // (traps.md, 2026-09-26), and since M12.8 it is the area's front.
@@ -2001,6 +2008,7 @@ impl Root {
             .iter()
             .find(|tab| tab.id == active)
             .and_then(Tab::body)
+            .filter(|b| self.scratch_accessible(b))
     }
 }
 

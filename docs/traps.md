@@ -74,7 +74,7 @@ Do not step on them again. Read this before working on the area a trap names.
 - **A synced write is twenty milliseconds, and the window made two per tab switch.** M5.3's atomic save — write beside, `sync_all`, rename, sync the directory — ran on the main thread on every change; `sample` during forty tab switches put 719 of 1,036 busy samples in `fcntl`. Saves go through `Store::save_soon` now: one thread, one queue, a load answering from the queue, an awaited Root quit hook flushing off the UI thread — every `cx.quit()` is `guild_desktop::quit(cx)` for that reason. `Store::save` waits for the writer; live scoped settings call it only in their owned background worker, and tests use it when reading disk next.
 - **A row in a `uniform_list` is as wide as its content unless told otherwise.** The tree's rows were as wide as their names for a whole pass, and nothing showed it: the selected background ran to the end of the text and passed for a highlight. The first element placed after the name — the git mark — sat right there instead of at the panel's edge. `w_full()` on the row; and a background that stops at the text is the sign to look for.
 - **`all_font_names()` enumerates and sorts every installed font, through CoreText, on every call.** Two views resolved the code face from it per frame, and typing in a file spent ten times more on the font list than on the keystroke. The terminal had resolved its face once since M5.1; the lesson was in its code and not here. Resolve a face once, when the setting changes, and hand the name down.
-- **Starting an FSEvents stream takes seconds, and the watcher's root has to be canonical.** `notify`'s `watch()` took 2.4 s on this machine; called from the window's loop it would have frozen the window per project, so the platform's watcher is made on the watcher's own thread and `Watcher::start` returns at once. And FSEvents reports real paths: a root under `/var` — every temporary directory — is really under `/private/var`, and a watcher given the symlink matched nothing it was told.
+- **Starting an FSEvents stream takes seconds, and the watcher's root has to be canonical.** `notify`'s `watch()` took 2.4 s on this machine; called from the window's loop it would have frozen the window per project, so the platform's watcher is made on the shared watch thread and `Watcher::start` returns at once. And FSEvents reports real paths: a root under `/var` — every temporary directory — is really under `/private/var`, and a watcher given the symlink matched nothing it was told.
 - **`just check 2>&1 | tail` always exits 0.** A pipeline's exit code is its last command's, and `tail` has nothing to complain about. Three commits of M8.1 closed on a red check that read as green until CI said otherwise. Run it as `just check > out 2>&1; echo $?`, and read the code, not the tail.
 - **`gpui-component`'s `Root` has to be the window's root view, and it binds `tab` there.** `Root::read` is `window.root::<Root>().expect(…)`, so ours is its child, not the other way round; it writes the window's rem size from its theme's `font_size` on every render, which is kept equal to `ui_font_size`. Its root context binds `tab` and `shift-tab`, and a debug build binds `cmd-alt-i` and `ctrl-shift-i` for an inspector — a focused terminal never saw Tab until `KeyBinding::new("tab", gpui::NoAction {}, Some("terminal"))` unbound it in the terminal's own context. Every context of ours that reads keys itself carries those four unbinds. And its editor ignores the theme's `mono_font_family`: the face, the size and the leading go on the `Input` element, where `refine_style` lets them win. Found in M8.1's task 0.
 - **A hover tint in the highlight's colour is a second highlight.** The Recent Projects rows took `surface.raised` both for the row the keyboard had lit and for the row under the pointer, so two rows were lit at once and Enter opened one of them. A list with a keyboard highlight gets no hover tint: the pointer moves the one highlight, on `on_mouse_move` rather than `on_hover`, because hover is recomputed when the arrows scroll the list under a still pointer and would drag the highlight straight back. The same pair sits on the project popup's rows; there the raised row means "current", which is a different claim, and it has not been touched. **A file list's hover is not this trap** (decision 54): its selection is `accent.patina_bg` or the unfocused grey at `alpha::SELECTION_INACTIVE`, and its hover is primary ink at `alpha::ROW_HOVER` — a third, softer colour, so no row under the pointer reads as selected. A list whose hover shares its highlight's colour is still the trap.
@@ -168,8 +168,8 @@ Do not step on them again. Read this before working on the area a trap names.
 - **A command on the `PATH` is not a command an agent knows of.** `guild` sat on every session's path and a session asked for a worktree would still have run `git worktree add` — measured: the same question answered `guild worktree create demo` inside the window and `git worktree add -b demo ../demo` outside it. What made the difference is `command::SESSION_PROMPT` on `--append-system-prompt`, and it goes **before** the positional task, which `claude` reads as the prompt.
 - **A worktree of a trusted repository is trusted.** `claude` 2.1.269 keys `hasTrustDialogAccepted` by the git root canonicalised, and a linked worktree canonicalises through `.git`'s `gitdir:` and `commondir` to the main repository's root — so a session started in a new worktree does not stop at the dialog. A fixture repository nobody trusted *does* stop there, which makes a check of the rules free and a check of a turn impossible; the turn is checked in this repository.
 - **A refusal that carries advice is an instruction to an agent.** git refuses to remove a changed worktree with *use --force to delete it*, and the next thing an agent runs is that — beside the window, throwing away what git was protecting. Where git's words go to an agent, the window keeps the words and replaces the advice: `column::refused_removal`.
-- **An answer sent before the thing can be read back is a lie to an agent.** `guild worktree create` first answered on git's own line, and a `guild worktree list` straight after did not have it — the list is re-read every three seconds. The answer waits in `pending_settle` until the column's own list agrees, and the list is asked at once rather than on its clock.
-- **A cadence justified by measuring one call is wrong once the round grows and the projects multiply.** M12's task 0 timed one `git worktree list` at 7 ms and called asking every three seconds free; M12.4 put a `show`, and a `merge-base` and a `diff` per worktree, into the same ask, and every open root made it. With eighteen roots a focused window with every agent idle cost 10–20 % of a core and as much again in git — about thirty forks a second, none of them heavy. What is priced is the whole round times the roots, and it is priced again when either grows; the measurement belongs beside the constant, where the next person to add a call to the round will read it. The cadence now asks for the list alone and counts only when it moved — `root::git::WORKTREES_EVERY`.
+- **An answer sent before the thing can be read back is a lie to an agent.** `guild worktree create` first answered on git's own line, and a `guild worktree list` straight after did not have it — the list used to be re-read every three seconds. The answer waits in `pending_settle` for a post-write read of that common directory, even if the list has the same value.
+- **A cadence justified by measuring one call is wrong once the round grows and the projects multiply.** M12's task 0 timed one `git worktree list` at 7 ms and called asking every three seconds free; M12.4 put a `show`, and a `merge-base` and a `diff` per worktree, into the same ask, and every open root made it. With eighteen roots a focused window with every agent idle cost 10–20 % of a core and as much again in git — about thirty forks a second, none of them heavy. What is priced is the whole round times the roots, and it is priced again when either grows; the measurement belongs beside the constant, where the next person to add a call to the round will read it. Even a list-only cadence cost 2,000 processes per minute for 100 repositories. Decision 63 removes that cadence rather than stretching it.
 - **State read from the window in `render` is only as fresh as the last paint, and a covered window does not paint.** `window_focused` was set at the top of `Root::render`. GPUI calls the activation observers and then asks for a frame, but a window that is hidden, minimised, on another Space or under a full-screen application has its display link stopped — no frame comes, and the window went on believing it was in front: measured on 2026-09-24, a hidden scratch window with twenty roots kept running `git worktree list` twenty times every three seconds with macOS reporting it inactive, and would have marked the tab in front seen. The flag is written by the observer now (`Root::watch_activation`), and a source test holds it there. Anything a timer acts on belongs to the event that changes it, not to the next paint — and the fewer idle repaints the window makes, the longer such a flag stays wrong.
 - **A terminal says what it is; nothing inherited says it for it.** Until 2026-09-12 every tab took `TERM` and `COLORTERM` from the window, and the window from whatever started it — so the person's window, launched from a terminal, looked right, and the same window restarted with a bare environment drew `claude` in **monochrome**, which is also what a `Guild.app` opened from Finder would have done. And it handed on the name of the terminal it came from: `claude` in Guild was told `TERM_PROGRAM=Superconductor`. `Emulator::spawn`, the one door every pty goes through, sets `TERM=xterm-256color` and `COLORTERM=truecolor` and drops `TERM_PROGRAM` and its version.
 - **`gpui-component`'s menu fixes its measures in its own code.** A row is `px(26.)` and its text `text_sm()` inside `PopupMenu::render_item`, where no theme reaches — so a menu of 32-point rows could not be had from it, and the right button's menu is Guild's own since M12.2 (`view::popup`, `view::menu`). Read a component's source before promising a look it would have to give.
@@ -1813,10 +1813,55 @@ mirror the history's position, never search it by text: equal texts recur
 reproduce an old pair exactly. So it follows only its own changes — told
 apart by the buffer's rope instance — and ends at any other.
 
-### Two roots in one checkout are two git threads (2026-11-16)
+### A blocked writer exposes work disguised as an asynchronous save (GLD-113)
+
+Block the actual writer before the first checkpoint. Opening every state file,
+creating `.guild`, updating ignore files or encoding JSON before enqueueing is
+still synchronous work. A warm benchmark alone missed it. Check a record change
+and a switch while blocked, then drain and read the physical files. A queued
+layout must merge over pending records and vice versa. A failed or unavailable
+checkout must not lose its only good copy to a newer global placement. AppKit
+may terminate without returning from `run`; drain before requesting native quit
+and again after capturing the last server binding, before returning a timed
+quit future. A 350 ms blocked writer reproduced the lost binding. A volume can
+also go away between two placements with no intervening agent update: never
+cache the availability check for the lifetime of the records. A transfer must
+import the destination's older records before marking its seat read, even if
+that workspace was already restored. Test a subsequent close and reload, not
+just the initial move.
+
+### Counting repositories is not a bound on watching them (GLD-113)
+
+One repository can contain hundreds of thousands of loose refs. Never collect
+or sort the whole directory before yielding. A native event may be lost while
+arming, an event queue may overflow and one registration in a batch may fail.
+Report readiness per root, check directory identity, retain dirty work under
+backpressure and spread rescan across turns. Ignore optional index writes from
+status itself. Do not repair the initial Git snapshot if the lane has not even
+started when registration completes: 100 roots produced 200 status requests.
+But keep the first file-tree rescan, and repair a read which beat registration.
+An unopened worktree's private index and ordinary files are outside its main
+checkout; subscribe to them on the same owner. Measure all Git children, not
+just calls to `worktree list`.
+
+### Four blocked writes leave no room for a read (GLD-113)
+
+A descriptor permit does not help if every executor waits on a commit hook.
+Keep one executor for read-only batches and recheck after taking the token:
+a write can join a ready lane. Never hold either queue lock through a child.
+
+### A scheduled Explorer read is not an installed tree (GLD-113)
+
+A file can become active before the first tree arrives. Follow it on installation,
+not just on tab changes. A missing row can require opening a directory chain;
+prepare that off-thread and check seat, tab, path, source and selection again.
+A measured column overscan is not a drag hitbox: a stationary edge drag needs
+its full margin even if ordinary scrolling needs much less.
+
+### Two roots in one checkout are two Git lanes (2026-11-16)
 
 A project can be a checkout and another a folder inside it; each root gets
-its own `StatusWorker`, so the per-root thread serializes nothing between
+its own `StatusWorker`, so the per-root lane serializes nothing between
 them. Auto fast-forward's review found a `switch` from one thread landing
 between the other's preflight and its `merge --ff-only`, which then moved
 the branch switched to. git has no single command that checks the branch

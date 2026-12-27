@@ -20,6 +20,9 @@ would notice adds its line under `Unreleased` in its own branch.
 ### Changed
 - Git Log now remembers which panes you show and how you size them in each project. Drag over text to copy a passage, or copy the full commit hash beside the message.
 
+### Fixed
+- Reduce periodic pauses with many repositories open and make switching sessions, projects and workspaces faster.
+
 ## [nightly-2026-12-16-d08fb45c] - 2026-12-16
 
 ### Added

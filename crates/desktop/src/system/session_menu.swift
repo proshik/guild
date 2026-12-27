@@ -433,13 +433,20 @@ private final class Accessory: NSObject {
         panel.defaultButtonCell = nil
         panel.initialFirstResponder = cancel
         panel.center()
-        if card == nil {
-            focusReturn = FocusReturn.capture()
+        presentCard(phase, reusing: card != nil) {
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         }
         panel.makeFirstResponder(cancel)
         card = panel
+    }
+
+    private func presentCard(_ phase: String, reusing: Bool,
+                             capture: () -> FocusReturn? = FocusReturn.capture, reveal: () -> Void) {
+        // AppKit can hide a retained panel. Only a new Stop gesture starts checking again.
+        guard !reusing || phase == "checking" else { return }
+        focusReturn = capture()
+        reveal()
     }
 }
 
@@ -467,6 +474,27 @@ control.sync {
 }
 #elseif MENU_PREVIEW
 private extension Accessory {
+    func checkReopening() -> Bool {
+        var reveals = 0
+        var returns: [String] = []
+        func present(_ phase: String, from app: String, reusing: Bool = true) {
+            presentCard(phase, reusing: reusing, capture: {
+                FocusReturn(helperActive: { true }, previousTerminated: { false },
+                            activate: { returns.append(app) })
+            }, reveal: { reveals += 1 })
+        }
+        present("checking", from: "Desktop", reusing: false)
+        present("work", from: "Other")
+        guard reveals == 1 else { return false }
+        present("checking", from: "Other")
+        print("panel reveals after second Stop=\(reveals)")
+        guard reveals == 2 && returns.isEmpty else { return false }
+        present("work", from: "Desktop")
+        present("changed", from: "Desktop")
+        dismiss()
+        return reveals == 2 && returns == ["Other"]
+    }
+
     func checkDismissal() -> Bool {
         var activations = 0
         var active = true
@@ -527,7 +555,7 @@ private func checkPresentation() throws -> Bool {
         print("\(language): \(observed ?? "missing")")
         if observed != title { valid = false }
     }
-    return accessory.checkDismissal() && valid
+    return accessory.checkDismissal() && accessory.checkReopening() && valid
 }
 exit(try checkPresentation() ? 0 : 1)
 #else

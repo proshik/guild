@@ -683,9 +683,34 @@ The isolated `just check` on `e83270a` passed: 3,745 passed, 0 failed and
 376 ignored across 28 suites. A separate strict Clippy run with the optional
 `native-policy-probe` feature reported two pre-existing lints in the automated
 preview path (`let_unit_value` and `needless_update`); that path was not edited.
-Native verification of focus return and the corrected preview's live statuses
-and bindings after Open remains outstanding, as do UI Open without Desktop,
-menu Stop with work, Cmd+Q and full visual comparison.
+
+### Native reopen and retained Stop panel (2026-12-27)
+
+In the isolated `0487801` trial the integration owner cancelled Cmd+Q, then
+quit through the equivalent menu command. With Never selected, `kqueue`
+confirmed 62.001 s without a Desktop or writer. Open Guild from the system
+menu started a new Desktop on the same boot. The server PID, IDE process
+and port, helper, Pi and Claude PIDs, both terminal generations and both
+conversation identities were unchanged. Both terminal areas matched pixel
+for pixel except for the cursors. Working and Waiting were visible and both
+bindings were on disk before quit.
+
+Stop listed working Pi first, then waiting Claude, with Cancel focused.
+Escape closed the panel. Desktop was frontmost on the first observation,
+but the helper was frontmost nine seconds later. The cause is unproven:
+the helper schedules no reactivation on dismissal and discards stale work
+replies. No change was made for that later observation.
+
+Switching applications while Stop was open hid the panel without destroying
+its window ID. AX and the on-screen window list no longer showed it. A new
+Stop selection succeeded and closed the menu but did not reveal the panel.
+The windowless Swift check reproduced one reveal for two explicit Stop
+selections. It now observes two. Each selection captures the current return
+target and requests fresh work. Asynchronous work and changed-list replies
+neither raise the retained panel nor replace that target. The check uses
+counters, not OS activation. Native confirmation of the repeat Stop fix,
+sustained focus after Escape, confirmed menu shutdown with live work and
+full visual comparison remain outstanding.
 
 ## Checks
 

@@ -6,7 +6,7 @@ private let args = CommandLine.arguments
 guard args.count == 4, UUID(uuidString: args[1]) != nil,
       let parent = Int32(args[3]), parent == getppid(),
       fcntl(0, F_SETFD, FD_CLOEXEC) == 0 else { exit(1) }
-#if !MENU_PREVIEW
+#if !MENU_PREVIEW && !MENU_CONTROL_TEST
 guard let session = CGSessionCopyCurrentDictionary() as? Object,
       session[kCGSessionLoginDoneKey as String] as? Bool == true else { exit(77) }
 #endif
@@ -34,10 +34,20 @@ private func request(_ op: String, _ params: Object = [:]) throws -> Object {
     bytes.append(10)
     try stream.write(contentsOf: bytes)
     var reply = Data()
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    // FileHandle can wait for the entire buffer on a persistent socket. Only LF ends a reply.
     while reply.last != 10 {
-        guard let part = try stream.read(upToCount: 8192), !part.isEmpty,
-              reply.count + part.count <= 262144 else { throw CocoaError(.fileReadUnknown) }
-        reply.append(part)
+        let count = Darwin.recv(stream.fileDescriptor, &buffer, buffer.count, 0)
+        if count < 0 && errno == EINTR { continue }
+        guard count > 0 else { throw CocoaError(.fileReadUnknown) }
+        let part = buffer.prefix(count)
+        let framedSize = reply.count + count + (part.last == 10 ? 0 : 1)
+        guard framedSize <= 256 * 1024, !part.dropLast().contains(10) else {
+            // One request is outstanding. A trailing fragment cannot belong to the next reply.
+            shutdown(stream.fileDescriptor, SHUT_RDWR)
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        reply.append(contentsOf: part)
     }
     guard let result = try JSONSerialization.jsonObject(with: reply) as? Object else {
         throw CocoaError(.fileReadCorruptFile)
@@ -397,7 +407,28 @@ private final class Accessory: NSObject {
 }
 
 private let accessory = Accessory()
-#if MENU_PREVIEW
+#if MENU_CONTROL_TEST
+control.sync {
+    do {
+        if args[2] == "activate" {
+            try openGuild()
+        } else {
+            // Inspect the launch ticket without ever starting a window.
+            let open = try request("open")
+            guard open["status"] as? String == "launch", let token = open["token"] as? String,
+                  try request("check", ["token": token])["status"] as? String == "pending" else { exit(2) }
+        }
+        let work = try request("work")
+        guard work["status"] as? String == "work", let revision = work["revision"] as? NSNumber,
+              let rows = work["rows"] as? [Object], rows.isEmpty,
+              try request("stop", ["revision": revision])["status"] as? String == "stopping" else { exit(2) }
+        FileHandle.standardError.write(Data("menu control complete\n".utf8))
+        exit(0)
+    } catch {
+        exit(3)
+    }
+}
+#elseif MENU_PREVIEW
 private func checkPresentation() throws -> Bool {
     try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: state) }

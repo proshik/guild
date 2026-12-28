@@ -945,7 +945,9 @@ fn reuse_still_requires_current_trusted_signature_keys() {
 fn gh_throttle_after_anonymous_throttle_never_loops() {
     let fake = fake_gh(b"", false);
     std::fs::write(fake.path().join("gh.sh"), "#!/bin/sh\necho call >> \"$(dirname \"$0\")/calls\"\nprintf 'HTTP/2.0 429 Too Many Requests\\r\\nRetry-After: 3600\\r\\n\\r\\n'\nexit 1\n").unwrap();
-    let (origin, requests, thread) = server_status(vec![(429, vec![])]);
+    // Even an authenticated response with a shorter reset cannot lift the original limit.
+    let (origin, requests, thread) =
+        server_status_with_headers(vec![(429, vec![], "Retry-After: 7200\r\n")]);
     let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
     provider.origin = origin;
     provider.gh_override = Some(fake.path().join("gh"));
@@ -954,7 +956,7 @@ fn gh_throttle_after_anonymous_throttle_never_loops() {
         .unwrap()
         .as_secs();
     assert!(
-        matches!(provider.discover(Channel::Stable, &AtomicBool::new(false)), Err(Error::RateLimited(at)) if at >= before + 3600)
+        matches!(provider.discover(Channel::Stable, &AtomicBool::new(false)), Err(Error::RateLimited(at)) if at >= before + 7200)
     );
     thread.join().unwrap();
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -1140,7 +1142,12 @@ printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]'
 "#,
     )
     .unwrap();
-    let (origin, requests, thread) = server_status(vec![(429, vec![])]);
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (origin, requests, thread) =
+        server_status_with_headers(vec![(429, vec![], "Retry-After: 7200\r\n")]);
     let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
     provider.origin = origin;
     provider.gh_override = Some(fake.path().join("gh"));
@@ -1154,7 +1161,10 @@ printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]'
         .err()
         .unwrap();
     thread.join().unwrap();
-    assert_eq!(error, Error::Timeout);
+    assert!(
+        matches!(error, Error::RateLimited(at) if at >= before + 7200),
+        "{error:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(6),
         "transport switch must not reset discovery deadline"
@@ -1283,6 +1293,26 @@ esac
         assert!(requests[1].contains("/releases/assets/10 "));
         assert!(requests[2].contains("/releases/assets/11 "));
     }
+}
+
+#[test]
+fn asset_fallback_cannot_shorten_a_known_throttle() {
+    let fake = fake_gh(b"", false);
+    std::fs::write(fake.path().join("gh.sh"), "#!/bin/sh\nsleep 10\n").unwrap();
+    let (origin, requests, thread) =
+        server_status_with_headers(vec![(429, vec![], "X-RateLimit-Reset: 4070908800\r\n")]);
+    let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
+    provider.origin = origin;
+    provider.gh_override = Some(fake.path().join("gh"));
+    let result = provider.asset(
+        10,
+        4096,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(1),
+    );
+    thread.join().unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(result, Err(Error::RateLimited(4_070_908_800)));
 }
 
 #[test]

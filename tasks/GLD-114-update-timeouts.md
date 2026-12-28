@@ -122,6 +122,18 @@ The optional strict `native-preview` lint also reported an unused `resource_prob
 
 The final isolated `just check` passed formatting, workspace Clippy with warnings denied, dependency boundaries and the four-thread workspace suite, including the previously intermittent tests. The desktop ran 1,187 unit and 1,566 integration tests successfully. The final native comparison covered 18 frames across 15 scenarios. Task metadata and changed paths matched, and `git diff --check` passed.
 
+### Code review 1/2 — corrections on `de937db`
+
+All eight reports reproduced. A redirected staging alias created a directory inside an app, and an occupied installation could be restaged. Check bundle ancestry before the producer lock and after resolution; hold the existing installation fence through replacement. This protects cooperating holders, not arbitrary processes that take no lock. Normal restaging remains supported. Permission denial on either completion file is now distinct from malformed metadata and a changed build, including at final copy.
+
+`ureq` 3.4.2 passes a pre-DNS start into proxy TCP. A controlled clock showed that a 5 s lookup and 6.7 s first attempt exhausted a fresh 10 s cap. Start TCP at the connector clock, still bounded by the absolute deadline. Loopback listing and asset requests lost their anonymous reset when `gh` timed out; retain the longer reset on failed fallback, not on success, cancellation or verification failure.
+
+The isolated Root reproduced stale Local consent, both explicit outcomes reverting to Ready on poll, a hidden explicit replacement download and lost keyboard focus in both Settings hosts. A failed poll revokes the original ticket through deferred shutdown. Remember the last Local observation without granting installation authority; a different publication still surfaces. Follow an explicitly started Remote replacement through verification and readiness. Share the primary focus handle, not the pressed element ID.
+
+The isolated preview covered eight frames: an unordered development build downloading at 64%, keyboard category changes, verification, Escape, readiness, Enter cancellation and a real permission-denied marker with the permissions remedy. No activation or OS input. Both Settings hosts exercised Tab and full Enter gestures in the Root test.
+
+The first checks caught a non-octal test mode and an overly broad throttle mapping. Restrict that mapping to transport/access failures and shorter throttles; the ten-page limit remains `Limit`. The corrected isolated `just check` passed formatting, strict Clippy, dependency boundaries, all updater tests and desktop (1,189 unit / 1,566 integration). No single full run was green: `grace_shutdown_kills_a_hup_resistant_job_in_the_leaders_group` returned Busy once, then passed alone and in the four-thread server suite. `history::opencode_s_own_exit_does_not_wait_for_what_it_left_running` took 3.165 s and 3.224 s against 3 s with four threads, passing alone and in the complete serial session and terminal run (681 session integration and 116 terminal tests passed). Remaining doc tests passed. Neither unrelated test nor its timing was changed.
+
 ## Limits / non-goals
 
 Only the assigned worktree and local commits after plan review. No other agents, provider calls, real credentials, user state, installed app, focus changes, installation, restart, publication, integration or cleanup. No redesign, new update service, automatic source switching, automatic install, change to trust policy or unrelated client/recipe changes. The integration owner handles independent reviews, Penpot changes and integration.

@@ -214,6 +214,7 @@ impl Root {
         self.update.inspecting = false;
         self.update.displayed_preferences = value;
         self.update.manual_choice = None;
+        self.update.local_observation = None;
         self.update_settings.discard_directory();
         self.update.stage_command = None;
         self.update.stage_probe = None;
@@ -355,19 +356,18 @@ impl Root {
                             .looked
                             .is_none_or(|last| last.elapsed() >= LOOK_EVERY) =>
                     {
-                        if let Some(ticket) = self.update.ticket.clone() {
-                            if self
-                                .update
-                                .runtime
-                                .as_ref()
-                                .unwrap()
-                                .background(|| Request::PollLocal(ticket))
-                                .is_some()
-                            {
-                                self.update.looked = Some(Instant::now());
-                            }
-                        } else {
-                            self.start_check(false, cx);
+                        let ticket = self.update.ticket.clone();
+                        let selection = self.update.selection.as_mut().unwrap();
+                        let runtime = self.update.runtime.as_ref().unwrap();
+                        if runtime
+                            .background(|| {
+                                Request::PollLocal(
+                                    ticket.unwrap_or_else(|| selection.gate_mut().begin().unwrap()),
+                                )
+                            })
+                            .is_some()
+                        {
+                            self.update.looked = Some(Instant::now());
                         }
                     }
                     Source::Remote
@@ -444,7 +444,36 @@ impl Root {
         self.update.explicit = true;
         self.update.looked = Some(Instant::now());
     }
+    // Keep the last observation across Check and cancellation, never its install authority.
+    fn keep_local_outcome(&mut self, event: &Event) -> bool {
+        if event.ticket().preferences().source != Source::Local {
+            return false;
+        }
+        let u = &mut self.update;
+        let keep = u.cancelled || (u.stage == Stage::Install && u.error.is_some());
+        let observation = match event {
+            Event::Unchanged { .. } => return keep,
+            Event::Checked {
+                ready: Some(id), ..
+            } => Ok(id.clone()),
+            Event::Failed {
+                stage: Stage::Check,
+                error,
+                ..
+            } => Err(error.clone()),
+            _ => return false,
+        };
+        let unchanged = u
+            .local_observation
+            .as_ref()
+            .is_none_or(|old| old == &observation);
+        u.local_observation = Some(observation);
+        keep && unchanged
+    }
     fn settle_source_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        if self.keep_local_outcome(&event) {
+            return;
+        }
         match event {
             Event::Inspected { receipt, .. } => {
                 self.update.inspected = true;
@@ -611,6 +640,12 @@ impl Root {
             Event::Failed { error, stage, .. } => {
                 self.update.stage = stage;
                 if stage == Stage::Check && !self.update.checking {
+                    // A poll can finish behind either confirmation sheet. Even a later
+                    // reappearance of the same build requires fresh consent.
+                    if self.update.ready {
+                        self.update.selection.as_mut().unwrap().gate_mut().cancel();
+                        self.clear_source_candidate();
+                    }
                     self.update.explicit = false;
                     self.update.cancelled = false;
                 }
@@ -758,7 +793,16 @@ impl Root {
             transfer: meter,
             show_title: !matches!(phase, Phase::Blocked | Phase::Cancelled(_))
                 && (u.staged.is_some()
-                    || (u.explicit && matches!(phase, Phase::Failed(_) | Phase::Unverified))),
+                    || (u.explicit
+                        && (u.downloading
+                            || matches!(
+                                phase,
+                                Phase::Ready
+                                    | Phase::Unsaved
+                                    | Phase::Installing
+                                    | Phase::Failed(_)
+                                    | Phase::Unverified
+                            )))),
         }
     }
     pub(crate) fn activate_update(
@@ -1026,7 +1070,7 @@ impl Root {
                 let _ = cx.update(|window, cx| {
                     root.update(cx, |root, cx| {
                         root.asking = false;
-                        if answer == Ok(0) && root.source_pins(&ticket, &identity) {
+                        if answer == Ok(0) {
                             root.ask_source_shutdown(ticket, identity, window, cx);
                         }
                         cx.notify();
@@ -1042,7 +1086,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.source_pins(&ticket, &identity) {
+        if !self.update.ready || !self.source_pins(&ticket, &identity) {
             return;
         }
         let root = cx.weak_entity();
@@ -1063,7 +1107,7 @@ impl Root {
         identity: Identity,
         cx: &mut Context<Self>,
     ) {
-        if !self.source_pins(&confirmation, &identity) {
+        if !self.update.ready || !self.source_pins(&confirmation, &identity) {
             return;
         }
         let Some(root) = self
@@ -1241,7 +1285,8 @@ impl Root {
             .tag
             .as_ref()
             .map(|_| guild_session::update::Channel::Nightly);
-        installed.revision_order = Some(50);
+        // Exercise explicit downloads from an unordered development build.
+        installed.revision_order = matches!(scenario, "current" | "available").then_some(50);
         self.set_running_update_info(Some(installed.clone()));
         if scenario == "local" {
             cx.notify();
@@ -1376,9 +1421,11 @@ impl Root {
                 _ => None,
             };
             self.update.ready = matches!(scenario, "ready" | "unsaved");
+            if self.update.ready {
+                self.update.stage = Stage::Cache;
+            }
             if scenario == "unsaved" {
                 self.update.warning = Some(Error::Storage);
-                self.update.stage = Stage::Cache;
             }
         }
         self.open_settings_at(crate::view::settings::Section::Updates, cx);

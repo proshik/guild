@@ -39,14 +39,17 @@ pub fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 /// Open a regular nonsymlink file without blocking on special-file open semantics.
 /// Byte limits remain the responsibility of the streaming reader.
 pub fn open_regular(path: &Path) -> Result<File, String> {
+    open_input(path).map_err(String::from)
+}
+fn open_input(path: &Path) -> Result<File, ValidationError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|_| "could not open regular update file")?;
+        .map_err(|e| ValidationError::input(e, "could not open regular update file"))?;
     if !file
         .metadata()
-        .map_err(|_| "could not inspect update file")?
+        .map_err(|e| ValidationError::input(e, "could not inspect update file"))?
         .is_file()
     {
         return Err("update input is not a regular file".into());
@@ -55,12 +58,15 @@ pub fn open_regular(path: &Path) -> Result<File, String> {
 }
 /// Read a bounded, regular, nonsymlink metadata file.
 pub fn read_small(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let mut f = open_regular(path)?;
+    read_metadata(path, limit).map_err(String::from)
+}
+fn read_metadata(path: &Path, limit: usize) -> Result<Vec<u8>, ValidationError> {
+    let mut f = open_input(path)?;
     let mut bytes = Vec::new();
     (&mut f)
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "could not read update metadata")?;
+        .map_err(|e| ValidationError::input(e, "could not read update metadata"))?;
     if bytes.len() > limit {
         return Err("update metadata exceeds size limit".into());
     }
@@ -130,22 +136,25 @@ pub fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<(u64, String), Stri
 }
 /// Read the embedded identity and require coherent legacy compatibility resources.
 pub fn info(app: &Path) -> Result<BuildInfo, String> {
+    embedded_info(app).map_err(String::from)
+}
+fn embedded_info(app: &Path) -> Result<BuildInfo, ValidationError> {
     let resources = app.join("Contents/Resources");
-    let bytes = read_small(&resources.join("build-info.json"), super::MAX_MANIFEST)?;
+    let bytes = read_metadata(&resources.join("build-info.json"), super::MAX_MANIFEST)?;
     let info: BuildInfo =
         serde_json::from_slice(&bytes).map_err(|_| "invalid embedded build identity")?;
     info.validate()?;
-    let commit = String::from_utf8(read_small(&resources.join("commit"), 1024)?)
+    let commit = String::from_utf8(read_metadata(&resources.join("commit"), 1024)?)
         .map_err(|_| "invalid commit resource")?;
     let mut lines = commit.lines();
     let first = lines.next().unwrap_or_default();
     let dirty = lines.any(|l| l.trim() == "dirty");
-    let built = String::from_utf8(read_small(&resources.join("built"), 64)?)
+    let built = String::from_utf8(read_metadata(&resources.join("built"), 64)?)
         .map_err(|_| "invalid build-time resource")?
         .trim()
         .parse::<u64>()
         .map_err(|_| "invalid build-time resource")?;
-    let tag = match read_small(&resources.join("tag"), 1024) {
+    let tag = match read_metadata(&resources.join("tag"), 1024) {
         Ok(v) => Some(
             String::from_utf8(v)
                 .map_err(|_| "invalid tag resource")?
@@ -162,13 +171,17 @@ pub fn info(app: &Path) -> Result<BuildInfo, String> {
 }
 /// A completed Local build; callers never infer completion from target output alone.
 pub fn local(directory: &Path) -> Result<(PathBuf, BuildInfo), String> {
-    let marker: Ready = serde_json::from_slice(&read_small(
+    local_for_update(directory).map_err(String::from)
+}
+/// Read the completion pair without losing file access errors needed by the updater.
+pub fn local_for_update(directory: &Path) -> Result<(PathBuf, BuildInfo), ValidationError> {
+    let marker: Ready = serde_json::from_slice(&read_metadata(
         &directory.join("guild-local-ready.json"),
         4096,
     )?)
     .map_err(|_| "invalid Local completion marker")?;
     let app = directory.join("Guild.app");
-    let build = info(&app)?;
+    let build = embedded_info(&app)?;
     if marker.schema != 1 || marker.build_id != build.build_id || marker.commit != build.commit {
         return Err("Local build is incomplete or being replaced".into());
     }
@@ -303,10 +316,7 @@ pub fn validate(
     expected: Option<&BuildInfo>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    validate_for_update(app, expected, cancel).map_err(|error| match error {
-        ValidationError::Incompatible(reason) => reason.into(),
-        ValidationError::Invalid(reason) => reason,
-    })
+    validate_for_update(app, expected, cancel).map_err(String::from)
 }
 
 /// Only a proven platform mismatch warrants suggesting a different Mac or OS.
@@ -314,8 +324,29 @@ pub fn validate(
 pub enum ValidationError {
     /// The executable architecture or minimum macOS excludes this machine.
     Incompatible(&'static str),
+    /// The OS denied access to a required file.
+    Unreadable(&'static str),
     /// Validation could not establish a usable, intact bundle.
     Invalid(String),
+}
+impl ValidationError {
+    fn input(error: std::io::Error, reason: &'static str) -> Self {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            Self::Unreadable(reason)
+        } else {
+            Self::Invalid(reason.into())
+        }
+    }
+}
+impl From<ValidationError> for String {
+    fn from(error: ValidationError) -> Self {
+        match error {
+            ValidationError::Unreadable(reason) | ValidationError::Incompatible(reason) => {
+                reason.into()
+            }
+            ValidationError::Invalid(reason) => reason,
+        }
+    }
 }
 impl From<String> for ValidationError {
     fn from(reason: String) -> Self {
@@ -339,7 +370,7 @@ pub fn validate_for_update(
         .canonicalize()
         .map_err(|_| "could not resolve update bundle")?;
     if let Some(expected) = expected
-        && &info(app)? != expected
+        && &embedded_info(app)? != expected
     {
         return Err("prepared copy has a different build identity".into());
     }
@@ -519,14 +550,16 @@ pub fn staging_ancestor(destination: &Path) -> Result<Option<PathBuf>, String> {
             }
         }
     }
-    if destination
-        .components()
-        .any(|p| p.as_os_str() == "Applications")
-        || existing
-            .as_ref()
-            .is_some_and(|p| p.components().any(|c| c.as_os_str() == "Applications"))
-    {
-        return Err("choose a staging directory outside Applications".into());
+    for path in std::iter::once(destination).chain(existing.as_deref()) {
+        if path.components().any(|p| p.as_os_str() == "Applications") {
+            return Err("choose a staging directory outside Applications".into());
+        }
+        if path.ancestors().any(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"app"))
+        }) {
+            return Err("choose a staging directory outside application bundles".into());
+        }
     }
     Ok(existing)
 }
@@ -544,6 +577,7 @@ struct Publication {
     marker: PathBuf,
     build: BuildInfo,
     published: bool,
+    _replacement: Option<super::installation::Replacement>,
     _lock: FileLock,
 }
 impl Publication {
@@ -554,12 +588,7 @@ impl Publication {
         let destination = destination
             .canonicalize()
             .map_err(|_| "could not resolve staging directory")?;
-        if destination
-            .components()
-            .any(|p| p.as_os_str() == "Applications")
-        {
-            return Err("choose a staging directory outside Applications".into());
-        }
+        staging_ancestor(&destination)?;
         let source = source
             .canonicalize()
             .map_err(|_| "could not resolve completed build")?;
@@ -614,6 +643,11 @@ impl Publication {
                 return Err("staged app may not be a symlink".into());
             }
         }
+        let replacement = app
+            .exists()
+            .then(|| super::installation::Replacement::acquire(&app))
+            .transpose()
+            .map_err(|blocked| blocked.to_string())?;
         let scratch = tempfile::Builder::new()
             .prefix(".guild-stage-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -629,6 +663,7 @@ impl Publication {
             marker,
             build,
             published: false,
+            _replacement: replacement,
             _lock: lock,
         })
     }
@@ -863,6 +898,40 @@ mod tests {
         let app = PathBuf::from(std::env::var_os("GUILD_TEST_BUNDLE").unwrap());
         validate(&app, Some(&info(&app).unwrap()), &AtomicBool::new(false)).unwrap();
     }
+    #[test]
+    fn staging_rechecks_a_redirected_folder_before_creating_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fixture(&root.path().join("source"), &"c".repeat(40));
+        let alias = root.path().join("alias");
+        symlink(root.path(), &alias).unwrap();
+        let destination = alias.join("future");
+        staging_ancestor(&destination).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(app.join("Contents/Resources"), &alias).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = stage(&app, &destination, &cancel);
+        assert!(
+            !destination.exists(),
+            "staging created a folder inside the app"
+        );
+        assert!(result.is_err());
+        assert!(stage(&app, &alias, &cancel).is_err());
+        assert!(!alias.join(".guild-stage.lock").exists());
+    }
+
+    #[test]
+    fn restaging_respects_the_installation_fence() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fixture(&root.path().join("source"), &"c".repeat(40));
+        let directory = root.path().join("stage");
+        let cancel = AtomicBool::new(false);
+        stage(&app, &directory, &cancel).unwrap();
+        let live = crate::update::installation::launch(&directory.join("Guild.app")).unwrap();
+        assert!(stage(&app, &directory, &cancel).is_err());
+        drop(live);
+        stage(&app, &directory, &cancel).unwrap();
+    }
+
     #[test]
     fn producer_b_cannot_publish_between_a_bundle_and_marker_even_through_alias() {
         let root = tempfile::tempdir().unwrap();

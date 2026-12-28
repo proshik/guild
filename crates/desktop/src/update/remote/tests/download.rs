@@ -587,6 +587,23 @@ fn untagged_local_requires_completion_and_legacy_nightly_is_an_explicit_distinct
         ..preferences
     };
     let dev = PreparedCandidate::local(&preferences, Path::new("/unused"), &cancel).unwrap();
+    let folder = preferences.local_directory.as_ref().unwrap();
+    for name in [
+        "guild-local-ready.json",
+        "Guild.app/Contents/Resources/build-info.json",
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = folder.join(name);
+        let permissions = path.metadata().unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let failure = PreparedCandidate::local(&preferences, folder, &cancel).err();
+        let prepare = dev
+            .prepare(&fixture.root.path().join("unreadable-copy"), &cancel)
+            .err();
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(failure, Some(Failure::Unreadable), "{name}");
+        assert_eq!(prepare, Some(Failure::Unreadable), "{name}");
+    }
     let prepared = dev
         .prepare(&fixture.root.path().join("dev-copy"), &cancel)
         .unwrap();

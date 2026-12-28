@@ -62,6 +62,8 @@ pub(crate) struct Update {
     ticket: Option<crate::update::control::Ticket>,
     candidates: Vec<crate::update::runtime::View>,
     selected: Option<crate::update::control::Identity>,
+    local_observation:
+        Option<Result<crate::update::control::Identity, crate::update::runtime::Failure>>,
     ready: bool,
     installing: bool,
     committed: bool,
@@ -135,6 +137,7 @@ impl Update {
             ticket: None,
             candidates: Vec::new(),
             selected: None,
+            local_observation: None,
             ready: false,
             installing: false,
             committed: false,

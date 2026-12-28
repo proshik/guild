@@ -46,6 +46,20 @@ pub enum Error {
     /// Enough space could not be reserved on the update filesystem.
     Space,
 }
+impl Error {
+    fn after_fallback(self, previous: &Self) -> Self {
+        match (previous, self) {
+            (Self::RateLimited(first), Self::RateLimited(second)) => {
+                Self::RateLimited((*first).max(second))
+            }
+            (
+                Self::RateLimited(reset),
+                Self::Access | Self::MissingGh | Self::Timeout | Self::Network,
+            ) => Self::RateLimited(*reset),
+            (_, error) => error,
+        }
+    }
+}
 /// Authenticated manifest pinned to exact release and asset identities.
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -235,11 +249,10 @@ impl Provider {
             Err(anonymous @ (Error::Access | Error::RateLimited(_))) => {
                 // Authenticated listings can include drafts, shifting every page.
                 // Discard the partial rows but retain each page's original deadline.
-                match list(ListingTransport::Authorized) {
+                match list(ListingTransport::Authorized)
+                    .map_err(|error| error.after_fallback(&anonymous))
+                {
                     Err(error @ (Error::Access | Error::MissingGh)) => {
-                        if matches!(anonymous, Error::RateLimited(_)) {
-                            return Err(anonymous);
-                        }
                         // Preserve public recovery from stale gh credentials. This
                         // final full anonymous pass cannot switch back to gh.
                         match list(ListingTransport::Anonymous) {
@@ -423,13 +436,9 @@ impl Provider {
         match self.http_stream(request, cancel, output, progress, &network) {
             Err(anonymous @ (Error::Access | Error::RateLimited(_))) => {
                 let result = self.gh_stream(request, cancel, output, progress, &network);
-                match result {
+                match result.map_err(|error| error.after_fallback(&anonymous)) {
                     Ok(count) => Ok(count),
                     Err(error @ (Error::Access | Error::MissingGh)) => {
-                        // An anonymous throttle cannot improve by immediately repeating it.
-                        if matches!(anonymous, Error::RateLimited(_)) {
-                            return Err(anonymous);
-                        }
                         output.restart().map_err(|_| Error::Storage)?;
                         progress(0);
                         match self.http_stream(request, cancel, output, progress, &network) {

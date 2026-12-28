@@ -259,6 +259,7 @@ fn update_error(error: &Failure, ui: crate::i18n::Ui) -> String {
         }
         Failure::Remote(remote::Error::Timeout) => Text::UpdaterTimeout,
         Failure::Unavailable | Failure::Internal => Text::UpdaterUnavailable,
+        Failure::Preparation(preparation::Failure::Unreadable) => Text::UpdaterUnreadableHelp,
         Failure::Preparation(preparation::Failure::Changed)
         | Failure::Transaction(transaction::Failure::Changed) => Text::UpdaterChanged,
         Failure::Remote(remote::Error::Network) => Text::UpdaterNetworkError,

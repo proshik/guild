@@ -19,6 +19,7 @@ pub(crate) struct Draft {
     category: Option<guild_session::changelog::Group>,
     notes_scroll: gpui::ScrollHandle,
     focus: std::cell::OnceCell<gpui::FocusHandle>,
+    action_focus: std::cell::OnceCell<gpui::FocusHandle>,
     directory: Option<String>,
     invalid: bool,
     picker: Option<gpui::Task<()>>,
@@ -481,6 +482,11 @@ impl Root {
                         target.control_id(id),
                         self.update_action_label(&status).into(),
                         false,
+                    )
+                    .track_focus(
+                        self.update_settings
+                            .action_focus
+                            .get_or_init(|| cx.focus_handle()),
                     )
                     .debug_selector(move || id.into())
                     .on_click(cx.listener(move |root, _, window, cx| {

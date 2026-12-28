@@ -86,6 +86,7 @@ impl Candidate {
             classify(
                 cancel,
                 match reason {
+                    bundle::ValidationError::Unreadable(_) => Failure::Unreadable,
                     bundle::ValidationError::Incompatible(_) => Failure::Incompatible,
                     bundle::ValidationError::Invalid(_) => Failure::Invalid,
                 },
@@ -180,9 +181,7 @@ impl Candidate {
         if let Origin::Local { .. } = &self.snapshot.identity.origin {
             let directory = self.source.parent().ok_or(Failure::Invalid)?;
             let current = match &self.snapshot.info {
-                Some(expected) => bundle::local(directory)
-                    .map(|(_, actual)| actual == *expected)
-                    .unwrap_or(false),
+                Some(expected) => completed_info(directory, Failure::Changed)? == *expected,
                 None => {
                     !present(&directory.join("guild-local-ready.json"))?
                         && !present(&self.source.join("Contents/Resources/build-info.json"))?
@@ -223,9 +222,10 @@ impl Candidate {
         // Completion must still identify the selected Local publication after copy.
         if let Some(expected) = &self.snapshot.info
             && matches!(&self.snapshot.identity.origin, Origin::Local { .. })
-            && bundle::local(self.source.parent().ok_or(Failure::Invalid)?)
-                .map(|(_, actual)| actual != *expected)
-                .unwrap_or(true)
+            && completed_info(
+                self.source.parent().ok_or(Failure::Invalid)?,
+                Failure::Changed,
+            )? != *expected
         {
             return Err(Failure::Changed);
         }
@@ -272,11 +272,17 @@ fn local_info(directory: &Path, app: &Path) -> Result<Option<BuildInfo>, Failure
     let embedded = present(&app.join("Contents/Resources/build-info.json"))?;
     match (marker, embedded) {
         (false, false) => Ok(None),
-        (true, true) => bundle::local(directory)
-            .map(|(_, info)| Some(info))
-            .map_err(|_| Failure::Invalid),
+        (true, true) => completed_info(directory, Failure::Invalid).map(Some),
         _ => Err(Failure::Incomplete),
     }
+}
+fn completed_info(directory: &Path, invalid: Failure) -> Result<BuildInfo, Failure> {
+    bundle::local_for_update(directory)
+        .map(|(_, info)| info)
+        .map_err(|error| match error {
+            bundle::ValidationError::Unreadable(_) => Failure::Unreadable,
+            _ => invalid,
+        })
 }
 fn present(path: &Path) -> Result<bool, Failure> {
     match fs::symlink_metadata(path) {

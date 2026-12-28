@@ -26,6 +26,20 @@ struct Limits {
     idle: Duration,
 }
 impl Limits {
+    fn tcp_details<'a>(
+        self,
+        details: &ConnectionDetails<'a>,
+    ) -> Result<ConnectionDetails<'a>, ureq::Error> {
+        Ok(ConnectionDetails {
+            addrs: details.addrs.clone(),
+            // CONNECT inherits the pre-DNS start, but TCP shares a fresh cap across addresses.
+            now: (details.current_time)(),
+            timeout: self.blocking(details.timeout)?,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+            ..*details
+        })
+    }
     // DNS (including proxy DNS), TCP connect and writes cannot be resumed.
     // ureq's timeout_connect would also shorten CONNECT and TLS reads.
     fn blocking(self, mut timeout: NextTimeout) -> Result<NextTimeout, ureq::Error> {
@@ -64,13 +78,7 @@ impl<T: Transport> Connector<T> for Limits {
         if let Some(tunnel) = chained {
             return Ok(Some(tunnel.boxed()));
         }
-        let socket = ConnectionDetails {
-            addrs: details.addrs.clone(),
-            timeout: self.blocking(details.timeout)?,
-            current_time: details.current_time.clone(),
-            run_connector: details.run_connector.clone(),
-            ..*details
-        };
+        let socket = self.tcp_details(details)?;
         let tcp = TcpConnector::default().connect(&socket, None::<()>)?;
         Ok(tcp.map(|tcp| {
             IdleTransport {
@@ -145,4 +153,46 @@ pub(super) fn agent(
             .chain(limits)
             .chain(RustlsConnector::default());
     Ok(ureq::Agent::with_parts(config, connector, limits))
+}
+
+#[test]
+fn proxy_dns_does_not_spend_the_tcp_backup_address_budget() {
+    use std::sync::Arc;
+    use ureq::unversioned::transport::time::Instant as Clock;
+    let resolved = Instant::now();
+    let limits = Limits {
+        deadline: resolved + Duration::from_secs(60),
+        idle: super::IDLE_TIMEOUT,
+    };
+    let details = ConnectionDetails {
+        uri: &"http://localhost:8080".parse().unwrap(),
+        config: &ureq::Agent::config_builder().build(),
+        request_level: false,
+        resolver: &limits,
+        addrs: {
+            let mut addrs = limits.empty();
+            addrs.push("[::1]:8080".parse().unwrap());
+            addrs.push("127.0.0.1:8080".parse().unwrap());
+            addrs
+        },
+        now: Clock::Exact(resolved - Duration::from_secs(5)),
+        current_time: Arc::new(move || Clock::Exact(resolved)),
+        run_connector: Arc::new(|_| unreachable!()),
+        timeout: NextTimeout {
+            after: Duration::from_secs(60).into(),
+            reason: ureq::Timeout::Global,
+        },
+    };
+    CANCEL.set(&AtomicBool::new(false), || {
+        let tcp = limits.tcp_details(&details).unwrap();
+        // ureq splits two addresses 2:1 and checks the overall end after a timeout.
+        assert!(tcp.now + tcp.timeout.after > Clock::Exact(resolved + Duration::from_millis(6700)));
+        assert_eq!(*tcp.timeout.after, BLOCKING_TIMEOUT);
+        let short = Limits {
+            deadline: resolved + Duration::from_secs(3),
+            ..limits
+        };
+        let tcp = short.tcp_details(&details).unwrap();
+        assert!(tcp.now + tcp.timeout.after <= Clock::Exact(short.deadline));
+    });
 }

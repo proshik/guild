@@ -39,6 +39,56 @@ fn settled(root: &Entity<Root>, cx: &mut VisualTestContext) {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+fn enter(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+fn keyboard_primary(cx: &mut VisualTestContext) -> bool {
+    let details = cx.debug_bounds("update-details-toggle").unwrap().center();
+    cx.simulate_click(details, Default::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-tab shift-tab tab");
+    cx.run_until_parked();
+    let focus = cx.update(|window, cx| window.focused(cx).unwrap());
+    enter(cx);
+    assert!(cx.debug_bounds("update-cancel").is_some());
+    let retained = cx.update(|window, _| focus.is_focused(window));
+    enter(cx);
+    let cancelled = cx.debug_bounds("update-check").is_some();
+    let details = cx.debug_bounds("update-details-toggle").unwrap().center();
+    cx.simulate_click(details, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-technical-details").is_none());
+    retained && cancelled
+}
+
+fn due_local_poll(root: &Entity<Root>, cx: &mut VisualTestContext) -> Phase {
+    root.update(cx, |root, cx| {
+        root.update.looked = None;
+        root.poll_update(cx);
+    });
+    let limit = Instant::now() + Duration::from_secs(5);
+    loop {
+        let completed = root.read_with(cx, |root, _| {
+            root.update.looked.is_some() && root.update.runtime.as_ref().unwrap().idle()
+        });
+        root.update(cx, |root, cx| root.poll_update(cx));
+        if completed && !root.read_with(cx, |root, _| root.update_checking()) {
+            return root.read_with(cx, |root, _| root.update_presentation().target.phase);
+        }
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[gpui::test]
 #[ignore = "run through isolated_root_update_preferences"]
 fn real_root_update_preferences(cx: &mut TestAppContext) {
@@ -80,6 +130,12 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
     assert!(tab_cx.debug_bounds("setting-update-source").is_some());
     assert!(tab_cx.debug_bounds("setting-update-channel").is_some());
     assert!(tab_cx.debug_bounds("update-directory-field").is_none());
+    tab.update(tab_cx, |root, cx| root.cancel_update(cx));
+    tab_cx.run_until_parked();
+    assert!(
+        keyboard_primary(tab_cx),
+        "Check must retain focus on Cancel"
+    );
     let finish = tab.update(tab_cx, |root, cx| root.finish_update(cx));
     tab_cx.foreground_executor().block_test(finish);
     let mut made = None;
@@ -375,6 +431,23 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         assert_eq!(status.target.action, Action::Install);
         root.clear_source_candidate();
     });
+    root.update(cx, |root, cx| {
+        root.update.bundle = Some(state.join("diagnostic.app"));
+        let ticket = root
+            .update
+            .selection
+            .as_mut()
+            .unwrap()
+            .gate_mut()
+            .begin()
+            .unwrap();
+        assert!(root.accept_source_view(&ticket, views[0].clone()));
+        root.update.candidates = views.to_vec();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(keyboard_primary(cx), "Download must retain focus on Cancel");
+    root.update(cx, |root, _| root.clear_source_candidate());
     // The card discloses notes and technical details independently.
     root.update(cx, |root, cx| {
         let mut view = views[0].clone();
@@ -423,26 +496,42 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         }
     }
     let press = cx.debug_bounds("update-cancel").unwrap().center();
-    cx.simulate_mouse_down(press, gpui::MouseButton::Left, Default::default());
-    root.update(cx, |root, cx| {
-        let ticket = root
-            .update
-            .selection
-            .as_mut()
-            .unwrap()
-            .gate_mut()
-            .begin()
-            .unwrap();
-        assert!(root.accept_source_view(&ticket, root.update.candidates[0].clone()));
-        cx.notify();
-    });
-    cx.run_until_parked();
-    cx.simulate_mouse_up(press, gpui::MouseButton::Left, Default::default());
-    cx.run_until_parked();
-    assert!(
-        root.read_with(cx, |root, _| root.update_downloading()),
-        "a press on the previous ticket must not cancel the next one"
-    );
+    for keyboard in [false, true] {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        if keyboard {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+        } else {
+            cx.simulate_mouse_down(press, gpui::MouseButton::Left, Default::default());
+        }
+        root.update(cx, |root, cx| {
+            let ticket = root
+                .update
+                .selection
+                .as_mut()
+                .unwrap()
+                .gate_mut()
+                .begin()
+                .unwrap();
+            assert!(root.accept_source_view(&ticket, root.update.candidates[0].clone()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        if keyboard {
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        } else {
+            cx.simulate_mouse_up(press, gpui::MouseButton::Left, Default::default());
+        }
+        cx.run_until_parked();
+        assert!(
+            root.read_with(cx, |root, _| root.update_downloading()),
+            "a press on the previous ticket must not cancel the next one"
+        );
+    }
     root.update(cx, |root, cx| {
         root.update.downloading = false;
         root.update.progress = None;
@@ -559,7 +648,43 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             "selecting the exact installed dev build cannot establish global currency among incomparable commits"
         );
     }
-    root.update(cx, |root, _| {
+    root.update_in(cx, |root, window, cx| {
+        use crate::update::remote::Progress;
+        let check = root.update.ticket.clone().unwrap();
+        assert!(root.accept_source_view(&check, remote.clone()));
+        assert!(root.notes_offer().is_none());
+        root.apply_source_update(false, window, cx);
+        let ticket = root.update.ticket.clone().unwrap();
+        let preparing = root.notes_offer().expect("explicit replacement download");
+        for progress in [
+            Progress::Downloading {
+                bytes: 24_956_109,
+                total: 38_904_951,
+            },
+            Progress::Verifying,
+        ] {
+            root.settle_source_event(
+                Event::Progress {
+                    ticket: ticket.clone(),
+                    progress,
+                },
+                cx,
+            );
+            assert!(root.notes_offer().is_some());
+            assert!(!root.apply_notes_offer(&preparing, window, cx));
+            assert_eq!(root.update.ticket.as_ref(), Some(&ticket));
+            assert!(root.update_downloading());
+        }
+        root.settle_source_event(
+            Event::Downloaded {
+                ticket,
+                candidate: Box::new(remote.clone()),
+            },
+            cx,
+        );
+        assert!(root.notes_offer().is_some());
+        assert_eq!(root.update_presentation().target.action, Action::Install);
+        root.update.bundle = None;
         root.set_running_update_info(None);
         root.clear_source_candidate();
     });
@@ -634,15 +759,20 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
     let directory = desired.local_directory.as_ref().unwrap();
     let parked = state.join("parked completed builds");
     std::fs::rename(directory, &parked).unwrap();
-    root.update(cx, |root, _| {
+    let (confirmation, confirmed) = root.update_in(cx, |root, window, cx| {
+        let ticket = root.update.ticket.clone().unwrap();
+        let identity = root.update.selected.clone().unwrap();
         root.update
             .runtime
             .as_ref()
             .unwrap()
-            .submit(crate::update::runtime::Request::PollLocal(
-                root.update.ticket.clone().unwrap(),
-            ));
+            .submit(Request::PollLocal(ticket.clone()));
+        root.update.bundle = Some(native_app.clone());
+        root.apply_source_update(false, window, cx);
+        (ticket, identity)
     });
+    cx.run_until_parked();
+    assert!(cx.pending_prompt().is_some());
     let deadline = Instant::now() + Duration::from_secs(5);
     while !root.read_with(cx, |root, _| root.update_failure().is_some()) {
         root.update(cx, |root, cx| root.poll_update(cx));
@@ -650,14 +780,14 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(5));
     }
     std::fs::rename(&parked, directory).unwrap();
+    cx.simulate_prompt_answer("Replace and Restart");
+    cx.run_until_parked();
     root.update(cx, |root, _| {
-        root.update
-            .runtime
-            .as_ref()
-            .unwrap()
-            .submit(crate::update::runtime::Request::PollLocal(
-                root.update.ticket.clone().unwrap(),
-            ));
+        assert!(
+            !root.update_installing(),
+            "a failed poll must revoke the open prompt"
+        );
+        root.update.looked = None;
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     while !root.read_with(cx, |root, _| root.update_download_ready()) {
@@ -669,11 +799,42 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         root.read_with(cx, |root, _| root.update_failure().is_none()),
         "successful Local poll must clear the preceding error"
     );
-    // A terminal receipt can be sampled before its active pointer is retired.
-    // Re-read it after helper cleanup instead of permanently blocking the GUI.
+    root.update(cx, |root, cx| {
+        root.begin_source_prepare(confirmation, confirmed, cx);
+        assert!(
+            !root.update_installing(),
+            "deferred shutdown cannot reuse revoked consent"
+        );
+        let ticket = root.update.ticket.clone().unwrap();
+        root.update.installing = true;
+        root.update.explicit = true;
+        root.settle_source_event(
+            Event::Failed {
+                ticket,
+                stage: Stage::Install,
+                error: runtime::Failure::Preparation(crate::update::preparation::Failure::Storage),
+            },
+            cx,
+        );
+    });
+    assert_eq!(due_local_poll(&root, cx), Phase::Failed(Stage::Install));
+    root.update(cx, |root, cx| {
+        root.check_source_update(cx);
+        assert!(root.update_checking());
+        root.cancel_update(cx);
+    });
+    assert_eq!(due_local_poll(&root, cx), Phase::Cancelled(Stage::Check));
     let transient = crate::update::remote::tests::native_bundle_fixture();
     let input = transient.path().join("Guild.app");
     let info = guild_session::update::bundle::info(&input).unwrap();
+    guild_session::update::bundle::stage(&input, directory, &AtomicBool::new(false)).unwrap();
+    assert_eq!(due_local_poll(&root, cx), Phase::Ready);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.selected_update().unwrap().info.clone()),
+        Some(info.clone())
+    );
+    // A terminal receipt can be sampled before its active pointer is retired.
+    // Re-read it after helper cleanup instead of permanently blocking the GUI.
     let identity = crate::update::control::Identity {
         artifact: crate::update::control::Artifact::Build(info.build_id),
         origin: crate::update::control::Origin::Local {
@@ -754,11 +915,8 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         assert!(!root.update_checking());
     });
     settled(&root, cx);
+    assert_eq!(due_local_poll(&root, cx), Phase::Failed(Stage::Install));
     root.update(cx, |root, cx| {
-        assert_eq!(
-            root.update_presentation().target.phase,
-            Phase::Failed(Stage::Install)
-        );
         assert!(!root.update_download_ready());
         root.update.journal_started = true;
         root.update.installing = true;
@@ -1006,7 +1164,7 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         root.settings.language = guild_session::Language::English
     });
 
-    let mut conflicting = guild_session::update::bundle::info(&native_app).unwrap();
+    let mut conflicting = guild_session::update::bundle::local(directory).unwrap().1;
     conflicting.built += 1;
     root.update(cx, |root, cx| {
         root.set_running_update_info(Some(conflicting));

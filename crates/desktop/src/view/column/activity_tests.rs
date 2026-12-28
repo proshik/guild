@@ -24,7 +24,11 @@ impl Render for ActivityRow {
                         crate::view::controls::tab_navigation(event, window, cx);
                     }
                 }))
-                .child(root.render_row(self.workspace, &self.row, cx))
+                .child(root.render_row(
+                    &super::ColumnPage::new(root, self.workspace, &root.column_index()),
+                    &self.row,
+                    cx,
+                ))
                 .child(gpui_component::input::Input::new(&input))
                 .children(root.render_context_menu(cx))
         })
@@ -296,10 +300,21 @@ impl Render for BackgroundActivity {
                 BackgroundSurface::Tabs(_) => root.render_tabs(root.focused_area(), cx),
                 BackgroundSurface::Sessions(_) => root.render_session_list(self.workspace, cx),
                 BackgroundSurface::Row => root
-                    .render_row(self.workspace, &self.group.rows[0], cx)
+                    .render_row(
+                        &super::ColumnPage::new(root, self.workspace, &root.column_index()),
+                        &self.group.rows[0],
+                        cx,
+                    )
                     .into_any_element(),
                 BackgroundSurface::Group => root
-                    .render_group(self.workspace, &self.group, None, false, false, cx)
+                    .render_group(
+                        &super::ColumnPage::new(root, self.workspace, &root.column_index()),
+                        &self.group,
+                        None,
+                        false,
+                        false,
+                        cx,
+                    )
                     .into_any_element(),
                 BackgroundSurface::Workspace => {
                     root.render_workspace_switcher(cx).into_any_element()

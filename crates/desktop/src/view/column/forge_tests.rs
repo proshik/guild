@@ -21,7 +21,11 @@ impl Render for Host {
                 .w(px(232.))
                 .flex()
                 .flex_col()
-                .child(root.render_row(self.workspace, &self.row, cx))
+                .child(root.render_row(
+                    &super::ColumnPage::new(root, self.workspace, &root.column_index()),
+                    &self.row,
+                    cx,
+                ))
                 .children(root.render_merge_request_status())
         })
     }

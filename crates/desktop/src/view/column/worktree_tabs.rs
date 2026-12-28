@@ -43,17 +43,26 @@ pub(super) fn list_height(count: usize) -> f32 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TAB_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Root {
     /// The opened worktree's tabs as the column lists them; nothing for an
     /// unopened worktree, which has no tabs.
     pub(super) fn worktree_tab_rows(
         &self,
-        workspace: WorkspaceId,
+        page: &super::ColumnPage<'_>,
         row: &Row,
         cx: &Context<Root>,
     ) -> Vec<ColumnTab> {
+        #[cfg(test)]
+        TAB_BUILDS.with(|n| n.set(n.get() + 1));
         match row {
-            Row::Opened { project, .. } => self.column_tabs(workspace, *project, cx),
+            Row::Opened { project, .. } => {
+                self.column_tabs(page.index, page.workspace, *project, cx)
+            }
             Row::Unopened { .. } => Vec::new(),
         }
     }
@@ -62,18 +71,19 @@ impl Root {
     /// the list is collapsed.
     pub(super) fn with_worktree_tabs(
         &self,
-        workspace: WorkspaceId,
+        page: &super::ColumnPage<'_>,
         row: &Row,
         element: impl IntoElement,
         cx: &mut Context<Root>,
     ) -> gpui::Div {
+        let workspace = page.workspace;
         let folded = self
             .column_row_path(row)
-            .is_some_and(|path| self.desk.worktree_tabs_folded(workspace, &path));
+            .is_some_and(|path| !page.unfolded.contains(path.as_path()));
         let tabs = if folded {
             Vec::new()
         } else {
-            self.worktree_tab_rows(workspace, row, cx)
+            self.worktree_tab_rows(page, row, cx)
         };
         let count = tabs.len();
         let line = rgb(self.theme.surface.divider);
@@ -117,16 +127,17 @@ impl Root {
     /// the panel is that row's own fill and showed nothing.
     pub(super) fn worktree_tabs_toggle(
         &self,
-        workspace: WorkspaceId,
+        page: &super::ColumnPage<'_>,
         path: Option<std::path::PathBuf>,
         count: usize,
         hovered: bool,
         ground: gpui::Rgba,
         cx: &mut Context<Root>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
+        let workspace = page.workspace;
         let path = path.filter(|_| count > 0)?;
         let theme = self.theme;
-        let folded = self.desk.worktree_tabs_folded(workspace, &path);
+        let folded = !page.unfolded.contains(path.as_path());
         let key = path.display().to_string();
         Some(
             div()
@@ -239,7 +250,7 @@ impl Root {
                             root.hovered_column_tab = None;
                         }
                         if root.hovered_column_tab != was {
-                            cx.notify();
+                            root.notify_column_frame(cx);
                         }
                     }))
                     .when(tab.front, |card| {

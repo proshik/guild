@@ -668,22 +668,55 @@ fn column_spacers_count_the_tabs_a_row_lists(cx: &mut TestAppContext) {
     });
     f.cx.run_until_parked();
     f.root.update(f.cx, |r, cx| {
-        let counts = r.column_tab_counts();
-        for project in &mains {
+        let counts = r.column_index();
+        for (i, project) in mains.iter().enumerate() {
             let seat = Seat {
                 workspace,
                 project: *project,
             };
+            assert_eq!(counts.count(seat), i % 3);
             assert_eq!(
-                counts.get(&seat).copied().unwrap_or(0),
-                r.column_tabs(workspace, *project, cx).len(),
+                counts.count(seat),
+                r.column_tabs(&counts, workspace, *project, cx).len(),
                 "one walk counts what each row lists"
             );
         }
     });
     // The lists drawn open: their heights, counted, keep spacers whole.
+    let tabs = f.root.read_with(f.cx, |r, _| r.tabs.len());
+    crate::view::region::forget_renders();
+    crate::root::column::TAB_CHECKS.set(0);
     redraw(&mut f);
+    let drawings = crate::view::region::rendered_parts()
+        .into_iter()
+        .filter(|part| *part == crate::view::region::Part::Column)
+        .count();
+    assert!(drawings > 0);
+    assert!(
+        crate::root::column::TAB_CHECKS.get() <= tabs * drawings,
+        "visible rows reclassified already counted tabs"
+    );
     assert_whole(&mut f);
+    f.root.update(f.cx, |r, cx| {
+        for project in &mains {
+            let path = r.desk.project(*project).unwrap().path.clone();
+            r.desk.toggle_worktree_tabs(workspace, &path);
+        }
+        cx.notify();
+    });
+    f.cx.run_until_parked();
+    let at = list(&mut f).center();
+    super::worktree_tabs::TAB_BUILDS.set(0);
+    crate::view::region::forget_renders();
+    wheel(&mut f, at, -24.);
+    let parts = crate::view::region::rendered_parts();
+    assert!(parts.contains(&crate::view::region::Part::Column));
+    assert_eq!(
+        super::worktree_tabs::TAB_BUILDS.get(),
+        0,
+        "folded scroll built lists: {parts:?}, {} root renders",
+        crate::view::region::root_renders()
+    );
 }
 
 fn wheel(f: &mut Fixture<'_>, at: gpui::Point<gpui::Pixels>, dy: f32) {

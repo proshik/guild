@@ -405,7 +405,7 @@ impl Root {
             crate::swipe::Motion::Follow(offset) => {
                 self.workspace_swipe_landing = self.workspace_swipe_landing.wrapping_add(1);
                 self.workspace_swipe_offset = offset;
-                self.notify_swipe_frame(cx);
+                self.notify_column_frame(cx);
             }
             crate::swipe::Motion::Land { to, from } => {
                 self.land_workspace_swipe(to, from, cx);
@@ -413,14 +413,14 @@ impl Root {
         }
     }
 
-    /// Redraw the swipe's pages without rebuilding the window: the offset is
+    /// Redraw the pages without rebuilding the docks: swipe and hover are
     /// the column region's to draw, so the region is what gets notified. The
     /// root still renders — GPUI dirties every view above a notifying one —
     /// but the docks, which observe the root, replay their caches instead of
     /// rebuilding on every frame of a swipe. A folded column is drawn inline
     /// by the root, not through the region — the region entry outlives the
     /// fold — so the root's own notify is what repaints it.
-    fn notify_swipe_frame(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn notify_column_frame(&mut self, cx: &mut Context<Self>) {
         let region = if self.settings.column_folded {
             None
         } else {
@@ -476,7 +476,7 @@ impl Root {
                         }
                         root.workspace_swipe_offset = 0.0;
                     }
-                    root.notify_swipe_frame(cx);
+                    root.notify_column_frame(cx);
                     true
                 });
                 if !matches!(alive, Ok(true)) {

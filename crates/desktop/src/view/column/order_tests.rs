@@ -1253,9 +1253,14 @@ impl Render for RenameHeader {
         self.root.update(cx, |root, cx| {
             let workspace = root.active_workspace;
             let group = root.column_groups_for(workspace).remove(0);
-            div()
-                .w(px(420.))
-                .child(root.render_group(workspace, &group, None, false, false, cx))
+            div().w(px(420.)).child(root.render_group(
+                &super::ColumnPage::new(root, workspace, &root.column_index()),
+                &group,
+                None,
+                false,
+                false,
+                cx,
+            ))
         })
     }
 }
@@ -1513,11 +1518,26 @@ fn cached_column_hover_copy_pin_and_unpin_preserve_selection(cx: &mut TestAppCon
         window.focus(&focus, cx);
     });
     let prior_focus = cx.update(|window, cx| window.focused(cx));
+    root.update(cx, |r, cx| r.reveal_tool(guild_session::Tool::Output, cx));
+    cx.run_until_parked();
+    crate::view::region::forget_renders();
+    super::ACTION_BUILDS.set(0);
     let selector = Box::leak(row_key(workspace, &row).into_boxed_str());
     let bounds = cx.debug_bounds(selector).unwrap();
     let copy = gpui::point(bounds.right() - px(56.), bounds.top() + px(16.));
     cx.simulate_mouse_move(copy, gpui::MouseButton::Left, Default::default());
     cx.run_until_parked();
+    let parts = crate::view::region::rendered_parts();
+    assert!(
+        parts
+            .iter()
+            .all(|part| *part == crate::view::region::Part::Column),
+        "row hover rebuilt {parts:?}"
+    );
+    assert!(
+        super::ACTION_BUILDS.get() <= 3 * parts.len(),
+        "built hidden actions"
+    );
     let copy = cx
         .debug_bounds(Box::leak(
             format!("worktree-copy-{selector}").into_boxed_str(),
@@ -2122,8 +2142,16 @@ fn cached_column_visual_enabled_unopened_row(cx: &mut TestAppContext) {
     let root = fixture.root.clone();
     root.update(fixture.cx, |r, cx| {
         let groups = r.column_groups_for(r.active_workspace);
-        let mut opened = r.render_row(r.active_workspace, &groups[0].rows[0], cx);
-        let mut unopened = r.render_row(r.active_workspace, &groups[0].rows[1], cx);
+        let mut opened = r.render_row(
+            &super::ColumnPage::new(r, r.active_workspace, &r.column_index()),
+            &groups[0].rows[0],
+            cx,
+        );
+        let mut unopened = r.render_row(
+            &super::ColumnPage::new(r, r.active_workspace, &r.column_index()),
+            &groups[0].rows[1],
+            cx,
+        );
         assert_eq!(
             unopened.style().opacity,
             opened.style().opacity,
@@ -2804,7 +2832,7 @@ fn cached_column_worktree_tabs_list_focus_close_and_fold(cx: &mut TestAppContext
     let labels: Vec<_> = cx.update(|_, cx| {
         root.update(cx, |r, cx| {
             let project = r.active_project.unwrap();
-            r.column_tabs(workspace, project, cx)
+            r.column_tabs(&r.column_index(), workspace, project, cx)
                 .into_iter()
                 .map(|tab| tab.label)
                 .collect()

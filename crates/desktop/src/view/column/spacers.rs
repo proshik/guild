@@ -119,9 +119,6 @@ pub(crate) struct RowShape {
     pub project: Option<guild_session::ProjectId>,
 }
 
-/// How many tabs each seat's row lists — `Root::column_tab_counts`.
-pub(crate) type TabCounts = HashMap<guild_session::Seat, usize>;
-
 /// What every item's height depends on at once — and the window's height,
 /// which the margin is measured against: a window grown past it shows rows
 /// the last frame never planned for.
@@ -503,21 +500,17 @@ impl Root {
         }
     }
 
-    fn row_shape(&self, workspace: WorkspaceId, row: &Row, counts: &TabCounts) -> RowShape {
+    fn row_shape(&self, page: &super::ColumnPage<'_>, row: &Row) -> RowShape {
+        let workspace = page.workspace;
         let path = self.column_row_path(row);
         let folded = path
             .as_ref()
-            .is_none_or(|path| self.desk.worktree_tabs_folded(workspace, path));
-        // An unopened worktree has no tabs; an opened one lists what
-        // `column_tabs` would, counted once for every row — `column_tab_counts`.
+            .is_none_or(|path| !page.unfolded.contains(path.as_path()));
         let listed = match row {
-            Row::Opened { project, .. } => counts
-                .get(&guild_session::Seat {
-                    workspace,
-                    project: *project,
-                })
-                .copied()
-                .unwrap_or(0),
+            Row::Opened { project, .. } => page.index.count(guild_session::Seat {
+                workspace,
+                project: *project,
+            }),
             Row::Unopened { .. } => 0,
         };
         RowShape {
@@ -534,18 +527,18 @@ impl Root {
     /// One item's [`Shape`], from what its drawing reads.
     pub(super) fn column_item_shape(
         &self,
-        workspace: WorkspaceId,
+        page: &super::ColumnPage<'_>,
         item: &Item,
         last: bool,
-        counts: &TabCounts,
     ) -> Shape {
+        let workspace = page.workspace;
         match item {
             Item::Head(head) => Shape::Head {
                 id: head.id,
                 collapsed: head.collapsed,
                 folder: self
                     .group_folder_row(workspace, head)
-                    .map(|row| self.row_shape(workspace, &row, counts)),
+                    .map(|row| self.row_shape(page, &row)),
             },
             Item::Repository { group, section } => {
                 let folded = self.desk.is_folded(&group.key);
@@ -561,7 +554,7 @@ impl Root {
                         Vec::new()
                     } else {
                         self.column_rows_shown(workspace, group)
-                            .map(|row| self.row_shape(workspace, row, counts))
+                            .map(|row| self.row_shape(page, row))
                             .collect()
                     },
                 }

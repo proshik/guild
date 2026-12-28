@@ -13,6 +13,27 @@ use guild_session::ProjectId;
 use crate::column::{Group, Row, groups};
 use crate::{Root, column};
 
+/// One draw's seat membership, shared by both pages of a swipe. Tab indices
+/// are valid only for this draw; names and faces are still built lazily.
+#[derive(Default)]
+pub(crate) struct ColumnIndex {
+    tabs: std::collections::HashMap<guild_session::Seat, Vec<column::TabFact<(usize, usize)>>>,
+    sessions: std::collections::HashMap<guild_session::Seat, Vec<guild_session::SessionId>>,
+}
+
+impl ColumnIndex {
+    pub(crate) fn count(&self, seat: guild_session::Seat) -> usize {
+        self.tabs.get(&seat).map_or(0, Vec::len)
+    }
+
+    pub(crate) fn sessions(
+        &self,
+        seat: guild_session::Seat,
+    ) -> impl Iterator<Item = guild_session::SessionId> + '_ {
+        self.sessions.get(&seat).into_iter().flatten().copied()
+    }
+}
+
 /// One tab under a worktree's row in the column.
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnTab {
@@ -27,6 +48,11 @@ pub(crate) struct ColumnTab {
     pub status: guild_session::status::Status,
     /// Whether it is the tab in front.
     pub front: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TAB_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Row drags carry paths, never opened-root IDs or project-header payloads.
@@ -300,24 +326,6 @@ impl Root {
         self.board
             .summary(self.desk.sessions_of_root(project).map(|record| record.id))
             .busy()
-    }
-
-    /// The most urgent thing any opened row of a group is doing — what a
-    /// folded project's head wears, since its rows are not drawn to say it.
-    /// M12.5 decision 18.
-    pub(crate) fn column_group_status_in(
-        &self,
-        workspace: guild_session::WorkspaceId,
-        group: &Group,
-    ) -> guild_session::status::Status {
-        let sessions: Vec<_> = column::opened_in(group)
-            .flat_map(|project| {
-                self.desk
-                    .sessions_of(guild_session::Seat { workspace, project })
-                    .map(|record| record.id)
-            })
-            .collect();
-        self.board.summary(sessions).primary()
     }
 
     /// Fold a project in the column, or open it — a click on its head.
@@ -812,78 +820,74 @@ impl Root {
         folded || collapsed || folder
     }
 
-    /// Whether the column lists `tab` under its worktree's row: it holds a
-    /// session, and its strip draws its face — whose session, if it has
-    /// one, has a record. `column_tabs` and `column_tab_counts` both ask
-    /// this, so a count is always the number of rows drawn. `known` is
-    /// the records' ids when the caller has them gathered.
-    fn column_lists_tab(
-        &self,
-        tab: &crate::Tab,
-        known: Option<&std::collections::HashSet<guild_session::SessionId>>,
-    ) -> bool {
+    fn column_lists_tab(&self, tab: &crate::Tab) -> bool {
+        #[cfg(test)]
+        TAB_CHECKS.set(TAB_CHECKS.get() + 1);
         tab.sessions().next().is_some()
             && tab.face().is_some_and(|face| {
-                face.session().is_none_or(|session| match known {
-                    Some(known) => known.contains(&session),
-                    None => self.desk.session(session).is_some(),
-                })
+                face.session()
+                    .is_none_or(|session| self.desk.session(session).is_some())
             })
     }
 
-    /// How many tabs `column_tabs` would list under each seat's row, in
-    /// one walk over the tabs and without naming any of them: what an
-    /// item's height depends on, asked for every item on every frame.
-    pub(crate) fn column_tab_counts(
-        &self,
-    ) -> std::collections::HashMap<guild_session::Seat, usize> {
-        let known = self.desk.sessions().map(|record| record.id).collect();
-        let mut counts = std::collections::HashMap::new();
-        for tab in self
-            .tabs
-            .iter()
-            .filter(|tab| self.column_lists_tab(tab, Some(&known)))
-        {
-            *counts.entry(tab.seat).or_insert(0) += 1;
+    pub(crate) fn column_index(&self) -> ColumnIndex {
+        let mut index = ColumnIndex::default();
+        for record in self.desk.sessions() {
+            let seat = guild_session::Seat {
+                workspace: record.workspace,
+                project: record.project,
+            };
+            index.sessions.entry(seat).or_default().push(record.id);
         }
-        counts
+        let mut positions = std::collections::HashMap::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if tab.face().is_none() {
+                continue;
+            }
+            // Files and other non-session faces still take a strip number.
+            let position = positions.entry((tab.seat, tab.area)).or_insert(0);
+            if self.column_lists_tab(tab) {
+                index
+                    .tabs
+                    .entry(tab.seat)
+                    .or_default()
+                    .push(column::TabFact {
+                        id: (i, *position),
+                        seat: tab.seat,
+                        area: tab.area,
+                        session: true,
+                    });
+            }
+            *position += 1;
+        }
+        index
     }
 
-    /// The tabs listed under an opened worktree's row: its session tabs,
-    /// in the strips' order, each as its strip draws it.
     pub(crate) fn column_tabs(
         &self,
+        index: &ColumnIndex,
         workspace: guild_session::WorkspaceId,
         project: ProjectId,
         cx: &Context<Root>,
     ) -> Vec<ColumnTab> {
         let seat = guild_session::Seat { workspace, project };
-        // Only this seat's tabs, which are all `worktree_tabs` keeps: the
-        // column asks for every row on every frame.
-        let facts: Vec<column::TabFact<crate::TabId>> = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.seat == seat)
-            .map(|tab| column::TabFact {
-                id: tab.id,
-                seat: tab.seat,
-                area: tab.area,
-                session: self.column_lists_tab(tab, None),
-            })
-            .collect();
+        let Some(facts) = index.tabs.get(&seat) else {
+            return Vec::new();
+        };
         let areas = self
             .stage
             .areas(seat)
             .map(|areas| areas.ids())
             .unwrap_or_default();
-        column::worktree_tabs(&facts, seat, &areas)
+        column::worktree_tabs(facts, seat, &areas)
             .into_iter()
-            .filter_map(|id| {
-                let tab = self.tabs.iter().find(|tab| tab.id == id)?;
+            .filter_map(|(i, position)| {
+                let tab = &self.tabs[i];
+                let id = tab.id;
                 // The pane in front of the tab, else its first session:
                 // the one a click brings forward.
                 let session = tab.session().or_else(|| tab.sessions().next())?;
-                let (kind, status, label) = self.column_tab_face(tab, cx)?;
+                let (kind, status, label) = self.column_tab_face_at(tab, position, cx)?;
                 let harness = match kind {
                     crate::Kind::Session(runs) => match runs {
                         guild_session::Runs::Claude(_) => guild_session::DefaultTab::Claude,

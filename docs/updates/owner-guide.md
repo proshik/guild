@@ -40,16 +40,26 @@ product version. Source/channel changes revoke old downloads and confirmations.
 
 ## Local development
 
-Select Local and optionally choose an absolute staging directory. Empty uses
-`<Guild state>/update`, normally `~/.config/guild/update` (or the configured
-`GUILD_STATE_DIR` / `XDG_CONFIG_HOME` equivalent).
+Select Local and choose or enter an absolute staging folder. Clear the field to
+use `<Guild state>/update`, normally `~/.config/guild/update` (or the configured
+`GUILD_STATE_DIR` / `XDG_CONFIG_HOME` equivalent). Use a folder outside
+Applications and the running app, not the folder containing that app. After the
+choice is saved, **Copy command** copies a quoted absolute path, even for the
+default. It does not run anything. Run the command from the Guild source root,
+for example:
 
 ```bash
 just build-stage '/absolute/path/completed-builds'
 ```
 
-This explicitly runs checks, builds and stages a complete bundle and completion
-marker. Untagged modern development builds are eligible. `just bundle` assembles
+This runs checks, builds and stages `Guild.app` and `guild-local-ready.json`.
+Keep both in the chosen folder. Quit any copy running directly from that folder
+before restaging and keep it closed until publication completes. On macOS the
+producer checks for a running executable before replacing the staged app, but
+that snapshot cannot prevent a later launch. Guild checks the chosen folder,
+not the source tree.
+A ZIP from GitHub is not a Local build; use Remote for published releases.
+Untagged modern development builds are eligible. `just bundle` assembles
 without staging, installing, uploading or publishing. To stage an already built
 bundle, use `just _stage target/release/Guild.app '/absolute/path/completed-builds'`.
 Never copy a half-built app into the watched directory or manufacture the ready
@@ -219,14 +229,21 @@ backup to make a check pass.
 
 ## Update card
 
-Settings → Updates presents the installed version, channel and current status in
-one card. Its main action follows the existing state: Check, Download, Install
-and restart, or Cancel while uncommitted work is active. Release notes expand
-inline; category buttons count only actual Keep a Changelog entries. Additional
-settings and details is an independent disclosure for Remote/Local, the local
-staging directory, build provenance, available release history and deliberate
-replacement/reinstallation. Preference and transaction recovery controls remain
-visible when required. Restart confirmation names the exact replacement and
+Settings → Updates shows the installed version and the source in the main card.
+Remote shows the release channel. Local shows the folder and build instructions.
+The current action is Check, Download, Install and restart, or Cancel while
+uncommitted work is active. Release notes expand inline. Build details is an
+independent disclosure for provenance, release history and deliberate
+replacement/reinstallation. If a selected release disappears, choose another
+one there. Preference and transaction recovery stay visible when required.
+
+The meter starts with the first archive bytes and uses the signed size. At 100%
+the transfer is complete, not the verification. A saved archive must also pass
+fresh verification. If saving a verified download fails, install it now or
+expect to download it again after quitting. During a download, verification or
+an explicit failure, the title button shows the current status. Retry starts a
+new check, not an automatic download or installation. Restart confirmation
+names the exact replacement and
 explains unsaved-file checks, session termination and retained conversations;
 it does not schedule a restart or promise unfinished work will complete.
 
@@ -235,6 +252,18 @@ Presentation can be checked without a provider or installed app using
 Set an absolute task-owned `GUILD_STATE_DIR`, `GUILD_NO_GLOBAL_HOOKS=1`, and create
 `.owned-update-card-fixture` there containing `Guild isolated update card fixture`
 followed by a newline. Optional `GUILD_UPDATE_CARD_STATE` selects `available`
-(default), `ready`, `current`, `checking`, `downloading`, `empty` or `error`.
-Metadata/notes are illustrative. The Diagnostic root has no provider or bundle
-destination: actions cannot install/restart an app. Use only disposable settings.
+(default), `ready`, `current`, `checking`, `preparing`, `downloading`, `verifying`,
+`unsaved`, `cancelled`, `empty`, `local` or `error`. Use a fresh folder per run.
+Metadata and notes are illustrative. The Diagnostic root has no provider or
+bundle destination: actions cannot install or restart an app.
+
+The example does not activate its window. `GUILD_UPDATE_CARD_CAPTURE=1` draws
+that window's GPUI scene to `frame-24.png` in the marked state and exits.
+`GUILD_UPDATE_CARD_SURFACE=tab` uses the project host. Optional suffixes under
+`GUILD_UPDATE_CARD_` are `SIZE` (`wide` or `narrow`), `THEME` (`light` or `dark`),
+`LANGUAGE` (`ru`), `CONTENT` (`long`) and `GESTURE` (`hover`, `click`, `cancel`,
+`escape`, `categories` or `retry`). Use gestures only with a visible title
+control, e.g. `downloading`. The last four send keys inside GPUI and save
+`frame-40.png` for comparison. Pair `retry` with `error`: the example holds
+the provider-free reply so the two frames show Checking and cancellation.
+A scene capture is not proof of foreground OS event delivery.

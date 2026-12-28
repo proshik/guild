@@ -3,6 +3,7 @@ use crate::{
     Root,
     i18n::{Text, Ui},
     theme::{self, Theme},
+    update::presentation::{Action, Phase, Status},
     view::popup,
 };
 use gpui::{Context, Entity, IntoElement, Render, SharedString, Window, div, prelude::*, px, rgb};
@@ -20,6 +21,7 @@ pub(crate) struct Presentation {
     greeting_category: Cell<Option<Group>>,
     popover_focus: OnceCell<gpui::FocusHandle>,
     greeting_focus: OnceCell<gpui::FocusHandle>,
+    pub(crate) trigger_bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
     trigger_focus: OnceCell<gpui::FocusHandle>,
     greeting_continue: OnceCell<gpui::FocusHandle>,
     greeting_active: Cell<bool>,
@@ -313,44 +315,67 @@ pub(crate) fn scroll_content(
         )
 }
 
-/// Immutable presentation ownership; an old action cannot target a newer artifact.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Offer {
-    epoch: Option<uuid::Uuid>,
-    identity: Option<crate::update::control::Identity>,
-    build: crate::update::Build,
-    ready: bool,
-    raw: String,
-    notes: Notes,
+pub(crate) enum Offer {
+    Legacy(crate::update::Build),
+    Source(Box<Status>),
+}
+impl Offer {
+    fn same_card(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Source(a), Self::Source(b)) => {
+                a.target.epoch == b.target.epoch
+                    && (a.target.identity == b.target.identity
+                        || (a.target.phase == Phase::Checking && other.failed()))
+            }
+            _ => self == other,
+        }
+    }
+    pub(crate) fn matches_action(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Source(a), Self::Source(b)) => a.target == b.target,
+            _ => self == other,
+        }
+    }
+    pub(crate) fn control_id(&self, name: &str) -> String {
+        match self {
+            Self::Legacy(build) => format!("{name}-{}", build.commit),
+            Self::Source(status) => status.target.control_id(name),
+        }
+    }
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self, Self::Source(status) if matches!(status.target.phase, Phase::Failed(_) | Phase::Unverified))
+    }
+    pub(crate) fn title(&self, ui: Ui) -> String {
+        let update = ui.text(Text::UpdateButton);
+        let Self::Source(status) = self else {
+            return update.into();
+        };
+        if let Some(meter) = status.transfer {
+            return format!("{update} {}%", meter.percent);
+        }
+        ui.text(match status.target.phase {
+            Phase::Checking => Text::NetworkChecking,
+            Phase::Verifying | Phase::Restoring => Text::UpdaterTitleVerifying,
+            Phase::Failed(_) | Phase::Unverified => Text::UpdaterTitleFailed,
+            Phase::Ready | Phase::Unsaved | Phase::Installing => Text::UpdaterRestart,
+            _ => Text::UpdateButton,
+        })
+        .into()
+    }
 }
 impl Root {
     pub(crate) fn notes_offer(&self) -> Option<Offer> {
-        let build = self.update.staged()?.clone();
-        let epoch = self.update_source_epoch();
-        let view = self.selected_update();
-        if epoch.is_some()
-            && (self.update_failure().is_some()
-                || view.is_none()
-                || !self.update_ready_to_check()
-                || self.update_checking()
-                || self.update_downloading()
-                || self.update_installing())
+        if self.update_source_epoch().is_none() {
+            return self.update.staged().cloned().map(Offer::Legacy);
+        }
+        let status = self.update_presentation();
+        if !status.show_title
+            || (status.target.identity.is_some() && self.selected_update().is_none())
         {
             return None;
         }
-        let raw = view.map(|view| view.notes.clone()).unwrap_or_default();
-        Some(Offer {
-            epoch,
-            identity: view.map(|view| view.identity.clone()),
-            build,
-            ready: epoch.is_none() || self.update_download_ready(),
-            notes: if view.is_some() {
-                parse_body(&raw)
-            } else {
-                self.update.staged_notes().clone()
-            },
-            raw,
-        })
+        Some(Offer::Source(Box::new(status)))
     }
     pub(crate) fn apply_notes_offer(
         &mut self,
@@ -358,12 +383,24 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.notes_offer().as_ref() != Some(offer) {
-            self.update.presentation.hide(cx);
+        if !self
+            .notes_offer()
+            .is_some_and(|live| live.matches_action(offer))
+        {
             return false;
         }
-        self.update.presentation.hide(cx);
-        self.apply_update(window, cx);
+        match offer {
+            Offer::Source(status) => {
+                if !matches!(status.target.action, Action::Download | Action::Check) {
+                    self.update.presentation.hide(cx);
+                }
+                self.activate_update(&status.target, window, cx);
+            }
+            Offer::Legacy(_) => {
+                self.update.presentation.hide(cx);
+                self.apply_update(window, cx);
+            }
+        }
         true
     }
     pub(crate) fn settle_notes_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -397,15 +434,18 @@ impl Root {
         &self,
         cx: &mut Context<Self>,
     ) -> Entity<gpui_kit::base::TooltipOverlay> {
-        if self
-            .update
-            .presentation
-            .card
-            .borrow()
-            .as_ref()
-            .is_some_and(|card| self.notes_offer().as_ref() != Some(&card.read(cx).offer))
-        {
-            self.update.presentation.hide(cx);
+        if let Some(card) = self.update.presentation.card.borrow().as_ref() {
+            match self.notes_offer() {
+                Some(live) if live.same_card(&card.read(cx).offer) => {
+                    if live != card.read(cx).offer {
+                        card.update(cx, |card, cx| {
+                            card.offer = live;
+                            cx.notify();
+                        });
+                    }
+                }
+                _ => self.update.presentation.hide(cx),
+            }
         }
         self.update
             .presentation
@@ -415,7 +455,7 @@ impl Root {
     }
     pub(crate) fn notes_trigger(
         &self,
-        bounds: gpui::Bounds<gpui::Pixels>,
+        focus_action: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -425,20 +465,22 @@ impl Root {
         let Some(offer) = self.notes_offer() else {
             return;
         };
+        let bounds = self.update.presentation.trigger_bounds.get();
         let overlay = self.notes_overlay(cx);
         let mut card = self.update.presentation.card.borrow_mut();
         if card
             .as_ref()
-            .is_none_or(|card| card.read(cx).offer != offer)
+            .is_none_or(|card| !card.read(cx).offer.same_card(&offer))
         {
             let root = cx.entity().downgrade();
             let previous_focus = window.focused(cx);
-            *card = Some(cx.new(|_| NotesCard {
+            *card = Some(cx.new(|cx| NotesCard {
+                action_focus: cx.focus_handle(),
+                focus_action,
                 root,
                 offer,
                 category: None,
                 scroll: gpui::ScrollHandle::new(),
-                bounds,
                 previous_focus,
                 pointer_outside: Default::default(),
             }));
@@ -451,7 +493,7 @@ impl Root {
                 .get()
                 .is_some_and(|focus| focus.contains_focused(window, cx));
             card.as_ref().unwrap().update(cx, |card, cx| {
-                card.bounds = bounds;
+                card.focus_action |= focus_action;
                 card.pointer_outside.set(false);
                 if !from_card {
                     card.previous_focus = previous_focus;
@@ -477,10 +519,11 @@ fn request(
 
 pub(crate) struct NotesCard {
     root: gpui::WeakEntity<Root>,
+    action_focus: gpui::FocusHandle,
+    focus_action: bool,
     offer: Offer,
     category: Option<Group>,
     scroll: gpui::ScrollHandle,
-    bounds: gpui::Bounds<gpui::Pixels>,
     previous_focus: Option<gpui::FocusHandle>,
     pointer_outside: Rc<Cell<bool>>,
 }
@@ -490,7 +533,10 @@ impl Render for NotesCard {
             return div().into_any_element();
         };
         let owner = root.read(cx);
-        if owner.notes_offer().as_ref() != Some(&self.offer) {
+        if !owner
+            .notes_offer()
+            .is_some_and(|live| live.matches_action(&self.offer))
+        {
             return div().into_any_element();
         }
         let theme = owner.theme;
@@ -504,16 +550,37 @@ impl Render for NotesCard {
         let overlay = owner.update.presentation.overlay.get().unwrap().clone();
         let show_overlay = overlay.clone();
         let card = cx.entity();
-        let bounds = self.bounds;
+        let bounds = owner.update.presentation.trigger_bounds.get();
         let previous_focus = self.previous_focus.clone();
         let leave_focus = previous_focus.clone();
         let card_focus = focus.clone();
         let pointer_outside = self.pointer_outside.clone();
-        let selected = selected(&self.offer.notes, self.category);
+        let notes = owner.update.staged_notes();
+        let raw = owner
+            .selected_update()
+            .map(|v| v.notes.as_str())
+            .unwrap_or_default();
+        let selected = selected(notes, self.category);
         let pick = cx.entity().downgrade();
         let offer = self.offer.clone();
         let click_root = self.root.clone();
-        let title = ui.text(Text::UpdateButton);
+        let (column, label) = match &self.offer {
+            Offer::Source(status) => (
+                owner.update_status_column(status),
+                owner.update_action_label(status),
+            ),
+            Offer::Legacy(build) => (
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(ui.text(Text::UpdateButton))
+                    .child(
+                        owner.update_detail(build.version().unwrap_or(build.short()).to_owned()),
+                    ),
+                ui.text(Text::UpdaterRestart),
+            ),
+        };
+        let has_notes = !notes.is_empty() || !raw.is_empty();
         let margin = theme::space::CARD_PADDING.to_pixels(window.rem_size());
         let width = theme::space::NOTES_CARD
             .to_pixels(window.rem_size())
@@ -524,6 +591,24 @@ impl Render for NotesCard {
         let height = theme::space::WHATS_NEW_LIST
             .to_pixels(window.rem_size())
             .min((available - margin * 2.).max(px(0.)));
+        let categories = categories(notes, selected, theme, ui, "popover", move |group| {
+            let pick = pick.clone();
+            Box::new(move |_, _, cx| {
+                let _ = pick.update(cx, |card, cx| {
+                    card.category = Some(group);
+                    card.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    cx.notify();
+                });
+            })
+        });
+        let has_categories = !notes.is_empty();
+        let body = content(notes, selected, raw, theme, "popover");
+        if std::mem::take(&mut self.focus_action)
+            && !label.is_empty()
+            && window.focused(cx) == self.previous_focus
+        {
+            self.action_focus.focus(window, cx);
+        }
         popup::card_look(theme)
             .id("update-notes-popover")
             .debug_selector(|| "update-notes-popover".into())
@@ -533,7 +618,8 @@ impl Render for NotesCard {
             .key_context("Root")
             .occlude()
             .w(width)
-            .h(height)
+            .max_h(height)
+            .when(has_notes, |card| card.h(height))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -626,89 +712,46 @@ impl Render for NotesCard {
                     .flex_none()
                     .flex()
                     .items_start()
+                    .flex_wrap()
                     .gap(theme::space::CARD_GAP)
                     .p(theme::space::CARD_PADDING)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(theme::size::BODY)
-                            .text_color(rgb(theme.text.primary))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(title)
-                            .child(
-                                div()
-                                    .pt(theme::space::TREE_INSET)
-                                    .text_size(theme::size::META)
-                                    .font_weight(gpui::FontWeight::NORMAL)
-                                    .text_color(rgb(theme.text.tertiary))
-                                    .child(
-                                        self.offer
-                                            .build
-                                            .version()
-                                            .unwrap_or(self.offer.build.short())
-                                            .to_owned(),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        button(
-                            theme,
-                            "update-notes-action",
-                            ui.text(if self.offer.ready {
-                                Text::UpdaterRestart
-                            } else {
-                                Text::UpdaterDownload
-                            })
-                            .into(),
+                    .text_size(theme::size::BODY)
+                    .child(column)
+                    .when(!label.is_empty(), |header| {
+                        header.child(
+                            button(theme, offer.control_id("update-notes-action"), label.into())
+                                .track_focus(&self.action_focus)
+                                .debug_selector(|| "update-notes-action".into())
+                                .on_click(move |_, window, cx| {
+                                    let _ = click_root.update(cx, |root, cx| {
+                                        root.apply_notes_offer(&offer, window, cx)
+                                    });
+                                }),
                         )
-                        .debug_selector(|| "update-notes-action".into())
-                        .on_click(move |_, window, cx| {
-                            let _ = click_root
-                                .update(cx, |root, cx| root.apply_notes_offer(&offer, window, cx));
-                        }),
-                    ),
+                    }),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .px(theme::space::CARD_PADDING)
-                    .pb(theme::space::CARD_GAP)
-                    .child(categories(
-                        &self.offer.notes,
-                        selected,
-                        theme,
-                        ui,
-                        "popover",
-                        move |group| {
-                            let pick = pick.clone();
-                            Box::new(move |_, _, cx| {
-                                let _ = pick.update(cx, |card, cx| {
-                                    card.category = Some(group);
-                                    card.scroll.set_offset(gpui::point(px(0.), px(0.)));
-                                    cx.notify();
-                                });
-                            })
-                        },
-                    )),
-            )
-            .child(
-                scroll_content(
-                    "popover-notes-scroll",
-                    &self.scroll,
-                    content(
-                        &self.offer.notes,
-                        selected,
-                        &self.offer.raw,
-                        theme,
-                        "popover",
-                    ),
-                    theme,
-                    window.rem_size(),
-                    theme::space::CARD_PADDING,
+            .when(has_categories, |card| {
+                card.child(
+                    div()
+                        .flex_none()
+                        .px(theme::space::CARD_PADDING)
+                        .pb(theme::space::CARD_GAP)
+                        .child(categories),
                 )
-                .flex_1(),
-            )
+            })
+            .when(has_notes, |card| {
+                card.child(
+                    scroll_content(
+                        "popover-notes-scroll",
+                        &self.scroll,
+                        body,
+                        theme,
+                        window.rem_size(),
+                        theme::space::CARD_PADDING,
+                    )
+                    .flex_1(),
+                )
+            })
             .into_any_element()
     }
 }

@@ -2140,23 +2140,27 @@ the existing attention navigator. No closed-session resume is introduced.
 Shared sources: frame/TitleBar, frame/StatusBar, workspace/SessionNavigator.
 
 
-### Unified update card — 2026-11-01
+### Unified update card — 2026-12-28
 
-Settings → Updates uses one existing Settings card with CARD radius, CARD_PADDING
-rows and settings::rule dividers. Current version precedes channel and update
-status; labels/details stay left and the current action stays right, wrapping
-within the existing narrow host. Check, Download, Install and restart, or Cancel
-are mutually exclusive primary actions. Explicit reinstall/replacement remains
-in additional settings. Recovery choices retain their existing authority and
-stay visible when blocked. Release notes and additional settings are independent
-inline disclosures, initially collapsed. Note categories/counts come from the
-actual Keep a Changelog groups; no empty/invented categories. Native buttons use
-BODY, CONTROL height, ROW radius and palette focus/hover roles. Source, local
-directory, provenance and history remain accessible in additional settings.
-The concise titlebar notes and expanded What's new remain shared. Restart copy
-explains existing unsaved-file checks, stopped sessions and retained conversations
-without promising completion of interrupted work. No scheduling or new runtime
-resumption behavior. Local artboard sources are prepared.
+Both Settings → Updates hosts use one CARD with CARD_PADDING rows and
+settings::rule dividers. Current version and Installed come first. Update source
+is always visible. Remote shows the channel; Local shows a single-line folder
+field with Choose…, then the literal staging command in the code font and Copy
+command. The path may wrap in the command, never in the field. Release notes and
+Build details are independent, initially collapsed disclosures. Provenance,
+history and deliberate replacement/reinstallation live in Build details.
+Preference and installation recovery stay visible while blocked.
+
+The status column has a BODY title, a META explanation and one trailing action
+that can wrap below it. Use CARD_INNER_GAP between columns, CARD_GAP within them,
+CONTROL height, ROW radius and palette focus/hover roles. Preparation has no
+meter. After the first byte put the whole percent at the trailing edge of the
+title, a PROGRESS_HEIGHT track with accent.patina fill below, then received and
+total MiB. Verification replaces the meter; 100% is not install permission.
+Use accent.rust for failures and accent.brass for an unsaved verified download.
+The title bar reserves the width of the current localized pill text, including
+the percentage, verification, failure or restart label. Its card shares the
+status and action and keeps its notes selection and scroll across phases.
 
 ### Shared release notes — 2026-11-01
 
@@ -2167,9 +2171,10 @@ starts beside a HEAD_BUTTON square tile at ROW radius, surface.inset and a muted
 existing category SVG at ICON size; CARD_INNER_GAP separates tile and sentence,
 CARD_PADDING separates entries. Genuine continuation lines remain verbatim.
 
-The titlebar Update card uses NOTES_CARD width and a stable WHATS_NEW_LIST total
-height, clamped to available viewport space. Header and its current Download or
-Install and restart action stay outside the scrolling body. What's New is
+The titlebar Update card uses NOTES_CARD width and, when it has notes, a stable
+WHATS_NEW_LIST total height clamped to available viewport space. The status and
+its current action stay outside the scrolling body. Without notes the card
+fits its status alone. What's New is
 centered over the existing dim backdrop, WHATS_NEW wide with a fixed bounded
 WHATS_NEW_LIST body and a separate Continue footer. Short categories do not shrink
 or move either card. Its filtered entries retain each missed release's version

@@ -4,9 +4,12 @@ use crate::{
     Root,
     i18n::Text,
     theme,
-    update::{remote, runtime, selection},
+    update::{
+        presentation::{Action, Phase},
+        selection,
+    },
 };
-use gpui::{Context, SharedString, div, prelude::*, rgb};
+use gpui::{Context, div, prelude::*, rgb};
 use guild_session::update::{BuildInfo, PreferenceState, Provenance, Source};
 use std::path::PathBuf;
 #[derive(Default)]
@@ -16,11 +19,19 @@ pub(crate) struct Draft {
     category: Option<guild_session::changelog::Group>,
     notes_scroll: gpui::ScrollHandle,
     focus: std::cell::OnceCell<gpui::FocusHandle>,
+    action_focus: std::cell::OnceCell<gpui::FocusHandle>,
     directory: Option<String>,
     invalid: bool,
     picker: Option<gpui::Task<()>>,
 }
 impl Draft {
+    pub(crate) fn discard_directory(&mut self) {
+        self.directory = None;
+        self.invalid = false;
+    }
+    pub(crate) fn editing_directory(&self) -> bool {
+        self.directory.is_some() || self.invalid
+    }
     pub(crate) fn holds_focus(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
         self.focus
             .get()
@@ -32,11 +43,13 @@ impl Root {
         let Some(value) = self.update_settings.directory.clone() else {
             return;
         };
-        if !self.update_source_editable() {
+        if !self.update_source_editable() || self.update_preferences().source != Source::Local {
             return;
         }
         let path = (!value.trim().is_empty()).then(|| PathBuf::from(&value));
-        if path.as_ref().is_some_and(|path| !path.is_absolute()) {
+        if value.chars().any(char::is_control)
+            || path.as_ref().is_some_and(|path| !path.is_absolute())
+        {
             self.update_settings.invalid = true;
             cx.notify();
             return;
@@ -51,6 +64,7 @@ impl Root {
     pub(super) fn update_directory_control(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let preferences = self.update_preferences();
         let enabled = self.update_source_editable();
+        let epoch = self.update_source_epoch();
         let model = preferences
             .local_directory
             .as_ref()
@@ -73,20 +87,31 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(theme::settings::LABEL_MIN)
+                            .h(theme::settings::CONTROL)
+                            .rounded(theme::radius::ROW)
+                            .border_1()
+                            .border_color(theme::settings::outline(self.theme))
+                            .bg(rgb(self.theme.surface.inset))
                             .debug_selector(|| "update-directory-field".into())
                             .child(
                                 crate::text_field::TextField::new(
                                     "update-directory-input",
                                     value,
-                                    cx.listener(|root, value: &String, _, cx| {
+                                    cx.listener(move |root, value: &String, _, cx| {
+                                        if root.update_source_epoch() != epoch
+                                            || !root.update_source_editable()
+                                        {
+                                            return;
+                                        }
                                         root.update_settings.directory = Some(value.clone());
                                         root.update_settings.invalid = false;
                                         cx.notify();
                                     }),
                                 )
                                 .disabled(!enabled)
+                                .padded()
                                 .vertical_scroll()
-                                .placeholder(self.ui().text(Text::UpdaterDefaultDirectory))
+                                .placeholder(crate::short_path(&self.updater_default_directory()))
                                 .on_blur(
                                     cx.listener(|root, _, _, cx| root.commit_update_directory(cx)),
                                 )
@@ -121,12 +146,14 @@ impl Root {
                         setting_button(
                             self.theme,
                             "update-directory-browse",
-                            self.ui().text(Text::CloneChoose).into(),
+                            self.ui().text(Text::ScopedChoose).into(),
                             false,
                         )
-                        .when(!enabled, |button| button.opacity(0.4))
-                        .on_click(cx.listener(|root, _, _, cx| {
-                            if !root.update_source_editable()
+                        .debug_selector(|| "update-directory-browse".into())
+                        .disabled(!enabled)
+                        .on_click(cx.listener(move |root, _, _, cx| {
+                            if root.update_source_epoch() != epoch
+                                || !root.update_source_editable()
                                 || root
                                     .update_settings
                                     .picker
@@ -136,6 +163,7 @@ impl Root {
                                 return;
                             }
                             let selected = root.update_source_epoch();
+                            let draft = root.update_settings.directory.clone();
                             let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
                                 files: false,
                                 directories: true,
@@ -151,12 +179,17 @@ impl Root {
                                 };
                                 let _ = root.update(cx, |root, cx| {
                                     if root.update_source_epoch() != selected
+                                        || root.update_settings.directory != draft
                                         || !root.update_source_editable()
                                     {
                                         return;
                                     }
-                                    root.update_settings.directory =
-                                        Some(path.to_string_lossy().into_owned());
+                                    let Some(value) = path.to_str() else {
+                                        root.update_settings.invalid = true;
+                                        cx.notify();
+                                        return;
+                                    };
+                                    root.update_settings.directory = Some(value.to_owned());
                                     root.commit_update_directory(cx);
                                 });
                             }));
@@ -166,16 +199,71 @@ impl Root {
             .when(self.update_settings.invalid, |row| {
                 row.child(self.update_detail(self.ui().text(Text::UpdaterAbsolutePath).into()))
             })
-            .child(
-                self.update_detail(crate::short_path(
-                    &preferences
-                        .local_directory
-                        .unwrap_or_else(|| self.updater_default_directory()),
-                )),
-            )
+            .child(self.update_detail(self.ui().text(Text::UpdaterDirectoryHint).into()))
             .into_any_element()
     }
-    fn update_detail(&self, value: String) -> gpui::AnyElement {
+    fn stage_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let ui = self.ui();
+        let epoch = self.update_source_epoch();
+        let mut row = self.update_row();
+        if let Some(command) = self.stage_command() {
+            let expected = command.to_owned();
+            row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(theme::settings::LABEL_MIN)
+                        .flex()
+                        .flex_col()
+                        .gap(theme::space::CARD_GAP)
+                        .child(ui.text(Text::UpdaterRun))
+                        .child(
+                            div()
+                                .w_full()
+                                .overflow_hidden()
+                                .font_family(self.code_font.clone())
+                                .text_size(theme::size::META)
+                                .text_color(rgb(self.theme.text.secondary))
+                                .child(command.to_owned()),
+                        )
+                        .child(self.update_detail(ui.text(Text::UpdaterPair).into())),
+                )
+                .child(
+                    setting_button(
+                        self.theme,
+                        format!("update-stage-copy-{}", epoch.unwrap_or_default()),
+                        ui.text(Text::UpdaterCopy).into(),
+                        false,
+                    )
+                    .debug_selector(|| "update-stage-copy".into())
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        if root.update_source_epoch() == epoch
+                            && root.stage_command() == Some(expected.as_str())
+                        {
+                            root.probe_stage_command(true, cx);
+                        }
+                    })),
+                );
+        } else {
+            row = row.child(
+                self.update_detail(
+                    ui.text(
+                        if self.update_settings.editing_directory()
+                            || !self.update_ready_to_check()
+                            || self.stage_probe_pending()
+                        {
+                            Text::UpdaterPair
+                        } else {
+                            Text::UpdaterUnsafe
+                        },
+                    )
+                    .into(),
+                ),
+            );
+        }
+        row.into_any_element()
+    }
+    pub(in crate::view) fn update_detail(&self, value: String) -> gpui::AnyElement {
         div()
             .min_w_0()
             .text_size(theme::size::META)
@@ -189,14 +277,21 @@ impl Root {
         description: String,
         control: gpui::AnyElement,
     ) -> gpui::AnyElement {
-        self.update_card_content_row(title, self.update_detail(description), control)
+        self.update_row()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(theme::settings::LABEL_MIN)
+                    .flex()
+                    .flex_col()
+                    .gap(theme::space::CARD_GAP)
+                    .child(self.ui().text(title))
+                    .child(self.update_detail(description)),
+            )
+            .child(control)
+            .into_any_element()
     }
-    fn update_card_content_row(
-        &self,
-        title: Text,
-        description: gpui::AnyElement,
-        control: gpui::AnyElement,
-    ) -> gpui::AnyElement {
+    fn update_row(&self) -> gpui::Div {
         div()
             .w_full()
             .min_w_0()
@@ -207,18 +302,6 @@ impl Root {
             .p(theme::space::CARD_PADDING)
             .border_b_1()
             .border_color(theme::settings::rule(self.theme))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(theme::settings::LABEL_MIN)
-                    .flex()
-                    .flex_col()
-                    .gap(theme::space::CARD_GAP)
-                    .child(self.ui().text(title))
-                    .child(description),
-            )
-            .child(control)
-            .into_any_element()
     }
     fn update_build_detail(&self, info: &BuildInfo) -> String {
         let producer = self.ui().text(match info.provenance {
@@ -368,154 +451,50 @@ impl Root {
                 .into_any_element(),
             );
         }
-        // A negative discovery status needs evidence for every candidate, not
-        // merely the absence of a proven newer revision. Local keeps its policy.
-        let no_newer_known = self.update_preferences().source == Source::Local
-            || self.running_update_info().is_some_and(|running| {
-                self.update_candidates().iter().all(|candidate| {
-                    candidate.info.as_ref().is_some_and(
-                        |info| match guild_session::update::compare(Some(running), info, false) {
-                            Ok(guild_session::update::Comparison::Installed) => true,
-                            Ok(guild_session::update::Comparison::Replacement) => {
-                                running.commit == info.commit
-                                    || matches!((running.revision_order, info.revision_order),
-                                        (Some(a), Some(b)) if b < a)
-                            }
-                            _ => false,
-                        },
-                    )
-                })
-            });
-        if let Some(view) = self.selected_update() {
-            let latest = self
-                .update_candidates()
-                .first()
-                .is_some_and(|first| first.identity == view.identity);
-            rows.push(
+        let status = self.update_presentation();
+        let target = status.target.clone();
+        let active = self.update_checking() || self.update_downloading() || busy;
+        let reinstall = self.update_reinstall();
+        let replaceable = matches!(target.action, Action::Download | Action::Install);
+        let mut status_row = self.update_row();
+        if target.phase == Phase::Blocked && !rows.is_empty() {
+            status_row = status_row.child(
                 div()
-                    .child(ui.text(if latest {
-                        Text::UpdaterLatest
-                    } else {
-                        Text::UpdaterCandidate
-                    }))
-                    .child(
-                        self.update_detail(
-                            view.build
-                                .version()
-                                .unwrap_or(view.build.short())
-                                .to_owned(),
-                        ),
-                    )
-                    .into_any_element(),
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::space::CARD_GAP)
+                    .children(rows),
             );
-            if no_newer_known
-                && view
-                    .info
-                    .as_ref()
-                    .is_some_and(|info| self.running_update_info() == Some(info))
-            {
-                rows.push(
-                    div()
-                        .debug_selector(|| "update-installed-status".into())
-                        .child(self.update_detail(ui.text(Text::UpdaterUpToDate).into()))
-                        .into_any_element(),
-                );
-            } else if self.update_preferences().source == Source::Remote
-                && self.running_update_info().is_some()
-                && no_newer_known
-            {
-                rows.push(
-                    div()
-                        .debug_selector(|| "update-no-newer-status".into())
-                        .child(self.update_detail(ui.text(Text::UpdaterNoNewer).into()))
-                        .into_any_element(),
+        } else {
+            status_row = status_row.child(self.update_status_column(&status));
+            let id = match target.action {
+                Action::None => None,
+                Action::Cancel => Some("update-cancel"),
+                Action::Check => Some("update-check"),
+                Action::Download | Action::Install => Some("update-install"),
+            };
+            if let Some(id) = id {
+                status_row = status_row.child(
+                    setting_button(
+                        self.theme,
+                        target.control_id(id),
+                        self.update_action_label(&status).into(),
+                        false,
+                    )
+                    .track_focus(
+                        self.update_settings
+                            .action_focus
+                            .get_or_init(|| cx.focus_handle()),
+                    )
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.activate_update(&target, window, cx)
+                    })),
                 );
             }
-        } else if ready && !self.update_checking() && self.update_failure().is_none() {
-            rows.push(self.update_detail(ui.text(Text::UpdaterEmpty).into()));
         }
-        if self.update_checking() {
-            rows.push(self.update_detail(ui.text(Text::UpdaterChecking).into()));
-        }
-        if busy {
-            rows.push(self.update_detail(ui.text(Text::UpdaterInstalling).into()));
-        }
-        if let Some(progress) = self.update_progress() {
-            let text = match progress {
-                remote::Progress::Verifying => ui.text(Text::UpdaterVerifying).into(),
-                remote::Progress::Downloading { bytes, total } => format!(
-                    "{} · {:.1} / {:.1} MiB",
-                    ui.text(Text::UpdaterDownload),
-                    *bytes as f64 / 1048576.,
-                    *total as f64 / 1048576.
-                ),
-            };
-            rows.push(self.update_detail(text));
-        }
-        if let Some(error) = self.update_failure() {
-            rows.push(self.update_detail(update_error(error, ui)));
-        }
-        if self.update_warning().is_some() {
-            rows.push(self.update_detail(ui.text(Text::UpdaterCacheWarning).into()));
-        }
-        if self.unverified_update_releases() > 0 {
-            rows.push(self.update_detail(ui.text(Text::UpdaterUnverified).into()));
-        }
-        let reinstall = self
-            .selected_update()
-            .and_then(|view| view.info.as_ref())
-            .is_some_and(|info| self.running_update_info() == Some(info));
-        let active = self.update_checking() || self.update_downloading() || busy;
-        let replaceable = self.selected_update().is_some()
-            && !reinstall
-            && self.update_failure().is_none()
-            && (self.update_preferences().source == Source::Local
-                || self.update.staged().is_some());
-        let install = ready && !active && replaceable;
-        let action = if self.update_download_ready() {
-            Text::UpdaterRestart
-        } else {
-            Text::UpdaterDownload
-        };
-        let button = if active {
-            setting_button(
-                self.theme,
-                "update-cancel",
-                ui.text(Text::Cancel).into(),
-                false,
-            )
-            .debug_selector(|| "update-cancel".into())
-            .disabled(!ready)
-            .on_click(cx.listener(|root, _, _, cx| root.cancel_update(cx)))
-        } else if install {
-            setting_button(self.theme, "update-install", ui.text(action).into(), false)
-                .debug_selector(|| "update-install".into())
-                .on_click(cx.listener(move |root, _, window, cx| {
-                    root.apply_source_update(reinstall, window, cx)
-                }))
-        } else {
-            setting_button(
-                self.theme,
-                "update-check",
-                ui.text(Text::UpdaterCheck).into(),
-                false,
-            )
-            .debug_selector(|| "update-check".into())
-            .disabled(!ready)
-            .on_click(cx.listener(|root, _, _, cx| {
-                if root.update_ready_to_check() && !root.update_installing() {
-                    root.check_source_update(cx);
-                }
-            }))
-        };
-        let status = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(theme::space::CARD_GAP)
-            .children(rows)
-            .into_any_element();
         let installed = self
             .running_update_info()
             .map(|info| {
@@ -527,6 +506,8 @@ impl Root {
                     .map(|build| build.version().unwrap_or(build.short()).to_owned())
             })
             .unwrap_or_else(|| "—".into());
+        let preferences = self.update_preferences();
+        let local = preferences.source == Source::Local;
         let mut rows = vec![
             self.update_card_row(
                 Text::UpdaterCurrentVersion,
@@ -534,18 +515,45 @@ impl Root {
                 self.update_detail(ui.text(Text::UpdaterInstalled).into()),
             ),
             self.update_card_row(
+                Text::UpdaterSource,
+                ui.text(if local {
+                    Text::UpdaterLocalHint
+                } else {
+                    Text::UpdaterSourceHint
+                })
+                .into(),
+                self.settings_choice(
+                    "setting-update-source",
+                    Value::UpdateSource(preferences.source),
+                    cx,
+                ),
+            ),
+        ];
+        if local {
+            rows.push(
+                self.update_row()
+                    .flex_col()
+                    .flex_nowrap()
+                    .items_start()
+                    .gap(theme::space::CARD_GAP)
+                    .child(ui.text(Text::UpdaterDirectory))
+                    .child(self.update_directory_control(cx))
+                    .into_any_element(),
+            );
+            rows.push(self.stage_row(cx));
+        } else {
+            rows.push(self.update_card_row(
                 Text::UpdaterChannel,
                 ui.text(Text::UpdaterChannelHint).into(),
                 self.settings_choice(
                     "setting-update-channel",
-                    Value::UpdateChannel(self.update_preferences().channel),
+                    Value::UpdateChannel(preferences.channel),
                     cx,
                 ),
-            ),
-            self.update_card_content_row(Text::UpdaterStatus, status, button.into_any_element()),
-        ];
+            ));
+        }
+        rows.push(status_row.into_any_element());
         if let Some(view) = self.selected_update().filter(|view| !view.notes.is_empty()) {
-            let notes = crate::view::release_notes::parse_body(&view.notes);
             rows.push(
                 div()
                     .w_full()
@@ -567,8 +575,9 @@ impl Root {
                     .into_any_element(),
             );
             if self.update_settings.notes {
+                let notes = self.update.staged_notes();
                 let selected =
-                    crate::view::release_notes::selected(&notes, self.update_settings.category);
+                    crate::view::release_notes::selected(notes, self.update_settings.category);
                 let mut body = div()
                     .debug_selector(|| "update-notes-body".into())
                     .w_full()
@@ -582,7 +591,7 @@ impl Root {
                 if !notes.is_empty() {
                     let root = cx.entity().downgrade();
                     body = body.child(crate::view::release_notes::categories(
-                        &notes,
+                        notes,
                         selected,
                         self.theme,
                         ui,
@@ -606,7 +615,7 @@ impl Root {
                         "settings-notes-scroll",
                         &self.update_settings.notes_scroll,
                         crate::view::release_notes::content(
-                            &notes,
+                            notes,
                             selected,
                             &view.notes,
                             self.theme,
@@ -644,21 +653,6 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(theme::space::CARD_GAP);
-            details = details
-                .child(self.update_card_row(
-                    Text::UpdaterSource,
-                    ui.text(Text::UpdaterSourceHint).into(),
-                    self.settings_choice(
-                        "setting-update-source",
-                        Value::UpdateSource(self.update_preferences().source),
-                        cx,
-                    ),
-                ))
-                .child(self.update_card_row(
-                    Text::UpdaterDirectory,
-                    ui.text(Text::UpdaterDirectoryHint).into(),
-                    self.update_directory_control(cx),
-                ));
             // Deliberate rollback/rebuild/reinstall remains reachable without a newer offer.
             if ready
                 && !active
@@ -666,10 +660,11 @@ impl Root {
                 && self.selected_update().is_some()
                 && self.update_failure().is_none()
             {
+                let expected = self.update_presentation().target;
                 details = details.child(
                     setting_button(
                         self.theme,
-                        "update-replace",
+                        expected.control_id("update-replace"),
                         ui.text(if !self.update_download_ready() {
                             Text::UpdaterDownload
                         } else if reinstall {
@@ -681,7 +676,9 @@ impl Root {
                         false,
                     )
                     .on_click(cx.listener(move |root, _, window, cx| {
-                        root.apply_source_update(reinstall, window, cx)
+                        if root.update_presentation().target == expected {
+                            root.apply_source_update(reinstall, window, cx);
+                        }
                     })),
                 );
             }
@@ -712,15 +709,18 @@ impl Root {
                     technical = technical.child(self.update_detail(self.update_build_detail(info)));
                 }
             }
-            if self.update_candidates().len() > 1 {
+            if self.update_candidates().len() > 1
+                || (self.selected_update().is_none() && !self.update_candidates().is_empty())
+            {
                 technical =
                     technical.child(self.update_detail(ui.text(Text::UpdaterHistory).into()));
                 for (index, view) in self.update_candidates().iter().enumerate() {
                     let identity = view.identity.clone();
+                    let expected = self.update_presentation().target;
                     technical = technical.child(
                         setting_button(
                             self.theme,
-                            SharedString::from(format!("update-history-{index}")),
+                            expected.control_id(&format!("update-history-{index}")),
                             view.build.artifact_label(view.info.as_ref()),
                             self.selected_update()
                                 .is_some_and(|selected| selected.identity == identity),
@@ -728,8 +728,11 @@ impl Root {
                         .w_full()
                         .min_w_0()
                         .justify_start()
+                        .disabled(active || !ready)
                         .on_click(cx.listener(move |root, _, _, cx| {
-                            root.select_update(&identity, cx);
+                            if root.update_presentation().target == expected {
+                                root.select_update(&identity, cx);
+                            }
                         }))
                         .into_any_element(),
                     );
@@ -751,48 +754,6 @@ impl Root {
             .into_any_element()
     }
 }
-fn update_error(error: &runtime::Failure, ui: crate::i18n::Ui) -> String {
-    use crate::update::preparation;
-    use guild_session::update::transaction;
-    if let Some(notice) = error.installation_notice() {
-        return ui.text(notice).into();
-    }
-    let text = match error {
-        runtime::Failure::Remote(remote::Error::MissingGh | remote::Error::Access) => {
-            Text::UpdaterAccessError
-        }
-        runtime::Failure::Remote(remote::Error::Network) => Text::UpdaterNetworkError,
-        runtime::Failure::Remote(remote::Error::RateLimited(_)) => Text::UpdaterRateError,
-        runtime::Failure::Remote(remote::Error::Storage | remote::Error::Space)
-        | runtime::Failure::Preparation(
-            preparation::Failure::Storage | preparation::Failure::Space,
-        ) => Text::UpdaterStorageError,
-        runtime::Failure::Transaction(
-            transaction::Failure::MissingAck
-            | transaction::Failure::InvalidAck
-            | transaction::Failure::Conflict
-            | transaction::Failure::Interrupted,
-        ) => Text::UpdaterRecoveryError,
-        _ => Text::UpdaterVerificationError,
-    };
-    let mut value = ui.text(text).to_owned();
-    if let runtime::Failure::Remote(remote::Error::RateLimited(reset)) = error
-        && let Some(time) = i64::try_from(*reset)
-            .ok()
-            .and_then(|n| time::OffsetDateTime::from_unix_timestamp(n).ok())
-    {
-        value.push_str(&format!(
-            "\n{:04}-{:02}-{:02} {:02}:{:02} UTC",
-            time.year(),
-            time.month() as u8,
-            time.day(),
-            time.hour(),
-            time.minute()
-        ));
-    }
-    value
-}
-
 // Native buttons provide Enter/Space activation and visible focus for disclosures.
 fn setting_button(
     palette: theme::Theme,

@@ -630,21 +630,88 @@ pub(super) fn english(text: Text) -> &'static str {
             "Check for new Guild releases. Downloaded updates wait until you choose to restart."
         }
         Text::UpdaterSource => "Update source",
-        Text::UpdaterSourceHint => {
-            "Remote uses published releases. Local uses completed builds on this Mac."
-        }
+        Text::UpdaterSourceHint => "Guild downloads signed releases from GitHub.",
         Text::UpdaterChannel => "Release channel",
         Text::UpdaterChannelHint => {
-            "Nightly includes the latest changes. Stable offers stable releases when available."
+            "Nightly gets the latest changes. Stable only offers stable releases."
         }
-        Text::UpdaterDirectory => "Local build directory",
-        Text::UpdaterDirectoryHint => {
-            "Directory containing a completed Guild.app. Empty uses the default staging directory."
+        Text::UpdaterDirectory => "Local build folder",
+        Text::UpdaterDirectoryHint => "Clear the field to use the default folder.",
+        Text::UpdaterLocalIntro => {
+            "For published releases, choose Remote. Guild will download and verify the update for you."
         }
+        Text::UpdaterLocalHint => "Use a build from source. ZIP files from GitHub don’t work here.",
+        Text::UpdaterRun => "From the Guild source folder, run:",
+        Text::UpdaterCopy => "Copy command",
+        Text::UpdaterPair => {
+            "This creates Guild.app and guild-local-ready.json together. Keep both in the folder."
+        }
+        Text::UpdaterUnsafe => {
+            "Choose a writable staging folder outside Applications and the running app."
+        }
+        Text::UpdaterLocalChecking => "Checking the local build…",
+        Text::UpdaterLocalMissing => "No local build found",
+        Text::UpdaterMissingHelp => {
+            "Run the command above or choose a folder with a completed build."
+        }
+        Text::UpdaterLocalIncomplete => "Local build is incomplete",
+        Text::UpdaterIncompleteHelp => {
+            "Run just build-stage again. Don’t create guild-local-ready.json by hand."
+        }
+        Text::UpdaterLocalUnreadable => "Can’t read the local folder",
+        Text::UpdaterUnreadableHelp => "Check the folder’s permissions or choose another folder.",
+        Text::UpdaterLocalIncompatible => "Local build isn’t compatible",
+        Text::UpdaterIncompatibleHelp => "Choose a build for this Mac and your version of macOS.",
+        Text::UpdaterLocalInvalid => "Local build couldn’t be verified",
+        Text::UpdaterInvalidHelp => {
+            "Run just build-stage again or choose a different completed build."
+        }
+        Text::UpdaterChanged => "The selected build changed",
+        Text::UpdaterWait => "Waiting for release information. You can keep working.",
+        Text::UpdaterRestoring => "Verifying a saved update…",
+        Text::UpdaterRestoreFailed => {
+            "A saved download couldn’t be restored. Download the update again."
+        }
+        Text::UpdaterAvailable => "{} is available",
+        Text::UpdaterAvailableHelp => "Guild will verify the download before you can install it.",
+        Text::UpdaterPreparing => "Preparing to download {}…",
+        Text::UpdaterSignature => "Requesting the archive signature from GitHub.",
+        Text::UpdaterWaiting => "Waiting for the first bytes of the archive.",
+        Text::UpdaterDownloading => "Downloading {}",
+        Text::UpdaterVerifyHelp => "Download complete. Checking the signature, archive and app.",
+        Text::UpdaterReady => "Ready to install {}",
+        Text::UpdaterReadyHelp => "Signature and app verified. Restart to use this version.",
+        Text::UpdaterReadyLocal => "Local app verified. Restart to use this version.",
+        Text::UpdaterUnsavedHelp => {
+            "You can install now. If you quit Guild first, you may need to download it again."
+        }
+        Text::UpdaterCheckCancelled => "Check cancelled",
+        Text::UpdaterDownloadCancelled => "Download cancelled",
+        Text::UpdaterInstallCancelled => "Installation cancelled",
+        Text::UpdaterCancelledHelp => {
+            "Your installed version hasn’t changed. Check for updates to start again."
+        }
+        Text::UpdaterCheckFailed => "Couldn’t check for updates",
+        Text::UpdaterTimeout => {
+            "GitHub didn’t respond in time. Check your connection or proxy, then try again."
+        }
+        Text::UpdaterInterrupted => "Download interrupted",
+        Text::UpdaterVerifyFailed => "Update couldn’t be verified",
+        Text::UpdaterInstallFailed => "Couldn’t prepare the installation",
+        Text::UpdaterUnavailable => "The update service is unavailable. Check again later.",
+        Text::UpdaterCurrent => "You’re up to date",
+        Text::UpdaterStableHelp => "Choose Nightly to see preview builds.",
+        Text::UpdaterLater => "Check again later.",
+        Text::UpdaterMissingChoice => "Selected release no longer available",
+        Text::UpdaterHistoryHelp => "Choose a release in Build details.",
+        Text::UpdaterReplacementHelp => {
+            "Open Build details to review and replace the installed build."
+        }
+        Text::UpdaterRetryCheck => "Retry check",
+        Text::UpdaterCheckAgain => "Check again",
         Text::UpdaterStatus => "Update status",
         Text::UpdaterStatusHint => "Check, download and restart use the selected source.",
         Text::UpdaterAbsolutePath => "Enter an absolute directory path.",
-        Text::UpdaterDefaultDirectory => "Default staging directory",
         Text::UpdaterPublicHelp => {
             "GitHub Releases · proshik/guild. Public releases work anonymously. For a private repository, install gh and run: gh auth login --hostname github.com"
         }
@@ -659,38 +726,35 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::UpdaterKeepRequested => "Keep new selection",
         Text::UpdaterKeepPrevious => "Keep previous selection",
         Text::UpdaterCheck => "Check for updates",
-        Text::UpdaterChecking => "Checking selected source…",
+        Text::UpdaterChecking => "Checking GitHub for {} releases…",
         Text::UpdaterDownload => "Download update",
         Text::UpdaterRestart => "Install and restart…",
         Text::UpdaterReinstall => "Reinstall…",
         Text::UpdaterInstalling => "Preparing update and restart…",
-        Text::UpdaterVerifying => "Verifying update…",
-        Text::UpdaterEmpty => "No eligible build in the selected source/channel.",
+        Text::UpdaterVerifying => "Verifying {}…",
+        Text::UpdaterEmpty => "No {} releases yet",
         Text::UpdaterCurrentVersion => "Current version",
         Text::UpdaterInstalled => "Installed",
         Text::UpdaterNoNewer => "No newer revision is available.",
-        Text::UpdaterLatest => "Latest verified release",
-        Text::UpdaterDetails => "Additional settings and details",
+        Text::UpdaterDetails => "Build details",
         Text::UpdaterCandidate => "Selected build",
         Text::UpdaterHistory => "Available releases",
         Text::UpdaterNotes => "Release notes",
         Text::UpdaterUnverified => {
             "Some published releases have missing, invalid or unsupported signed update metadata and cannot be installed."
         }
-        Text::UpdaterCacheWarning => {
-            "The verified download is ready, but its restart cache could not be saved."
-        }
+        Text::UpdaterCacheWarning => "Ready to install, but not saved for later",
         Text::UpdaterAccessError => {
             "Repository is private, missing or inaccessible. Check authorized gh access, then retry."
         }
         Text::UpdaterNetworkError => {
-            "Could not reach the update source. Check the connection and retry."
+            "Check your connection or proxy, then check for updates again."
         }
         Text::UpdaterRateError => {
             "GitHub request limit reached. Retry after the reset time shown below."
         }
         Text::UpdaterVerificationError => {
-            "Update failed validation. The installed app has not been replaced."
+            "Guild blocked the installation. Check again for a valid release."
         }
         Text::UpdaterStorageError => {
             "Could not prepare update files. Check free space and directory access, then retry."
@@ -1150,6 +1214,8 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::UpdaterReplaceTitle => "Replace installed build?",
         Text::UpdaterReplaceAction => "Replace and Restart",
         Text::UpdaterUpToDate => "This build is already installed.",
+        Text::UpdaterTitleFailed => "Update failed",
+        Text::UpdaterTitleVerifying => "Verifying…",
         Text::UpdateButton => "Update",
         Text::WhatsNewTitle => "What's new in Guild",
         Text::WhatsNewContinue => "Continue",

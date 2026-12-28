@@ -163,15 +163,16 @@ impl Root {
         let scale = self.settings.ui_font_size / crate::scale::BASE_UI_FONT_SIZE;
         // Branch labels reserve the fixed controls and the right action bar.
         let anchor = self.panel_geometry().content_left(fixed_end);
-        let release_width = if self.update.staged().is_some() {
-            self.footer_text_width(
-                self.ui().text(Text::UpdateButton),
-                theme::size::META,
-                window,
-            ) + 2.0 * self.rem_px(theme::space::PILL_PADDING)
+        let release = self
+            .notes_offer()
+            .map(|offer| (offer.title(self.ui()), offer));
+        let release_width = if let Some((label, _)) = &release {
+            self.footer_text_width(label, theme::size::META, window)
+                + 2.0 * self.rem_px(theme::space::PILL_PADDING)
                 + 2.0
                 + gap
         } else {
+            self.update.presentation.hide(cx);
             0.0
         };
         let labels = ((f32::from(self.viewport.width) - anchor - 300.0 * scale - release_width)
@@ -271,14 +272,10 @@ impl Root {
                 bar.child(self.render_current_branch(labels, cx))
                     .child(self.render_branch_update(cx))
             })
-            // **Update, while a nightly is offered** — M5.16, a pill
-            // right after the way back and
-            // forth, a word rather than an icon, because it appears and
-            // then it is gone and an icon nobody has seen before says
-            // nothing.
-            .when_some(self.update.staged().cloned(), |bar, build| {
-                bar.child(self.render_update_pill(build, cx))
-                    .child(self.notes_overlay(cx))
+            .when_some(release, |bar, (label, offer)| {
+                let overlay = self.notes_overlay(cx);
+                bar.child(self.render_update_pill(label, offer, overlay.clone(), cx))
+                    .child(overlay)
             })
             .child(div().flex_1())
             // **The three layout buttons are gone** — M12 task 12. They
@@ -461,17 +458,16 @@ impl Root {
     /// legible brass (or primary) text and the existing release-notes card.
     fn render_update_pill(
         &self,
-        _build: crate::update::Build,
+        label: String,
+        offer: crate::view::release_notes::Offer,
+        overlay: gpui::Entity<gpui_kit::base::TooltipOverlay>,
         cx: &mut Context<Root>,
     ) -> gpui::AnyElement {
         let theme = self.theme;
-        let ui = self.ui();
-        let bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
-        let measured = bounds.clone();
-        let overlay = self.notes_overlay(cx);
-
-        gpui_kit::base::Button::new("titlebar-update")
-            .accessibility_label(ui.text(Text::UpdateButton))
+        let measured = self.update.presentation.trigger_bounds.clone();
+        let failed = offer.failed();
+        gpui_kit::base::Button::new(offer.control_id("titlebar-update"))
+            .accessibility_label(label.clone())
             .track_focus(&self.notes_trigger_focus(cx))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
@@ -486,23 +482,34 @@ impl Root {
             .bg(rgb(theme.surface.card))
             .text_size(theme::size::META)
             .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(rgb(theme::update_ink(&theme)))
+            .text_color(rgb(if failed {
+                theme.accent.rust
+            } else {
+                theme::update_ink(&theme)
+            }))
             .focus(|style| style.border_color(rgb(theme.accent.patina)))
             .hover(move |style| style.bg(crate::theme::control_hover(theme, theme.surface.card)))
-            .child(ui.text(Text::UpdateButton))
+            .child(label)
             .debug_selector(|| "titlebar-update".into())
             .on_prepaint(move |value, _, _| measured.set(value))
             .on_hover(cx.listener(move |root, hovered, window, cx| {
                 if *hovered {
-                    root.notes_trigger(bounds.get(), window, cx);
-                } else {
+                    root.notes_trigger(false, window, cx);
+                } else if !window.last_input_was_keyboard()
+                    || !root.update.presentation.holds_focus(window, cx)
+                {
                     overlay.update(cx, |overlay, cx| overlay.request_hide(window, cx));
                 }
             }))
             // A title bar's own click is the zoom gesture.
-            .on_click(cx.listener(|root, _event, window, cx| {
+            .on_click(cx.listener(move |root, _event, window, cx| {
                 cx.stop_propagation();
-                root.apply_update(window, cx);
+                if root
+                    .notes_offer()
+                    .is_some_and(|live| live.matches_action(&offer))
+                {
+                    root.apply_update(window, cx);
+                }
             }))
             .into_any_element()
     }

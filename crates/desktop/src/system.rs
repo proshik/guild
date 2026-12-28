@@ -1038,9 +1038,6 @@ pub fn probe_gpu_ns() -> Option<u64> {
     (result == 0 && count >= 14).then_some(values[6])
 }
 
-/// Kernel executable-reference guard for explicit updater recovery.
-pub(crate) mod update_processes;
-
 /// UTF-8 byte boundaries of extended grapheme clusters, using Foundation's
 /// Unicode implementation without a second segmentation dependency.
 pub(crate) fn grapheme_boundaries(text: &str) -> Vec<usize> {

@@ -54,13 +54,28 @@ fn server_status(
 fn server_status_with_headers(
     responses: Vec<(u16, Vec<u8>, &'static str)>,
 ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    scripted_server(responses.len(), move |index, stream| {
+        let (status, body, headers) = &responses[index];
+        write!(
+            stream,
+            "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        let _ = stream.write_all(body);
+    })
+}
+fn scripted_server(
+    count: usize,
+    mut respond: impl FnMut(usize, &mut std::net::TcpStream) + Send + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
     let thread = std::thread::spawn(move || {
-        for (status, body, headers) in responses {
+        for index in 0..count {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut stream = loop {
                 match listener.accept() {
@@ -90,13 +105,7 @@ fn server_status_with_headers(
                 .lock()
                 .unwrap()
                 .push(String::from_utf8_lossy(&request).into_owned());
-            write!(
-                stream,
-                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
-                body.len()
-            )
-            .unwrap();
-            let _ = stream.write_all(&body);
+            respond(index, &mut stream);
         }
     });
     (origin, requests, thread)
@@ -204,29 +213,82 @@ fn signed_other_repository_or_substituted_metadata_never_becomes_a_candidate() {
     }
 }
 #[test]
+fn slow_listing_body_still_yields_an_authenticated_candidate() {
+    let (manifest, bytes, signature, keys) = fixture("nightly-2026-10-18", Channel::Nightly);
+    let listing = serde_json::to_vec(&vec![release("nightly-2026-10-18", true)]).unwrap();
+    let bodies = [listing, bytes, signature];
+    let (origin, requests, server) = scripted_server(3, move |index, stream| {
+        let body = &bodies[index];
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(&body[..1]).unwrap();
+        if index == 0 {
+            std::thread::sleep(Duration::from_millis(1250));
+        }
+        let _ = stream.write_all(&body[1..]);
+    });
+    let mut provider = Provider::new("owner/guild", keys).unwrap();
+    provider.origin = origin;
+    let result = provider.discover(Channel::Nightly, &AtomicBool::new(false));
+    server.join().unwrap();
+    assert_eq!(result.unwrap().candidates[0].manifest, manifest);
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn slow_redirect_and_split_response_do_not_restart_or_truncate_the_asset() {
+    let (origin, requests, server) = scripted_server(2, |index, stream| {
+        let pause = Duration::from_millis(1250);
+        if index == 0 {
+            std::thread::sleep(pause);
+            let _ = stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /asset\r\nContent-Length: 0\r\n\r\n");
+        } else {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Len").unwrap();
+            std::thread::sleep(pause);
+            let _ = stream.write_all(b"gth: 6\r\n\r\nabc");
+            std::thread::sleep(pause);
+            let _ = stream.write_all(b"def");
+        }
+    });
+    let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
+    provider.origin = origin;
+    let result = provider.asset(
+        10,
+        6,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(10),
+    );
+    server.join().unwrap();
+    assert_eq!(result.unwrap(), b"abcdef");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].starts_with("GET /asset "));
+}
+
+#[test]
 fn stalled_http_body_is_an_idle_timeout_instead_of_a_successful_metadata_read() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0; 4096];
-        let _ = stream.read(&mut request);
+    let (origin, _, server) = scripted_server(1, |_, stream| {
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx")
             .unwrap();
-        stream.flush().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let _ = stream.write_all(b"x");
+        std::thread::sleep(Duration::from_millis(1500));
+        let _ = stream.write_all(b"y");
     });
     let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
     provider.origin = origin;
     let mut bytes = Vec::new();
     let result = provider.http_stream(
         &Request {
-            path: "/repos/owner/guild/releases",
+            path: "/repos/owner/guild/releases/assets/12",
             limit: 128,
-            asset: false,
-            timeout: Duration::from_secs(15),
+            asset: true,
+            deadline: Instant::now() + Duration::from_secs(10),
+            idle: Duration::from_millis(800),
         },
         &AtomicBool::new(false),
         &mut bytes,
@@ -234,7 +296,129 @@ fn stalled_http_body_is_an_idle_timeout_instead_of_a_successful_metadata_read() 
         &Default::default(),
     );
     server.join().unwrap();
-    assert_eq!(result.unwrap_err(), Error::Network);
+    assert_eq!(result, Err(Error::Timeout));
+    assert_eq!(bytes, b"x");
+}
+
+#[test]
+fn slow_body_progress_cannot_extend_a_deadline_across_a_redirect() {
+    let (origin, requests, server) = scripted_server(2, |index, stream| {
+        if index == 0 {
+            std::thread::sleep(Duration::from_millis(400));
+            stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /asset\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        } else {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+                .unwrap();
+            for byte in b"bc" {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = stream.write_all(&[*byte]);
+            }
+        }
+    });
+    let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
+    provider.origin = origin;
+    let result = provider.asset(
+        10,
+        3,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_millis(800),
+    );
+    server.join().unwrap();
+    assert_eq!(result, Err(Error::Timeout));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn cancelling_a_silent_response_closes_the_connection_promptly() {
+    for prefix in [
+        b"".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[",
+    ] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let (origin, _, server) = scripted_server(1, move |_, stream| {
+            stream.write_all(prefix).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            signal.store(true, Ordering::Release);
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
+        provider.origin = origin;
+        let result = provider.discover(Channel::Nightly, &cancel);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err(), Error::Cancelled);
+    }
+}
+
+#[test]
+fn cancellation_interrupts_the_tls_handshake_inside_a_proxy_tunnel() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal = cancel.clone();
+    let (address, requests, server) = scripted_server(1, move |_, stream| {
+        std::thread::sleep(Duration::from_millis(1250));
+        stream
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        let mut hello = [0; 4096];
+        assert!(stream.read(&mut hello).unwrap() > 0);
+        assert_eq!(hello[0], 22);
+        stream.write_all(&[22, 3, 3]).unwrap();
+        std::thread::sleep(Duration::from_millis(1250));
+        signal.store(true, Ordering::Release);
+        stream.read_to_end(&mut Vec::new()).unwrap();
+    });
+    let network = guild_session::network::Network {
+        mode: guild_session::network::Mode::Custom,
+        address,
+        ..Default::default()
+    };
+    let provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
+    let result = provider.http_stream(
+        &Request {
+            path: "/repos/owner/guild/releases",
+            limit: 128,
+            asset: false,
+            deadline: Instant::now() + Duration::from_secs(10),
+            idle: IDLE_TIMEOUT,
+        },
+        &cancel,
+        &mut Vec::new(),
+        &mut |_| {},
+        &network,
+    );
+    server.join().unwrap();
+    assert_eq!(result, Err(Error::Cancelled));
+    assert!(requests.lock().unwrap()[0].starts_with("CONNECT api.github.com:443 "));
+}
+
+#[test]
+fn slow_gh_fallback_keeps_both_parts_of_the_response() {
+    let fake = fake_gh(b"", false);
+    std::fs::write(
+        fake.path().join("gh.sh"),
+        r#"#!/bin/sh
+printf 'HTTP/2.0 200 OK\r\n\r\nabc'
+sleep 1.3
+printf 'def'
+"#,
+    )
+    .unwrap();
+    let (origin, requests, server) = server_status(vec![(404, vec![])]);
+    let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
+    provider.gh_override = Some(fake.path().join("gh"));
+    provider.origin = origin;
+    let result = provider.asset(
+        10,
+        6,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(5),
+    );
+    server.join().unwrap();
+    assert_eq!(result.unwrap(), b"abcdef");
+    assert_eq!(requests.lock().unwrap().len(), 1);
 }
 fn fake_gh(body: &[u8], failure: bool) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -310,7 +494,8 @@ fn gh_rate_limits_and_payload_limits_are_sanitized_and_do_not_retry_anonymous() 
         path: "/repos/owner/guild/releases",
         limit: 128,
         asset: false,
-        timeout: Duration::from_secs(3),
+        deadline: Instant::now() + Duration::from_secs(3),
+        idle: IDLE_TIMEOUT,
     };
     let mut output = Vec::new();
     let before = SystemTime::now()
@@ -371,7 +556,8 @@ wait
         path: "/repos/owner/guild/releases/assets/12",
         limit: 1024,
         asset: true,
-        timeout: Duration::from_secs(5),
+        deadline: Instant::now() + Duration::from_secs(5),
+        idle: IDLE_TIMEOUT,
     };
     let result = gh::request(
         &request,
@@ -404,7 +590,8 @@ fn github_retry_after_http_date_is_honored() {
         path: "/repos/owner/guild/releases",
         limit: 128,
         asset: false,
-        timeout: Duration::from_secs(3),
+        deadline: Instant::now() + Duration::from_secs(3),
+        idle: IDLE_TIMEOUT,
     };
     let error = gh::request(
         &request,
@@ -758,7 +945,9 @@ fn reuse_still_requires_current_trusted_signature_keys() {
 fn gh_throttle_after_anonymous_throttle_never_loops() {
     let fake = fake_gh(b"", false);
     std::fs::write(fake.path().join("gh.sh"), "#!/bin/sh\necho call >> \"$(dirname \"$0\")/calls\"\nprintf 'HTTP/2.0 429 Too Many Requests\\r\\nRetry-After: 3600\\r\\n\\r\\n'\nexit 1\n").unwrap();
-    let (origin, requests, thread) = server_status(vec![(429, vec![])]);
+    // Even an authenticated response with a shorter reset cannot lift the original limit.
+    let (origin, requests, thread) =
+        server_status_with_headers(vec![(429, vec![], "Retry-After: 7200\r\n")]);
     let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
     provider.origin = origin;
     provider.gh_override = Some(fake.path().join("gh"));
@@ -767,7 +956,7 @@ fn gh_throttle_after_anonymous_throttle_never_loops() {
         .unwrap()
         .as_secs();
     assert!(
-        matches!(provider.discover(Channel::Stable, &AtomicBool::new(false)), Err(Error::RateLimited(at)) if at >= before + 3600)
+        matches!(provider.discover(Channel::Stable, &AtomicBool::new(false)), Err(Error::RateLimited(at)) if at >= before + 7200)
     );
     thread.join().unwrap();
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -953,7 +1142,12 @@ printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]'
 "#,
     )
     .unwrap();
-    let (origin, requests, thread) = server_status(vec![(429, vec![])]);
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (origin, requests, thread) =
+        server_status_with_headers(vec![(429, vec![], "Retry-After: 7200\r\n")]);
     let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
     provider.origin = origin;
     provider.gh_override = Some(fake.path().join("gh"));
@@ -967,7 +1161,10 @@ printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]'
         .err()
         .unwrap();
     thread.join().unwrap();
-    assert_eq!(error, Error::Network);
+    assert!(
+        matches!(error, Error::RateLimited(at) if at >= before + 7200),
+        "{error:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(6),
         "transport switch must not reset discovery deadline"
@@ -981,6 +1178,7 @@ printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]'
             &AtomicBool::new(true),
             Instant::now() + Duration::from_secs(1),
             ListingTransport::Authorized,
+            &mut [None; MAX_PAGES],
         )
         .err()
         .unwrap();
@@ -1095,6 +1293,26 @@ esac
         assert!(requests[1].contains("/releases/assets/10 "));
         assert!(requests[2].contains("/releases/assets/11 "));
     }
+}
+
+#[test]
+fn asset_fallback_cannot_shorten_a_known_throttle() {
+    let fake = fake_gh(b"", false);
+    std::fs::write(fake.path().join("gh.sh"), "#!/bin/sh\nsleep 10\n").unwrap();
+    let (origin, requests, thread) =
+        server_status_with_headers(vec![(429, vec![], "X-RateLimit-Reset: 4070908800\r\n")]);
+    let mut provider = Provider::new("owner/guild", KeyRing::new()).unwrap();
+    provider.origin = origin;
+    provider.gh_override = Some(fake.path().join("gh"));
+    let result = provider.asset(
+        10,
+        4096,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(1),
+    );
+    thread.join().unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(result, Err(Error::RateLimited(4_070_908_800)));
 }
 
 #[test]

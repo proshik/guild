@@ -15,11 +15,18 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const MAX_PAGES: usize = 10;
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(180);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Sanitized transport/discovery failures; never contain tokens, raw headers or tool output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// Request failed or returned an unsupported response.
     Network,
+    /// A transport timeout or an expired absolute deadline.
+    Timeout,
     /// Work was cancelled.
     Cancelled,
     /// Repository may be private or missing; authorized gh access is required.
@@ -38,6 +45,20 @@ pub enum Error {
     Verification,
     /// Enough space could not be reserved on the update filesystem.
     Space,
+}
+impl Error {
+    fn after_fallback(self, previous: &Self) -> Self {
+        match (previous, self) {
+            (Self::RateLimited(first), Self::RateLimited(second)) => {
+                Self::RateLimited((*first).max(second))
+            }
+            (
+                Self::RateLimited(reset),
+                Self::Access | Self::MissingGh | Self::Timeout | Self::Network,
+            ) => Self::RateLimited(*reset),
+            (_, error) => error,
+        }
+    }
 }
 /// Authenticated manifest pinned to exact release and asset identities.
 #[derive(Debug, Clone)]
@@ -78,6 +99,10 @@ pub struct Discovery {
 /// Public progress contains byte counts and phase only, never URLs or credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
+    /// Revalidating a previously saved archive, not a fresh transfer.
+    Restoring,
+    /// Ready-cache lookup ended; requesting the detached signature.
+    Preparing,
     /// Streaming payload bytes under the signed length limit.
     Downloading {
         /// Completed byte count.
@@ -147,7 +172,7 @@ impl Provider {
     /// Discover only the chosen channel, authenticating metadata before product ordering.
     pub fn discover(&self, channel: Channel, cancel: &AtomicBool) -> Result<Discovery, Error> {
         check_cancel(cancel)?;
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
         let matching = self.list_releases(channel, cancel, deadline)?;
         let mut result = Discovery {
             candidates: Vec::new(),
@@ -165,10 +190,7 @@ impl Provider {
                         std::thread::Builder::new()
                             .name("update-metadata".into())
                             .spawn_scoped(scope, move || {
-                                check_cancel(cancel)?;
-                                if Instant::now() >= deadline {
-                                    return Err(Error::Network);
-                                }
+                                check_deadline(cancel, deadline)?;
                                 self.verify_release(release, channel, cancel, deadline)
                             })
                             .map_err(|_| Error::Network)
@@ -211,6 +233,7 @@ impl Provider {
                 .cmp(&a.manifest.build.revision_order)
                 .then(b.release_id.cmp(&a.release_id))
         });
+        check_deadline(cancel, deadline)?;
         Ok(result)
     }
     fn list_releases(
@@ -219,29 +242,20 @@ impl Provider {
         cancel: &AtomicBool,
         deadline: Instant,
     ) -> Result<Vec<Release>, Error> {
-        match self.list_with_transport(channel, cancel, deadline, ListingTransport::Anonymous) {
+        let mut pages = [None; MAX_PAGES];
+        let mut list =
+            |transport| self.list_with_transport(channel, cancel, deadline, transport, &mut pages);
+        match list(ListingTransport::Anonymous) {
             Err(anonymous @ (Error::Access | Error::RateLimited(_))) => {
                 // Authenticated listings can include drafts, shifting every page.
-                // Discard the partial anonymous pass and restart at page 1 with
-                // one visibility for the whole pass and the original deadline.
-                match self.list_with_transport(
-                    channel,
-                    cancel,
-                    deadline,
-                    ListingTransport::Authorized,
-                ) {
+                // Discard the partial rows but retain each page's original deadline.
+                match list(ListingTransport::Authorized)
+                    .map_err(|error| error.after_fallback(&anonymous))
+                {
                     Err(error @ (Error::Access | Error::MissingGh)) => {
-                        if matches!(anonymous, Error::RateLimited(_)) {
-                            return Err(anonymous);
-                        }
                         // Preserve public recovery from stale gh credentials. This
                         // final full anonymous pass cannot switch back to gh.
-                        match self.list_with_transport(
-                            channel,
-                            cancel,
-                            deadline,
-                            ListingTransport::Anonymous,
-                        ) {
+                        match list(ListingTransport::Anonymous) {
                             Err(Error::Access) => Err(error),
                             other => other,
                         }
@@ -258,14 +272,12 @@ impl Provider {
         cancel: &AtomicBool,
         deadline: Instant,
         transport: ListingTransport,
+        page_deadlines: &mut [Option<Instant>; MAX_PAGES],
     ) -> Result<Vec<Release>, Error> {
         let mut matching = Vec::new();
         let mut ids = BTreeSet::new();
-        for page in 1..=10 {
-            check_cancel(cancel)?;
-            if Instant::now() >= deadline {
-                return Err(Error::Network);
-            }
+        for (index, page_deadline) in page_deadlines.iter_mut().enumerate() {
+            let page = index + 1;
             let path = format!(
                 "/repos/{}/releases?per_page=100&page={page}",
                 self.repository
@@ -274,11 +286,9 @@ impl Provider {
                 path: &path,
                 limit: 4 * 1024 * 1024,
                 asset: false,
-                timeout: Duration::from_secs(15).min(
-                    deadline
-                        .checked_duration_since(Instant::now())
-                        .ok_or(Error::Network)?,
-                ),
+                deadline: *page_deadline
+                    .get_or_insert_with(|| deadline.min(Instant::now() + METADATA_TIMEOUT)),
+                idle: IDLE_TIMEOUT,
             };
             let network = crate::network::snapshot();
             let mut bytes = Vec::new();
@@ -308,7 +318,7 @@ impl Provider {
             if count < 100 {
                 break;
             }
-            if page == 10 {
+            if page == MAX_PAGES {
                 return Err(Error::Limit);
             }
         }
@@ -409,11 +419,8 @@ impl Provider {
             path,
             limit: limit as u64,
             asset,
-            timeout: Duration::from_secs(15).min(
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .ok_or(Error::Network)?,
-            ),
+            deadline: deadline.min(Instant::now() + METADATA_TIMEOUT),
+            idle: IDLE_TIMEOUT,
         };
         self.fetch(&request, cancel, &mut bytes, &mut |_| {})?;
         Ok(bytes)
@@ -426,32 +433,15 @@ impl Provider {
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64, Error> {
         let network = crate::network::snapshot();
-        let deadline = Instant::now() + request.timeout;
         match self.http_stream(request, cancel, output, progress, &network) {
             Err(anonymous @ (Error::Access | Error::RateLimited(_))) => {
-                let remaining = Request {
-                    timeout: deadline
-                        .checked_duration_since(Instant::now())
-                        .ok_or(Error::Network)?,
-                    ..*request
-                };
-                let result = self.gh_stream(&remaining, cancel, output, progress, &network);
-                match result {
+                let result = self.gh_stream(request, cancel, output, progress, &network);
+                match result.map_err(|error| error.after_fallback(&anonymous)) {
                     Ok(count) => Ok(count),
                     Err(error @ (Error::Access | Error::MissingGh)) => {
-                        // An anonymous throttle cannot improve by immediately repeating it.
-                        if matches!(anonymous, Error::RateLimited(_)) {
-                            return Err(anonymous);
-                        }
                         output.restart().map_err(|_| Error::Storage)?;
                         progress(0);
-                        let remaining = Request {
-                            timeout: deadline
-                                .checked_duration_since(Instant::now())
-                                .ok_or(Error::Network)?,
-                            ..*request
-                        };
-                        match self.http_stream(&remaining, cancel, output, progress, &network) {
+                        match self.http_stream(request, cancel, output, progress, &network) {
                             Err(Error::Access) => Err(error),
                             other => other,
                         }
@@ -485,7 +475,9 @@ impl Provider {
         network: &guild_session::network::Network,
     ) -> Result<u64, Error> {
         tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
-            self.http_stream_unlogged(request, cancel, output, progress, network)
+            idle::CANCEL.set(cancel, || {
+                self.http_stream_unlogged(request, cancel, output, progress, network)
+            })
         })
     }
     fn http_stream_unlogged(
@@ -500,21 +492,17 @@ impl Provider {
             path,
             limit,
             asset,
-            timeout,
+            deadline,
+            ..
         } = *request;
-        check_cancel(cancel)?;
-        let deadline = Instant::now() + timeout;
         let mut address =
             Url::parse(&format!("{}{path}", self.origin)).map_err(|_| Error::Invalid)?;
         for redirects in 0..=5 {
-            check_cancel(cancel)?;
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(Error::Network)?;
-            let agent = idle::agent(remaining, network)?;
+            check_deadline(cancel, deadline)?;
             if !self.allowed(&address) {
                 return Err(Error::Invalid);
             }
+            let agent = idle::agent(request, address.host_str().ok_or(Error::Invalid)?, network)?;
             let mut response = agent
                 .get(address.as_str())
                 .header(
@@ -528,13 +516,8 @@ impl Provider {
                 .header("X-GitHub-Api-Version", "2026-03-10")
                 .header("User-Agent", "Guild-Updater")
                 .call()
-                .map_err(|_| {
-                    if cancel.load(Ordering::Acquire) {
-                        Error::Cancelled
-                    } else {
-                        Error::Network
-                    }
-                })?;
+                .map_err(|error| transport_error(error, cancel))?;
+            check_deadline(cancel, deadline)?;
             let status = response.status().as_u16();
             let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
             if let Some(error) = rate_limit(
@@ -577,13 +560,10 @@ impl Provider {
             let mut buffer = [0u8; 16384];
             loop {
                 check_cancel(cancel)?;
-                let n = reader.read(&mut buffer).map_err(|_| {
-                    if cancel.load(Ordering::Acquire) {
-                        Error::Cancelled
-                    } else {
-                        Error::Network
-                    }
-                })?;
+                let n = reader
+                    .read(&mut buffer)
+                    .map_err(|error| transport_error(error.into(), cancel))?;
+                check_deadline(cancel, deadline)?;
                 if n == 0 {
                     break;
                 }
@@ -664,7 +644,26 @@ struct Request<'a> {
     path: &'a str,
     limit: u64,
     asset: bool,
-    timeout: Duration,
+    deadline: Instant,
+    idle: Duration,
+}
+fn transport_error(error: ureq::Error, cancel: &AtomicBool) -> Error {
+    if cancel.load(Ordering::Acquire) {
+        Error::Cancelled
+    } else if matches!(error, ureq::Error::Timeout(_))
+        || matches!(error, ureq::Error::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut)
+    {
+        Error::Timeout
+    } else {
+        Error::Network
+    }
+}
+fn check_deadline(cancel: &AtomicBool, deadline: Instant) -> Result<(), Error> {
+    check_cancel(cancel)?;
+    if Instant::now() >= deadline {
+        return Err(Error::Timeout);
+    }
+    Ok(())
 }
 trait Restartable: Write {
     fn restart(&mut self) -> std::io::Result<()>;

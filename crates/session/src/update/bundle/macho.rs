@@ -1,4 +1,5 @@
 //! Bounded executable-header checks. codesign separately verifies the complete bundle.
+use super::ValidationError;
 use object::{
     LittleEndian, macho,
     read::macho::{FatArch, MachHeader, MachOFatFile32, MachOFatFile64},
@@ -11,7 +12,7 @@ use std::{
 };
 const INVALID: &str = "update executable has no valid arm64 Mach-O slice";
 const MAX_ARCHES: usize = 32;
-pub(super) fn validate(path: &Path) -> Result<(), String> {
+pub(super) fn validate(path: &Path) -> Result<(), ValidationError> {
     let mut file = super::open_regular(path)?;
     let metadata = file.metadata().map_err(|_| INVALID)?;
     if metadata.permissions().mode() & 0o111 == 0 {
@@ -48,7 +49,7 @@ fn universal<A: FatArch>(
     len: u64,
     table_end: u64,
     arches: &[A],
-) -> Result<(), String> {
+) -> Result<(), ValidationError> {
     let mut ranges = Vec::with_capacity(arches.len());
     let mut selected = None;
     for arch in arches {
@@ -70,7 +71,7 @@ fn universal<A: FatArch>(
     if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
         return Err(INVALID.into());
     }
-    let (offset, size, subtype) = selected.ok_or(INVALID)?;
+    let (offset, size, subtype) = selected.ok_or(ValidationError::Incompatible(INVALID))?;
     thin(file, offset, size, Some(subtype))
 }
 fn supported_subtype(value: u32) -> bool {
@@ -82,7 +83,7 @@ fn thin(
     offset: u64,
     size: u64,
     expected_subtype: Option<u32>,
-) -> Result<(), String> {
+) -> Result<(), ValidationError> {
     if size < 32 {
         return Err(INVALID.into());
     }
@@ -95,14 +96,17 @@ fn thin(
     let commands = header.sizeofcmds(LittleEndian) as u64;
     let subtype = header.cpusubtype(LittleEndian);
     if !header.is_little_endian()
-        || header.cputype(LittleEndian) != macho::CPU_TYPE_ARM64
-        || !supported_subtype(subtype)
-        || expected_subtype.is_some_and(|expected| expected != subtype)
+        || expected_subtype.is_some_and(|expected| {
+            expected != subtype || header.cputype(LittleEndian) != macho::CPU_TYPE_ARM64
+        })
         || header.filetype(LittleEndian) != macho::MH_EXECUTE
         || commands > size - 32
         || u64::from(header.ncmds(LittleEndian)) * 8 > commands
     {
         return Err(INVALID.into());
+    }
+    if header.cputype(LittleEndian) != macho::CPU_TYPE_ARM64 || !supported_subtype(subtype) {
+        return Err(ValidationError::Incompatible(INVALID));
     }
     Ok(())
 }

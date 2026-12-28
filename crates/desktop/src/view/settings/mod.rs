@@ -24,6 +24,7 @@ mod open_in;
 pub(crate) use open_in::AppPicker;
 mod scopes;
 mod sections;
+mod update_status;
 pub(crate) mod updates;
 
 use gpui::prelude::*;
@@ -438,6 +439,8 @@ impl Root {
                                                                     .unwrap_or_else(|| {
                                                                         ui.text(if searching {
                                                                         Text::SettingsResultsIntro
+                                                                    } else if chosen == Section::Updates && self.update_preferences().source == guild_session::update::Source::Local {
+                                                                        Text::UpdaterLocalIntro
                                                                     } else {
                                                                         chosen.intro()
                                                                     })

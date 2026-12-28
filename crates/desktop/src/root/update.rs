@@ -48,6 +48,8 @@ pub(crate) struct Update {
     preference_work: Option<gpui::Task<crate::update::selection::Answer>>,
     runtime: Option<crate::update::runtime::Runtime>,
     state: PathBuf,
+    stage_probe: Option<gpui::Task<()>>,
+    stage_command: Option<String>,
     displayed_preferences: guild_session::update::Preferences,
     running_info: Option<guild_session::update::BuildInfo>,
     warning: Option<crate::update::remote::Error>,
@@ -60,9 +62,20 @@ pub(crate) struct Update {
     ticket: Option<crate::update::control::Ticket>,
     candidates: Vec<crate::update::runtime::View>,
     selected: Option<crate::update::control::Identity>,
+    local_observation:
+        Option<Result<crate::update::control::Identity, crate::update::runtime::Failure>>,
+    after_local_poll: Option<(
+        crate::update::control::Ticket,
+        crate::update::control::Identity,
+    )>,
     ready: bool,
     installing: bool,
     committed: bool,
+    journal_started: bool,
+    cancelled: bool,
+    explicit: bool,
+    stage: crate::update::runtime::Stage,
+    no_newer: bool,
     progress: Option<crate::update::remote::Progress>,
     error: Option<crate::update::runtime::Failure>,
     stopped: bool,
@@ -114,6 +127,8 @@ impl Update {
             preference_work: None,
             runtime: None,
             state: crate::paths::state_dir(),
+            stage_probe: None,
+            stage_command: None,
             displayed_preferences: Default::default(),
             running_info: None,
             warning: None,
@@ -126,9 +141,16 @@ impl Update {
             ticket: None,
             candidates: Vec::new(),
             selected: None,
+            local_observation: None,
+            after_local_poll: None,
             ready: false,
             installing: false,
             committed: false,
+            journal_started: false,
+            cancelled: false,
+            explicit: false,
+            stage: crate::update::runtime::Stage::Inspect,
+            no_newer: false,
             progress: None,
             error: None,
             stopped: false,
@@ -220,6 +242,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
         self.update.stopped = true;
+        self.update.stage_probe = None;
         self.update.startup = None;
         let task = self.update.acknowledging.take();
         if let Some(task) = &task {
@@ -275,7 +298,17 @@ impl Root {
     /// no copy made and no helper waiting.
     pub(crate) fn apply_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update.source_updates {
-            self.apply_source_update(false, window, cx);
+            use crate::update::presentation::Action;
+            let status = self.update_presentation();
+            if status.show_title {
+                if matches!(status.target.action, Action::Download | Action::Install) {
+                    self.activate_update(&status.target, window, cx);
+                } else {
+                    self.notes_trigger(true, window, cx);
+                }
+            } else if !self.asking && !self.update.committed {
+                self.open_settings_at(crate::view::settings::Section::Updates, cx);
+            }
             return;
         }
         if self.update.applying.is_some() {

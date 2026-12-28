@@ -97,14 +97,32 @@ pub fn card_root(window: &mut Window, cx: &mut gpui::App) -> Entity<Root> {
             .ok(),
         Some("Guild isolated update card fixture\n")
     );
-    let settings =
+    let mut settings =
         guild_session::Store::<guild_session::Settings>::new(crate::paths::settings_file())
             .load()
             .unwrap_or_default();
+    if std::env::var("GUILD_UPDATE_CARD_LANGUAGE").as_deref() == Ok("ru") {
+        settings.language = guild_session::Language::Russian;
+    }
+    settings.theme_mode = match std::env::var("GUILD_UPDATE_CARD_THEME").as_deref() {
+        Ok("light") => Some(guild_session::ThemeMode::Light),
+        Ok("dark") => Some(guild_session::ThemeMode::Dark),
+        _ => settings.theme_mode,
+    };
+    crate::editor::apply_theme(
+        &theme::in_effect(&settings, theme::system_dark(window.appearance())),
+        settings.ui_font_size,
+        cx,
+    );
+    let mut desk = guild_session::Desk::default();
+    if std::env::var("GUILD_UPDATE_CARD_SURFACE").as_deref() == Ok("tab") {
+        let project = desk.open_in(desk.active_workspace(), &state);
+        desk.look_at(Some(project), None);
+    }
     let root = cx.new(|cx| {
         let mut root = Root::from_state_with_policy(
             settings,
-            Default::default(),
+            desk,
             crate::root::isolation::Policy::Diagnostic { state_dir: state },
             cx,
         );
@@ -116,20 +134,44 @@ pub fn card_root(window: &mut Window, cx: &mut gpui::App) -> Entity<Root> {
     let stop = stopping.clone();
     let weak = root.downgrade();
     let clock = window.spawn(cx, async move |cx| {
+        let scenario =
+            std::env::var("GUILD_UPDATE_CARD_STATE").unwrap_or_else(|_| "available".into());
+        // Keep the diagnostic worker's immediate Unavailable reply behind the
+        // two captured frames so Retry and Cancel run on the real Checking card.
+        let hold_retry = std::env::var_os("GUILD_UPDATE_CARD_CAPTURE").is_some()
+            && std::env::var("GUILD_UPDATE_CARD_GESTURE").as_deref() == Ok("retry");
         let mut seeded = false;
         loop {
-            if stop.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) || (seeded && hold_retry) {
                 break;
             }
             let done = cx.update(|_, cx| {
                 weak.update(cx, |root, cx| {
                     root.poll_update(cx);
                     if !seeded && root.update_ready_to_check() && !root.update_checking() {
-                        root.seed_update_card_fixture(
-                            &std::env::var("GUILD_UPDATE_CARD_STATE")
-                                .unwrap_or_else(|_| "available".into()),
-                            cx,
-                        );
+                        if scenario == "local"
+                            && root.update_preferences().source
+                                != guild_session::update::Source::Local
+                        {
+                            let local_directory = (std::env::var("GUILD_UPDATE_CARD_CONTENT")
+                                .as_deref()
+                                == Ok("long"))
+                            .then(|| {
+                                root.updater_default_directory()
+                                    .join("Сборка Guild с пробелами и 'кавычками' $HOME")
+                                    .join("x".repeat(90))
+                            });
+                            root.set_update_preferences(
+                                guild_session::update::Preferences {
+                                    source: guild_session::update::Source::Local,
+                                    local_directory,
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
+                            return;
+                        }
+                        root.seed_update_card_fixture(&scenario, cx);
                         seeded = true;
                     }
                 })
@@ -146,4 +188,10 @@ pub fn card_root(window: &mut Window, cx: &mut gpui::App) -> Entity<Root> {
         root.retain_updater_fixture_clock(clock, stopping)
     });
     root
+}
+
+/// Address only the production pill in the marked diagnostic window.
+pub fn card_trigger(root: &Root) -> Option<gpui::Point<gpui::Pixels>> {
+    let bounds = root.update.presentation.trigger_bounds.get();
+    (bounds.size.width > gpui::px(0.) && root.notes_offer().is_some()).then(|| bounds.center())
 }

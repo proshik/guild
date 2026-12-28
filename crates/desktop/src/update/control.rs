@@ -19,13 +19,16 @@ impl Permit {
     }
 }
 /// Work ownership is opaque to callers: clone the ticket into that work's callbacks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
     selection: Uuid,
     operation: Uuid,
     preferences: Preferences,
 }
 impl Ticket {
+    pub(crate) fn operation(&self) -> Uuid {
+        self.operation
+    }
     /// Whether two operations belong to the same acknowledged selection epoch.
     pub fn same_selection(&self, other: &Self) -> bool {
         self.selection == other.selection && self.preferences == other.preferences

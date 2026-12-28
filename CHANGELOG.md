@@ -7,6 +7,12 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Changed
+- Follow update progress and verification in Settings and the title bar. Choose Remote for signed releases or Local for a build from source, with a command you can copy for your chosen folder.
+
+### Fixed
+- Remote update checks and downloads no longer fail after a one-second pause on slow connections or behind a proxy.
+
 ## [nightly-2026-12-28] - 2026-12-28
 
 ### Added

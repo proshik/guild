@@ -27,7 +27,7 @@ pub(super) fn recover(
         .canonicalize()
         .map_err(|_| Failure::Changed)?;
     receipt.verify_recovery_executor(&actual, &cancel)?;
-    if crate::system::update_processes::in_use(&executables).map_err(|_| Failure::Conflict)? {
+    if guild_session::update::processes::in_use(&executables).map_err(|_| Failure::Conflict)? {
         return Err(Failure::Conflict);
     }
     let receipt = store.recover(id, choice, &cancel)?;

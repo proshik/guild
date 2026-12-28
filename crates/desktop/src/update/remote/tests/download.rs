@@ -319,10 +319,18 @@ fn ready_cache_rechecks_signed_bytes_and_scope_after_restart_and_rejects_late_pu
     drop(acquired);
     // New provider instance has neither the prior download nor a network endpoint.
     let restarted = Provider::new("owner/guild", fixture.keys.clone()).unwrap();
+    let mut restoring = Vec::new();
     let restored = restarted
-        .restore(&candidate, &root, &cancel, &mut |_| {})
+        .restore(&candidate, &root, &cancel, &mut |event| {
+            restoring.push(event)
+        })
         .unwrap()
         .unwrap();
+    assert_eq!(
+        restoring,
+        [Progress::Restoring],
+        "restore must not announce completion of a new download"
+    );
     assert_eq!(
         guild_session::update::bundle::info(restored.bundle()).unwrap(),
         fixture.manifest.build
@@ -496,6 +504,33 @@ fn local_and_remote_use_the_same_final_copy_and_reject_a_replaced_local_artifact
     ));
 }
 #[test]
+fn empty_local_folder_and_incomplete_publication_have_different_remedies() {
+    use crate::update::preparation::Candidate;
+    let root = tempfile::tempdir().unwrap();
+    let preferences = update::Preferences {
+        source: update::Source::Local,
+        ..Default::default()
+    };
+    let error = || {
+        Candidate::local(&preferences, root.path(), &AtomicBool::new(false))
+            .err()
+            .unwrap()
+    };
+    std::fs::create_dir(root.path().join("cache")).unwrap();
+    let absent = error();
+    std::fs::write(root.path().join("guild-local-ready.json"), "{}").unwrap();
+    use crate::update::preparation::Failure;
+    assert_eq!(absent, Failure::Missing);
+    assert_eq!(error(), Failure::Incomplete);
+    let file = root.path().join("not-a-directory");
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(
+        Candidate::local(&preferences, &file, &AtomicBool::new(false)).err(),
+        Some(Failure::Unreadable)
+    );
+}
+
+#[test]
 fn untagged_local_requires_completion_and_legacy_nightly_is_an_explicit_distinct_artifact() {
     use crate::update::preparation::{Candidate as PreparedCandidate, Failure};
     use guild_session::update::{Preferences, Source, bundle};
@@ -512,7 +547,7 @@ fn untagged_local_requires_completion_and_legacy_nightly_is_an_explicit_distinct
     let cancel = AtomicBool::new(false);
     assert!(matches!(
         PreparedCandidate::local(&preferences, Path::new("/unused"), &cancel),
-        Err(Failure::Invalid)
+        Err(Failure::Incomplete)
     ));
     // Legacy compatibility has no invented embedded UUID or timestamp-based order.
     std::fs::remove_file(resources.join("build-info.json")).unwrap();
@@ -552,6 +587,23 @@ fn untagged_local_requires_completion_and_legacy_nightly_is_an_explicit_distinct
         ..preferences
     };
     let dev = PreparedCandidate::local(&preferences, Path::new("/unused"), &cancel).unwrap();
+    let folder = preferences.local_directory.as_ref().unwrap();
+    for name in [
+        "guild-local-ready.json",
+        "Guild.app/Contents/Resources/build-info.json",
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = folder.join(name);
+        let permissions = path.metadata().unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let failure = PreparedCandidate::local(&preferences, folder, &cancel).err();
+        let prepare = dev
+            .prepare(&fixture.root.path().join("unreadable-copy"), &cancel)
+            .err();
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(failure, Some(Failure::Unreadable), "{name}");
+        assert_eq!(prepare, Some(Failure::Unreadable), "{name}");
+    }
     let prepared = dev
         .prepare(&fixture.root.path().join("dev-copy"), &cancel)
         .unwrap();
@@ -640,11 +692,13 @@ fn local_completion_marker_does_not_bypass_native_compatibility_or_seal_validati
             local_directory: Some(stage),
             ..Preferences::default()
         };
-        assert!(
-            matches!(
-                PreparedCandidate::local(&preferences, Path::new("/unused"), &cancel),
-                Err(Failure::Invalid)
-            ),
+        let expected = match invalid {
+            "minimum-os" | "cli-architecture" => Failure::Incompatible,
+            _ => Failure::Invalid,
+        };
+        assert_eq!(
+            PreparedCandidate::local(&preferences, Path::new("/unused"), &cancel).err(),
+            Some(expected),
             "{invalid}"
         );
     }
@@ -734,6 +788,104 @@ fn runtime_final(runtime: &crate::update::runtime::Runtime) -> crate::update::ru
 }
 
 #[test]
+fn a_background_poll_cannot_replace_an_undelivered_result() {
+    use crate::update::{
+        control::Gate,
+        runtime::{Config, Event, Request, Runtime},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut gate = Gate::pending(Default::default(), "owner/guild".into());
+    gate.acknowledge(gate.selection(), &Default::default());
+    let runtime = Runtime::spawn(
+        Config {
+            default_stage: root.path().join("stage"),
+            work: root.path().join("work"),
+            cache: root.path().join("cache"),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(runtime.drain().is_empty());
+    let ticket = gate.begin().unwrap();
+    runtime.submit(Request::Inspect {
+        ticket: ticket.clone(),
+        state: root.path().into(),
+        destination: None,
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    while !runtime.idle() {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert!(runtime.background(|| Request::PollLocal(ticket)).is_none());
+    assert!(matches!(
+        runtime.drain().as_slice(),
+        [Event::Inspected { .. }]
+    ));
+}
+
+#[test]
+fn terminal_download_failure_identifies_its_stage_without_a_progress_frame() {
+    use crate::update::{
+        control::Gate,
+        runtime::{Config, Event, Failure, Request, Runtime, Stage},
+    };
+    let fixture = signed_payload_fixture(false);
+    let mut summary = release("v1.2.0", false);
+    summary["assets"][2]["size"] = serde_json::json!(fixture.manifest.bytes);
+    for (stage, cause) in [
+        (Stage::PrepareDownload, Error::Network),
+        (Stage::Verify, Error::Verification),
+    ] {
+        let mut responses = vec![
+            (200, serde_json::to_vec(&vec![&summary]).unwrap()),
+            (200, fixture.metadata.clone()),
+            (200, fixture.metadata_sig.clone()),
+        ];
+        if stage == Stage::PrepareDownload {
+            responses.push((502, vec![]));
+        } else {
+            responses.extend([(200, b"invalid".to_vec()), (200, fixture.payload.clone())]);
+        }
+        let (origin, _, thread) = server_status(responses);
+        let mut provider = Provider::new("owner/guild", fixture.keys.clone()).unwrap();
+        provider.origin = origin;
+        let runtime = Runtime::spawn(
+            Config {
+                default_stage: fixture.root.path().join("stage"),
+                work: fixture.root.path().join("work"),
+                cache: fixture.root.path().join("cache"),
+            },
+            Some(provider),
+        )
+        .unwrap();
+        let prefs = guild_session::update::Preferences {
+            channel: Channel::Stable,
+            ..Default::default()
+        };
+        let mut gate = Gate::pending(prefs.clone(), "owner/guild".into());
+        gate.acknowledge(gate.selection(), &prefs);
+        runtime.submit(Request::Check(gate.begin().unwrap()));
+        let Event::Checked { candidates, .. } = runtime_final(&runtime) else {
+            panic!("check failed")
+        };
+        let ticket = gate.begin().unwrap();
+        let identity = candidates[0].identity.clone();
+        assert!(gate.accept(&ticket, identity.clone()));
+        runtime.submit(Request::Download { ticket, identity });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !runtime.idle() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        thread.join().unwrap();
+        assert!(
+            matches!(runtime.drain().as_slice(), [Event::Failed { stage: actual, error: Failure::Remote(error), .. }] if *actual == stage && *error == cause)
+        );
+    }
+}
+
+#[test]
 fn runtime_remote_cache_survives_worker_restart_but_owned_payloads_are_reaped() {
     use crate::update::{
         control::Gate,
@@ -764,6 +916,7 @@ fn runtime_remote_cache_survives_worker_restart_but_owned_payloads_are_reaped() 
         panic!("{event:?}")
     };
     assert!(ready.is_none());
+    assert_eq!(candidates[0].archive_bytes, Some(fixture.manifest.bytes));
     let identity = candidates[0].identity.clone();
     gate.accept(&checked, identity.clone());
     let ticket = gate.begin().unwrap();

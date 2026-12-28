@@ -26,6 +26,7 @@ pub struct View {
     pub build: Build,
     pub info: Option<BuildInfo>,
     pub notes: String,
+    pub archive_bytes: Option<u64>,
 }
 /// Every asynchronous mutation retains its opaque selection/operation ticket.
 pub enum Request {
@@ -60,7 +61,27 @@ pub enum Request {
         root: PathBuf,
     },
 }
+/// Where the worker failed, independent of which progress frames reached the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Inspect,
+    Check,
+    PrepareDownload,
+    Transfer,
+    Verify,
+    Cache,
+    Install,
+}
 impl Request {
+    fn stage(&self) -> Stage {
+        match self {
+            Self::Inspect { .. } => Stage::Inspect,
+            Self::Check(_) | Self::PollLocal(_) => Stage::Check,
+            Self::Download { .. } => Stage::PrepareDownload,
+            Self::Cache { .. } => Stage::Cache,
+            Self::Prepare { .. } | Self::Journal { .. } | Self::Handoff { .. } => Stage::Install,
+        }
+    }
     fn ticket(&self) -> &Ticket {
         match self {
             Self::Inspect { ticket, .. }
@@ -148,6 +169,7 @@ pub enum Event {
     },
     Failed {
         ticket: Ticket,
+        stage: Stage,
         error: Failure,
     },
 }
@@ -241,6 +263,33 @@ impl Runtime {
             .flatten()
             .collect()
     }
+    /// Background work must not revoke an operation or drop its unread reply.
+    /// Start the new ticket only after admission, under the same queue lock.
+    pub(crate) fn background(&self, make: impl FnOnce() -> Request) -> Option<Ticket> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopping
+            || state.active.is_some()
+            || state.pending.is_some()
+            || state.completed.is_some()
+        {
+            return None;
+        }
+        let request = make();
+        let ticket = request.ticket().clone();
+        state.pending = Some(Job::Request(request));
+        self.shared.wake.notify_one();
+        Some(ticket)
+    }
+    /// A ready Local candidate can have one last poll ahead of Prepare. Observe
+    /// completion and take its reply under the same lock as the worker's handoff.
+    pub(crate) fn take_local_poll(&self) -> std::task::Poll<Option<Event>> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active.is_some() || state.pending.is_some() {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(state.completed.take())
+        }
+    }
     /// No operation or deferred cleanup remains on the worker.
     pub fn idle(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,6 +340,7 @@ fn run(shared: Arc<Shared>, config: Config, provider: Option<remote::Provider>) 
             }
             Job::Request(request) => {
                 let ticket = request.ticket().clone();
+                let stage = request.stage();
                 Some(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         actor.execute(request, &cancel, &shared)
@@ -299,6 +349,7 @@ fn run(shared: Arc<Shared>, config: Config, provider: Option<remote::Provider>) 
                         actor.clear();
                         Event::Failed {
                             ticket,
+                            stage,
                             error: Failure::Internal,
                         }
                     }),
@@ -330,6 +381,7 @@ struct Actor {
     prepared: Option<preparation::Prepared>,
     journal: Option<PendingJournal>,
     committed: bool,
+    stage: Stage,
 }
 impl Actor {
     fn new(config: Config, provider: Option<remote::Provider>) -> Self {
@@ -341,6 +393,7 @@ impl Actor {
             prepared: None,
             journal: None,
             committed: false,
+            stage: Stage::Inspect,
         }
     }
     fn clear(&mut self) {
@@ -380,8 +433,13 @@ impl Actor {
     }
     fn execute(&mut self, request: Request, cancel: &AtomicBool, shared: &Shared) -> Event {
         let ticket = request.ticket().clone();
+        self.stage = request.stage();
         let result = self.execute_inner(request, cancel, shared);
-        result.unwrap_or_else(|error| Event::Failed { ticket, error })
+        result.unwrap_or_else(|error| Event::Failed {
+            ticket,
+            stage: self.stage,
+            error,
+        })
     }
     fn execute_inner(
         &mut self,
@@ -669,11 +727,23 @@ impl Actor {
         let acquired = match restored {
             Ok(Some(acquired)) => acquired,
             Err(remote::Error::Cancelled) => return Err(Failure::Cancelled),
-            _ => provider
-                .download(&candidate, &self.config.work, cancel, &mut |event| {
-                    progress(shared, &ticket, event)
-                })
-                .map_err(remote_failure)?,
+            _ => {
+                progress(shared, &ticket, remote::Progress::Preparing);
+                provider
+                    .download(&candidate, &self.config.work, cancel, &mut |event| {
+                        self.stage = match event {
+                            remote::Progress::Verifying => Stage::Verify,
+                            remote::Progress::Preparing
+                            | remote::Progress::Restoring
+                            | remote::Progress::Downloading { bytes: 0, .. } => {
+                                Stage::PrepareDownload
+                            }
+                            remote::Progress::Downloading { .. } => Stage::Transfer,
+                        };
+                        progress(shared, &ticket, event)
+                    })
+                    .map_err(remote_failure)?
+            }
         };
         check_cancel(cancel)?;
         let input = preparation::Candidate::remote(acquired).map_err(preparation_failure)?;
@@ -705,6 +775,7 @@ fn remote_view(candidate: &remote::Candidate) -> Result<View, Failure> {
         build: Build::from(&candidate.manifest.build),
         info: Some(candidate.manifest.build.clone()),
         notes: candidate.manifest.notes.clone(),
+        archive_bytes: Some(candidate.manifest.bytes),
     })
 }
 fn local_view(input: &preparation::Candidate) -> View {
@@ -720,6 +791,7 @@ fn local_view(input: &preparation::Candidate) -> View {
         build: input.build().clone(),
         info: input.info().cloned(),
         notes,
+        archive_bytes: None,
     }
 }
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Failure> {

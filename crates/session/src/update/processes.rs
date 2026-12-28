@@ -1,12 +1,13 @@
-//! Manual recovery checks the owner's running executable paths; never signals a process.
+//! Bounded same-owner executable checks for bundle replacement and recovery.
 use std::{
     ffi::{CStr, OsStr},
+    io,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
 };
-/// The owner must keep all transaction apps closed for the full manual recovery.
-/// This bounded same-owner process check supplements that explicit assertion.
-pub(crate) fn in_use(paths: &[PathBuf]) -> Result<bool, ()> {
+/// Check for another process running any of the supplied executables.
+/// A snapshot cannot prevent a subsequent launch; keep the apps closed throughout.
+pub fn in_use(paths: &[PathBuf]) -> io::Result<bool> {
     let targets: Vec<_> = paths
         .iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
@@ -21,7 +22,7 @@ pub(crate) fn in_use(paths: &[PathBuf]) -> Result<bool, ()> {
         || count >= bytes
         || !(count as usize).is_multiple_of(std::mem::size_of::<libc::pid_t>())
     {
-        return Err(());
+        return Err(io::Error::other("incomplete process snapshot"));
     }
     for pid in &pids[..count as usize / std::mem::size_of::<libc::pid_t>()] {
         if *pid <= 0 || *pid == own {
@@ -37,9 +38,9 @@ pub(crate) fn in_use(paths: &[PathBuf]) -> Result<bool, ()> {
             if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) {
                 continue;
             }
-            return Err(());
+            return Err(error);
         }
-        let path = CStr::from_bytes_until_nul(&buffer).map_err(|_| ())?;
+        let path = CStr::from_bytes_until_nul(&buffer).map_err(io::Error::other)?;
         let path = PathBuf::from(OsStr::from_bytes(path.to_bytes()));
         let actual = path.canonicalize().unwrap_or(path);
         if targets.contains(&actual) {

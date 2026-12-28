@@ -220,6 +220,7 @@ _running dest:
 # and renamed in, so the window never reads half a bundle as a build.
 #
 # Stage a completed bundle using the same publication lock for every producer.
+[positional-arguments]
 _stage bundle destination="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -230,14 +231,15 @@ _stage bundle destination="":
     else
         state=$HOME/.config/guild
     fi
-    update="{{destination}}"
+    update="${2:-}"
     if [ -z "$update" ]; then update="$state/update"; fi
-    target/release/guild-release stage "{{bundle}}" "$update"
+    target/release/guild-release stage "$1" "$update"
     echo "staged: $update/Guild.app — select Local in Guild's Updates settings"
 
 # Explicit local development loop. Ordinary bundle never stages or publishes.
+[positional-arguments]
 build-stage destination="": check bundle
-    just _stage target/release/Guild.app "{{destination}}"
+    just _stage target/release/Guild.app "${1:-}"
 
 # What install asks of a tree: clean, a green check, a tag, a bundle.
 _installable:

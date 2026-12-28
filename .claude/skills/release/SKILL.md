@@ -6,19 +6,19 @@ disable-model-invocation: true
 
 # Release a Nightly
 
-Explicit invocation authorizes tag, push, local signing, publication and local
-build/staging steps without further phase approvals. Honor narrower instructions
-and host permissions.
+Explicit invocation authorizes tag, push, the limited CI retries in step 5,
+local signing, publication and local build/staging without further phase
+approvals. Honor narrower instructions and host permissions.
 Never release as a development test. Completion requires both a verified published
 GitHub prerelease and a completed Local update in the selected staging directory.
 Do not install or restart, change global settings or update preferences, transfer
 the signing seed to CI, or invoke legacy `just release`.
 Read [the owner guide](../../../docs/updates/owner-guide.md) for signing requirements.
 
-Before cutting a new release, inspect evidence of an interrupted invocation and
-any matching published release, CI artifact and Local ready identity. Resume the
-same exact tag/commit/run/release when identities match; do not choose a new tag
-or cut/push another release merely because Local staging is missing. Revalidate
+Before cutting a new release, inspect prior check and rerun records, the exact
+CI run and artifacts, drafts, published releases and Local ready identity. Resume
+the same tag/commit/run/release when identities match, including a queued or
+failed run. Never cut or push again to retry CI or finish Local staging. Revalidate
 existing remote assets as in steps 5–9. For this resume path, use a clean checkout
 of the already checked tagged commit on remote main's first-parent history,
 retaining the final `just check` evidence; do not require an old release commit
@@ -48,15 +48,50 @@ to equal a subsequently advanced remote main. Stop on ambiguity or mismatch.
    Confirm origin has one matching fetch/push destination and remote main has not
    moved from the recorded base. Push exactly these refs, without force:
    `git push --atomic --no-follow-tags origin "${commit}:refs/heads/main" "refs/tags/${tag}:refs/tags/${tag}"`.
-5. Find the `bundle.yml` push run with this exact full commit and tag using
-   `gh run list --repo proshik/guild --workflow bundle.yml --event push --commit "$commit"`.
-   Inspect its run ID/attempt, head SHA, tag and conclusion with `gh api`; require
-   one unambiguous successful match. Poll for at most ten minutes, then report the
-   pending run/link for resumption. Never guess the latest run or dispatch/rerun CI.
+5. Allow **40 minutes** total for CI per invocation, covering discovery, queue,
+   execution and all retries. Bound each wait and API call by the time left.
+   Find the unique tag push with
+   `gh run list --repo proshik/guild --workflow bundle.yml --event push --commit "$commit" --json databaseId,headBranch,headSha`.
+   Match the exact tag and SHA; wait for discovery if absent, stop if ambiguous.
+   Pin its `$run_id`; never pick the latest run or dispatch a workflow. Set
+   `repo=proshik/guild` and `run="repos/$repo/actions/runs/$run_id"`.
+
+   - Poll `gh api "$run"` about every 30 seconds. Verify ID, repository,
+     `.github/workflows/bundle.yml`, `push`, `head_branch == $tag` and full
+     `head_sha == $commit`. Record `run_attempt` as `$n`. Wait for active runs;
+     a watch exit, network error or API timeout calls for another **read**, not
+     a rerun. Only `completed/success` advances to step 6; pin that exact attempt.
+   - Retry **only** `completed/failure` with proof that GitHub never assigned a
+     hosted runner. Inspect `gh api "$run/attempts/$n/jobs"`: require the sole
+     `bundle` job to be completed, cancelled, with `runner_id` zero or null and
+     an empty `steps` array. Take `$check_id` from that job's `check_run_url`.
+     Require `gh api "repos/$repo/check-runs/$check_id/annotations"` to show
+     the failure `The job was not acquired by Runner of type hosted even after multiple attempts`.
+     A capacity notice alone is insufficient. Stop on missing or conflicting
+     evidence, user cancellation, job timeout, code, test, signing or other errors.
+   - Allow up to three automatic reruns after the initial attempt. GitHub's
+     `run_attempt` counts even manual retries across resumes: never rerun at
+     `$n >= 4`. Immediately before a rerun, reconfirm the remote tag still names
+     `$commit`, no artifact, draft or published release exists for this run/tag,
+     and `gh api "$run"` still identifies the same run and failed attempt. If
+     another attempt started, observe it instead. Stop on any ambiguity, existing
+     output or mismatch.
+   - With time left, record an intent for `$run_id/$n` in the retained external
+     release log **before** issuing `gh run rerun "$run_id" --repo "$repo"` once.
+     If an intent already exists, or the response is lost, only read the same
+     run, even on resume. Never replay that write. Wait for `run_attempt` to
+     advance, then apply these rules to the new attempt. Report any unresolved
+     intent at the deadline.
+   - At the deadline or after the final confirmed allocation failure, do not
+     cancel CI, rerun or publish. Report the run link, attempt, state and reason
+     for resuming the same tag. For a confirmed checked tag, proceed directly to
+     steps 10–12 and report Local separately. Never publish Local in place of CI.
+
 6. Identify the single artifact named `Guild-${tag}-macos-arm64` on that run; record
-   its ID and attempt, then `gh run download "$run_id" --repo proshik/guild
+   its ID and the successful attempt, then `gh run download "$run_id" --repo proshik/guild
    --name "Guild-${tag}-macos-arm64" --dir "$artifact_dir"` into a fresh directory.
-   Check manifest and build-info against repository, tag, full commit, run/attempt,
+   Require the manifest and build-info to match the pinned repository, tag, full
+   commit, run ID and successful attempt (the run ID alone survives retries),
    arm64, clean source and GitHub provenance; check the archive SHA256/size.
    Preserve these bytes unchanged: no rebuilding, repacking or native resigning.
 7. Use the owner's existing key (default `~/.config/guild/update-signing/owner-2026.seed`,
@@ -113,7 +148,8 @@ to equal a subsequently advanced remote main. Stop on ambiguity or mismatch.
     On resume, skip build/stage when this completed source/artifact identity
     already matches; if only staging is missing, stage the existing verified
     bundle without rebuilding or repeating publication. A `.app` or ZIP under
-    `target` alone is never a prepared Local update. Report the public release
-    URL/CI identity and Local destination/commit/build ID/ready verification.
+    `target` alone is never a prepared Local update. Report the verified public
+    release URL or the Remote blocker, CI run/attempt and Local destination,
+    commit, build ID and ready verification.
     Leave installation and restart to the user; do not claim a visible offer
     was observed unless it was actually checked in the running Local source.

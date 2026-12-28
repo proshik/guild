@@ -112,9 +112,9 @@ explicitly authenticated manual reinstall; do not bypass signature verification.
 
 For the explicit end-to-end Nightly procedure, invoke the project
 [/release skill](../../.claude/skills/release/SKILL.md). That invocation authorizes
-its tag push, owner-local signing, verified prerelease publication and local
-build/staging, without separate phase approvals. Completion includes both the
-published verified GitHub prerelease and a ready Local update of the same checked
+its tag push, bounded CI retries, owner-local signing, verified prerelease
+publication and local build/staging without further approvals. Both are required:
+a verified published GitHub prerelease and a ready Local update of the same checked
 tagged commit. The skill uses the active Guild state's selected `local_directory`
 (or `<active state>/update`, normally `~/.config/guild/update`), honoring runtime
 state overrides without changing source or preferences. Remote selection does not
@@ -124,6 +124,16 @@ A repeated invocation resumes the matching release and completes only missing
 work; it does not cut another tag for a missing Local stage. Installation and
 restart remain the user's action. The manual steps below require their own
 explicit authorization when performed outside that skill invocation.
+
+The skill waits up to 40 minutes per invocation for CI, including queue time
+and retries. Only a confirmed GitHub hosted-runner allocation failure before
+any step ran permits an automatic rerun. The same run gets up to three retries
+beyond its initial attempt, including manual retries; resuming does not reset
+that count. A queue, capacity notice, client timeout or build error alone never
+triggers one. If the wait or retries run out, use the reported run link to
+check progress and resume `/release` with the same tag. Local staging can
+finish independently, but only a verified GitHub Actions artifact can be
+published as a Remote update.
 
 After the branch is reviewed and integrated through separately authorized actions:
 

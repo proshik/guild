@@ -224,6 +224,26 @@ impl Receipts {
         slot.inspect(intent)
     }
 
+    /// Distinguish an unused, admissible key from an expired or foreign one
+    /// before checking the availability of the executor.
+    pub fn lookup(
+        &self,
+        caller: Uuid,
+        id: OperationId,
+        intent: &[u8],
+        now: Instant,
+    ) -> Result<Admission<'_>, ReceiptError> {
+        if !self.slots.contains_key(&id)
+            && self
+                .windows
+                .get(&id.epoch)
+                .is_some_and(|w| w.caller == caller && now < w.accept_until)
+        {
+            return Ok(Admission::New);
+        }
+        self.inspect(caller, id, intent, now)
+    }
+
     /// Reserve before doing work. `intent` encodes the validated method, target and arguments.
     pub fn admit(
         &mut self,
@@ -280,6 +300,9 @@ impl Receipts {
             .slots
             .get_mut(&id)
             .ok_or(ReceiptError::UnknownOutcome)?;
+        if matches!(&slot.outcome, Outcome::Settled(bytes) if **bytes==*result) {
+            return Ok(());
+        }
         if !matches!(slot.outcome, Outcome::Pending) {
             return Err(ReceiptError::ConflictingIntent);
         }
@@ -287,6 +310,8 @@ impl Receipts {
             slot.outcome = Outcome::Unknown;
             return Err(ReceiptError::UnknownOutcome);
         }
+        self.pools[slot.pool as usize].used_bytes -= slot.result_budget - result.len();
+        slot.result_budget = result.len();
         slot.outcome = Outcome::Settled(result.into());
         Ok(())
     }

@@ -97,7 +97,11 @@ impl Owner<'_> {
             && !self
                 .interactive
                 .is_some_and(|a| a.peer == peer && a.work_revision == Some(revision));
-        if incomplete || boot != current.boot || revision != current.inventory_revision {
+        if incomplete
+            || self.commands.busy()
+            || boot != current.boot
+            || revision != current.inventory_revision
+        {
             return Err((
                 rpc::INVENTORY_CHANGED,
                 "session server or work inventory changed",

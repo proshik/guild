@@ -102,11 +102,12 @@ fn serve_owned(
         receipts: Receipts::new(endpoint.boot, 5120, 4 * 1024 * 1024, RECEIPT_RETRY)
             .with_reserve(Pool::Control, 64, 128 * 1024)
             .with_reserve(Pool::Input, 4096, 2 * 1024 * 1024),
-        endpoint,
+        endpoint: endpoint.clone(),
         clock: lifetime::Clock::new(state, grace, listener.published_at()),
         interactive: None,
         opening: None,
         menu_revision: None,
+        commands: commands::Commands::new(endpoint.boot),
         lifecycle: commands::Lifecycle::default(),
         terminals: terminals::Terminals::default(),
         ide_enabled: ide_binary.is_some(),
@@ -130,6 +131,7 @@ fn serve_owned(
             owner.paste = None;
         }
         owner.overlays.expire();
+        owner.reconcile_commands();
         owner.observe_work();
         owner
             .lifecycle
@@ -317,6 +319,7 @@ struct Owner<'a> {
     menu_revision: Option<u64>,
     receipts: Receipts,
     lifecycle: commands::Lifecycle,
+    commands: commands::Commands,
     terminals: terminals::Terminals,
     ide_enabled: bool,
     ide: Option<ide_adapter::Adapter>,
@@ -631,6 +634,11 @@ impl Owner<'_> {
                             "session.list",
                             "session.subscribe",
                             "command.runtime",
+                            "command.epoch",
+                            "command.execute",
+                            "command.receipt",
+                            "desktop.command",
+                            "desktop.settle",
                             "agent.open",
                             "agent.startup",
                             "agent.submit",
@@ -851,6 +859,12 @@ impl Owner<'_> {
             "session.list" => Ok(self.terminals.inventory(self.endpoint.boot)),
             "session.subscribe" if peer.lifecycle => self.lifecycle.next(params),
             "command.runtime" if peer.commands => self.runtime_command(params),
+            "command.epoch" | "command.execute" | "command.receipt" if peer.commands => {
+                self.command(method, params)
+            }
+            "desktop.command" | "desktop.settle" if peer.commands => {
+                self.desktop_command(peer, method, params)
+            }
             "desktop.activation" => (|| {
                 #[derive(Deserialize)]
                 struct Poll {

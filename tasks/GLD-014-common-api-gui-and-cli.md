@@ -176,7 +176,7 @@ hooks, inherited sockets, personal status line or real providers throughout.
       resync, optional location, wrong launch/boot and detached queries. Extend
       `session/src/server/`, `server/src/{lib,peer,terminals,jobs}.rs` and
       Desktop launch metadata. Check server control and session protocol tests.
-- [ ] **Window admissions.** Exercise fresh refusal, exact retry, changed intent,
+- [x] **Window admissions.** Exercise fresh refusal, exact retry, changed intent,
       expiry, lost response, same-writer reconciliation and replacement with real
       sockets. Add bounded command receipts and the qualified pull/settle path
       in server, shared client and `desktop/src/root/{server,command,status}.rs`.

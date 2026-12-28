@@ -17,6 +17,245 @@ use uuid::Uuid;
 
 const DENIED: Failure = (rpc::NOT_QUALIFIED, "calling terminal is not qualified");
 
+use crate::{RECEIPT_RETRY, peer::Peer};
+use guild_session::server::{
+    commands::Deed,
+    receipts::{Admission, OperationId, ReceiptError, Receipts},
+};
+use std::time::Instant;
+
+const UNKNOWN: Failure = (rpc::UNKNOWN_OUTCOME, "unknown operation outcome");
+const WINDOW: Failure = (-32011, "WindowRequired");
+const FULL: Failure = (rpc::ADMISSION_REFUSED, "command receipt capacity exceeded");
+
+fn receipt_error(error: ReceiptError) -> Failure {
+    match error {
+        ReceiptError::UnknownOutcome => UNKNOWN,
+        ReceiptError::Full => FULL,
+        ReceiptError::ConflictingIntent => (
+            rpc::OPERATION_CONFLICT,
+            "operation ID was already used for different arguments",
+        ),
+    }
+}
+
+pub(super) struct Commands {
+    receipts: Receipts,
+    ready: Option<Uuid>,
+    pending: VecDeque<Pending>,
+}
+
+struct Pending {
+    operation: OperationId,
+    pid: u32,
+    writer: Uuid,
+    expires: Instant,
+    mutation: bool,
+    deed: Option<Deed>,
+}
+
+impl Commands {
+    pub fn new(boot: Uuid) -> Self {
+        Self {
+            receipts: Receipts::new(boot, 1024, 64 * 1024 * 1024, RECEIPT_RETRY),
+            ready: None,
+            pending: VecDeque::new(),
+        }
+    }
+    pub fn busy(&self) -> bool {
+        self.pending.iter().any(|p| p.mutation)
+    }
+}
+
+impl Owner<'_> {
+    pub(super) fn reconcile_commands(&mut self) {
+        let now = Instant::now();
+        let commands = &mut self.commands;
+        commands.pending.retain(|p| {
+            if now < p.expires
+                && self
+                    .state
+                    .qualifies_desktop(p.pid, p.writer)
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+            let _ = commands.receipts.finish(p.operation, &[]);
+            if p.mutation {
+                self.terminals.revision += 1;
+            }
+            false
+        });
+    }
+
+    pub(super) fn command(&mut self, method: &str, mut params: Value) -> Result<Value, Failure> {
+        let origin: Origin = parse(params["origin"].take())?;
+        let caller = self.caller(&origin)?;
+        let key = origin.terminal.map_or(Uuid::nil(), |t| t.generation);
+        let now = Instant::now();
+        if method == "command.epoch" {
+            let (epoch, admission) = self
+                .commands
+                .receipts
+                .issue_with_lifetime(key, now, crate::peer::IO_TIMEOUT)
+                .map_err(receipt_error)?;
+            return Ok(
+                json!({"epoch":epoch,"admission_ms":admission.as_millis(),"retry_ms":RECEIPT_RETRY.as_millis()}),
+            );
+        }
+        let operation = parse(params["operation"].take())?;
+        let command: Command = parse(params["command"].take())?;
+        if !origin.matches(&command) {
+            return Err(DENIED);
+        }
+        let intent = serde_json::to_vec(&command).map_err(|_| DENIED)?;
+        match self
+            .commands
+            .receipts
+            .lookup(key, operation, &intent, now)
+            .map_err(receipt_error)?
+        {
+            Admission::Replay(bytes) => return serde_json::from_slice(bytes).map_err(|_| UNKNOWN),
+            Admission::Pending => return Ok(json!({"pending":true})),
+            Admission::New if method == "command.receipt" => return Err(UNKNOWN),
+            Admission::New => {}
+        }
+        let attachment = self
+            .interactive
+            .filter(|a| {
+                self.commands.ready == Some(a.id)
+                    && self
+                        .state
+                        .qualifies_desktop(a.pid, a.writer)
+                        .unwrap_or(false)
+            })
+            .ok_or(WINDOW)?;
+        let record = caller.and_then(|t| t.record);
+        if record.is_some_and(|r| r.task)
+            && matches!(
+                command,
+                Command::AgentSend { .. }
+                    | Command::AgentStop { .. }
+                    | Command::WorktreeRemove { .. }
+                    | Command::SessionResumeTask { .. }
+                    | Command::SessionNew {
+                        prompt: Some(_),
+                        ..
+                    }
+                    | Command::SessionNewInGroup {
+                        prompt: Some(_),
+                        ..
+                    }
+                    | Command::WorktreeCreate {
+                        prompt: Some(_),
+                        ..
+                    }
+            )
+        {
+            return Ok(json!(Answer::Refused {
+                because: "A task cannot start or steer another task or remove a worktree".into()
+            }));
+        }
+        let mutation = !matches!(
+            command,
+            Command::AgentList
+                | Command::Status
+                | Command::WorkspaceList
+                | Command::WorktreeList
+                | Command::GroupCheck { .. }
+                | Command::Terminal {
+                    request: TerminalCommand::Capabilities | TerminalCommand::Status { .. },
+                    ..
+                }
+                | Command::Workflow {
+                    request: guild_session::workflow::WorkflowCommand::Capabilities { .. }
+                        | guild_session::workflow::WorkflowCommand::Status { .. },
+                    ..
+                }
+        );
+        let conversation = caller.and_then(|t| t.agent.as_ref()?.identity.conversation.clone());
+        let deed = Deed {
+            operation,
+            terminal: origin.terminal,
+            record,
+            conversation,
+            command,
+        };
+        if self.commands.pending.len() >= 16 {
+            return Err(FULL);
+        }
+        self.commands
+            .receipts
+            .admit(
+                key,
+                operation,
+                &intent,
+                super::Limits::V1.body_bytes - 1024,
+                now,
+            )
+            .map_err(receipt_error)?;
+        self.commands.pending.push_back(Pending {
+            operation,
+            pid: attachment.pid,
+            writer: attachment.writer,
+            expires: now + RECEIPT_RETRY * 2,
+            mutation,
+            deed: Some(deed),
+        });
+        if mutation {
+            self.terminals.revision += 1;
+        }
+        Ok(json!({"pending":true}))
+    }
+
+    pub(super) fn desktop_command(
+        &mut self,
+        peer: &Peer,
+        method: &str,
+        mut params: Value,
+    ) -> Result<Value, Failure> {
+        let attachment = self.qualified(peer, parse(params["attachment"].take())?)?;
+        if parse::<Uuid>(params["boot"].take())? != self.endpoint.boot {
+            return Err(DENIED);
+        }
+        let commands = &mut self.commands;
+        if method == "desktop.command" {
+            commands.ready = Some(attachment.id);
+            let next = commands
+                .pending
+                .iter_mut()
+                .filter(|p| p.writer == attachment.writer)
+                .find_map(|p| p.deed.take());
+            return Ok(json!(next));
+        }
+        let operation: OperationId = parse(params["operation"].take())?;
+        let reply: Option<Answer> = parse(params["answer"].take())?;
+        let bytes = reply
+            .map(|answer| serde_json::to_vec(&answer).unwrap())
+            .unwrap_or_default();
+        let Some(at) = commands
+            .pending
+            .iter()
+            .position(|p| p.operation == operation)
+        else {
+            // The acknowledgement can be lost after the result reached the book.
+            return Ok(json!(commands.receipts.finish(operation, &bytes).is_ok()));
+        };
+        let pending = &commands.pending[at];
+        if pending.writer != attachment.writer || pending.deed.is_some() {
+            return Err(DENIED);
+        }
+        commands
+            .receipts
+            .finish(operation, &bytes)
+            .map_err(receipt_error)?;
+        if commands.pending.remove(at).unwrap().mutation {
+            self.terminals.revision += 1;
+        }
+        Ok(json!(true))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Lifecycle {
     revision: Option<(u64, u64)>,

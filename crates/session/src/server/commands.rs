@@ -40,6 +40,15 @@ pub struct Cursor {
     pub sequence: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Deed {
+    pub operation: super::receipts::OperationId,
+    pub terminal: Option<TerminalId>,
+    pub record: Option<Record>,
+    pub conversation: Option<String>,
+    pub command: Command,
+}
+
 impl Origin {
     pub fn matches(&self, command: &Command) -> bool {
         let caller = match command {

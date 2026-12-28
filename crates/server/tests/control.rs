@@ -190,6 +190,88 @@ fn common_api_keeps_each_transition_in_a_single_pty_read() {
     });
 }
 
+#[test]
+fn common_api_resolves_the_original_writer_before_requiring_a_window() {
+    with_server(|state, socket, _| {
+        let mut cli = connect(socket);
+        let endpoint = common_hello(&mut cli)["endpoint"].clone();
+        let origin = json!({"boot":endpoint["boot"]});
+        let epoch = result(call(&mut cli, 2, "command.epoch", json!({"origin":origin})));
+        assert_eq!(epoch["retry_ms"], 30000);
+        let request = json!({"origin":origin,"operation":operation(&epoch),"command":{"command":"workspace_create","name":"team","icon":null,"select":false}});
+        let ask = |cli: &mut BufReader<UnixStream>, params: &Value| {
+            call(cli, 3, "command.execute", params.clone())
+        };
+        assert_eq!(
+            ask(&mut cli, &request)["error"]["message"],
+            "WindowRequired"
+        );
+        let attach = |writer| {
+            let mut desktop = connect(socket);
+            common_hello(&mut desktop);
+            let a = desktop_attachment(&mut desktop, writer);
+            let proof = json!({"attachment":a["attachment"],"boot":endpoint["boot"]});
+            assert!(result(call(&mut desktop, 3, "desktop.command", proof.clone())).is_null());
+            (desktop, proof, a)
+        };
+        let writer = state.writer().unwrap();
+        let (mut desktop, proof, session) = attach(writer.generation());
+        let before = result(call(
+            &mut desktop,
+            4,
+            "server.work",
+            json!({"attachment":proof["attachment"]}),
+        ));
+        assert_eq!(result(ask(&mut cli, &request)), json!({"pending":true}));
+        let stop = call(
+            &mut desktop,
+            5,
+            "server.stop",
+            json!({"boot":endpoint["boot"],"attachment":proof["attachment"],"inventory_revision":before["inventory_revision"],"operation":operation(&session)}),
+        );
+        assert_eq!(stop["error"]["code"], -32010);
+        let pull = |desktop: &mut BufReader<UnixStream>, proof: &Value| {
+            result(call(desktop, 6, "desktop.command", proof.clone()))
+        };
+        let deed = pull(&mut desktop, &proof);
+        assert_eq!(deed["operation"], request["operation"]);
+        assert_eq!(deed["command"], request["command"]);
+        assert!(pull(&mut desktop, &proof).is_null());
+        let mut conflict = request.clone();
+        conflict["command"]["name"] = json!("other");
+        assert_eq!(ask(&mut cli, &conflict)["error"]["code"], -32007);
+        result(call(&mut desktop, 7, "desktop.detach", json!({})));
+        assert_eq!(result(ask(&mut cli, &request)), json!({"pending":true}));
+        let (mut desktop, proof, _) = attach(writer.generation());
+        let mut settle = proof.clone();
+        settle["operation"] = request["operation"].clone();
+        settle["answer"] = json!({"answer":"done"});
+        for _ in 0..2 {
+            assert_eq!(
+                result(call(&mut desktop, 8, "desktop.settle", settle.clone())),
+                true
+            );
+        }
+        assert_eq!(result(ask(&mut cli, &request)), json!({"answer":"done"}));
+        let mut lost = request.clone();
+        lost["operation"] = operation(&epoch);
+        result(ask(&mut cli, &lost));
+        assert_eq!(pull(&mut desktop, &proof)["operation"], lost["operation"]);
+        drop(desktop);
+        drop(writer);
+        let new_writer = state.writer().unwrap();
+        let (mut replacement, new_proof, _) = attach(new_writer.generation());
+        assert_eq!(ask(&mut cli, &lost)["error"]["code"], -32006);
+        assert!(pull(&mut replacement, &new_proof).is_null());
+        assert_eq!(result(ask(&mut cli, &request)), json!({"answer":"done"}));
+        drop(replacement);
+        drop(new_writer);
+        let mut wrong = lost;
+        wrong["operation"]["epoch"]["boot"] = json!(Uuid::new_v4());
+        assert_eq!(ask(&mut cli, &wrong)["error"]["code"], -32006);
+    });
+}
+
 fn managed_hello(client: &mut BufReader<UnixStream>) {
     let welcome = result(call(
         client,

@@ -513,7 +513,10 @@ impl Client {
                 .any(|method| method == "agent.startup"),
             lifecycle: welcome.capabilities.contains(&Capability::LifecycleV1)
                 && welcome.methods.iter().any(|m| m == "session.subscribe"),
-            commands: welcome.capabilities.contains(&Capability::CommandV1),
+            commands: welcome.capabilities.contains(&Capability::CommandV1)
+                && ["desktop.command", "desktop.settle"]
+                    .iter()
+                    .all(|method| welcome.methods.iter().any(|m| m == method)),
             agent_open: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && ["agent.open", "agent.receipt"]
                     .iter()
@@ -806,6 +809,27 @@ impl Client {
             return Err(Error::Protocol);
         }
         Ok(list)
+    }
+
+    pub fn commands(&self) -> bool {
+        self.commands
+    }
+
+    pub fn pull_command(&mut self) -> Result<Option<super::commands::Deed>, Error> {
+        self.wire.call(
+            "desktop.command",
+            json!({"attachment":self.attached.attachment,"boot":self.endpoint.boot}),
+            None,
+        )
+    }
+
+    pub fn settle_command(
+        &mut self,
+        operation: OperationId,
+        answer: Option<&crate::command::Answer>,
+    ) -> Result<(), Error> {
+        let _:bool=self.wire.call("desktop.settle",json!({"attachment":self.attached.attachment,"boot":self.endpoint.boot,"operation":operation,"answer":answer}),None)?;
+        Ok(())
     }
 
     pub fn lifecycle(&self) -> bool {
@@ -1446,7 +1470,23 @@ impl Wire {
         }
         let id = RequestId::Number(self.last + 1);
         let request = serde_json::to_vec(&Request::new(id.clone(), method, params))?;
-        if request.len() > self.request_bytes {
+        let command = matches!(
+            method,
+            "command.execute"
+                | "command.receipt"
+                | "desktop.settle"
+                | "desktop.command"
+                | "command.runtime"
+                | "session.subscribe"
+                | "session.list"
+        );
+        if request.len()
+            > if command {
+                Limits::V1.body_bytes
+            } else {
+                self.request_bytes
+            }
+        {
             return Err(Error::RequestTooLarge);
         }
         self.last += 1;
@@ -1455,7 +1495,7 @@ impl Wire {
         *self.read_by.lock().unwrap() = Some(deadline(Instant::now()));
         let length = read_length(&mut self.input)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        if length > Limits::V1.terminal_frame_bytes {
+        if !command && length > Limits::V1.terminal_frame_bytes {
             return Err(Error::Protocol);
         }
         let mut body = vec![0; length];

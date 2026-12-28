@@ -802,6 +802,7 @@ impl Root {
             records_changed = false;
         }
 
+        self.poll_server_commands(cx);
         // What the `guild` command asked — M13. Answered here because
         // every command is a thing the window does, and this is the
         // window: the socket's own thread is holding a connection open

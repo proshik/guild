@@ -1,5 +1,6 @@
 //! Local server startup and the ordered Desktop connection worker.
 
+mod commands;
 use crate::terminal::view::TerminalTab;
 use gpui::{App, Entity, Global, WeakEntity};
 use guild_session::{
@@ -835,6 +836,7 @@ pub(super) fn activate(window: &mut gpui::Window, cx: &mut gpui::Context<crate::
 }
 
 struct Worker {
+    commands: mpsc::Receiver<commands::Delivery>,
     activation: ActivationSlot,
     lifetime: EffectiveLifetime,
     notifications: NotificationGate,
@@ -876,7 +878,10 @@ impl Worker {
         let notifications = Arc::new(Mutex::new(Some(permit)));
         let lifetime = EffectiveLifetime::default();
         let activation = ActivationSlot::default();
+        let (commands, deliveries) = mpsc::sync_channel(16);
         let worker = Actor {
+            commands,
+            pending_commands: Vec::new(),
             activation: activation.clone(),
             pinned: connected.as_ref().map(|(c, _)| c.endpoint().boot),
             connected,
@@ -898,6 +903,7 @@ impl Worker {
             ide: ide.clone(),
         };
         let handle = Self {
+            commands: deliveries,
             activation,
             lifetime,
             notifications,
@@ -1770,6 +1776,8 @@ impl Attachment {
 }
 
 struct Actor {
+    commands: mpsc::SyncSender<commands::Delivery>,
+    pending_commands: Vec<commands::Pending>,
     activation: ActivationSlot,
     pinned: Option<Uuid>,
     connected: Option<InitialConnection>,
@@ -1981,6 +1989,7 @@ impl Actor {
                     }
                     self.refresh(connected)?;
                     if Instant::now() >= next_ide_poll {
+                        self.exchange_commands(connected)?;
                         self.poll_ide(connected)?;
                         next_ide_poll = Instant::now() + Duration::from_millis(64);
                     }
@@ -3712,6 +3721,67 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = markers(&saved);
+        {
+            use guild_session::server::wire::{read_frame, write_frame};
+            use serde_json::{Value, json};
+            let mut observer =
+                std::io::BufReader::new(socket.connect(Duration::from_secs(2)).unwrap());
+            observer
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut rpc = |method: &str, params: Value| {
+                let message = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+                write_frame(observer.get_mut(), &serde_json::to_vec(&message).unwrap()).unwrap();
+                let reply: Value =
+                    serde_json::from_slice(&read_frame(&mut observer).unwrap().unwrap()).unwrap();
+                assert!(reply.get("error").is_none(), "{reply}");
+                reply["result"].clone()
+            };
+            rpc(
+                "hello",
+                json!({"build":"fixture","generations":[1],"capabilities":["command.v1"]}),
+            );
+            let epoch = rpc("command.epoch", json!({"origin":{"boot":boot}}));
+            let params = json!({"origin":{"boot":boot},"operation":{"epoch":epoch["epoch"],"nonce":Uuid::new_v4()},"command":{"command":"workspace_create","name":"After reconnect","select":false}});
+            assert_eq!(
+                rpc("command.execute", params.clone()),
+                json!({"pending":true})
+            );
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        if root.desk.workspaces().len() != 2 {
+                            return None;
+                        }
+                        let worker = cx.global::<Backend>().worker.as_ref().unwrap();
+                        worker
+                            .connection
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .store(true, Ordering::Release);
+                        Some(())
+                    })
+                },
+                "window did not create the workspace",
+            );
+            let answer = until(
+                || {
+                    let answer = rpc("command.receipt", params.clone());
+                    (answer["pending"] != true).then_some(answer)
+                },
+                "same writer did not reconcile",
+            );
+            assert_eq!(answer["answer"], "workspace_created");
+            assert_eq!(rpc("command.execute", params), answer);
+            assert_eq!(
+                first.read_with(cx, |root, _| root.desk.workspaces().len()),
+                2
+            );
+        }
         let reporting = saved
             .iter()
             .find(|target| target.harness == HarnessKind::Claude)

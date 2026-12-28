@@ -404,8 +404,9 @@ pub fn prepare_workspace_move(
                 && !desk.removed.contains(&session.id)
                 && !mine.iter().any(|current| current.id == session.id)
         });
-        // A previously closed destination may still own history on disk.
-        // Only this successful read grants the new seat permission to write.
+        // Preparation can read a returning source into a clone of the live
+        // desk. Carry those records too, not just a closed destination's.
+        state.sessions.extend(mine);
         operation.earlier.insert(
             id,
             state
@@ -420,7 +421,6 @@ pub fn prepare_workspace_move(
                 })
                 .collect(),
         );
-        state.sessions.extend(mine);
         state.prepared_seat_move = Some(project_state::PreparedSeatMove {
             id: transfer,
             project: id,

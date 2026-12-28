@@ -3,7 +3,7 @@ const text = __GUILD_DISCOVERY_JSON__;
 export default {
   id: "guild-cli-discovery",
   async setup(ctx) {
-    if (!process.env.GUILD_SOCKET || !process.env.GUILD_SESSION) return;
+    if (!process.env.GUILD_SESSION || !(process.env.GUILD_SERVER_ROUTE || process.env.GUILD_SOCKET)) return;
     const add = (event) => {
       if (!event.system.some((part) => part.text === text)) {
         event.system.push({ type: "text", text });

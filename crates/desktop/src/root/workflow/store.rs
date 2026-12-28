@@ -811,6 +811,9 @@ impl Runs {
         }
         self.paths.insert(run, path.clone());
         let frozen = read_frozen(&path)?;
+        // Area IDs belong to the window layout and can change on restore. Keep
+        // the original placement, but compare every authority field as supplied.
+        mutation.context["origin"]["area"] = serde_json::json!(frozen.origin.area);
         mutation.context["effective_sha256"] = serde_json::json!(frozen.sha256);
         let native = self
             .observations
@@ -1227,6 +1230,18 @@ mod tests {
         assert!(
             matches!(retry,WorkflowReply::Receipt { run:r,attempt:a,revision:2,.. } if r==run && a==attempt)
         );
+        let mut restored = binding.clone();
+        restored.area = Some(guild_session::AreaId::new());
+        let retry = runs.execute(&command, Some(binding.session), Some(restored.clone()), &[]);
+        assert!(
+            matches!(retry,WorkflowReply::Receipt{run:r,attempt:a,..} if r==run && a==attempt),
+            "{retry:?}"
+        );
+        restored.workspace = guild_session::WorkspaceId::new();
+        assert!(matches!(
+            runs.execute(&command, Some(binding.session), Some(restored), &[]),
+            WorkflowReply::Gap { .. }
+        ));
         runs.entry_enabled = false;
         assert!(
             matches!(runs.execute(&command, Some(binding.session), Some(binding.clone()), &[]), WorkflowReply::Receipt {run:r,revision:2,..} if r == run)

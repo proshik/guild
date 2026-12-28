@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 pub const ROUTE: &str = "GUILD_SERVER_ROUTE";
+// Leave room for the RPC and the qualified settlement envelope.
+pub const RESULT_BYTES: usize = super::handshake::Limits::V1.body_bytes - 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Route {
@@ -47,6 +49,8 @@ pub struct Deed {
     pub record: Option<Record>,
     pub conversation: Option<String>,
     pub command: Command,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_route: Option<Route>,
 }
 
 impl Origin {

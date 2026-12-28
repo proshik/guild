@@ -136,6 +136,19 @@ impl Root {
             if let Command::SessionResumeTask { deadline: by, .. } = &mut deed.command {
                 *by = Some(deadline);
             }
+            if let Command::Workflow { request, caller } = &deed.command
+                && let Some(route) = deed.review_route
+            {
+                self.command_workflow_with_navigation(
+                    request,
+                    caller.as_deref(),
+                    answer,
+                    false,
+                    Some(route),
+                    cx,
+                );
+                continue;
+            }
             self.take_command(
                 Asked {
                     command: deed.command,

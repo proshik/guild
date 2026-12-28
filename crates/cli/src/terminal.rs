@@ -51,9 +51,8 @@ pub(super) fn run(
         Ok(seconds) if (1..=60).contains(&seconds) => seconds,
         _ => return usage("terminal wait --timeout must be 1..60 seconds"),
     };
-    let socket = match std::env::var(SOCKET) {
-        Ok(path) => PathBuf::from(path),
-        Err(_) => return usage("GUILD_SOCKET is not set"),
+    let Some(socket) = destination() else {
+        return usage("GUILD_SOCKET is not set");
     };
     let command = Command::Terminal {
         request,

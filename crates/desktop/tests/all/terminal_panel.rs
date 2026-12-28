@@ -84,6 +84,8 @@ fn panel_shell_constructor_removes_inherited_agent_identity() {
         guild_session::SESSION_VAR,
         guild_session::SOCKET_VAR,
         guild_session::HOOK_SOCKET_VAR,
+        guild_session::server::commands::ROUTE,
+        "GUILD_RUNTIME",
     ];
     if std::env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir().unwrap();
@@ -114,7 +116,7 @@ fn panel_shell_constructor_removes_inherited_agent_identity() {
         assert_eq!(std::env::var(key).unwrap(), "unrelated-builder");
     }
     let mut command = guild_desktop::terminal::shell::panel_command();
-    command.args(["-c", "printf 'identity=<%s><%s><%s>\\n' \"${GUILD_SESSION-}\" \"${GUILD_SOCKET-}\" \"${GUILD_HOOK_SOCKET-}\""]);
+    command.args(["-c", "printf 'identity=<%s><%s><%s><%s><%s>\\n' \"${GUILD_SESSION-}\" \"${GUILD_SOCKET-}\" \"${GUILD_HOOK_SOCKET-}\" \"${GUILD_SERVER_ROUTE-}\" \"${GUILD_RUNTIME-}\""]);
     let pair = portable_pty::native_pty_system()
         .openpty(portable_pty::PtySize::default())
         .unwrap();
@@ -125,6 +127,6 @@ fn panel_shell_constructor_removes_inherited_agent_identity() {
     // Unix PTYs may signal EOF as EIO after the child exits.
     let _ = std::io::Read::read_to_string(&mut reader, &mut output);
     assert!(shell.wait().unwrap().success());
-    assert!(output.contains("identity=<><><>"), "{output}");
+    assert!(output.contains("identity=<><><><><>"), "{output}");
     assert!(!output.contains("unrelated-builder"), "{output}");
 }

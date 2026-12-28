@@ -813,7 +813,13 @@ impl Root {
             .map(|state| state.receiver.commands())
             .unwrap_or_default();
         for asked in asked {
-            self.take_command(asked, cx);
+            if super::server::embedded(cx) {
+                self.take_command(asked, cx);
+            } else {
+                let _ = asked.answer.send(guild_session::command::Answer::Refused {
+                    because: "Use the session server for commands on this backend".into(),
+                });
+            }
         }
         // And a held answer whose patience has run out says so.
         self.answer_settled(cx);

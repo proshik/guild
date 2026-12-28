@@ -64,6 +64,34 @@ fn canonical_state_identity_is_stable_but_each_instance_gets_a_new_boot() {
     assert_ne!(a.identity.state, c.identity.state);
 }
 
+#[test]
+fn lifecycle_skips_unrecognized_agents_without_turning_them_into_shells() {
+    use guild_session::server::client::Change;
+    use serde_json::json;
+    let boot = Uuid::new_v4();
+    let terminal = || json!({"session":Uuid::new_v4(),"generation":Uuid::new_v4()});
+    let row = |kind| {
+        json!({"terminal":terminal(),"name":"fixture","running":true,"closing":false,"status":"optional_future_location",
+        "agent":{"harness":kind,"resume":false,"workspace":Uuid::new_v4(),"future":true}})
+    };
+    let known = row("claude");
+    let projection = |status| {
+        json!({"terminal":known["terminal"],"identity":known["agent"],"status":status,
+        "turns":0,"completion":0,"seen":0,"notified":0,"lost_reports":0})
+    };
+    let cut: Change = serde_json::from_value(json!({"cursor":{"boot":boot,"sequence":7},
+        "inventory":{"boot":boot,"inventory_revision":7,"sessions":[row("future"),known]},
+        "agents":{"boot":boot,"revision":7,"agents":[projection("future"),projection("done")]}}))
+    .unwrap();
+    assert_eq!(cut.inventory.sessions.len(), 1);
+    assert!(cut.inventory.sessions[0].agent.is_some());
+    assert_eq!(cut.agents.agents.len(), 1);
+    assert_eq!(
+        cut.agents.agents[0].terminal,
+        cut.inventory.sessions[0].terminal
+    );
+}
+
 fn endpoint() -> Endpoint {
     Endpoint {
         identity: Identity {

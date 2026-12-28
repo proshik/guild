@@ -2115,6 +2115,7 @@ fn harness_command(
 ) -> CommandBuilder {
     let is_claude = harness == HarnessKind::Claude;
     let mut command = CommandBuilder::new(harness.program());
+    command.env_remove(guild_session::server::commands::ROUTE);
     // We assign the identifier: in terminal mode the output is
     // characters, and it cannot be learned from events. Claude takes
     // `--session-id` for a new conversation and `--resume` to come back;

@@ -148,8 +148,8 @@ impl Root {
         let refuse = |because: String| {
             let _ = answer.send(Answer::Refused { because });
         };
-        if let Err(error) = super::server::require_embedded(cx) {
-            refuse(error.to_string());
+        if !super::server::embedded(cx) && !self.desk.session(id).is_some_and(|r| r.task) {
+            refuse(super::server::UNAVAILABLE.into());
             return;
         }
         let Some(record) = self.desk.session(id) else {
@@ -227,6 +227,47 @@ impl Root {
             return;
         }
 
+        if let Some(remote) = view.read(cx).server_view() {
+            let Some(target) = remote
+                .binding()
+                .filter(|t| record.server_runtime.as_ref() == Some(t))
+            else {
+                refuse(super::server::LIVE_NOT_READY.into());
+                return;
+            };
+            let Some(status) = remote
+                .agent_status()
+                .filter(|s| s.input.pending == 0 && s.terminal == target.terminal)
+            else {
+                refuse(super::server::LIVE_NOT_READY.into());
+                return;
+            };
+            if self.continuation_is_covered(id)
+                || self
+                    .continuation_receipts
+                    .unresolved(id, target.harness, &target.conversation)
+                    .unwrap_or(true)
+            {
+                refuse(super::server::LIVE_NOT_READY.into());
+                return;
+            }
+            let by = std::time::Instant::now() + BEGIN_PATIENCE;
+            match remote.queue_submission(target, status.input.epoch, text.into(), by, true) {
+                Ok(outcome) => self.pending_settle.push((
+                    Settles::ServerTurn {
+                        session: id,
+                        by,
+                        outcome,
+                    },
+                    answer,
+                    Answer::Sent {
+                        session: session.to_owned(),
+                    },
+                )),
+                Err(because) => refuse(because),
+            }
+            return;
+        }
         let conversation = self
             .desk
             .session(id)

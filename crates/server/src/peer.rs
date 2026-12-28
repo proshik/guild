@@ -119,7 +119,7 @@ impl Peer {
             .name("guild-server-peer".into())
             .spawn(move || {
                 let mut greeted = false;
-                let mut commands=false;
+                let mut commands = false;
                 let _ = (|| -> io::Result<()> {
                     loop {
                         let handshake_by = (!worker_attached.load(Ordering::Acquire))
@@ -153,8 +153,15 @@ impl Peer {
                         input.read_exact(&mut body)?;
                         let (body, close) = match serde_json::from_slice::<Request>(&body) {
                             Ok(request) if sane_request(&request) => {
-                                if length>limit && !local_ide && !matches!(request.method.as_str(),"command.execute"|"command.receipt"|"desktop.settle"){break;}
-                                if !greeted {commands=request.params["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|cap|cap=="command.v1"));}
+                                if length > limit && !local_ide && !matches!(
+                                    request.method.as_str(), "command.execute" | "command.receipt" | "desktop.settle"
+                                ) {
+                                    break;
+                                }
+                                if !greeted {
+                                    commands = request.params["capabilities"].as_array()
+                                        .is_some_and(|caps| caps.iter().any(|cap| cap == "command.v1"));
+                                }
                                 let Some(decision) = dispatch(&queue, id, Incoming::Rpc(request), expires) else {
                                     break;
                                 };

@@ -150,6 +150,7 @@ pub(crate) struct Agent {
     cwd: PathBuf,
     codex: Option<CodexRuntime>,
     pub codex_startup: Option<StartupBoundary>,
+    starts: u64,
     turns: u64,
     completion: u64,
     seen: u64,
@@ -163,6 +164,9 @@ pub(crate) struct Agent {
 impl Agent {
     fn report(&mut self, board: &mut Board, id: TerminalId, record: Option<Reported>) -> bool {
         let outcome = board.report(id.session, record);
+        if outcome.began {
+            self.starts += 1;
+        }
         if outcome.ended {
             self.turns += 1;
         }
@@ -233,6 +237,57 @@ impl Terminal {
                 .foreground_process()
                 .filter(|pid| *pid > 0)
                 .ok_or(NOT_READY)?,
+        })
+    }
+
+    pub(super) fn write_task(
+        &mut self,
+        target: &AgentReconnect,
+        prompt: &str,
+        epoch: u64,
+        grant: Arc<WriteGrant>,
+    ) -> Result<(Receiver<InputDelivery>, u64), Failure> {
+        let agent = self
+            .agent
+            .as_mut()
+            .filter(|a| a.bound && matches_agent(&a.identity, target) && a.pi.is_none())
+            .ok_or(NOT_READY)?;
+        let record = self.record.filter(|r| r.task).ok_or(NOT_READY)?;
+        let status = self.emulator.status_root().and_then(|r| r.reported());
+        let progress = agent.input.progress();
+        if self.exited
+            || self.managed_write.is_some()
+            || agent.lost_reports != 0
+            || progress.epoch != epoch
+            || progress.pending != 0
+            || !(status == Some(Reported::Done)
+                || status == Some(Reported::Idle) && (record.had_turn || agent.turns > 0))
+        {
+            return Err(NOT_READY);
+        }
+        let leader = self.emulator.process_id().ok_or(NOT_READY)?;
+        let foreground = self
+            .emulator
+            .foreground_process()
+            .filter(|pid| *pid > 0)
+            .ok_or(NOT_READY)?;
+        let rx = self
+            .emulator
+            .send_managed_prompt(
+                prompt,
+                grant.clone(),
+                &agent.input,
+                epoch,
+                (leader, foreground),
+            )
+            .ok_or(NOT_READY)?;
+        self.managed_write = Some(grant);
+        Ok((rx, agent.starts))
+    }
+
+    pub(super) fn task_began(&self, starts: u64, epoch: u64) -> bool {
+        self.agent.as_ref().is_some_and(|a| {
+            a.starts > starts && epoch.checked_add(1) == Some(a.input.progress().epoch)
         })
     }
 
@@ -333,6 +388,7 @@ fn matches_agent(identity: &ManagedAgent, target: &AgentReconnect) -> bool {
 pub(crate) struct LaunchEnvironment<'a> {
     pub endpoint: &'a Endpoint,
     pub record: Option<Record>,
+    pub pi_prompt: Option<&'a str>,
     pub hook_socket: Option<&'a Path>,
     pub state: &'a Path,
     pub ide_port: Option<u16>,
@@ -457,6 +513,7 @@ impl Terminals {
         let LaunchEnvironment {
             endpoint,
             record,
+            pi_prompt,
             hook_socket,
             state,
             ide_port,
@@ -581,7 +638,7 @@ impl Terminals {
                 &launch.gate.runtime().to_string(),
                 &launch.cwd,
                 hook,
-                None,
+                pi_prompt,
                 Some(&launch),
             )
             .map_err(|_| refused)?;
@@ -722,6 +779,7 @@ impl Terminals {
                 cwd: managed_cwd.expect("managed launch has a checkout"),
                 codex: None,
                 codex_startup: None,
+                starts: 0,
                 turns: 0,
                 completion: 0,
                 seen: 0,
@@ -1401,6 +1459,7 @@ mod tests {
                     )
                     .unwrap(),
                     record: None,
+                    pi_prompt: None,
                     hook_socket: None,
                     state: cwd.path(),
                     ide_port: None,
@@ -1419,6 +1478,7 @@ mod tests {
                     )
                     .unwrap(),
                     record: None,
+                    pi_prompt: None,
                     hook_socket: None,
                     state: cwd.path(),
                     ide_port: None,

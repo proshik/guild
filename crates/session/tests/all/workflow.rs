@@ -1838,7 +1838,7 @@ fn revust_prepared_round_fixture() {
         &round,
         &RevustHost {
             session: guild_session::SessionId::new(),
-            socket,
+            route: RevustRoute::Standalone(socket),
             cli,
         },
     )

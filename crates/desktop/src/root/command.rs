@@ -279,6 +279,15 @@ impl Root {
                     return;
                 }
             }
+            Command::AgentStop { session } if !super::server::embedded(cx) => {
+                let stopped = self.command_stop_observed(session, cx);
+                if let Some(outcome) = stopped.remote {
+                    self.pending_settle
+                        .push((Settles::Closed(outcome), answer, stopped.answer));
+                    return;
+                }
+                stopped.answer
+            }
             Command::AgentStop { session } => self.command_stop(session, cx),
             Command::SessionResume {
                 session,
@@ -289,7 +298,64 @@ impl Root {
                 return;
             }
         };
-        let _ = answer.send(now);
+        self.answer_launch(now, answer, cx);
+    }
+
+    pub(super) fn answer_launch(
+        &mut self,
+        reply: Answer,
+        answer: std::sync::mpsc::Sender<Answer>,
+        cx: &gpui::App,
+    ) {
+        let session = match &reply {
+            Answer::SessionStarted { session, .. }
+            | Answer::Resumed { session, .. }
+            | Answer::Created {
+                session: Some(session),
+                ..
+            } => session.parse().ok(),
+            _ => None,
+        };
+        if !super::server::embedded(cx)
+            && let Some(session) = session
+        {
+            self.pending_settle.push((
+                Settles::Launch {
+                    session,
+                    by: std::time::Instant::now() + std::time::Duration::from_secs(9),
+                },
+                answer,
+                reply,
+            ));
+        } else {
+            let _ = answer.send(reply);
+        }
+    }
+
+    pub(super) fn command_launch_ready(
+        &self,
+        harness: guild_session::HarnessKind,
+        prompt: Option<&str>,
+        cx: &gpui::App,
+    ) -> Result<(), String> {
+        if super::server::embedded(cx) {
+            return Ok(());
+        }
+        if !super::server::can_launch(cx, prompt.is_some())
+            || !self.settings.launch_prefixes.get(harness).trim().is_empty()
+            || !self
+                .settings
+                .launch_arguments
+                .get(harness)
+                .trim()
+                .is_empty()
+        {
+            return Err(super::server::UNAVAILABLE.into());
+        }
+        if let Some(prompt) = prompt {
+            guild_session::resume_handoff::validate("startup", prompt)?;
+        }
+        Ok(())
     }
 
     /// Make a worktree for the command line, from the repository's main
@@ -309,8 +375,8 @@ impl Root {
         answer: std::sync::mpsc::Sender<Answer>,
         cx: &mut Context<Root>,
     ) {
-        if task.is_some()
-            && let Err(error) = super::server::require_embedded(cx)
+        if let Some(task) = &task
+            && let Err(error) = self.command_launch_ready(task.harness, Some(&task.prompt), cx)
         {
             let _ = answer.send(Answer::Refused {
                 because: error.to_string(),
@@ -564,12 +630,6 @@ impl Root {
         answer: std::sync::mpsc::Sender<Answer>,
         cx: &mut Context<Root>,
     ) {
-        if let Err(error) = super::server::require_embedded(cx) {
-            let _ = answer.send(Answer::Refused {
-                because: error.to_string(),
-            });
-            return;
-        }
         let (id, conversation) = match self.resumable(session, caller) {
             Ok(found) => found,
             Err(because) => {
@@ -577,6 +637,27 @@ impl Root {
                 return;
             }
         };
+        if !super::server::embedded(cx) {
+            let qualified = self.desk.session(id).is_some_and(|record| {
+                record.server_runtime.as_ref().is_some_and(|binding| {
+                    binding.terminal.session == id
+                        && binding.workspace == record.workspace
+                        && Some(binding.harness) == record.runs.harness()
+                        && binding.conversation == conversation
+                        && matches!(super::server::connection(cx), Some(super::server::Connection::Running { boot }) if boot == binding.boot)
+                        && self.command_launch_ready(binding.harness, None, cx).is_ok()
+                })
+            });
+            if !qualified {
+                let _ = answer.send(Answer::Refused {
+                    because: super::server::UNAVAILABLE.into(),
+                });
+                return;
+            }
+            let reply = self.resume_now(id, session, caller, front, &[], cx);
+            self.answer_launch(reply, answer, cx);
+            return;
+        }
         if let Some(record) = self.desk.session(id)
             && record.runs.harness() == Some(guild_session::HarnessKind::Pi)
         {
@@ -805,6 +886,10 @@ impl Root {
                     }
                     _ => None,
                 });
+            // Take the close receipt before let_go publishes the same close intent.
+            let remote = view
+                .as_ref()
+                .and_then(|view| view.read(cx).server_view()?.close());
             let (completion, already_stopped) = view
                 .map(|view| {
                     view.update(cx, |view, _| {
@@ -815,15 +900,17 @@ impl Root {
                 .unwrap_or((None, false));
             // Close only this task's pane. Existing split/user bodies survive.
             self.close_pane(tab, pane, cx);
-            Ok((completion, already_stopped))
+            Ok((completion, already_stopped, remote))
         })();
         match result {
-            Ok((completion, already_stopped)) => TaskStop {
+            Ok((completion, already_stopped, remote)) => TaskStop {
+                remote,
                 answer: Answer::Done,
                 completion,
                 already_stopped,
             },
             Err(because) => TaskStop {
+                remote: None,
                 answer: Answer::Refused { because },
                 completion: None,
                 already_stopped: false,
@@ -921,10 +1008,8 @@ impl Root {
         selection: Option<guild_session::harness::LaunchSelection>,
         cx: &mut Context<Root>,
     ) -> Answer {
-        if let Err(error) = super::server::require_embedded(cx) {
-            return Answer::Refused {
-                because: error.to_string(),
-            };
+        if let Err(because) = self.command_launch_ready(harness, prompt.as_deref(), cx) {
+            return Answer::Refused { because };
         }
         if let Err(because) =
             self.command_session_refusal(prompt.as_deref(), caller, harness, selection.as_ref())
@@ -1470,8 +1555,65 @@ impl Root {
     /// both, M13.1.
     pub(crate) fn answer_settled(&mut self, cx: &mut Context<Root>) {
         let mut still = Vec::new();
-        for (settles, answer, reply) in std::mem::take(&mut self.pending_settle) {
-            let shown = match &settles {
+        for (mut settles, answer, reply) in std::mem::take(&mut self.pending_settle) {
+            let shown = match &mut settles {
+                Settles::Closed(outcome) => match outcome.try_recv() {
+                    Ok(Ok(())) => true,
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+                    result => {
+                        let because = match result {
+                            Ok(Err(reason)) => reason,
+                            _ => "Terminal close outcome unknown".into(),
+                        };
+                        let _ = answer.send(Answer::Refused { because });
+                        continue;
+                    }
+                },
+                Settles::ServerTurn { by, outcome, .. } => {
+                    use super::server::LiveOutcome;
+                    let because = match outcome.try_recv() {
+                        Ok(LiveOutcome::Written) => {let _=answer.send(reply);continue;}
+                        Ok(LiveOutcome::Refused(reason)) => reason,
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) if std::time::Instant::now() < *by => {
+                            still.push((settles,answer,reply));continue;
+                        }
+                        _ => "The agent's turn could not be confirmed; inspect its tab before retrying".into(),
+                    };
+                    let _ = answer.send(Answer::Refused { because });
+                    continue;
+                }
+                Settles::Launch { session, by } => {
+                    let remote = self
+                        .tabs
+                        .iter()
+                        .flat_map(crate::Tab::bodies)
+                        .find_map(|body| match body {
+                            crate::Body::Terminal {
+                                session: held,
+                                view,
+                                ..
+                            } if session == held => view.read(cx).server_view(),
+                            _ => None,
+                        });
+                    if remote.is_some_and(|r| r.admission().is_some() || r.active().is_some()) {
+                        let _ = answer.send(reply);
+                        continue;
+                    }
+                    if remote.is_none()
+                        || std::time::Instant::now() >= *by
+                        || remote.is_some_and(|r| r.snapshot().problem.is_some())
+                    {
+                        let because =
+                            remote
+                                .and_then(|r| r.snapshot().problem)
+                                .unwrap_or_else(|| {
+                                    "Session launch outcome unknown; inspect its tab".into()
+                                });
+                        let _ = answer.send(Answer::Refused { because });
+                        continue;
+                    }
+                    false
+                }
                 Settles::Began { session, by } => {
                     if std::time::Instant::now() >= *by {
                         let _ = answer.send(Answer::Refused {
@@ -1556,7 +1698,7 @@ impl Root {
                 },
                 other => other,
             };
-            let _ = answer.send(reply);
+            self.answer_launch(reply, answer, cx);
         }
         // A task started above may have held an answer of its own.
         still.append(&mut self.pending_settle);
@@ -1806,6 +1948,7 @@ fn validate_launch_selection(
 
 /// A native task stop acknowledgement is separate from actual group completion.
 pub(super) struct TaskStop {
+    remote: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
     pub answer: Answer,
     pub completion: Option<std::sync::mpsc::Receiver<()>>,
     pub already_stopped: bool,
@@ -1837,6 +1980,16 @@ const OPENCODE_FLOOR: &str = "OpenCode v2 is required — please update OpenCode
 
 /// What has to be true of the window before a held answer may go.
 pub(crate) enum Settles {
+    Closed(tokio::sync::oneshot::Receiver<Result<(), String>>),
+    ServerTurn {
+        session: guild_session::SessionId,
+        by: std::time::Instant,
+        outcome: tokio::sync::oneshot::Receiver<super::server::LiveOutcome>,
+    },
+    Launch {
+        session: guild_session::SessionId,
+        by: std::time::Instant,
+    },
     Worktree {
         common: std::path::PathBuf,
         path: std::path::PathBuf,
@@ -1857,8 +2010,10 @@ pub(crate) enum Settles {
 impl Settles {
     pub(super) fn session(&self) -> Option<guild_session::SessionId> {
         match self {
-            Self::Began { session, .. } => Some(*session),
-            Self::Worktree { .. } => None,
+            Self::ServerTurn { session, .. }
+            | Self::Launch { session, .. }
+            | Self::Began { session, .. } => Some(*session),
+            Self::Closed(_) | Self::Worktree { .. } => None,
         }
     }
 }

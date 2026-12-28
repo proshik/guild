@@ -1,29 +1,23 @@
 use crate::{
-    Failure, Owner, parse,
+    Failure, Owner, RECEIPT_RETRY, parse,
+    peer::Peer,
     terminals::{Terminal, Terminals},
 };
 use guild_session::{
     command::{Agent, Answer, Command, ServerConnection, TerminalBackend, kind_word},
     server::{
-        commands::{Cursor, Origin},
+        commands::{Cursor, Deed, Origin, RESULT_BYTES},
+        receipts::{Admission, OperationId, Pool, ReceiptError, Receipts},
         rpc,
     },
     terminal_job::{TerminalCommand, TerminalReply},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 use uuid::Uuid;
 
 const DENIED: Failure = (rpc::NOT_QUALIFIED, "calling terminal is not qualified");
-
-use crate::{RECEIPT_RETRY, peer::Peer};
-use guild_session::server::{
-    commands::Deed,
-    receipts::{Admission, OperationId, ReceiptError, Receipts},
-};
-use std::time::Instant;
-
 const UNKNOWN: Failure = (rpc::UNKNOWN_OUTCOME, "unknown operation outcome");
 const WINDOW: Failure = (-32011, "WindowRequired");
 const FULL: Failure = (rpc::ADMISSION_REFUSED, "command receipt capacity exceeded");
@@ -57,7 +51,11 @@ struct Pending {
 impl Commands {
     pub fn new(boot: Uuid) -> Self {
         Self {
-            receipts: Receipts::new(boot, 1024, 64 * 1024 * 1024, RECEIPT_RETRY),
+            receipts: Receipts::new(boot, 1024, 96 * 1024 * 1024, RECEIPT_RETRY).with_reserve(
+                Pool::Control,
+                256,
+                32 * 1024 * 1024,
+            ),
             ready: None,
             pending: VecDeque::new(),
         }
@@ -174,23 +172,41 @@ impl Owner<'_> {
                 }
         );
         let conversation = caller.and_then(|t| t.agent.as_ref()?.identity.conversation.clone());
+        let review_route = match &command {
+            Command::Workflow {
+                request: guild_session::workflow::WorkflowCommand::Review { .. },
+                ..
+            } => {
+                let parent = caller
+                    .filter(|t| t.record.is_some_and(|r| !r.task))
+                    .ok_or(DENIED)?;
+                parent.launch.clone()
+            }
+            _ => None,
+        };
         let deed = Deed {
             operation,
+            review_route,
             terminal: origin.terminal,
             record,
             conversation,
             command,
         };
-        if self.commands.pending.len() >= 16 {
+        if self.commands.pending.len() >= 16 || intent.len() > RESULT_BYTES - 8192 {
             return Err(FULL);
         }
         self.commands
             .receipts
-            .admit(
+            .admit_from(
+                if mutation {
+                    Pool::Control
+                } else {
+                    Pool::Ordinary
+                },
                 key,
                 operation,
                 &intent,
-                super::Limits::V1.body_bytes - 1024,
+                RESULT_BYTES,
                 now,
             )
             .map_err(receipt_error)?;
@@ -232,6 +248,7 @@ impl Owner<'_> {
         let reply: Option<Answer> = parse(params["answer"].take())?;
         let bytes = reply
             .map(|answer| serde_json::to_vec(&answer).unwrap())
+            .filter(|bytes| bytes.len() <= RESULT_BYTES)
             .unwrap_or_default();
         let Some(at) = commands
             .pending
@@ -277,7 +294,7 @@ impl Lifecycle {
         let bytes = serde_json::to_vec(&json!({"inventory":terminals.inventory(boot),"agents":terminals.agents(boot),"cursor":cursor})).unwrap();
         self.bytes += bytes.len();
         self.cuts.push_back((cursor, bytes));
-        while self.cuts.len() > 32 || self.bytes > 4 * 1024 * 1024 {
+        while self.cuts.len() > 1 && (self.cuts.len() > 32 || self.bytes > 4 * 1024 * 1024) {
             self.bytes -= self.cuts.pop_front().unwrap().1.len();
         }
     }

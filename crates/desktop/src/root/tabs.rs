@@ -533,14 +533,14 @@ impl Root {
                 super::server::modes(cx).0,
                 Some(guild_session::server::local::Mode::ExperimentalServer)
             ) {
-            if first.is_some() {
-                Body::Broken {
-                    session: id,
-                    reason: super::server::UNAVAILABLE.into(),
+            let startup = first.map(|prompt| {
+                self.desk.mark_task(id);
+                super::server::Startup {
+                    prompt,
+                    answer: None,
                 }
-            } else {
-                self.open_managed_server_agent(id, conversation, false, None, cx)
-            }
+            });
+            self.open_managed_server_agent(id, conversation, false, startup, cx)
         } else if matches!(runs, Runs::Pi(_)) {
             self.pending_pi_body(id, cwd, first, super::pi_managed::PiSource::Fresh, None, cx)
         } else {

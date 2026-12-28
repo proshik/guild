@@ -52,6 +52,10 @@ fn expired_window_never_admits_an_operation_and_new_owner_cannot_reuse_it() {
         receipts.admit(caller, op, b"open:a", 1, now + RETRY),
         Err(ReceiptError::UnknownOutcome)
     );
+    assert_eq!(
+        receipts.lookup(caller, op, b"open:a", now + RETRY),
+        Err(ReceiptError::UnknownOutcome)
+    );
     assert_ne!(receipts.issue(caller, now + RETRY).unwrap(), epoch);
 }
 

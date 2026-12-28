@@ -166,6 +166,24 @@ are to `e38ae0c`, relative to `crates/`.
   Stop/Restart on outstanding mutations and advance the affected revision
   across admission and settlement; do not count read polls as work.
 
+### Implementation notes
+
+- `GUILD_SERVER_ROUTE` is launch-local, including for a shell. The CLI makes
+  a non-attaching `command.v1` connection; `session.lifecycle.v1` is separate.
+  The writer pulls once and settles by operation ID. An oversized reply settles
+  as unknown rather than blocking subsequent commands. Read traffic cannot
+  consume the space reserved for mutations.
+- A new unprompted session needs `agent.open`, not startup or reconnect.
+  A task's first prompt uses `agent.startup`. An ordinary follow-up uses
+  `agent.send`/`agent.sent`, not a continuation ID. Refresh projected turns
+  before the next wait; wait for the original close before answering stop.
+- A workspace move cannot silently rebind a server launch. Refuse before
+  writing while agent tabs in the affected projects are open. On workflow
+  Start retry retain the original area (layout IDs can change on restore),
+  but still compare the initiating session, workspace, repository and intent.
+  Do not advertise workflow recovery without an owned local process. No extra
+  native assignment, group launch or Pi input adapter was added here.
+
 ## Plan
 
 Each step starts with its failing behavior tests, reruns them and affected
@@ -181,7 +199,7 @@ hooks, inherited sockets, personal status line or real providers throughout.
       sockets. Add bounded command receipts and the qualified pull/settle path
       in server, shared client and `desktop/src/root/{server,command,status}.rs`.
       Verify one dispatch, including asynchronous replies, and no fallback.
-- [ ] **CLI and guarded deeds.** Drive the real binary against both transports,
+- [x] **CLI and guarded deeds.** Drive the real binary against both transports,
       including malformed endpoints, generation and method skew. Connect all
       CLI entry points and the launch environment. Pin first prompt, resume,
       worktree plus task, send and workflow through the existing Desktop paths

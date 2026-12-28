@@ -348,7 +348,7 @@ impl Root {
         })
     }
 
-    fn continuation_is_covered(&self, id: SessionId) -> bool {
+    pub(super) fn continuation_is_covered(&self, id: SessionId) -> bool {
         use guild_session::overlay::Target;
         self.overlays.visible(&Target::Session(id)).is_some()
             || self.tabs.iter().any(|tab| {
@@ -789,7 +789,7 @@ impl Root {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let startup = Startup {
             prompt: prompt.into(),
-            answer: sender,
+            answer: Some(sender),
         };
         if self
             .reopen_server_startup(

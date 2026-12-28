@@ -119,6 +119,64 @@ fn common_api_detached_runtime_checks_the_actual_launch() {
 }
 
 #[test]
+fn common_api_only_the_original_parent_can_supply_the_review_observer_route() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = result(call(
+            &mut desktop,
+            1,
+            "hello",
+            json!({"build":"fixture","generations":[1],"capabilities":["agent.runtime.v1","command.v1"]}),
+        ));
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment":attached["attachment"],"operation":operation(&attached),
+                "command":{"name":"Claude","session":session,"program":"/bin/sh","cwd":state.path(),"geometry":[40,10],"args":["-c",r#"printf '%s' "$GUILD_SERVER_ROUTE" > tmp && mv tmp route; exec /bin/cat"#]},
+                "agent":{"harness":"claude","conversation":session,"workspace":workspace,"resume":false},
+                "record":{"workspace":workspace,"project":Uuid::new_v4(),"task":false,"had_turn":false}
+            }),
+        ));
+        let file = state.path().join("route");
+        wait_for_file(&file);
+        let route: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(
+            post_hook(
+                &socket.path().with_extension("hook"),
+                &json!({"guild_session":session,"guild_runtime":route["runtime"],"session_id":session,"hook_event_name":"SessionStart"})
+            ),
+            204
+        );
+        let proof = json!({"attachment":attached["attachment"],"boot":welcome["endpoint"]["boot"]});
+        assert!(result(call(&mut desktop, 4, "desktop.command", proof.clone())).is_null());
+        let mut cli = connect(socket);
+        common_hello(&mut cli);
+        let epoch = result(call(&mut cli, 2, "command.epoch", json!({"origin":route})));
+        let mut request = json!({"origin":route,"operation":operation(&epoch),"command":{"command":"workflow","caller":Uuid::new_v4(),"request":{"operation":"review","run":Uuid::new_v4(),"spec":{"version":1,"request_id":"first","expected_revision":1,"step":"review","package":"/fixture","scope":"test","allowance":1}}}});
+        assert_eq!(
+            call(&mut cli, 3, "command.execute", request.clone())["error"]["code"],
+            -32002
+        );
+        request["command"]["caller"] = json!(session);
+        for _ in 0..2 {
+            assert_eq!(
+                result(call(&mut cli, 4, "command.execute", request.clone()))["pending"],
+                true
+            );
+        }
+        let deed = result(call(&mut desktop, 5, "desktop.command", proof.clone()));
+        assert_eq!(deed["review_route"], route);
+        assert!(result(call(&mut desktop, 6, "desktop.command", proof)).is_null());
+    });
+}
+
+#[test]
 fn common_api_keeps_each_transition_in_a_single_pty_read() {
     with_server(|state, socket, _| {
         let writer = state.writer().unwrap();
@@ -187,6 +245,48 @@ fn common_api_keeps_each_transition_in_a_single_pty_read() {
             result(call(&mut cli, 8, "command.runtime", params))["agents"][0]["task"],
             true
         );
+    });
+}
+
+#[test]
+fn common_api_parallel_reads_leave_space_for_window_mutations() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = common_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let boot = &welcome["endpoint"]["boot"];
+        result(call(
+            &mut desktop,
+            3,
+            "desktop.command",
+            json!({"attachment":attached["attachment"],"boot":boot}),
+        ));
+        let mut cli = connect(socket);
+        common_hello(&mut cli);
+        let epoch = result(call(
+            &mut cli,
+            2,
+            "command.epoch",
+            json!({"origin":{"boot":boot}}),
+        ));
+        for cmd in [
+            "status",
+            "agent_list",
+            "status",
+            "agent_list",
+            "workspace_create",
+        ] {
+            let command = if cmd == "workspace_create" {
+                json!({"command":cmd,"name":"reserved","select":false})
+            } else {
+                json!({"command":cmd})
+            };
+            let request =
+                json!({"origin":{"boot":boot},"operation":operation(&epoch),"command":command});
+            let answer = call(&mut cli, 3, "command.execute", request);
+            assert_eq!(answer["result"]["pending"], true, "{cmd}: {answer}");
+        }
     });
 }
 
@@ -269,6 +369,66 @@ fn common_api_resolves_the_original_writer_before_requiring_a_window() {
         let mut wrong = lost;
         wrong["operation"]["epoch"]["boot"] = json!(Uuid::new_v4());
         assert_eq!(ask(&mut cli, &wrong)["error"]["code"], -32006);
+    });
+}
+
+#[test]
+fn common_api_task_prompt_and_observed_send_are_each_delivered_once() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = result(call(
+            &mut desktop,
+            1,
+            "hello",
+            json!({"build":"fixture","generations":[1],"capabilities":["agent.runtime.v1","command.v1"]}),
+        ));
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        let start = json!({"attachment":attached["attachment"],"operation":operation(&attached),
+            "command":{"name":"Claude","session":session,"program":"/bin/sh","cwd":state.path(),"geometry":[40,10],"args":["-c",r#"stty -echo; printf '%s' "$1" >> launched; printf '%s' "$GUILD_RUNTIME" > tmp; mv tmp runtime; printf '\033[?2004h\033]7501;state=working\007\033]7501;state=done\007'; while IFS= read -r line; do printf '%s' "$line" >> sent; printf '\033]7501;state=working\007\033]7501;state=blocked:kind=permission\007'; done"#]},
+            "agent":{"harness":"claude","conversation":session,"workspace":workspace,"resume":false},
+            "record":{"workspace":workspace,"project":Uuid::new_v4(),"task":true,"had_turn":false},"prompt":"--literal λ $HOME"});
+        let opened = result(call(&mut desktop, 3, "agent.startup", start.clone()));
+        assert_eq!(
+            opened,
+            result(call(&mut desktop, 4, "agent.startup", start))
+        );
+        let file = state.path().join("runtime");
+        wait_for_file(&file);
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("launched")).unwrap(),
+            "--literal λ $HOME"
+        );
+        let runtime = std::fs::read_to_string(file).unwrap();
+        assert_eq!(
+            post_hook(
+                &socket.path().with_extension("hook"),
+                &json!({"guild_session":session,"guild_runtime":runtime,"session_id":session,"hook_event_name":"SessionStart"})
+            ),
+            204
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while result(call(&mut desktop, 5, "agent.status", json!({})))["agents"][0]["status"]
+            != "done"
+        {
+            assert!(std::time::Instant::now() < until);
+        }
+        let mut send = json!({"attachment":attached["attachment"],"operation":operation(&attached),"epoch":0,"prompt":"next λ","target":{"boot":welcome["endpoint"]["boot"],"terminal":opened["terminal"],"workspace":workspace,"harness":"claude","conversation":session}});
+        for _ in 0..2 {
+            assert_eq!(
+                result(call(&mut desktop, 6, "agent.send", send.clone()))["delivery"],
+                "written"
+            );
+        }
+        send["operation"] = operation(&attached);
+        send["epoch"] = json!(1);
+        assert!(call(&mut desktop, 7, "agent.send", send)["error"].is_object());
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("sent")).unwrap(),
+            "\x1b[200~next λ\x1b[201~"
+        );
     });
 }
 

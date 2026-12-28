@@ -52,6 +52,7 @@ pub(super) fn wrap_policy(
             "GUILD_SESSION",
             "GUILD_RUNTIME",
             "GUILD_SOCKET",
+            guild_session::server::commands::ROUTE,
             "GUILD_HOOK_SOCKET",
             "GUILD_IDENTITY_DIR",
             "GUILD_USER_STATUSLINE",
@@ -292,8 +293,9 @@ mod tests {
             ("CLAUDE_CODE_SSE_PORT", "1234"),
             ("OPENCODE_CONFIG_CONTENT", "{\"fixture\":\"$()\"}\n"),
         ];
-        let mut rc =
-            String::from("cd /\ndp() { \"$@\"; }\nexport CLAUDECODE=bad TERM_PROGRAM=bad\n");
+        let mut rc = String::from(
+            "cd /\ndp() { \"$@\"; }\nexport CLAUDECODE=bad TERM_PROGRAM=bad GUILD_SERVER_ROUTE=bad\n",
+        );
         let mut script = String::from("printf '%s\\0'");
         let mut expected = Vec::new();
         let mut command = CommandBuilder::new("/bin/sh");
@@ -305,7 +307,7 @@ mod tests {
             expected.push(0);
             command.env(key, value);
         }
-        script.push_str("; test -z \"${CLAUDECODE+x}${TERM_PROGRAM+x}\"");
+        script.push_str("; test -z \"${CLAUDECODE+x}${TERM_PROGRAM+x}${GUILD_SERVER_ROUTE+x}\"");
         command.args(["-c", &script]);
         command.env("HOME", dir);
         command.env("ZDOTDIR", dir);

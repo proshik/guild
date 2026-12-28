@@ -91,9 +91,8 @@ pub(super) fn run(words: &[&str], file: Option<&str>, json: bool) -> ExitCode {
         Ok(request) => request,
         Err(error) => return usage(&format!("workflow input: {error}")),
     };
-    let socket = match std::env::var(SOCKET) {
-        Ok(path) => PathBuf::from(path),
-        Err(_) => return usage("GUILD_SOCKET is not set"),
+    let Some(socket) = destination() else {
+        return usage("GUILD_SOCKET is not set");
     };
     let command = Command::Workflow {
         request,

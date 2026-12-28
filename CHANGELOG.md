@@ -7,6 +7,8 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+## [nightly-2026-12-28-90ce412] - 2026-12-28
+
 ### Changed
 - Follow update progress and verification in Settings and the title bar. Choose Remote for signed releases or Local for a build from source, with a command you can copy for your chosen folder.
 - By default, ⌘⇧N now opens the language picker for a new scratch file, matching IntelliJ IDEA on macOS. New Project moves to ⌘⌥⇧N.

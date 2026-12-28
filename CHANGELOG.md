@@ -7,6 +7,8 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+## [nightly-2026-12-28] - 2026-12-28
+
 ### Added
 - Keep scratch files and a shared Quick Note outside your projects. Find and organise them in Explorer, bind them to a repository, compare drafts, format JSON or SQL and save a copy to a project.
 - In Experimental server mode, choose how long sessions keep running after quitting Guild, or choose Never. Reopen Guild or review and stop running work from the Mac menu bar. Working agents keep the Mac from idle sleep.

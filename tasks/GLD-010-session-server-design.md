@@ -130,11 +130,11 @@ not every sequencing recommendation. Do not run slices with overlapping
 `touches` in parallel. The new cards describe proposed checks and gates, not
 approvals to change the default, retire an owner, publish or run paid tests.
 
-**Board preflight.** GLD-012's implementation is in main at `d3f3a38`, but
-there is no `Task: GLD-012` trailer in that revision's first-parent history.
-Before auto-starting its dependants, check how the board resolves this and
-agree how to account for it separately. Do not treat implementation evidence
-as a board status override.
+**Board preflight.** GLD-012 was in `main` by `d3f3a38` and first shipped in
+`nightly-2026-12-28`. A later commit records the missing `Task: GLD-012`
+trailer. Before auto-starting dependants, check the [board](README.md#status)
+on `main`: `merged` satisfies the dependency; `done` waits for a nightly
+that includes the accounting commit.
 
 Desktop-owned LSP must keep working throughout the transition. Moving the
 LSP processes is last, after embedded terminal retirement; it is not a gate

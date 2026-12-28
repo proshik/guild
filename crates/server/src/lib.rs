@@ -1,5 +1,6 @@
 //! Local session-server admission and lifetime, independent of Desktop and GPUI.
 
+mod commands;
 mod hooks;
 mod ide_adapter;
 mod jobs;
@@ -106,6 +107,7 @@ fn serve_owned(
         interactive: None,
         opening: None,
         menu_revision: None,
+        lifecycle: commands::Lifecycle::default(),
         terminals: terminals::Terminals::default(),
         ide_enabled: ide_binary.is_some(),
         ide,
@@ -129,6 +131,9 @@ fn serve_owned(
         }
         owner.overlays.expire();
         owner.observe_work();
+        owner
+            .lifecycle
+            .capture(&owner.terminals, owner.endpoint.boot);
         #[cfg(target_os = "macos")]
         power.reconcile(owner.stopping.is_none() && owner.terminals.working());
         owner.settle_live();
@@ -311,6 +316,7 @@ struct Owner<'a> {
     opening: Option<menu::Opening>,
     menu_revision: Option<u64>,
     receipts: Receipts,
+    lifecycle: commands::Lifecycle,
     terminals: terminals::Terminals,
     ide_enabled: bool,
     ide: Option<ide_adapter::Adapter>,
@@ -377,6 +383,7 @@ struct Open {
     operation: OperationId,
     command: Command,
     agent: Option<ManagedAgent>,
+    record: Option<guild_session::server::commands::Record>,
     previous: Option<AgentReconnect>,
     prompt: Option<String>,
 }
@@ -590,6 +597,8 @@ impl Owner<'_> {
         }
         if !peer.greeted {
             let mut capabilities = vec![
+                Capability::CommandV1,
+                Capability::LifecycleV1,
                 Capability::TerminalScreenV1,
                 Capability::TerminalDeltaPartsV1,
                 Capability::TerminalPastePartsV1,
@@ -600,12 +609,28 @@ impl Owner<'_> {
             }
             let welcome = if request.method == "hello" {
                 match serde_json::from_value::<Hello>(request.params) {
+                    Ok(hello)
+                        if !hello
+                            .generations
+                            .contains(&guild_session::server::handshake::GENERATION) =>
+                    {
+                        return Decision::Reply(
+                            Reply::error(
+                                Some(request.id),
+                                rpc::HANDSHAKE_REFUSED,
+                                format!("update Guild on machine {}", self.endpoint.machine_label),
+                            ),
+                            true,
+                        );
+                    }
                     Ok(hello) => negotiate(
                         &hello,
                         &self.endpoint,
                         &capabilities,
                         &[
                             "session.list",
+                            "session.subscribe",
+                            "command.runtime",
                             "agent.open",
                             "agent.startup",
                             "agent.submit",
@@ -662,6 +687,8 @@ impl Owner<'_> {
                         ],
                     )
                     .map(|welcome| {
+                        peer.commands = welcome.capabilities.contains(&Capability::CommandV1);
+                        peer.lifecycle = welcome.capabilities.contains(&Capability::LifecycleV1);
                         peer.delta_parts = welcome
                             .capabilities
                             .contains(&Capability::TerminalDeltaPartsV1);
@@ -821,17 +848,9 @@ impl Owner<'_> {
                 self.interactive.as_mut().unwrap().work_revision = Some(cut.inventory_revision);
                 Ok(json!(cut))
             })(),
-            "session.list" => Ok(json!({
-                "boot": self.endpoint.boot,
-                "inventory_revision": self.terminals.revision,
-                "sessions": self.terminals.entries.iter().map(|entry| json!({
-                    "terminal": entry.id, "name": entry.name, "running": !entry.exited,
-                    "closing": entry.is_closing(),
-                    "cleanup_unverified": entry.cleanup_unverified(),
-                    "agent": entry.agent.as_ref().map(|agent| &agent.identity),
-                    "agent_bound": entry.agent.as_ref().is_some_and(|agent| agent.bound),
-                })).collect::<Vec<_>>()
-            })),
+            "session.list" => Ok(self.terminals.inventory(self.endpoint.boot)),
+            "session.subscribe" if peer.lifecycle => self.lifecycle.next(params),
+            "command.runtime" if peer.commands => self.runtime_command(params),
             "desktop.activation" => (|| {
                 #[derive(Deserialize)]
                 struct Poll {
@@ -1595,6 +1614,16 @@ impl Owner<'_> {
                 return reply(id, Err((-32602, "invalid managed launch identity")));
             }
         }
+        if open.record.is_some_and(|record| {
+            !peer.commands
+                || record.workspace.is_nil()
+                || open
+                    .agent
+                    .as_ref()
+                    .is_none_or(|a| a.workspace != record.workspace)
+        }) {
+            return reply(id, Err((-32602, "invalid launch record")));
+        }
         let startup =
             method == "agent.startup" || method == "agent.receipt" && open.prompt.is_some();
         if startup != open.prompt.is_some()
@@ -1635,11 +1664,19 @@ impl Owner<'_> {
                 &open.command,
                 &open.agent,
                 &open.previous,
+                open.record,
                 fingerprint,
             ))
             .unwrap()
         } else {
-            serde_json::to_vec(&(verb, &open.command, &open.agent, &open.previous)).unwrap()
+            serde_json::to_vec(&(
+                verb,
+                &open.command,
+                &open.agent,
+                &open.previous,
+                open.record,
+            ))
+            .unwrap()
         };
         if method == "agent.receipt" {
             return Decision::Reply(
@@ -1768,7 +1805,8 @@ impl Owner<'_> {
             open.command,
             open.agent,
             terminals::LaunchEnvironment {
-                hostname: &self.endpoint.machine_label,
+                endpoint: &self.endpoint,
+                record: open.record,
                 hook_socket: self.hook_socket.as_deref(),
                 state: self.state.path(),
                 ide_port,

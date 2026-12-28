@@ -1801,6 +1801,7 @@ impl Actor {
         let mut launch_until = Instant::now() + BUNDLE_REPLACEMENT_WAIT;
         let mut heartbeat = Instant::now();
         let mut next_ide_poll = Instant::now();
+        let mut latest: Option<guild_session::server::client::Change> = None;
         let mut diagnostic = None;
         while !self.stopping.load(Ordering::Acquire) {
             if self
@@ -1946,17 +1947,34 @@ impl Actor {
                             });
                         }
                         drop(slot);
-                        let inventory = connected.inventory()?;
                         self.refresh_overlays(connected)?;
                         self.refresh_jobs(connected)?;
-                        for view in &self.views {
-                            view.record_binding(&inventory);
-                        }
-                        if self.views.iter().any(|view| view.agent.is_some())
-                            && let Some(snapshot) = connected.agent_snapshot()?
-                        {
+                        if connected.lifecycle() {
+                            for _ in 0..32 {
+                                let cursor = latest.as_ref().map(|change| change.cursor);
+                                let Some(change) = connected.next_change(cursor)? else {
+                                    break;
+                                };
+                                latest = Some(change);
+                            }
+                            // A new view or a reattached link still needs an unchanged cut.
+                            if let Some(change) = &latest {
+                                for view in &self.views {
+                                    view.record_binding(&change.inventory);
+                                    view.project_agent(&change.agents);
+                                }
+                            }
+                        } else {
+                            let inventory = connected.inventory()?;
                             for view in &self.views {
-                                view.project_agent(&snapshot);
+                                view.record_binding(&inventory);
+                            }
+                            if self.views.iter().any(|view| view.agent.is_some())
+                                && let Some(snapshot) = connected.agent_snapshot()?
+                            {
+                                for view in &self.views {
+                                    view.project_agent(&snapshot);
+                                }
                             }
                         }
                         heartbeat = Instant::now() + Duration::from_millis(500);
@@ -2538,16 +2556,14 @@ impl Actor {
                                 return Ok(());
                             }
                         };
-                        let outcome = match (plan.previous, prompt) {
-                            (Some(previous), Some(prompt)) => {
-                                client.resume_agent_with_prompt(command, identity, previous, prompt)
-                            }
-                            (Some(previous), None) => {
-                                client.resume_agent(command, identity, previous)
-                            }
-                            (None, None) => client.open_agent(command, identity),
-                            (None, Some(_)) => Err(Error::AgentRuntimeChanged),
+                        let record = guild_session::server::commands::Record {
+                            project: plan.record.project,
+                            workspace: plan.record.workspace,
+                            task: plan.record.task,
+                            had_turn: plan.record.had_turn,
                         };
+                        let outcome =
+                            client.launch_record(command, identity, record, plan.previous, prompt);
                         match outcome {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {

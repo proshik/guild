@@ -58,10 +58,14 @@ impl Owner<'_> {
         }
     }
     pub(super) fn observe_work(&mut self) {
-        self.terminals.tick(|session| {
-            self.overlays.close_session(session);
-            self.jobs.sync_presentation(&self.overlays);
-        });
+        self.lifecycle.capture(&self.terminals, self.endpoint.boot);
+        self.terminals.tick(
+            |session| {
+                self.overlays.close_session(session);
+                self.jobs.sync_presentation(&self.overlays);
+            },
+            |terminals| self.lifecycle.capture(terminals, self.endpoint.boot),
+        );
         self.jobs.tick(&mut self.terminals, &mut self.overlays);
     }
     pub(super) fn work(&mut self) -> Result<WorkSnapshot, Failure> {

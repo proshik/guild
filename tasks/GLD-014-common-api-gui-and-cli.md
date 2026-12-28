@@ -91,6 +91,109 @@ the caller — becomes the server's.
       spells a git verb or parses git's output (`AGENTS.md`, "`guild` is a
       door").
 
+## Design
+
+The scenarios above and GLD-010's [wire](GLD-010-session-server-design.md#wire-and-error-contract)
+and [routing](GLD-010-session-server-design.md#domain-routing) are the contract.
+Implementation choices below are local to the experimental backend. References
+are to `e38ae0c`, relative to `crates/`.
+
+- Reuse generation 1, `session/src/server/client.rs:1342`'s bounded Wire,
+  the private SocketPath and the existing Desktop attachment. No extra listener,
+  protocol library or CLI dependency. A second HTTP proxy to the hooks socket
+  would bind a surviving caller to the wrong lifetime and bypass admission.
+  Standalone keeps HTTP. All CLI paths (including list for read/wait, groups,
+  terminal and workflow) select the launch route before considering HTTP.
+  In Server, strip inherited socket and identity, put the sibling CLI on PATH
+  and supply the canonical state, server PID, boot, terminal generation and
+  per-launch proof. Pin tool provenance for Codex too. Check the existing
+  state inode, kernel peer, local identity and boot **before** sending any
+  command. Never start an owner, follow a changed selector or downgrade.
+- `server/src/terminals.rs:442` owns the proof. Bind it to the live terminal,
+  including the original session, managed launch nonce, workspace, project,
+  task flag and bound conversation. No role from an RPC or PID alone. An
+  ordinary shell has its own proof, not an agent's; a missing/mismatched named
+  caller cannot become an operator. Keep the separate external-operator
+  namespace. Check embedded caller fields even on a retry. Desktop rechecks
+  the live terminal and desk binding before entering `Root::take_command`.
+  Keep the existing task, target, workflow and continuation guards; do not
+  expose a second unguarded command door on the server backend.
+- Session lifecycle is a pull subscription: one boot-scoped ordered topic,
+  atomic bounded cuts of the terminal/agent projection with optional location,
+  retained by revision. Read the next change from the last complete cursor,
+  or a fresh baseline on a gap or boot change. No screen replay or input grant.
+  Use the same projection for runtime queries and Desktop. Unknown optional
+  fields and features are inert; unknown actions fail locally. Negotiate
+  methods separately, with an actionable generation refusal.
+- Without a window serve runtime inventory/list/wait and owned job status,
+  not saved tabs or repository state. With a window use Desktop's complete
+  desk for status and list. Showing, launching or resuming a tab, sending
+  guarded input to a task, job presentation/launch, overlays, workspace,
+  worktree and workflow actions need the exact writer. Reuse GLD-012's launch,
+  native input and job paths; ordinary send is not durable continuation and
+  succeeds only after an observed start. No blind paste or permission answer.
+- Use `session/src/server/receipts.rs:129` with a separate bounded command
+  budget and advertised boot/caller epoch. Validate intent, inspect prior
+  admission (including expiry/conflict), then check writer availability for
+  **new** work only. Reserve before dispatch. Poll the result by exact ID,
+  never resubmit a mutation on IO failure. The original writer pulls a deed
+  once on its qualified control link; the Desktop worker reserves its reply
+  channel before handing it to the window and retains the result until
+  acknowledged or expired. Only settlement may be retried on reconnect.
+  While the same writer can still answer, report pending. Losing that writer,
+  an unprovable handoff or an expired receipt gives unknown, never a second
+  dispatch. Job, continuation and workflow request IDs still reach their
+  existing durable owners. No command extends idle grace. Bound live requests,
+  frames, retained results and polling deadlines; do not wait on the UI thread.
+
+### Specification review clarifications
+
+- The non-attaching client uses Wire directly. Shells are named by their own
+  session, not external operators or workflow parents. An explicit qualified
+  server selector without a launch or session is the operator namespace. The
+  old `/command` entry may not bypass server authorization. A review observer
+  must use its actual parent binding. `agent read` still reads transcripts in
+  CLI; only its list travels. No expansion of group, continuation or adapter
+  support: an unavailable launch must refuse before Git or tab creation.
+- Detached `status` has a running backend and no Desktop projects; list/wait
+  report retained runtime presence and exit, not a claim about saved tabs.
+  Session subscription rows are extensible independently of strict launch
+  inputs. Unknown values must never confer input rights.
+- Distinguish vacant from expired before admission, make settlement ACK loss
+  harmless, and release overdue pending slots. CLI holds the operation ID
+  across a reconnect within its wait, then reports uncertainty rather than
+  inventing a new key. Preserve existing explicit durable retry keys. Fence
+  Stop/Restart on outstanding mutations and advance the affected revision
+  across admission and settlement; do not count read polls as work.
+
+## Plan
+
+Each step starts with its failing behavior tests, reruns them and affected
+neighbors green, and ends in a local commit. Use private state, no global
+hooks, inherited sockets, personal status line or real providers throughout.
+
+- [x] **Runtime API.** In `server/tests/control.rs` exercise ordered subscription,
+      resync, optional location, wrong launch/boot and detached queries. Extend
+      `session/src/server/`, `server/src/{lib,peer,terminals,jobs}.rs` and
+      Desktop launch metadata. Check server control and session protocol tests.
+- [ ] **Window admissions.** Exercise fresh refusal, exact retry, changed intent,
+      expiry, lost response, same-writer reconciliation and replacement with real
+      sockets. Add bounded command receipts and the qualified pull/settle path
+      in server, shared client and `desktop/src/root/{server,command,status}.rs`.
+      Verify one dispatch, including asynchronous replies, and no fallback.
+- [ ] **CLI and guarded deeds.** Drive the real binary against both transports,
+      including malformed endpoints, generation and method skew. Connect all
+      CLI entry points and the launch environment. Pin first prompt, resume,
+      worktree plus task, send and workflow through the existing Desktop paths
+      in `root/{tabs,command,agent_submit,workflow,server}.rs`. Check real PTYs,
+      caller/target refusals, jobs, continuation and the workflow queue.
+- [ ] **Integration.** Exercise the Checks below with marked diagnostic windows,
+      stand-ins and an independent state directory. Review the branch, verify
+      corrections, run isolated `just check`, update development notes and
+      Unreleased, and record evidence and limitations here.
+- [ ] **Lasting decisions.** Amend decisions 35 and 61 for the qualified launch
+      route, subscription and receipt lifetime; check the final diff and commit.
+
 ## Checks
 
 - Tests first: the CLI tests that run the binary against a socket playing

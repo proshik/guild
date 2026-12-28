@@ -409,6 +409,13 @@ impl Jobs {
             .ok_or(REFUSED)
     }
 
+    pub(super) fn owned(&self, id: JobId, owner: SessionId) -> Option<JobReceipt> {
+        self.book
+            .get(&id)
+            .filter(|receipt| receipt.owner == owner)
+            .cloned()
+    }
+
     pub fn status(&self, id: JobId, scope: Scope) -> Result<Value, Failure> {
         self.receipt(id, scope)?;
         self.view(id)

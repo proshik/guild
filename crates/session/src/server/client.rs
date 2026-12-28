@@ -3,6 +3,7 @@
 #![allow(missing_docs)] // Private client and wire vocabulary shared by crates.
 
 use super::{
+    commands::{Cursor, Record},
     handshake::{
         Capability, Endpoint, GENERATION, HELLO_BYTES, Hello, Identity, Limits, MAX_PASTE_BYTES,
         PASTE_PART_BYTES, PASTE_TIMEOUT, Welcome,
@@ -174,6 +175,7 @@ pub struct AgentReceipt {
     boot: Uuid,
     operation: OperationId,
     command: Command,
+    record: Option<Record>,
     agent: ManagedAgent,
     previous: Option<AgentReconnect>,
     prompt: Option<String>,
@@ -282,6 +284,14 @@ impl WorkSnapshot {
     }
 }
 
+#[derive(Deserialize)]
+pub struct Change {
+    pub cursor: Cursor,
+    pub base: Option<Cursor>,
+    pub inventory: Inventory,
+    pub agents: AgentSnapshot,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Inventory {
     pub boot: Uuid,
@@ -374,6 +384,8 @@ pub struct Client {
     delta_parts: bool,
     paste_parts: bool,
     terminal_proxy: bool,
+    lifecycle: bool,
+    commands: bool,
     agent_open: bool,
     agent_startup: bool,
     overlays: bool,
@@ -445,6 +457,8 @@ impl Client {
                     Capability::TerminalPastePartsV1,
                     Capability::TerminalProxyV1,
                     Capability::AgentRuntimeV1,
+                    Capability::CommandV1,
+                    Capability::LifecycleV1,
                 ],
                 expected: Some(expected.clone()),
             }),
@@ -497,6 +511,9 @@ impl Client {
                 .methods
                 .iter()
                 .any(|method| method == "agent.startup"),
+            lifecycle: welcome.capabilities.contains(&Capability::LifecycleV1)
+                && welcome.methods.iter().any(|m| m == "session.subscribe"),
+            commands: welcome.capabilities.contains(&Capability::CommandV1),
             agent_open: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && ["agent.open", "agent.receipt"]
                     .iter()
@@ -791,6 +808,32 @@ impl Client {
         Ok(list)
     }
 
+    pub fn lifecycle(&self) -> bool {
+        self.lifecycle
+    }
+
+    pub fn next_change(&mut self, cursor: Option<Cursor>) -> Result<Option<Change>, Error> {
+        let cut: Option<Change> =
+            self.wire
+                .call("session.subscribe", json!({"cursor":cursor}), None)?;
+        if let Some(cut) = &cut {
+            if cut.cursor.boot != self.endpoint.boot
+                || cut.inventory.boot != cut.cursor.boot
+                || cut.agents.boot != cut.cursor.boot
+                || cut.base.is_some_and(|base| {
+                    Some(base) != cursor
+                        || base.boot != cut.cursor.boot
+                        || base.sequence.checked_add(1) != Some(cut.cursor.sequence)
+                })
+            {
+                return Err(Error::Protocol);
+            }
+        } else if cursor.is_none_or(|cursor| cursor.boot != self.endpoint.boot) {
+            return Err(Error::Protocol);
+        }
+        Ok(cut)
+    }
+
     pub fn inventory(&mut self) -> Result<Inventory, Error> {
         let inventory: Inventory = self.wire.call("session.list", json!({}), None)?;
         if inventory.boot != self.endpoint.boot {
@@ -931,12 +974,35 @@ impl Client {
         Ok(opened.terminal)
     }
 
+    pub fn launch_record(
+        &mut self,
+        command: Command,
+        agent: ManagedAgent,
+        record: Record,
+        previous: Option<AgentReconnect>,
+        prompt: Option<String>,
+    ) -> Result<AgentOpen, Error> {
+        if previous
+            .as_ref()
+            .is_some_and(|p| p.boot != self.endpoint.boot)
+        {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.open_managed_agent(
+            command,
+            agent,
+            previous,
+            prompt,
+            self.commands.then_some(record),
+        )
+    }
+
     pub fn open_agent(
         &mut self,
         command: Command,
         agent: ManagedAgent,
     ) -> Result<AgentOpen, Error> {
-        self.open_managed_agent(command, agent, None, None)
+        self.open_managed_agent(command, agent, None, None, None)
     }
 
     pub fn resume_agent(
@@ -948,7 +1014,7 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous), None)
+        self.open_managed_agent(command, agent, Some(previous), None, None)
     }
 
     pub fn resume_agent_with_prompt(
@@ -961,7 +1027,7 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous), Some(prompt))
+        self.open_managed_agent(command, agent, Some(previous), Some(prompt), None)
     }
 
     fn open_managed_agent(
@@ -970,6 +1036,7 @@ impl Client {
         agent: ManagedAgent,
         previous: Option<AgentReconnect>,
         prompt: Option<String>,
+        record: Option<Record>,
     ) -> Result<AgentOpen, Error> {
         if !self.agent_open || prompt.is_some() && !self.agent_startup {
             return Err(Error::AgentOpenUnsupported);
@@ -981,6 +1048,7 @@ impl Client {
             boot: self.endpoint.boot,
             operation: self.operation()?,
             command,
+            record,
             agent,
             previous,
             prompt,
@@ -1016,7 +1084,7 @@ impl Client {
         let opened: Opened = self.wire.call(
             method,
             json!({"attachment": self.attached.attachment, "operation": receipt.operation,
-                "command": receipt.command, "agent": receipt.agent, "previous": receipt.previous,
+                "command": receipt.command, "record":receipt.record,"agent": receipt.agent, "previous": receipt.previous,
                 "prompt": receipt.prompt}),
             None,
         )?;
@@ -1438,6 +1506,8 @@ mod tests {
                 delta_parts: false,
                 paste_parts: false,
                 terminal_proxy: false,
+                lifecycle: false,
+                commands: false,
                 agent_open: false,
                 agent_startup: false,
                 overlays: false,

@@ -17,6 +17,179 @@ use uuid::Uuid;
 
 const GRACE: Duration = Duration::from_millis(500);
 
+#[test]
+fn common_api_generation_refusal_names_the_machine() {
+    with_server(|_, socket, _| {
+        let mut client = connect(socket);
+        let error = call(
+            &mut client,
+            1,
+            "hello",
+            json!({"build":"future","generations":[2]}),
+        );
+        assert_eq!(error["error"]["message"], "update Guild on machine Fixture");
+    });
+}
+
+fn common_hello(client: &mut BufReader<UnixStream>) -> Value {
+    result(call(
+        client,
+        1,
+        "hello",
+        json!({"generations":[1],"build":"fixture","capabilities":["session.lifecycle.v1","command.v1","future"]}),
+    ))
+}
+
+#[test]
+fn common_api_reconnects_at_each_retained_change_or_takes_a_baseline() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        common_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let next = |cursor: Value| {
+            let mut observer = connect(socket);
+            common_hello(&mut observer);
+            result(call(
+                &mut observer,
+                2,
+                "session.subscribe",
+                json!({"cursor":cursor,"extra":true}),
+            ))
+        };
+        let empty = next(Value::Null);
+        assert_eq!(empty["inventory"]["sessions"], json!([]));
+        let a = fixture_shell(&mut desktop, &attached, state.path(), "exec /bin/cat");
+        let b = fixture_shell(&mut desktop, &attached, state.path(), "exec /bin/cat");
+        let first = next(empty["cursor"].clone());
+        assert_eq!(first["base"], empty["cursor"]);
+        let rows = &first["inventory"]["sessions"];
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["terminal"], a);
+        assert_eq!(rows[0]["worktree"], json!(state.path()));
+        let second = next(first["cursor"].clone());
+        assert_eq!(second["inventory"]["sessions"][1]["terminal"], b);
+        assert!(next(second["cursor"].clone()).is_null());
+        for (boot, sequence) in [
+            (json!(Uuid::new_v4()), 0),
+            (second["cursor"]["boot"].clone(), 9999),
+        ] {
+            let reset = next(json!({"boot":boot,"sequence":sequence}));
+            assert!(reset["base"].is_null());
+            assert_eq!(reset["cursor"], second["cursor"]);
+        }
+    });
+}
+
+#[test]
+fn common_api_detached_runtime_checks_the_actual_launch() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = common_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let shell = fixture_shell(
+            &mut desktop,
+            &attached,
+            state.path(),
+            r#"test -z "$GUILD_SOCKET$GUILD_RUNTIME$GUILD_HOOK_SOCKET" && printf '%s' "$GUILD_SERVER_ROUTE" > route; exec /bin/cat"#,
+        );
+        let file = state.path().join("route");
+        wait_for_file(&file);
+        let route: Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).expect("shell has its own route");
+        assert_eq!(route["terminal"], shell);
+        assert_eq!(route["boot"], welcome["endpoint"]["boot"]);
+        result(call(&mut desktop, 4, "desktop.detach", json!({})));
+        let mut cli = connect(socket);
+        common_hello(&mut cli);
+        let params = json!({"origin":route,"command":{"command":"agent_list"}});
+        let answer = result(call(&mut cli, 2, "command.runtime", params.clone()));
+        assert_eq!(answer["agents"][0]["session"], shell["session"]);
+        assert_eq!(answer["agents"][0]["task"], false);
+        for field in ["boot", "proof", "runtime"] {
+            let mut wrong = params.clone();
+            wrong["origin"][field] = json!(Uuid::new_v4());
+            assert_eq!(
+                call(&mut cli, 3, "command.runtime", wrong)["error"]["code"],
+                -32002
+            );
+        }
+    });
+}
+
+#[test]
+fn common_api_keeps_each_transition_in_a_single_pty_read() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        result(call(
+            &mut desktop,
+            1,
+            "hello",
+            json!({"build":"fixture","generations":[1],"capabilities":["agent.runtime.v1","command.v1","session.lifecycle.v1"]}),
+        ));
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        let project = Uuid::new_v4();
+        result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment":attached["attachment"],"operation":operation(&attached),
+                "command":{"name":"Claude","session":session,"program":"/bin/sh","cwd":state.path(),"geometry":[40,10],"args":["-c",r#"printf '%s' "$GUILD_SERVER_ROUTE" > tmp && mv tmp route; while [ ! -f go ]; do sleep .01; done; printf '\033]7501;state=working\007\033]7501;state=done\007'; exec /bin/cat"#]},
+                "agent":{"harness":"claude","conversation":session,"workspace":workspace,"resume":false},
+                "record":{"workspace":workspace,"project":project,"task":true,"had_turn":false}
+            }),
+        ));
+        let file = state.path().join("route");
+        wait_for_file(&file);
+        let route: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let params = json!({"origin":route,"command":{"command":"agent_list"}});
+        assert_eq!(
+            call(&mut desktop, 4, "command.runtime", params.clone())["error"]["code"],
+            -32002
+        );
+        assert_eq!(
+            post_hook(
+                &socket.path().with_extension("hook"),
+                &json!({"guild_session":session,"guild_runtime":route["runtime"],"session_id":session,"hook_event_name":"SessionStart"})
+            ),
+            204
+        );
+        let cut = result(call(&mut desktop, 5, "session.subscribe", json!({})));
+        assert_eq!(cut["inventory"]["sessions"][0]["project"], json!(project));
+        std::fs::write(state.path().join("go"), []).unwrap();
+        let mut cursor = cut["cursor"].clone();
+        for expected in ["working", "done"] {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let next = result(call(
+                    &mut desktop,
+                    6,
+                    "session.subscribe",
+                    json!({"cursor":cursor}),
+                ));
+                assert!(std::time::Instant::now() < until);
+                if !next.is_null() {
+                    assert_eq!(next["agents"]["agents"][0]["status"], expected);
+                    cursor = next["cursor"].clone();
+                    break;
+                }
+            }
+        }
+        result(call(&mut desktop, 7, "desktop.detach", json!({})));
+        let mut cli = connect(socket);
+        common_hello(&mut cli);
+        assert_eq!(
+            result(call(&mut cli, 8, "command.runtime", params))["agents"][0]["task"],
+            true
+        );
+    });
+}
+
 fn managed_hello(client: &mut BufReader<UnixStream>) {
     let welcome = result(call(
         client,

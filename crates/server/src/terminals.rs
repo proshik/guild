@@ -3,7 +3,11 @@ use crate::{
     managed_input::{CodexRuntime, LiveOwner, NOT_READY, RolloutReads},
     recovery::{self, Stopped},
 };
-use guild_session::server::client::WorkState;
+use guild_session::server::{
+    client::WorkState,
+    commands::{Origin, ROUTE, Record, Route},
+    handshake::Endpoint,
+};
 use guild_session::{
     server::{
         client::{
@@ -124,6 +128,9 @@ fn absolute_path(path: &Path) -> bool {
 
 pub(crate) struct Terminal {
     pub id: TerminalId,
+    pub launch: Option<Route>,
+    pub record: Option<Record>,
+    pub worktree: Option<PathBuf>,
     pub emulator: Emulator,
     pub name: String,
     pub agent: Option<Agent>,
@@ -139,7 +146,7 @@ pub(crate) struct Terminal {
 pub(crate) struct Agent {
     pub identity: ManagedAgent,
     pub bound: bool,
-    hook_nonce: Uuid,
+    pub(super) hook_nonce: Uuid,
     cwd: PathBuf,
     codex: Option<CodexRuntime>,
     pub codex_startup: Option<StartupBoundary>,
@@ -303,8 +310,8 @@ impl Terminal {
 pub(crate) struct Terminals {
     pub entries: Vec<Terminal>,
     pub revision: u64,
-    agent_revision: u64,
-    board: Board,
+    pub(super) agent_revision: u64,
+    pub(super) board: Board,
     rollout_reads: RolloutReads,
     retired: std::collections::VecDeque<Retired>,
     failed_starts: Vec<CleanupReceipt>,
@@ -324,7 +331,8 @@ fn matches_agent(identity: &ManagedAgent, target: &AgentReconnect) -> bool {
 }
 
 pub(crate) struct LaunchEnvironment<'a> {
-    pub hostname: &'a str,
+    pub endpoint: &'a Endpoint,
+    pub record: Option<Record>,
     pub hook_socket: Option<&'a Path>,
     pub state: &'a Path,
     pub ide_port: Option<u16>,
@@ -447,7 +455,8 @@ impl Terminals {
         resume: Option<(&AgentReconnect, &Stopped)>,
     ) -> Result<TerminalId, Failure> {
         let LaunchEnvironment {
-            hostname,
+            endpoint,
+            record,
             hook_socket,
             state,
             ide_port,
@@ -505,6 +514,7 @@ impl Terminals {
         let claude = agent
             .as_ref()
             .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Claude);
+        let codex = command.program.file_name().is_some_and(|n| n == "codex");
         let mut builder = CommandBuilder::new(command.program);
         if claude {
             builder.env_remove("CLAUDE_CODE_SSE_PORT");
@@ -514,9 +524,22 @@ impl Terminals {
             builder.env("CLAUDE_CODE_SSE_PORT", port.to_string());
         }
         builder.args(command.args);
-        if let Some(path) = command.path {
-            builder.env("PATH", path);
-        }
+        let path = command
+            .path
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let exe = std::env::current_exe()
+            .map_err(|_| (rpc::ADMISSION_REFUSED, "server path unavailable"))?;
+        let directory = exe
+            .parent()
+            .ok_or((rpc::ADMISSION_REFUSED, "server path unavailable"))?;
+        let path = std::env::join_paths(
+            std::iter::once(directory.to_owned())
+                .chain(std::env::split_paths(&path).filter(|part| part != directory)),
+        )
+        .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid CLI path"))?;
+        builder.env("PATH", &path);
         let managed_cwd = agent
             .as_ref()
             .map(|_| command.cwd.canonicalize())
@@ -574,16 +597,61 @@ impl Terminals {
             pi.as_ref()
                 .map_or_else(Uuid::new_v4, |(_, launch, ..)| launch.gate.runtime())
         });
+        let route = Route {
+            state: state.to_owned(),
+            identity: endpoint.identity.clone(),
+            pid: std::process::id(),
+            origin: Origin {
+                boot: endpoint.boot,
+                terminal: Some(id),
+                proof: Some(Uuid::new_v4()),
+                runtime: hook_nonce,
+            },
+        };
+        let selector = serde_json::to_string(&route)
+            .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid command route"))?;
+        for name in [
+            guild_session::SOCKET_VAR,
+            guild_session::HOOK_SOCKET_VAR,
+            "GUILD_RUNTIME",
+            "GUILD_IDENTITY_DIR",
+        ] {
+            builder.env_remove(name);
+        }
+        builder.env(guild_session::SESSION_VAR, session.to_string());
+        builder.env(ROUTE, &selector);
+        builder.env("GUILD_STATE_DIR", state);
         if let Some(nonce) = hook_nonce {
-            builder.env(guild_session::SESSION_VAR, session.to_string());
             let hook_socket = hook_socket.ok_or((
                 rpc::ADMISSION_REFUSED,
                 "managed hook endpoint is unavailable",
             ))?;
             builder.env(guild_session::HOOK_SOCKET_VAR, hook_socket);
             builder.env("GUILD_RUNTIME", nonce.to_string());
-            builder.env_remove(guild_session::SOCKET_VAR);
-            builder.env_remove("GUILD_IDENTITY_DIR");
+            if codex
+                && agent
+                    .as_ref()
+                    .is_some_and(|a| a.harness == guild_session::HarnessKind::Codex)
+            {
+                let mut flags = Vec::new();
+                for (key, value) in [
+                    (ROUTE, selector),
+                    (guild_session::SESSION_VAR, session.to_string()),
+                    ("GUILD_RUNTIME", nonce.to_string()),
+                    ("GUILD_STATE_DIR", state.to_string_lossy().into_owned()),
+                    ("PATH", path.to_string_lossy().into_owned()),
+                ] {
+                    flags.push(std::ffi::OsString::from("-c"));
+                    flags.push(
+                        format!(
+                            "shell_environment_policy.set.{key}={}",
+                            serde_json::to_string(&value).unwrap()
+                        )
+                        .into(),
+                    );
+                }
+                builder.get_argv_mut().splice(1..1, flags);
+            }
         }
         if let Some(proxy) = command.proxy {
             for (key, value) in proxy
@@ -630,7 +698,7 @@ impl Terminals {
             &command.cwd,
             GridSize::new(command.geometry[0].into(), command.geometry[1].into()),
             Launch {
-                hostname: hostname.to_owned(),
+                hostname: endpoint.machine_label.clone(),
                 cleanup: Some(cleanup),
                 ..Default::default()
             },
@@ -668,6 +736,9 @@ impl Terminals {
             id,
             emulator,
             name: command.name,
+            launch: Some(route),
+            record,
+            worktree: Some(command.cwd),
             agent,
             job_cleanup: None,
             exited: false,
@@ -727,6 +798,9 @@ impl Terminals {
         self.entries.push(Terminal {
             id,
             name: spec.title.clone(),
+            launch: None,
+            record: None,
+            worktree: None,
             emulator,
             agent: None,
             job_cleanup: Some(cleanup),
@@ -1125,7 +1199,11 @@ impl Terminals {
             });
     }
 
-    pub(crate) fn tick(&mut self, mut closed: impl FnMut(guild_session::SessionId)) {
+    pub(crate) fn tick(
+        &mut self,
+        mut closed: impl FnMut(guild_session::SessionId),
+        mut changed: impl FnMut(&Self),
+    ) {
         self.settle_failed_starts();
         let mut i = 0;
         while i < self.entries.len() {
@@ -1222,6 +1300,8 @@ impl Terminals {
                     }
                 }
                 for change in changes {
+                    let terminal = &mut self.entries[i];
+                    let agent = terminal.agent.as_mut().unwrap();
                     let record = if let Some(pi) = &mut agent.pi {
                         let Some(report) = pi.tracker.report(change.record.as_ref()) else {
                             continue;
@@ -1238,6 +1318,7 @@ impl Terminals {
                     if agent.report(&mut self.board, terminal.id, record) {
                         self.revision += 1;
                         self.agent_revision += 1;
+                        changed(self);
                     }
                 }
             }
@@ -1314,7 +1395,12 @@ mod tests {
                 command(),
                 None,
                 LaunchEnvironment {
-                    hostname: "fixture",
+                    endpoint: &Endpoint::local(
+                        &guild_session::server::local::StateDirectory::open(cwd.path()).unwrap(),
+                        "fixture",
+                    )
+                    .unwrap(),
+                    record: None,
                     hook_socket: None,
                     state: cwd.path(),
                     ide_port: None,
@@ -1327,7 +1413,12 @@ mod tests {
                 command(),
                 None,
                 LaunchEnvironment {
-                    hostname: "fixture",
+                    endpoint: &Endpoint::local(
+                        &guild_session::server::local::StateDirectory::open(cwd.path()).unwrap(),
+                        "fixture",
+                    )
+                    .unwrap(),
+                    record: None,
                     hook_socket: None,
                     state: cwd.path(),
                     ide_port: None,
@@ -1341,7 +1432,10 @@ mod tests {
         failed.send(false).unwrap();
         terminals.entries[0].closing.as_mut().unwrap().receipt = Some(receipt);
         let closing_revision = terminals.revision;
-        terminals.tick(|_| panic!("unverified close retired session overlays"));
+        terminals.tick(
+            |_| panic!("unverified close retired session overlays"),
+            |_| {},
+        );
         assert!(terminals.entries[0].is_closing());
         assert!(terminals.entries[0].cleanup_unverified());
         assert_eq!(terminals.revision, closing_revision + 1);

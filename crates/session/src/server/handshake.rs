@@ -35,6 +35,12 @@ pub enum Capability {
     /// Server-owned managed harness launch and identity.
     #[serde(rename = "agent.runtime.v1")]
     AgentRuntimeV1,
+    /// Resumable runtime inventory and agent changes.
+    #[serde(rename = "session.lifecycle.v1")]
+    LifecycleV1,
+    /// Commands from a qualified local launch.
+    #[serde(rename = "command.v1")]
+    CommandV1,
     /// An optional capability this build cannot use.
     #[serde(other)]
     Unknown,

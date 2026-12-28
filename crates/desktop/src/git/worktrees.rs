@@ -174,6 +174,36 @@ pub fn common_dir(root: &Path) -> Result<PathBuf, GitError> {
     Ok(PathBuf::from(OsStr::from_bytes(line)))
 }
 
+pub(crate) fn discover(root: &Path) -> (Result<PathBuf, GitError>, Result<PathBuf, GitError>) {
+    let bytes = match run(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
+    ) {
+        Ok(bytes) => bytes,
+        Err(error @ (GitError::NoGit | GitError::NoRepository)) => {
+            return (Err(error.clone()), Err(error));
+        }
+        Err(error) => return (common_dir(root), Err(error)),
+    };
+    let fields: Vec<_> = bytes.split(|b| *b == b'\n').collect();
+    if let [common, top, b""] = fields[..]
+        && !common.is_empty()
+        && !top.is_empty()
+    {
+        return (
+            Ok(PathBuf::from(OsStr::from_bytes(common))),
+            Ok(PathBuf::from(OsStr::from_bytes(top))),
+        );
+    }
+    // Either path can itself contain a newline.
+    (common_dir(root), super::toplevel(root))
+}
+
 /// Bounded, read-only identity check for move admission.
 pub(crate) fn inspect_for_move(root: &Path) -> Result<Option<PathBuf>, String> {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -240,8 +270,7 @@ pub fn read_times(bytes: &[u8]) -> Vec<(String, i64)> {
 /// The lines a worktree added and removed: its branch since the merge-base
 /// with `base_branch`, and what is not committed yet — M12.4.
 ///
-/// Read in two steps —
-/// `git merge-base`, then `git diff --numstat` from it, run in the worktree
+/// `git diff --merge-base --numstat` runs in the worktree
 /// so the diff reaches its working tree. For the main worktree the
 /// merge-base with its own branch is its `HEAD`, which makes its lines what
 /// it has not committed, with no second rule. **An untracked file is not
@@ -249,12 +278,16 @@ pub fn read_times(bytes: &[u8]) -> Vec<(String, i64)> {
 /// refusal, never zero.
 pub fn lines(worktree: &Path, base_branch: &str) -> Result<(u32, u32), GitError> {
     let branch = format!("refs/heads/{base_branch}");
-    let out = run(worktree, &["merge-base", "HEAD", &branch])?;
-    let base = String::from_utf8_lossy(&out).trim().to_owned();
-    if base.is_empty() {
-        return Err(GitError::Failed("git printed no merge-base".to_owned()));
-    }
-    let out = run(worktree, &["diff", "--numstat", "-z", &base])?;
+    let out = run(
+        worktree,
+        &["diff", "--numstat", "-z", "--merge-base", &branch, "--"],
+    )
+    .or_else(|_| {
+        // With multiple merge bases diff refuses; merge-base picks one as before.
+        let base = run(worktree, &["merge-base", "HEAD", &branch])?;
+        let base = String::from_utf8_lossy(&base);
+        run(worktree, &["diff", "--numstat", "-z", base.trim(), "--"])
+    })?;
     Ok(read_numstat(&out))
 }
 
@@ -388,7 +421,7 @@ pub fn destinations(root: &Path, list: &mut [Worktree]) -> Result<(), GitError> 
     if remotes.is_empty() {
         return Ok(());
     }
-    let tracked = upstreams(root)?;
+    let tracked = upstreams(root, list)?;
     let mut urls: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     for tree in list.iter_mut().filter(|tree| tree.shown()) {
@@ -433,20 +466,27 @@ struct Upstream {
     gone: bool,
 }
 
-/// Every local branch's upstream and how far ahead of it it is, in one
-/// `for-each-ref`.
-fn upstreams(root: &Path) -> Result<std::collections::HashMap<String, Upstream>, GitError> {
-    let out = run(
-        root,
-        &[
-            "for-each-ref",
-            // `lstrip=2`, not `short`: a tag named like the branch makes
-            // `short` say `heads/bar` (code review r1, bugs+impl-8).
-            "--format=%(refname:lstrip=2)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:track,nobracket)",
-            "refs/heads",
-        ],
-    )?;
-    Ok(read_upstreams(&out))
+/// Counting ahead can walk history; ask only about shown branches.
+fn upstreams(
+    root: &Path,
+    list: &[Worktree],
+) -> Result<std::collections::HashMap<String, Upstream>, GitError> {
+    let names: Vec<_> = list
+        .iter()
+        .filter(|tree| tree.shown())
+        .filter_map(|tree| tree.branch.as_ref())
+        .map(|name| format!("refs/heads/{name}"))
+        .collect();
+    if names.is_empty() {
+        return Ok(Default::default());
+    }
+    // `lstrip=2`, not `short`: a tag named like the branch makes `short` say `heads/bar`.
+    let mut args = vec![
+        "for-each-ref",
+        "--format=%(refname:lstrip=2)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:track,nobracket)",
+    ];
+    args.extend(names.iter().map(String::as_str));
+    Ok(read_upstreams(&run(root, &args)?))
 }
 
 /// What [`upstreams`]' format printed: `branch\0remote\0refs/heads/x\0track`.

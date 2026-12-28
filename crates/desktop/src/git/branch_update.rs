@@ -54,12 +54,49 @@ fn mapped_source(spec: &str, reference: &str) -> Option<String> {
         (destination == reference).then(|| source.to_owned())
     }
 }
+fn attached_head(root: &Path) -> Option<(String, String)> {
+    let branch = text(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    let oid = text(root, &["rev-parse", "--verify", "HEAD^{commit}"]).ok()?;
+    Some((branch, oid))
+}
+
 impl Snapshot {
+    pub(crate) fn from_status(root: &Path, top: &Path, bytes: &[u8]) -> Result<Self, GitError> {
+        let mut branch = None;
+        let mut commit = None;
+        for header in bytes
+            .split(|b| *b == 0)
+            .take_while(|field| field.starts_with(b"# "))
+        {
+            if let Some(name) = header.strip_prefix(b"# branch.head ")
+                && name != b"(detached)"
+            {
+                branch = Some(format!("refs/heads/{}", String::from_utf8_lossy(name)));
+            }
+            if let Some(oid) = header.strip_prefix(b"# branch.oid ")
+                && oid != b"(initial)"
+            {
+                commit = Some(String::from_utf8_lossy(oid).into_owned());
+            }
+        }
+        Ok(Self {
+            root: root.canonicalize().map_err(|e| refused(&e.to_string()))?,
+            checkout: top.canonicalize().ok(),
+            // The guarded hunk walk lacks headers. A refused status (e.g. a
+            // broken index) does not make the checkout or its HEAD unknown.
+            head: if bytes.starts_with(b"# ") {
+                branch.zip(commit)
+            } else {
+                attached_head(root)
+            },
+            sources: Vec::new(),
+            default: None,
+        })
+    }
+
     pub fn read(root: &Path) -> Result<Self, GitError> {
         let root = root.canonicalize().map_err(|e| refused(&e.to_string()))?;
-        let head = text(&root, &["symbolic-ref", "--quiet", "HEAD"])
-            .ok()
-            .zip(text(&root, &["rev-parse", "--verify", "HEAD^{commit}"]).ok());
+        let head = attached_head(&root);
         let remotes = text(&root, &["remote"])?;
         let mappings: Vec<_> = remotes
             .lines()
@@ -159,7 +196,8 @@ impl Snapshot {
 /// the worktree at `root` — read where git keeps each, which for a linked
 /// worktree is outside it. Shared with auto fast-forward's preflight.
 pub(super) fn operation_in_progress(root: &Path) -> Result<bool, GitError> {
-    for name in [
+    use std::os::unix::ffi::OsStrExt;
+    let markers = [
         "MERGE_HEAD",
         "REBASE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -167,9 +205,37 @@ pub(super) fn operation_in_progress(root: &Path) -> Result<bool, GitError> {
         "rebase-merge",
         "rebase-apply",
         "sequencer",
-    ] {
-        let path = text(root, &["rev-parse", "--git-path", name])?;
-        if root.join(path).exists() {
+    ];
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    args.extend(markers.into_iter().flat_map(|name| ["--git-path", name]));
+    let out = run(root, &args)?;
+    let decode = |line: &[u8]| {
+        PathBuf::from(std::ffi::OsStr::from_bytes(
+            line.strip_suffix(b"\n").unwrap_or(line),
+        ))
+    };
+    let mut paths: Vec<_> = out.split_inclusive(|b| *b == b'\n').map(decode).collect();
+    // Git does not offer -z here. Only a separate reply can delimit a
+    // path containing a newline without interpreting any of its bytes.
+    if paths.len() > markers.len() {
+        paths.clear();
+        for marker in markers {
+            paths.push(decode(&run(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-path", marker],
+            )?));
+        }
+    }
+    if paths.len() != markers.len()
+        || paths
+            .iter()
+            .zip(markers)
+            .any(|(path, marker)| !path.is_absolute() || !path.ends_with(marker))
+    {
+        return Err(refused("Cannot determine Git operation paths."));
+    }
+    for path in paths {
+        if path.try_exists().map_err(|e| refused(&e.to_string()))? {
             return Ok(true);
         }
     }
@@ -201,6 +267,35 @@ fn preflight(root: &Path, request: &Request, after_fetch: bool) -> Result<Source
     }
     Ok(resolved)
 }
+#[cfg(test)]
+#[test]
+fn operation_paths_preserve_embedded_newlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("checkout\nwith newline");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q"]).unwrap();
+    assert!(!operation_in_progress(&repo).unwrap());
+    std::fs::create_dir(repo.join(".git/rebase-apply")).unwrap();
+    assert!(operation_in_progress(&repo).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn one_git_path_query_checks_even_the_last_operation_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    run(&path, &["init", "-q"]).unwrap();
+    std::fs::create_dir(path.join(".git/sequencer")).unwrap();
+    assert!(operation_in_progress(&path).unwrap());
+    assert_eq!(
+        super::ran_under(&path, &path)
+            .iter()
+            .filter(|a| a[0] == "rev-parse")
+            .count(),
+        1
+    );
+}
+
 /// The caller owns the project's worker; no other write may interleave these steps.
 /// Every attempted command is reported, including a failure's complete output.
 pub fn execute(

@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 type List = Result<(PathBuf, Vec<git::worktrees::Worktree>), GitError>;
 pub(super) type ReadReply = (Counted, Option<List>);
@@ -44,6 +45,9 @@ struct Repository {
     members: Vec<ProjectId>,
     failed: HashSet<ProjectId>,
     preferred: Option<ProjectId>,
+    first_reply: bool,
+    retry_write: bool,
+    retry_at: Option<Instant>,
     pending: Option<Refresh>,
     dirty: HashSet<PathBuf>,
     counted: Counted,
@@ -73,6 +77,10 @@ impl Repository {
     }
 
     fn request(&mut self, kind: Refresh) {
+        if kind == Refresh::Force {
+            self.retry_write = true;
+            self.retry_at = None;
+        }
         if kind == Refresh::Force || self.active.is_none() {
             self.failed.clear();
             if let Some(active) = &self.active {
@@ -132,7 +140,7 @@ impl Coordinator {
                 worker: worker.serial,
                 common: None,
                 checkout: None,
-                identity: None,
+                identity: worker.opening.take(),
                 requested: Some(Refresh::Metadata),
             });
         }
@@ -150,6 +158,27 @@ impl Coordinator {
             }
             !repo.members.is_empty()
         });
+    }
+
+    pub(crate) fn discovering(&self, project: ProjectId) -> bool {
+        self.subscribers.get(&project).is_some_and(|s| {
+            s.identity.is_some()
+                || s.common
+                    .as_ref()
+                    .and_then(|key| self.repositories.get(key))
+                    .is_some_and(|repo| repo.preferred.is_none() && repo.active.is_some())
+        })
+    }
+
+    pub(crate) fn opening_skip(
+        &self,
+        common: &Path,
+        project: ProjectId,
+    ) -> Option<git::auto_ff::OpeningSkip> {
+        let repo = self.repositories.get(common)?;
+        (repo.first_reply && repo.preferred == Some(project) && repo.active.is_none())
+            .then(|| repo.counted.opening_skip.clone())
+            .flatten()
     }
 
     pub fn poll(&mut self, workers: &StatusWorkers) -> Vec<(Vec<ProjectId>, List)> {
@@ -189,18 +218,32 @@ impl Coordinator {
             }
         }
         for (common, repo) in &mut self.repositories {
+            repo.first_reply = false;
             if repo.membership_changed {
                 repo.sync_watches(&self.subscribers);
             }
-            let mut changed = false;
+            let mut changed = None;
             for (path, watch) in &repo.unopened {
-                if watch.try_recv().is_some() {
-                    repo.dirty.insert(path.clone());
-                    changed = true;
+                if let Some(batch) = watch.try_recv() {
+                    // A common-dir rearm is already covered by opened roots.
+                    // Only the checkout itself can disappear without a Git event.
+                    if batch.checkout_changed {
+                        changed = Some(Refresh::Metadata);
+                    } else {
+                        repo.dirty.insert(path.clone());
+                        changed.get_or_insert(Refresh::Files);
+                    }
                 }
             }
-            if changed {
-                repo.request(Refresh::Files);
+            if let Some(kind) = changed {
+                repo.request(kind);
+            }
+            if let Some(at) = repo.retry_at {
+                if Instant::now() < at {
+                    continue;
+                }
+                repo.retry_at = None;
+                repo.failed.clear();
             }
             if let Some(active) = &repo.active {
                 let reply = match active.reply.try_recv() {
@@ -215,15 +258,23 @@ impl Coordinator {
                     let (counted, result) = reply;
                     repo.counted = counted;
                     if result.as_ref().is_some_and(Result::is_err) {
+                        repo.counted.enriched.clear();
                         repo.failed.insert(active.representative);
                         repo.pending = Some(Refresh::Metadata);
                     } else {
+                        repo.retry_write = false;
+                        repo.first_reply = repo.preferred.is_none();
                         repo.preferred = Some(active.representative);
                         if let Some(result) = result {
                             if let Ok((_, list)) = &result {
                                 repo.shown = list
                                     .iter()
-                                    .filter(|w| w.shown())
+                                    // A temporarily missing directory can return without
+                                    // touching the common directory or the gitdir file.
+                                    .filter(|w| {
+                                        w.shown()
+                                            || (w.prunable && repo.unopened.contains_key(&w.path))
+                                    })
                                     .map(|w| w.path.clone())
                                     .collect();
                                 repo.sync_watches(&self.subscribers);
@@ -244,8 +295,12 @@ impl Coordinator {
                     .copied()
                     .find(|id| !repo.failed.contains(id))
             }) else {
-                // All representatives refused. A new event or explicit request
-                // reopens admission, not a timer on an unchanged repository.
+                // A write holds Forge and CLI settlement until a fresh list.
+                // Retry once after exhausting siblings, never poll forever.
+                if std::mem::take(&mut repo.retry_write) {
+                    repo.retry_at = Some(Instant::now() + Duration::from_millis(250));
+                    repo.pending = Some(Refresh::Metadata);
+                }
                 continue;
             };
             let (tx, rx) = mpsc::channel();

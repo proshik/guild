@@ -649,7 +649,7 @@ impl Root {
                 if answer == Ok(0) {
                     this.settings.branch_update_sources.insert(root, reference);
                     this.store_settings();
-                    this.update_project_branch(project, cx);
+                    this.update_project_branch(project, Some(request), cx);
                 }
                 cx.notify();
             });
@@ -664,12 +664,17 @@ impl Root {
         let Some(project) = self.active_project else {
             return;
         };
-        self.update_project_branch(project, cx);
+        self.update_project_branch(project, None, cx);
     }
 
     /// Update one project's branch from its remembered source — whichever
     /// project is in front by the time a sheet is answered.
-    fn update_project_branch(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+    fn update_project_branch(
+        &mut self,
+        project: ProjectId,
+        confirmed: Option<crate::git::branch_update::Request>,
+        cx: &mut Context<Self>,
+    ) {
         if self.updating_branches.contains_key(&project) {
             return;
         }
@@ -689,11 +694,16 @@ impl Root {
             cx.notify();
             return;
         }
-        self.update_branch_of(project, cx);
+        self.update_branch_of(project, confirmed, cx);
     }
 
     /// The click's deed for one project, now.
-    fn update_branch_of(&mut self, project: ProjectId, cx: &mut Context<Self>) {
+    fn update_branch_of(
+        &mut self,
+        project: ProjectId,
+        confirmed: Option<crate::git::branch_update::Request>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.dirty_file_tabs(Some(project), cx).is_empty() {
             self.warn(
                 self.ui()
@@ -703,10 +713,13 @@ impl Root {
             cx.notify();
             return;
         }
-        let request = self
-            .update_snapshot_of(project)
-            .zip(self.update_source_of(project))
-            .map(|(s, source)| s.request(source));
+        // Keep the exact request the sheet named for Git's fresh preflight.
+        // Only an update held behind auto-ff uses the post-fetch snapshot.
+        let request = confirmed.map(Ok).or_else(|| {
+            self.update_snapshot_of(project)
+                .zip(self.update_source_of(project))
+                .map(|(s, source)| s.request(source))
+        });
         match request {
             Some(Ok(request)) => {
                 let clean = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -785,6 +798,6 @@ impl Root {
         }
         self.held_updates.remove(&project);
         self.updating_branches.remove(&project);
-        self.update_branch_of(project, cx);
+        self.update_branch_of(project, None, cx);
     }
 }

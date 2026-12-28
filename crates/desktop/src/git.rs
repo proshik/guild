@@ -290,6 +290,20 @@ pub fn status(root: &Path) -> Result<Vec<u8>, GitError> {
     )
 }
 
+pub(crate) fn status_with_branch(root: &Path) -> Result<Vec<u8>, GitError> {
+    run(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=normal",
+            "--branch",
+            "--no-ahead-behind",
+        ],
+    )
+}
+
 /// A write to the repository. Three by the end of M8.3 — decision 9 —
 /// eight by the end of M8.3.3, and **the count stopped being the rule
 /// there**: decision 21 of the spec lifted it and put a set of guards in
@@ -942,12 +956,7 @@ pub(crate) fn waiting_for_turn(checkout: &Path) -> usize {
 /// trimmed one names a folder that does not exist — and the bytes stay
 /// bytes: a path need not be UTF-8.
 pub(crate) fn checkout_of(root: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let top = run(root, &["rev-parse", "--show-toplevel"]).ok()?;
-    let top = top.strip_suffix(b"\n").unwrap_or(&top);
-    Path::new(std::ffi::OsStr::from_bytes(top))
-        .canonicalize()
-        .ok()
+    toplevel(root).ok()?.canonicalize().ok()
 }
 
 #[derive(Default)]
@@ -1317,6 +1326,20 @@ pub fn branches(root: &Path) -> Result<Vec<u8>, GitError> {
 /// ref answers with nothing, and the local branches by name. `None` when
 /// git will not say, which leaves the write its `HEAD`.
 pub fn main_branch(root: &Path) -> Option<String> {
+    branch_tips(root, &[]).ok()?.main
+}
+
+#[derive(Default)]
+pub(crate) struct BranchTips {
+    pub main: Option<String>,
+    pub opening_skip: Option<auto_ff::OpeningSkip>,
+    pub times: std::collections::HashMap<String, i64>,
+}
+
+pub(crate) fn branch_tips(
+    root: &Path,
+    trees: &[worktrees::Worktree],
+) -> Result<BranchTips, GitError> {
     let origin = run(
         root,
         &[
@@ -1328,16 +1351,59 @@ pub fn main_branch(root: &Path) -> Option<String> {
     )
     .ok()
     .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
-    let locals = run(
-        root,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-    )
-    .ok()?;
-    let locals: Vec<String> = String::from_utf8_lossy(&locals)
-        .lines()
-        .map(str::to_owned)
+    let names: std::collections::BTreeSet<_> = crate::branch_list::DEFAULT_BRANCH
+        .into_iter()
+        .chain(
+            origin
+                .as_deref()
+                .and_then(|s| s.split_once('/'))
+                .map(|(_, name)| name),
+        )
+        .chain(trees.iter().filter_map(|tree| tree.branch.as_deref()))
+        .map(|name| format!("refs/heads/{name}"))
         .collect();
-    crate::branch_list::main_branch(origin.as_deref(), &locals)
+    let format = if trees.is_empty() {
+        "--format=%(refname)%00%(refname:short)"
+    } else {
+        "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(committerdate:unix)%00%(symref)%00%(upstream:remotename)"
+    };
+    let mut args = vec!["for-each-ref", format];
+    args.extend(names.iter().map(String::as_str));
+    let bytes = run(root, &args)?;
+    let mut tips = BranchTips::default();
+    let mut locals = Vec::new();
+    let mut untracked = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let fields: Vec<_> = line.split('\0').collect();
+        let [reference, short, ..] = fields[..] else {
+            continue;
+        };
+        if !names.contains(reference) {
+            continue;
+        }
+        locals.push(short.to_owned());
+        let [_, _, oid, at, symbolic, remote] = fields[..] else {
+            continue;
+        };
+        if symbolic.is_empty()
+            && remote.is_empty()
+            && reference.strip_prefix("refs/heads/") == Some(short)
+        {
+            untracked.insert(short.to_owned());
+        }
+        if let Ok(time) = at.parse() {
+            tips.times.insert(oid.to_owned(), time);
+        }
+    }
+    tips.main = crate::branch_list::main_branch(origin.as_deref(), &locals);
+    tips.opening_skip = match &tips.main {
+        None => Some(auto_ff::OpeningSkip::NoDefault),
+        Some(name) if !name.starts_with('-') && untracked.contains(name) => {
+            Some(auto_ff::OpeningSkip::NoUpstream(name.clone()))
+        }
+        _ => None,
+    };
+    Ok(tips)
 }
 
 /// The stash, newest first, as bytes for [`stashes::parse`]: 7.2 ms on
@@ -1761,9 +1827,11 @@ pub fn blob(root: &Path, spec: &str) -> Result<Option<Vec<u8>>, GitError> {
 /// that is a subdirectory of its repository gets its status from here,
 /// with paths made relative to it.
 pub fn toplevel(dir: &Path) -> Result<PathBuf, GitError> {
+    use std::os::unix::ffi::OsStrExt;
     let bytes = run(dir, &["rev-parse", "--show-toplevel"])?;
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(PathBuf::from(text.trim()))
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(
+        bytes.strip_suffix(b"\n").unwrap_or(&bytes),
+    )))
 }
 
 /// How much of a commit hash stands in for a branch name.

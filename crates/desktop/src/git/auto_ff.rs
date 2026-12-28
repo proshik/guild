@@ -83,11 +83,21 @@ fn commit_of(root: &Path, reference: &str) -> Result<String, GitError> {
     )
 }
 
+#[derive(Clone)]
+pub(crate) enum OpeningSkip {
+    NoDefault,
+    NoUpstream(String),
+}
+
 impl Plan {
     /// `Ok(None)` when there is nothing to do and nothing to say: no
     /// default branch, or git would not answer at all.
     pub fn read(root: &Path) -> Result<Option<Self>, Reason> {
-        let Some(branch) = super::main_branch(root) else {
+        Self::for_branch(root, super::main_branch(root))
+    }
+
+    fn for_branch(root: &Path, branch: Option<String>) -> Result<Option<Self>, Reason> {
+        let Some(branch) = branch else {
             return Ok(None);
         };
         if branch.starts_with('-') {
@@ -215,13 +225,26 @@ pub fn run_once(
     root: &Path,
     cancelled: &AtomicBool,
     timeout: Duration,
+    report: impl FnMut(&Write, &Result<Said, GitError>),
+) -> Landed {
+    if cancelled.load(Ordering::Acquire) {
+        return Landed::Cancelled;
+    }
+    run_on(root, super::main_branch(root), cancelled, timeout, report)
+}
+
+pub(crate) fn run_on(
+    root: &Path,
+    branch: Option<String>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
     mut report: impl FnMut(&Write, &Result<Said, GitError>),
 ) -> Landed {
     let stop = || cancelled.load(Ordering::Acquire);
     if stop() {
         return Landed::Cancelled;
     }
-    let plan = match Plan::read(root) {
+    let plan = match Plan::for_branch(root, branch) {
         Ok(Some(plan)) => plan,
         Ok(None) => return Landed::NoPlan,
         Err(reason) => return Landed::Skipped(reason),

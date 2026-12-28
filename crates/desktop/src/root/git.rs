@@ -26,6 +26,7 @@ use gpui::prelude::*;
 pub(crate) enum Ask {
     #[cfg(feature = "native-preview")]
     DiagnosticFence(mpsc::Sender<()>),
+    Open(mpsc::Sender<shared::Identity>),
     Common(mpsc::Sender<shared::Identity>),
     SharedWorktrees {
         counted: Counted,
@@ -109,6 +110,7 @@ pub(crate) enum Ask {
 /// — with its short hash and summary, read right after it.
 pub(crate) enum Answer {
     Map(Result<StatusMap, GitError>),
+    Identity(Result<git::branch_update::Snapshot, GitError>),
     UpdateSources(Result<git::branch_update::Snapshot, GitError>),
     BranchUpdated(git::branch_update::Receipt),
     Refused(Write, GitError),
@@ -211,6 +213,7 @@ pub(crate) enum HunkEvent {
 /// piece of news.
 #[derive(Default)]
 pub(crate) struct Taken {
+    identity_only: bool,
     pub update_sources: Option<Result<git::branch_update::Snapshot, GitError>>,
     pub branch_updated: Option<git::branch_update::Receipt>,
     pub map: Option<Result<StatusMap, GitError>>,
@@ -277,6 +280,7 @@ fn after_death(restarts: u8) -> AfterDeath {
 /// with a map. Asks that pile up while a walk runs collapse into one
 /// walk — after every write among them has been carried out, in order.
 pub(crate) struct StatusWorker {
+    opening: std::cell::Cell<Option<mpsc::Receiver<shared::Identity>>>,
     serial: u64,
     path: PathBuf,
     asks: pool::Mailbox,
@@ -311,8 +315,10 @@ impl StatusWorker {
         let shown = root.to_string_lossy().into_owned();
         let (answers_tx, answers_rx) = mpsc::channel();
         let asks_tx = pool::Mailbox::new(root.clone(), answers_tx, initial_read);
-        let _ = asks_tx.send(Ask::Walk);
+        let (tx, rx) = mpsc::channel();
+        let _ = asks_tx.send(Ask::Open(tx));
         Self {
+            opening: std::cell::Cell::new(Some(rx)),
             serial: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -338,6 +344,7 @@ impl StatusWorker {
                     std::sync::atomic::AtomicU64::new(1 << 40);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
+            opening: Default::default(),
             path: root.into(),
             asks: pool::Mailbox::Fixture(asks_tx),
             answers: answers_rx,
@@ -503,7 +510,14 @@ impl StatusWorker {
                 }
             };
             match answer {
-                Answer::UpdateSources(value) => taken.update_sources = Some(value),
+                Answer::Identity(value) => {
+                    taken.identity_only = true;
+                    taken.update_sources = Some(value);
+                }
+                Answer::UpdateSources(value) => {
+                    taken.identity_only = false;
+                    taken.update_sources = Some(value);
+                }
                 Answer::BranchUpdated(value) => taken.branch_updated = Some(value),
                 Answer::Map(map) => {
                     taken.hunk_events.push(HunkEvent::Map(map.is_ok()));
@@ -595,6 +609,7 @@ impl Execution {
             .iter()
             .all(Ask::observation)
             .then(git::Observation::start);
+        let mut opening = None;
         let mut identity = false;
         let mut walk = false;
         // A hunk write's walk settles the commit barrier: it goes through
@@ -616,6 +631,12 @@ impl Execution {
                 #[cfg(feature = "native-preview")]
                 Ask::DiagnosticFence(reply) => {
                     let _ = reply.send(());
+                    continue;
+                }
+                Ask::Open(reply) => {
+                    opening = Some(reply);
+                    walk = true;
+                    identity = true;
                     continue;
                 }
                 Ask::Common(reply) => {
@@ -647,6 +668,7 @@ impl Execution {
                     continue;
                 }
                 Ask::UpdateSources => {
+                    identity = false;
                     Answer::UpdateSources(git::branch_update::Snapshot::read(root))
                 }
                 Ask::UpdateBranch(request, clean, _in_flight) => {
@@ -849,7 +871,42 @@ impl Execution {
         if !walk {
             return true;
         }
-        let answer = git::toplevel(root).and_then(|top| {
+        let top = if let Some(reply) = opening {
+            let (common, top) = git::worktrees::discover(root);
+            let _ = reply.send(
+                common
+                    .and_then(|dir| {
+                        dir.canonicalize()
+                            .map_err(|e| GitError::Failed(e.to_string()))
+                    })
+                    .map(|dir| (dir, root.canonicalize().unwrap_or_else(|_| root.into()))),
+            );
+            top
+        } else {
+            git::toplevel(root)
+        };
+        let status = top.as_ref().map_err(Clone::clone).and_then(|_| {
+            if hunked {
+                git::hunk::status(root)
+            } else if identity {
+                git::status_with_branch(root)
+            } else {
+                git::status(root)
+            }
+        });
+        if identity {
+            let value = top.as_ref().map_err(Clone::clone).and_then(|top| {
+                git::branch_update::Snapshot::from_status(
+                    root,
+                    top,
+                    status.as_deref().unwrap_or_default(),
+                )
+            });
+            if answers.send(Answer::Identity(value)).is_err() {
+                return false;
+            }
+        }
+        let answer = top.and_then(|top| {
             // A project that is a subdirectory of its repository gets
             // git's paths relative to the repository; the tree's are
             // relative to the project.
@@ -858,11 +915,7 @@ impl Execution {
                 .ok()
                 .and_then(|canonical| canonical.strip_prefix(&top).ok().map(Path::to_path_buf))
                 .unwrap_or_default();
-            let bytes = if hunked {
-                git::hunk::status(root)?
-            } else {
-                git::status(root)?
-            };
+            let bytes = status?;
             let mut entries = parse(&bytes).map_err(|err| GitError::Failed(err.to_string()))?;
             let mut staged_private = false;
             if let Some(store) = crate::scratch::private_prefix(&top) {
@@ -880,17 +933,6 @@ impl Execution {
             Ok(StatusMap::from_entries(inside).with_staged_elsewhere(elsewhere))
         });
         self.unsettled = hunked && answer.is_err();
-        // Publish identity before its status map, so normal commits, switches
-        // and watched external changes cannot leave the Update button stale.
-        if identity
-            && answers
-                .send(Answer::UpdateSources(git::branch_update::Snapshot::read(
-                    root,
-                )))
-                .is_err()
-        {
-            return false;
-        }
         answers.send(Answer::Map(answer)).is_ok()
     }
 }
@@ -1053,6 +1095,7 @@ fn execute_write_in(
 /// cheap poll of 2026-09-24.
 #[derive(Default)]
 pub(crate) struct Counted {
+    opening_skip: Option<git::auto_ff::OpeningSkip>,
     enriched: Vec<git::worktrees::Worktree>,
     /// The repository's git directory, asked once: a root's common dir
     /// does not change for the life of its thread. Not kept while git
@@ -1135,7 +1178,9 @@ impl Counted {
         }
         self.listed = Some(list.clone());
         self.config = config;
-        Some(Ok((common, counted(root, list, cancelled))))
+        let (list, opening_skip) = counted(root, list, cancelled);
+        self.opening_skip = opening_skip;
+        Some(Ok((common, list)))
     }
 }
 
@@ -1144,22 +1189,31 @@ fn counted(
     root: &Path,
     mut list: Vec<crate::git::worktrees::Worktree>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
-) -> Vec<crate::git::worktrees::Worktree> {
-    // When each head was committed, in one call for the whole list — M12
-    // task 16. A time is a nicety and the rows are not: a repository that
-    // will not describe its commits still has worktrees, so a refusal
-    // here leaves every `committed` at `None` and nothing else.
+) -> (
+    Vec<crate::git::worktrees::Worktree>,
+    Option<git::auto_ff::OpeningSkip>,
+) {
     if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-        return list;
+        return (list, None);
     }
-    let heads: Vec<String> = list.iter().filter_map(|tree| tree.head.clone()).collect();
-    if let Ok(times) = crate::git::worktrees::times(root, &heads) {
-        for tree in &mut list {
-            tree.committed = tree
-                .head
-                .as_ref()
-                .and_then(|head| times.iter().find(|(sha, _)| sha == head).map(|(_, at)| *at));
-        }
+    let mut tips = git::branch_tips(root, &list).unwrap_or_default();
+    // Detached or concurrently moved tips need an explicit lookup by object id.
+    let missing: Vec<_> = list
+        .iter()
+        .filter_map(|tree| tree.head.as_ref())
+        .filter(|oid| !tips.times.contains_key(*oid))
+        .cloned()
+        .collect();
+    if let Ok(times) = git::worktrees::times(root, &missing) {
+        tips.times.extend(times);
+    }
+    for tree in &mut list {
+        tree.committed = tree
+            .head
+            .as_ref()
+            .and_then(|oid| tips.times.get(oid))
+            .copied();
+        tree.main_branch = tips.main.is_some() && tree.branch == tips.main;
     }
     // The lines each drawn worktree added and removed since the main
     // worktree's branch — M12.4. The first record is the main worktree in
@@ -1178,16 +1232,8 @@ fn counted(
     // without them and nothing else.
     if !cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
         let _ = crate::git::worktrees::destinations(root, &mut list);
-        // The main branch, by the rule a new worktree starts from, is never
-        // asked for an MR: marked here, off the window's thread. A refusal
-        // marks nothing, and the branch is asked as any other.
-        if let Some(main) = crate::git::main_branch(root) {
-            for tree in &mut list {
-                tree.main_branch = tree.branch.as_deref() == Some(main.as_str());
-            }
-        }
     }
-    list
+    (list, tips.opening_skip)
 }
 
 /// The Push tab's four questions, asked on the git thread as one.
@@ -1350,7 +1396,7 @@ impl Root {
                 hunk_news.push((*id, taken.hunk_events));
             }
             if let Some(value) = taken.update_sources {
-                sources.push((*id, value));
+                sources.push((*id, value, taken.identity_only));
             }
             if let Some(value) = taken.branch_updated {
                 updates.push((*id, value));
@@ -1386,7 +1432,7 @@ impl Root {
             }
             ran.extend(taken.ran.into_iter().map(|line| (*id, line)));
         }
-        for (project, value) in sources {
+        for (project, value, identity_only) in sources {
             if let Ok(snapshot) = &value
                 && let Some(default) = &snapshot.default
                 && !self
@@ -1400,7 +1446,15 @@ impl Root {
                 self.store_settings();
             }
             self.update_sources.insert(project, value);
-            self.held_update_sources_landed(project, cx);
+            if !identity_only {
+                self.held_update_sources_landed(project, cx);
+            } else if (self.active_project == Some(project)
+                && self.branch_face() == Some(crate::root::branches::Face::Sources)
+                || self.held_updates.get(&project) == Some(&crate::root::branches::Held::Asked))
+                && let Some(worker) = self.status_workers.get(&project)
+            {
+                worker.update_sources();
+            }
             if self.active_project == Some(project)
                 && self.branch_face() == Some(crate::root::branches::Face::Sources)
             {
@@ -1461,9 +1515,6 @@ impl Root {
             }
         }
         self.refuse_lost_writes(&gone);
-        // Auto fast-forward after the Console's lines, so a hand-off's write
-        // is filed before its outcome is handled — decision 21.
-        self.poll_auto_ff(std::time::Instant::now(), cx);
         for (project, result) in stash_lists {
             self.stashes_landed(project, result, cx);
         }
@@ -1633,6 +1684,9 @@ impl Root {
             self.forge_snapshot_landed(&common);
         }
 
+        // Auto fast-forward after the Console's lines, so a hand-off's write
+        // is filed before its outcome is handled — decision 21.
+        self.poll_auto_ff(std::time::Instant::now(), cx);
         if identity_changed {
             self.write_placement();
         }
@@ -3430,6 +3484,7 @@ mod tests {
     fn worker_on(answers: mpsc::Receiver<Answer>) -> (StatusWorker, mpsc::Receiver<Ask>) {
         let (asks, asked) = mpsc::channel();
         let worker = StatusWorker {
+            opening: Default::default(),
             serial: 0,
             path: "/nowhere".into(),
             asks: pool::Mailbox::Fixture(asks),

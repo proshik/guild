@@ -31,6 +31,7 @@ pub struct Batch {
     pub(crate) git: bool,
     pub(crate) topology: bool,
     pub(crate) rediscover: bool,
+    pub(crate) checkout_changed: bool,
     pub(crate) rescan: bool,
     dependencies: bool,
 }
@@ -45,6 +46,7 @@ impl Batch {
             git: false,
             topology: false,
             rediscover: false,
+            checkout_changed: false,
             rescan: false,
             dependencies: false,
         }
@@ -70,6 +72,7 @@ impl Batch {
                     | "ORIG_HEAD"
                     | "MERGE_HEAD"
                     | "packed-refs"
+                    | "reftable/tables.list"
                     | "config"
                     | "config.worktree"
                     | "gitdir"
@@ -78,6 +81,7 @@ impl Batch {
             ) || inside.starts_with("refs") && inside.extension().is_none_or(|ext| ext != "lock")
                 || inside.starts_with("worktrees")
                     && (inside.components().count() <= 2
+                        || inside.ends_with("reftable/tables.list")
                         || matches!(
                             inside.file_name().and_then(|n| n.to_str()),
                             Some("locked" | "gitdir" | "HEAD" | "commondir" | "config.worktree")
@@ -326,6 +330,7 @@ impl GitDirs {
         }
         let rest = path.strip_prefix(&self.common).ok()?;
         if rest.starts_with("refs")
+            || rest == Path::new("reftable/tables.list")
             || rest.starts_with("worktrees")
             || matches!(rest.to_str(), Some("config" | "HEAD" | "packed-refs"))
         {
@@ -370,7 +375,13 @@ fn local_stamp(dirs: &Option<GitDirs>) -> u64 {
     use std::hash::Hasher;
     let mut hash = std::hash::DefaultHasher::new();
     if let Some(dirs) = dirs {
-        for file in ["HEAD", "index", "config.worktree", "MERGE_HEAD"] {
+        for file in [
+            "HEAD",
+            "index",
+            "config.worktree",
+            "MERGE_HEAD",
+            "reftable/tables.list",
+        ] {
             stamp(&dirs.private.join(file), &mut hash);
         }
     }
@@ -389,7 +400,7 @@ impl SharedScan {
     fn new(common: &Path) -> Self {
         use std::hash::Hasher;
         let mut hash = std::hash::DefaultHasher::new();
-        for name in ["HEAD", "config", "packed-refs"] {
+        for name in ["HEAD", "config", "packed-refs", "reftable/tables.list"] {
             stamp(&common.join(name), &mut hash);
         }
         Self {
@@ -415,7 +426,13 @@ impl SharedScan {
                 stamp(entry.path(), &mut part);
             } else if let Some(entry) = self.linked.as_mut().and_then(Iterator::next) {
                 let Ok(entry) = entry else { continue };
-                for name in ["HEAD", "gitdir", "locked", "config.worktree"] {
+                for name in [
+                    "HEAD",
+                    "gitdir",
+                    "locked",
+                    "config.worktree",
+                    "reftable/tables.list",
+                ] {
                     stamp(&entry.path().join(name), &mut part);
                 }
             } else {
@@ -441,10 +458,17 @@ impl Subscription {
             .unwrap_or_else(|_| registration.path.clone());
         let dirs = registration.git.then(|| GitDirs::find(&root)).flatten();
         let private_stamp = local_stamp(&dirs);
-        let batch = Batch::new(&rules(&root));
+        let mut batch = Batch::new(&rules(&root));
+        let identity = directory_id(&root);
+        // The checkout might already be gone by the time registration runs.
+        if registration.git && identity.is_none() {
+            batch.checkout_changed = true;
+            batch.rediscover = true;
+            batch.git = true;
+        }
         Self {
             registration,
-            identity: directory_id(&root),
+            identity,
             retry_at: None,
             root,
             dirs,
@@ -483,6 +507,7 @@ impl Subscription {
             self.lost = true;
             return;
         }
+        self.batch.checkout_changed |= relative == Path::new(".git");
         if self.batch.note_git(relative) || self.batch.under_ignored(relative) {
             return;
         }
@@ -653,6 +678,7 @@ fn run(registrations: mpsc::Receiver<Registration>) {
                 rearm = true;
             }
             if dirs != s.dirs || root != s.root || identity != s.identity {
+                s.batch.checkout_changed |= root != s.root || identity != s.identity;
                 s.identity = identity;
                 s.batch.ignore = rules(&root);
                 s.lost = true;
@@ -787,6 +813,26 @@ mod tests {
             !batch.git() && batch.directories().is_empty(),
             "duplicated the pending initial Git read"
         );
+    }
+
+    #[test]
+    fn reftable_publication_reaches_linked_roots_and_the_fallback_scan() {
+        let base = tempfile::tempdir().unwrap();
+        let common = base.path().join(".git");
+        let private = common.join("worktrees/other");
+        let dirs = GitDirs {
+            private,
+            common: common.clone(),
+        };
+        let manifest = common.join("reftable/tables.list");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, "first.ref\n").unwrap();
+        let before = SharedScan::new(&common).step().unwrap();
+        std::fs::write(&manifest, "first.ref\nsecond.ref\n").unwrap();
+        assert_ne!(before, SharedScan::new(&common).step().unwrap());
+        let mut batch = Batch::new(&rules(base.path()));
+        batch.push(&dirs.relative(&manifest).expect("shared ref storage"));
+        assert!(batch.git());
     }
 
     #[test]

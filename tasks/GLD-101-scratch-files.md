@@ -226,9 +226,9 @@ Implementation choices are reversible. Source references are relative to
 ### Commands, languages and discovery
 
 - Route named actions through `actions/`, `root/everywhere.rs:188` and the same
-  handlers as the menu. Use `cmd-alt-shift-n` for New Scratch File and
-  `ctrl-cmd-n` for Quick Note, subject to keymap and native checks. Leave
-  `cmd-shift-n` and `cmd-alt-n` alone (`actions/mod.rs:512,684`).
+  handlers as the menu. Use `cmd-shift-n` for New Scratch File and
+  `cmd-alt-shift-n` for New Project. Keep `ctrl-cmd-n` for Quick Note and
+  `cmd-alt-n` for New Directory.
 - **Approved menu layout.** In the tab strip's clicked `+`
   menu, add a separate unnumbered group after the numbered entries: New Scratch
   File…, New Plain Scratch, Scratch from Clipboard, Quick Note. Keep the default

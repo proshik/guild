@@ -502,7 +502,7 @@ mod tests {
                 (
                     Text::HintNewProject,
                     Named::NewProject,
-                    Some("cmd-shift-n".into())
+                    Some("cmd-alt-shift-n".into())
                 ),
                 (
                     Text::HintRecentProjects,

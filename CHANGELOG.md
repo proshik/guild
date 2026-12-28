@@ -7,6 +7,9 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Changed
+- By default, ⌘⇧N now opens the language picker for a new scratch file, matching IntelliJ IDEA on macOS. New Project moves to ⌘⌥⇧N.
+
 ## [nightly-2026-12-28] - 2026-12-28
 
 ### Added

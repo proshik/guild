@@ -42,6 +42,23 @@ pub(crate) struct Target {
     pub phase: Phase,
     pub action: Action,
 }
+impl Target {
+    // GPUI retains a pending mouse/key press by element ID, but calls the
+    // latest handler on release. A Local poll can change bytes on one ticket.
+    pub(crate) fn control_id(&self, name: &str) -> String {
+        let operation = self
+            .ticket
+            .as_ref()
+            .map(Ticket::operation)
+            .or(self.epoch)
+            .unwrap_or_default();
+        let seal = match self.identity.as_ref().map(|id| &id.origin) {
+            Some(super::control::Origin::Local { seal, .. }) => seal.as_str(),
+            _ => "",
+        };
+        format!("{name}-{operation}-{seal}-{:?}", self.phase)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Status {
     pub target: Target,

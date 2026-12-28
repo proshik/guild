@@ -173,6 +173,11 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         }
         root.set_running_update_info(None);
         root.clear_source_candidate();
+        assert_ne!(
+            root.update_presentation().target.phase,
+            Phase::Empty,
+            "a source awaiting worker admission has not returned an empty list"
+        );
     });
     // A historical selection must not redefine the whole authenticated discovery.
     let mut installed = guild_session::update::BuildInfo::local("5".repeat(40));
@@ -417,6 +422,27 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             assert!((fill.size.width - track.size.width * 0.64).abs() < gpui::px(1.));
         }
     }
+    let press = cx.debug_bounds("update-cancel").unwrap().center();
+    cx.simulate_mouse_down(press, gpui::MouseButton::Left, Default::default());
+    root.update(cx, |root, cx| {
+        let ticket = root
+            .update
+            .selection
+            .as_mut()
+            .unwrap()
+            .gate_mut()
+            .begin()
+            .unwrap();
+        assert!(root.accept_source_view(&ticket, root.update.candidates[0].clone()));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_up(press, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(
+        root.read_with(cx, |root, _| root.update_downloading()),
+        "a press on the previous ticket must not cancel the next one"
+    );
     root.update(cx, |root, cx| {
         root.update.downloading = false;
         root.update.progress = None;
@@ -1546,6 +1572,14 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_millis(550));
     cx.run_until_parked();
     assert!(cx.debug_bounds("update-notes-action").is_some());
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(450));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("popover-content-Changed").is_some(),
+        "keyboard traversal is not pointer departure"
+    );
     root.update(cx, |root, cx| {
         root.update.downloading = false;
         root.update.progress = None;

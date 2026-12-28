@@ -706,7 +706,9 @@ impl Root {
         } else if u.error.is_some() {
             Phase::Failed(u.stage)
         } else if u.selected.is_none() {
-            if u.manual_choice.is_some() {
+            if u.ticket.is_none() || u.activated != self.update_source_epoch() {
+                Phase::Blocked
+            } else if u.manual_choice.is_some() {
                 Phase::MissingChoice
             } else if u.unverified > 0 {
                 Phase::Unverified
@@ -1232,16 +1234,26 @@ impl Root {
     /// Presentation-only fixture: no bundle destination, provider or transaction.
     pub(crate) fn seed_update_card_fixture(&mut self, scenario: &str, cx: &mut Context<Self>) {
         assert!(!self.integrations.external() && self.update.bundle.is_none());
-        let mut installed = guild_session::update::BuildInfo::local("1".repeat(40));
-        installed.tag = Some("nightly-2026-10-31".into());
-        installed.channel = Some(guild_session::update::Channel::Nightly);
+        let mut installed =
+            guild_session::update::BuildInfo::local(format!("0b7c7e3{}", "1".repeat(33)));
+        installed.tag = (scenario == "current").then(|| "nightly-2026-12-28".into());
+        installed.channel = installed
+            .tag
+            .as_ref()
+            .map(|_| guild_session::update::Channel::Nightly);
         installed.revision_order = Some(50);
         self.set_running_update_info(Some(installed.clone()));
+        if scenario == "local" {
+            cx.notify();
+            return;
+        }
+        self.clear_source_candidate();
         let mut info = installed;
         if scenario != "current" {
             info.build_id = uuid::Uuid::new_v4();
             info.commit = "2".repeat(40);
-            info.tag = Some("nightly-2026-11-01".into());
+            info.channel = Some(guild_session::update::Channel::Nightly);
+            info.tag = Some("nightly-2026-12-28".into());
             info.revision_order = Some(51);
         }
         let mut view = runtime::View {
@@ -1331,17 +1343,43 @@ impl Root {
             .gate_mut()
             .begin()
             .unwrap();
-        self.accept_source_view(&ticket, view.clone());
-        self.update.candidates = vec![view];
-        self.update.checking = scenario == "checking";
-        self.update.downloading = scenario == "downloading";
-        self.update.ready = scenario == "ready";
-        self.update.error = (scenario == "error").then_some(runtime::Failure::Remote(
-            crate::update::remote::Error::Network,
-        ));
-        if scenario == "empty" {
-            self.clear_source_candidate();
-            self.update.candidates.clear();
+        use crate::update::remote::{Error, Progress};
+        self.update.explicit = true;
+        self.update.ticket = Some(ticket.clone());
+        self.update.stage = Stage::Check;
+        if matches!(scenario, "error" | "checking" | "empty" | "cancelled") {
+            self.update.checking = scenario == "checking";
+            self.update.error =
+                (scenario == "error").then_some(runtime::Failure::Remote(Error::Timeout));
+            if scenario == "cancelled" {
+                self.update.cancelled = true;
+                self.update.stage = Stage::Transfer;
+            }
+        } else {
+            self.settle_source_event(
+                Event::Checked {
+                    ticket,
+                    candidates: vec![view],
+                    ready: None,
+                    cache_warning: None,
+                    unverified: 0,
+                },
+                cx,
+            );
+            self.update.downloading = matches!(scenario, "preparing" | "downloading" | "verifying");
+            self.update.progress = match scenario {
+                "downloading" => Some(Progress::Downloading {
+                    bytes: 24_956_109,
+                    total: 38_904_951,
+                }),
+                "verifying" => Some(Progress::Verifying),
+                _ => None,
+            };
+            self.update.ready = matches!(scenario, "ready" | "unsaved");
+            if scenario == "unsaved" {
+                self.update.warning = Some(Error::Storage);
+                self.update.stage = Stage::Cache;
+            }
         }
         self.open_settings_at(crate::view::settings::Section::Updates, cx);
         cx.notify();

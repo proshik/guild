@@ -9,7 +9,7 @@ use crate::{
         selection,
     },
 };
-use gpui::{Context, SharedString, div, prelude::*, rgb};
+use gpui::{Context, div, prelude::*, rgb};
 use guild_session::update::{BuildInfo, PreferenceState, Provenance, Source};
 use std::path::PathBuf;
 #[derive(Default)]
@@ -86,6 +86,11 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(theme::settings::LABEL_MIN)
+                            .h(theme::settings::CONTROL)
+                            .rounded(theme::radius::ROW)
+                            .border_1()
+                            .border_color(theme::settings::outline(self.theme))
+                            .bg(rgb(self.theme.surface.inset))
                             .debug_selector(|| "update-directory-field".into())
                             .child(
                                 crate::text_field::TextField::new(
@@ -103,6 +108,7 @@ impl Root {
                                     }),
                                 )
                                 .disabled(!enabled)
+                                .padded()
                                 .vertical_scroll()
                                 .placeholder(crate::short_path(&self.updater_default_directory()))
                                 .on_blur(
@@ -139,7 +145,7 @@ impl Root {
                         setting_button(
                             self.theme,
                             "update-directory-browse",
-                            self.ui().text(Text::CloneChoose).into(),
+                            self.ui().text(Text::ScopedChoose).into(),
                             false,
                         )
                         .debug_selector(|| "update-directory-browse".into())
@@ -224,7 +230,7 @@ impl Root {
                 .child(
                     setting_button(
                         self.theme,
-                        "update-stage-copy",
+                        format!("update-stage-copy-{}", epoch.unwrap_or_default()),
                         ui.text(Text::UpdaterCopy).into(),
                         false,
                     )
@@ -472,7 +478,7 @@ impl Root {
                 status_row = status_row.child(
                     setting_button(
                         self.theme,
-                        id,
+                        target.control_id(id),
                         self.update_action_label(&status).into(),
                         false,
                     )
@@ -652,7 +658,7 @@ impl Root {
                 details = details.child(
                     setting_button(
                         self.theme,
-                        "update-replace",
+                        expected.control_id("update-replace"),
                         ui.text(if !self.update_download_ready() {
                             Text::UpdaterDownload
                         } else if reinstall {
@@ -708,7 +714,7 @@ impl Root {
                     technical = technical.child(
                         setting_button(
                             self.theme,
-                            SharedString::from(format!("update-history-{index}")),
+                            expected.control_id(&format!("update-history-{index}")),
                             view.build.artifact_label(view.info.as_ref()),
                             self.selected_update()
                                 .is_some_and(|selected| selected.identity == identity),

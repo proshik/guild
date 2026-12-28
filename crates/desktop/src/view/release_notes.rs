@@ -335,6 +335,15 @@ impl Offer {
             _ => self == other,
         }
     }
+    pub(crate) fn control_id(&self, name: &str) -> String {
+        match self {
+            Self::Legacy(build) => format!("{name}-{}", build.commit),
+            Self::Source(status) => status.target.control_id(name),
+        }
+    }
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self, Self::Source(status) if matches!(status.target.phase, Phase::Failed(_) | Phase::Unverified))
+    }
     pub(crate) fn title(&self, ui: Ui) -> String {
         let update = ui.text(Text::UpdateButton);
         let Self::Source(status) = self else {
@@ -346,8 +355,7 @@ impl Offer {
         ui.text(match status.target.phase {
             Phase::Verifying | Phase::Restoring => Text::UpdaterTitleVerifying,
             Phase::Failed(_) | Phase::Unverified => Text::UpdaterTitleFailed,
-            Phase::Ready | Phase::Unsaved => Text::UpdaterRestart,
-            Phase::Installing => Text::UpdaterRestart,
+            Phase::Ready | Phase::Unsaved | Phase::Installing => Text::UpdaterRestart,
             _ => Text::UpdateButton,
         })
         .into()
@@ -708,7 +716,7 @@ impl Render for NotesCard {
                     .child(column)
                     .when(!label.is_empty(), |header| {
                         header.child(
-                            button(theme, "update-notes-action", label.into())
+                            button(theme, offer.control_id("update-notes-action"), label.into())
                                 .track_focus(&self.action_focus)
                                 .debug_selector(|| "update-notes-action".into())
                                 .on_click(move |_, window, cx| {

@@ -26,6 +26,9 @@ pub struct Ticket {
     preferences: Preferences,
 }
 impl Ticket {
+    pub(crate) fn operation(&self) -> Uuid {
+        self.operation
+    }
     /// Whether two operations belong to the same acknowledged selection epoch.
     pub fn same_selection(&self, other: &Self) -> bool {
         self.selection == other.selection && self.preferences == other.preferences

@@ -1640,6 +1640,17 @@ boundaries separate: a retained modal trap handle must not become a later
 popover's boundary. Pointer continuity is measured over the card's whole bounds;
 child buttons can occlude a parent's hover hitbox without leaving the card.
 
+### Update buttons keep a press by element ID, not by handler (2026-12-28)
+
+GPUI can pair a mouse-down with a mouse-up on the same element ID after a
+redraw, calling the **new** handler. Comparing a captured ticket on click is
+necessary but not sufficient. Keep the notes card and focus handles for the
+same selection and artifact, but key its button, the title pill and the Settings
+action by operation and phase, not by byte count. Test a press on one operation
+and a release on its successor. Also wait out the hover grace period after Tab:
+keyboard modality clears hover without any pointer movement. Hiding a focused
+card on that transition makes the next Space land outside it.
+
 ### Remote release pages must keep one authentication visibility (2026-11-02)
 
 An anonymous release listing excludes drafts that an authorized owner can see.

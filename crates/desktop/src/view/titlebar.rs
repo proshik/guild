@@ -465,8 +465,8 @@ impl Root {
     ) -> gpui::AnyElement {
         let theme = self.theme;
         let measured = self.update.presentation.trigger_bounds.clone();
-        let failed = matches!(&offer,crate::view::release_notes::Offer::Source(status) if matches!(status.target.phase, crate::update::presentation::Phase::Failed(_) | crate::update::presentation::Phase::Unverified));
-        gpui_kit::base::Button::new("titlebar-update")
+        let failed = offer.failed();
+        gpui_kit::base::Button::new(offer.control_id("titlebar-update"))
             .accessibility_label(label.clone())
             .track_focus(&self.notes_trigger_focus(cx))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -495,7 +495,9 @@ impl Root {
             .on_hover(cx.listener(move |root, hovered, window, cx| {
                 if *hovered {
                     root.notes_trigger(false, window, cx);
-                } else {
+                } else if !window.last_input_was_keyboard()
+                    || !root.update.presentation.holds_focus(window, cx)
+                {
                     overlay.update(cx, |overlay, cx| overlay.request_hide(window, cx));
                 }
             }))

@@ -26,7 +26,12 @@ pub(crate) fn command(directory: &Path, running: Option<&Path>) -> Option<String
     };
     if let Some(app) = running {
         let app = app.canonicalize().ok()?;
-        if ancestor.starts_with(&app) || existing.is_some_and(|target| app.starts_with(target)) {
+        if contains_directory(&ancestor, &app)? {
+            return None;
+        }
+        if let Some(target) = existing
+            && contains_directory(&app, &target)?
+        {
             return None;
         }
     }
@@ -34,6 +39,19 @@ pub(crate) fn command(directory: &Path, running: Option<&Path>) -> Option<String
         "just build-stage '{}'",
         path.replace('\'', "'\\''")
     ))
+}
+
+// A volume alias can give the same directory two canonical spellings.
+fn contains_directory(path: &Path, directory: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let expected = directory.metadata().ok()?;
+    for ancestor in path.ancestors() {
+        let actual = ancestor.metadata().ok()?;
+        if (actual.dev(), actual.ino()) == (expected.dev(), expected.ino()) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -50,7 +68,10 @@ mod tests {
         std::os::unix::fs::symlink(&app, &alias).unwrap();
         let parent = root.join("parent");
         std::os::unix::fs::symlink(root, &parent).unwrap();
+        let dangling = root.join("pending");
+        std::os::unix::fs::symlink(app.join("future"), &dangling).unwrap();
         for dir in [
+            dangling.join("stage"),
             root.to_owned(),
             app.clone(),
             alias.join("Contents/missing"),

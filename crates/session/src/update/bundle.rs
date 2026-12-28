@@ -504,10 +504,21 @@ pub fn copy(source: &Path, target: &Path, cancel: &AtomicBool) -> Result<(), Str
 }
 /// Check the producer's location policy without creating the directory or taking a lock.
 pub fn staging_ancestor(destination: &Path) -> Result<Option<PathBuf>, String> {
-    let existing = destination
-        .ancestors()
-        .find(|p| p.exists())
-        .and_then(|p| p.canonicalize().ok());
+    let mut existing = None;
+    for path in destination.ancestors() {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("cannot inspect staging directory".into()),
+            Ok(_) => {
+                // A dangling alias is not an absent directory we can safely create.
+                existing = Some(
+                    path.canonicalize()
+                        .map_err(|_| "cannot resolve staging directory")?,
+                );
+                break;
+            }
+        }
+    }
     if destination
         .components()
         .any(|p| p.as_os_str() == "Applications")

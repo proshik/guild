@@ -209,7 +209,7 @@ hooks, inherited sockets, personal status line or real providers throughout.
       stand-ins and an independent state directory. Review the branch, verify
       corrections, run isolated `just check`, update development notes and
       Unreleased, and record evidence and limitations here.
-- [ ] **Lasting decisions.** Amend decisions 35 and 61 for the qualified launch
+- [x] **Lasting decisions.** Amend decisions 35 and 61 for the qualified launch
       route, subscription and receipt lifetime; check the final diff and commit.
 
 ## Checks

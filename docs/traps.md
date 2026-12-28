@@ -1827,8 +1827,10 @@ quit future. A 350 ms blocked writer reproduced the lost binding. A volume can
 also go away between two placements with no intervening agent update: never
 cache the availability check for the lifetime of the records. A transfer must
 import the destination's older records before marking its seat read, even if
-that workspace was already restored. Test a subsequent close and reload, not
-just the initial move.
+that workspace was already restored. Preparation may have read a remounted
+source **only into a clone**. Transfer its recovered records into the live
+desk too, or the next checkpoint deletes them. Test a subsequent close and
+reload, not just the initial move.
 
 ### Counting repositories is not a bound on watching them (GLD-113)
 
@@ -1843,6 +1845,21 @@ But keep the first file-tree rescan, and repair a read which beat registration.
 An unopened worktree's private index and ordinary files are outside its main
 checkout; subscribe to them on the same owner. Measure all Git children, not
 just calls to `worktree list`.
+
+### A quiet minute can hide thousands of launches (GLD-113)
+
+Group Trace2 starts by argument vector from the very first process. Three
+independent main-branch resolutions, a second checkout lookup and a source
+picker nobody opened survived a zero-process idle test. Include restored
+repository keys, initial auto-update settlement and subsequent selections.
+A status header is not a picker answer; it cannot release a held update. A
+refused index is not a missing HEAD. Keep explicit reads on their side of a
+write, even when the lane drains both in one batch.
+
+One wheel event can draw twice: after layout a stationary pointer may be over
+another row. Its buttons need layout space, but the docks do not change. Keep
+hover invalidation local, and share seat membership and strip indices between
+both pages of a swipe, never across draws. Check the departing tooltip owner.
 
 ### Four blocked writes leave no room for a read (GLD-113)
 

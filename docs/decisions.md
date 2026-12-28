@@ -949,6 +949,13 @@ here; the comment beside the citation carries the rule it names.
       a fresh authoritative snapshot, including when its value did not change.
       The existing checkout turn, hunk barrier, auto-update and forge guards
       still apply. Never infer a safe write from an incomplete read.
+    - Budget cold work too. Read checkout identity with status, and enrich
+      shared rows with the default candidates and checked-out refs, not every
+      potential source of an Update. Only a fresh negative result on the first
+      publication for the same root may settle an opening auto-update. Never
+      use it for a later run or as permission to fetch, merge or move a ref.
+      A simple committed `main` checkout without remotes costs at most seven
+      Git reads before registration repairs. Switching to it adds none.
     - Keep one serial lane per root on at most four Git executors, not a
       thread per root. Reserve read capacity even if Git hooks stop making
       progress. Permit at most three priority picks before the oldest eligible

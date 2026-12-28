@@ -35,6 +35,8 @@ Remove periodic work proportional to the entire desk from the input path. Aim fo
 - [x] WHEN hundreds of roots are retained THEN Git scheduling uses at most four execution threads, one runnable token per lane and one shared read plus one follow-up per common directory. Watch registrations share one batch owner and a bounded number of native streams, not a pair of threads per project. Background reconciliation advances a limited slice, not a simultaneous sweep.
 - [x] WHEN switching tabs, sessions, projects or restored workspaces THEN the window neither probes transcripts or Git on disk nor reads/encodes every project's file. The last front per area and per workspace, hidden records and seen state survive a flush and reload. Closing, unmounted and unread seats, interrupted moves, error reporting and quit retain their guards.
 - [x] WHEN retained terminals are hidden THEN display work follows visibility, without changing runtime identity, generation, output or input ownership. Large column and switch fixtures exercise inactive seats; actual display tails are reported only if measured.
+- [x] WHEN an ordinary inactive, single-checkout repository with a committed `main` and no remotes opens THEN at most seven Git reads cover identity, private status, shared rows and opening auto-update before any registration repair. A later selection must not trigger deferred enumeration. A source request must still see new refs.
+- [x] WHEN drawing or scrolling the column THEN classify each tab at most once per draw, build no folded tab lists and keep hover-only redraws out of the docks. Preserve action widths, labels, keyboard behavior and tooltip ownership.
 
 ## Design
 
@@ -53,6 +55,7 @@ Each code step starts with a failing behavior check, ends with targeted green ch
 - [x] Pin switch and flush behavior, unread records, writer ordering and terminal probe freshness. Change `session/{store,persist,desk,project_state}.rs`, Desktop `lib.rs`, `root/{tabs,workspaces,projects,sessions}.rs` and affected callers. Exercise restore, moves, quit and server bindings. Measure many repeated switches including non-front workspaces.
 - [x] Measure and constrain retained work in `column.rs`, `root/column.rs`, `root/terminal_visibility.rs` and affected rendering. Exercise the production Root and visibility regressions. Run isolated optimized probes, independent code review, verify findings before changes and repeat affected checks.
 - [x] Record enduring rules in `AGENTS.md`, `docs/decisions.md`, `docs/traps.md`, add the Fixed line, record evidence and run isolated `just check` and `git diff --check`.
+- [x] Acceptance extension: trace the cold process arguments, enforce the budget and remove repeated gesture work. Repeat the same optimized probes, complete the last independent whole-branch review, verify corrections and record the rules and isolated checks.
 
 ### Spec review decisions
 
@@ -73,7 +76,7 @@ Use a private target and GUILD_STATE_DIR, GUILD_NO_GLOBAL_HOOKS=1, no GUILD_USER
 
 ### Independent code review and correction evidence
 
-One independent whole-branch code review after implementation found six issues. Each failed on the reviewed code and passed after correction:
+The first independent whole-branch code review found six issues. Each failed on the reviewed code and passed after correction:
 
 - A moved strip was initially right but closing its tab in an already visited destination did not stick. `cli_group_move_keeps_an_unvisited_source_strip_in_the_active_destination` now closes and reloads. Carry unread destination history from successful background preparation before granting write ownership.
 - `navigation_alone_keeps_a_disconnected_checkout` lost the absent root on reload. Checking availability only after structural edits was insufficient; the extra cost is a directory check per saved root per emitted placement on the writer.
@@ -84,7 +87,7 @@ One independent whole-branch code review after implementation found six issues. 
 
 The focused runs passed (135 session tests, one ignored; 21 desktop tests; then 37 desktop and seven integration checks for Explorer, watch and shared reads). Registration before the first Git read now repairs only the file tree; a read already started still gets a rotating repair. The earlier full run caught a stationary edge-drag failure with narrower overscan. Keep full overscan while dragging. The isolated two-direction gesture passed after correction.
 
-### Optimized measurements (Darwin arm64, 2026-12-28)
+### Optimized measurements through 07e7265 (Darwin arm64, 2026-12-28)
 
 **Real Git, hidden native window.** The untraced d471bf2 run launched 2,000 lists over 60.814 s (20 old intervals). Trace2 changes timings; compare the following two traced trials. Both used the same 100 synthetic repositories and had zero unfinished Git processes. The new trial additionally drained real watch batches and selected 400 projects. The default driver without these explicit selections also returned zero additional lists. These are not measurements of 0b7c7e3 or a provider session.
 
@@ -121,9 +124,63 @@ On this branch the last Git start was 5.183 s after the first. Whole-run command
 | Swipe forward | 17.21 / 19.88 / 110.97 | 11.58 / 11.74 / 23.30 | 10.93 / 11.14 / 21.97 |
 | Swipe back | 16.63 / 17.38 / 33.10 | 11.91 / 12.59 / 24.57 | 11.26 / 11.79 / 23.61 |
 
+### Cold-start acceptance extension (2026-12-28)
+
+The repeated watched run at 07e7265 reproduced 2,158 processes. The argument groups show three independent default-branch resolutions per repository, a second checkout lookup and full source enumeration for inactive roots. Ruling: retain immediate checkout identity, status, worktree membership, times, counts and push destinations; make source choices demand-driven. Share negative evidence for the opening auto-update only, never use it to authorize a write. Recheck actual plans and preflights. Budget at most seven reads per ordinary inactive single-checkout `main` repository with a commit and no remote, before arm-gap repairs. Count the full lifetime, including selection and settlement. Exercise the same retained gestures with draw counters, then perform the final independent code review, isolated checks and measurements on the updated branch.
+
+**Git contract.** The six-repository regression, including three restored keys, failed at 21 reads. The seven necessary processes in this design are combined common directory and checkout discovery, porcelain status with branch headers (no ahead/behind walk), worktree list, origin HEAD, one ref query for default candidates and checked-out branches with timestamps, diff with merge base, and remotes. A repository on a topic with no default initially cost nine: only on the first successful shared publication, for the very same representative, accept either no default or an ordinary default with no upstream. The next due run reads again; the label and plan use the same fresh default. No cached permission to write. An absent index answer initially lost the terminal's branch, and two explicit source reads on opposite sides of a write were initially collapsed into one. Both regressions now check real Git. The seven operation markers were seven processes even with just the last marker present; one query checks the whole set and refuses ambiguous paths.
+
+Additional reads are intentional for a source picker, held update, actual fetch, write preflight, ambiguous discovery, missing or detached timestamps, remote destinations, linked rows, and event repairs. The branch popup reads current sources, not the cold snapshot. Per-remote mappings are still read on that explicit path. A timed-out or failed shared read is not negative evidence. A local edit need not refresh the default branch.
+
+**Gesture diagnosis.** An instrumented release run of the unchanged benchmark before the hover change counted 32 of 60 folded and 37 of 60 expanded scroll events with two column draws. All 32 folded repeats coincided with a worktree hover change; expanded rows also have tab hover. In each 40-move horizontal direction, one move was below the threshold, 37 drew once (two pages) and two drew twice at hover changes. Removing the second draw blindly would leave the wrong actions and text width under a stationary pointer. A separate GPUI regression found 24 list builds for one folded wheel input, then repeated classification on expanded rows. Share strip positions, sessions and tab membership for a draw, index unfolded paths per page, name only visible expanded tabs, and build actions only for the hovered row or departing tooltip owner. The hover test originally rebuilt the open bottom dock; it now checks that only the column rebuilds, then copies, pins and unpins. Temporary event logging was removed before final timings. Neither the benchmark nor GPUI changed in this extension.
+
+### Final independent review and verification (2026-12-28)
+
+The second and last independent code review covered the whole diff from d471bf2, including the uncommitted extension. All six reports reproduced. No third review. The following corrections were checked against the failing cases:
+
+- A move prepared on a clone after remount lost the source history in the live desk. The physical record list was empty after the next checkpoint. Carry recovered source records as well as older destination records into the live desk, preserving edits and removals. Flush and reload the destination.
+- An unrelated ref change during a confirmation replaced the picker snapshot with identity only. Keep the exact request shown in the sheet for the worker's fresh checks. A click held behind auto-update still asks for fresh sources when released. The isolated GPUI click test observes a successful merge in the console.
+- Renaming an unopened linked directory outside Git changed no common metadata. Track physical checkout changes separately from common-dir rearming. Keep the subscription while a previously shown path is prunable but still listed. Move it away and back and verify both publications. Treating every rearm as a move produced two lists instead of one in the recovery test; the narrower signal passed.
+- A single transient refusal after a write could strand Forge. After exhausting siblings, allow one delayed read retry (250 ms) for a forced epoch, never replay a write. A real refusal followed by recovery and no new event now publishes the switched branch. Repeated failure is still a refusal: do not lift Forge's fence on stale data; a later invalidation or explicit refresh is needed.
+- `reftable/tables.list` was absent from event routing and fallback stamps. Check common and private manifests, including linked worktrees. With Apple Git 2.50.1, a separate hidden release trial on one real reftable repository moved `main` to its parent via an external `update-ref` with no index or file edit. Trace2 for Desktop alone recorded two status and two list walks in 60.813 s, not zero (native delivery and reconciliation can overlap).
+- The batched operation guard rejected a checkout with a newline in its path. For excess lines, ask for the individual paths as bytes; validate all seven and refuse unreadable answers. A clean checkout and an active rebase marker both passed. The normal case still takes one process.
+
+**Watched release comparison.** Same example, fixture, registration mode and 400 selections. Normalize Trace2 `start.argv` by dropping the executable, `-C <root>` and `-c core.quotePath=false`; retain the root for per-checkout totals. Pair with `exit` by `sid`. The post-correction run reproduced the pre-correction total of 730. No artificial delay, timer or read-on-select. Both trials had 100 ready roots/groups/watchers, zero unfinished children and zero retained roots/groups/watchers after close.
+
+| Quantity | 07e7265 repeat | Final |
+| --- | ---: | ---: |
+| Whole-process starts / exits | 2,158 / 2,158 | 730 / 730 |
+| Reads per root (96 ordinary, 3 repaired, 1 repaired with rediscovery) | 21 / 35 / 37 | 7 / 14 / 16 |
+| symbolic-ref / for-each-ref / rev-parse / remote | 508 / 508 / 413 / 208 | 104 / 104 / 105 / 104 |
+| worktree / status / diff | 105 / 104 / 104 | 105 / 104 / 104 |
+| show / merge-base | 104 / 104 | 0 / 0 |
+| Full source enumeration | 104 | 0 |
+| First to last Git start, s | 5.182 | 2.782 |
+| Setup including settlement, s | 7.333 | 5.773 |
+| Child CPU at measurement start (user + system), s | 10.883 | 3.980 |
+| Quiet seconds / additional processes | 60.811 / 0 | 60.801 / 0 |
+| Quiet own CPU user / system, s | 1.206 / 0.656 | 1.091 / 0.531 |
+| Quiet child CPU user / system, s | 0 / 0 | 0 / 0 |
+| Concurrent Git peak / sampled threads / sampled RSS KiB | 4 / 17 / 121,296 | 4 / 15 / 117,296 |
+
+The reduction is in work, not individual Git speed. Trace2 start-to-exit p50 / p95 / p99 / max in ms was 0.470 / 1.742 / 3.443 / 9.057 before, 0.588 / 2.793 / 4.420 / 9.034 after. Trace2 does not measure pre-spawn waits. The final 105 rev-parse calls were 100 combined discoveries, four top-level reads and one common-directory read. All 104 symbolic-ref calls resolved origin HEAD; all 104 ref queries were limited to main and master here. The 400 native project handlers took 15 / 47 / 73 / 260 microseconds (p50 / p95 / p99 / max), versus 16 / 67 / 132 / 365 on the repeat. The final 400 warm session/workspace handlers took 105 / 187 / 271 / 961 microseconds. These exclude physical display and say nothing about live PTY capacity.
+
+**Final GPUI test window, ms, median / p90 / max.** Same 70-repository workload as above. Compare the whole event separately from constructing Guild elements; the remainder includes layout, paint, dispatch and any hover pass, not an isolated measurement of GPUI itself.
+
+| Operation | Folded | Expanded |
+| --- | --- | --- |
+| Root notification | 6.21 / 6.34 / 6.52 | 5.50 / 5.56 / 5.60 |
+| Scroll | 12.01 / 14.81 / 15.01 | 10.99 / 11.41 / 11.87 |
+| Column notification | 6.10 / 6.37 / 6.72 | 5.55 / 5.89 / 6.02 |
+| Build only | 0.94 / 0.97 / 0.99 | 0.92 / 0.97 / 1.00 |
+| Swipe forward | 11.65 / 12.26 / 23.96 | 9.35 / 9.50 / 18.67 |
+| Swipe back | 11.74 / 12.03 / 23.83 | 9.51 / 9.85 / 19.08 |
+
+**FAIL against 8.33 ms for full simulated gestures.** Expanded construction and gestures improved. Folded swipe medians barely changed. Hover still changes geometry and a swipe still draws two pages. Physical input-to-display timing remains unverified.
+
 ### Verification and remaining costs
 
-- PASS: isolated `just check` (format, Clippy with warnings denied, boundaries, workspace tests, four test threads), `git diff --check` and the optimized trials above. Final suites included Desktop 1,166 unit and 1,566 integration, server control 53, session integration 680 and terminal 116 passing. Ignored cases are not counted. Two earlier full runs failed in unchanged `crates/server/tests/control.rs`: `grace_shutdown_confirms_cleanup_after_the_shell_exits_first` read no PIDs and `managed_pi_publishes_only_the_binding_accepted_from_its_pty_process` read empty JSON. Both wait for existence before reading a file being written. They passed on rerun without server changes. The earlier forge timing test also passed on isolation and in the full run. Existing linker unwind-size and `block` future-compatibility warnings remain.
+- PASS: isolated `just check` (format, Clippy with warnings denied, boundaries, workspace tests, four test threads), `git diff --check` and the optimized trials above. After the last corrections the isolated suites included Desktop 1,175 unit and 1,566 integration, server control 53, session integration 681 and terminal 116 passing. Ignored cases are not counted. Two earlier full runs failed in unchanged `crates/server/tests/control.rs`: `grace_shutdown_confirms_cleanup_after_the_shell_exits_first` read no PIDs and `managed_pi_publishes_only_the_binding_accepted_from_its_pty_process` read empty JSON. Both wait for existence before reading a file being written. They passed on rerun without server changes. The earlier forge timing test also passed on isolation and in the full run. Existing linker unwind-size and `block` future-compatibility warnings remain.
 - PASS: 3,000 interleaved observation requests accumulated two pending kinds behind one busy lane. A full subscriber channel retained one repair even when a file and its parent crossed the 2,048-path budget. A 1,024-ref directory required multiple turns and a change near its end was detected. Native registration, missing and returning folders, private index, lock/unlock and common ref/config changes used temporary directories. Overflow was injected at the batch boundary, not by forcing an OS-wide event drop.
 - The first checkpoint and agent updates still group and compare records in memory. Placement clones workspace/project metadata; the writer still checks roots, reads changed checkout bases and encodes snapshots. Cold startup, previously unread seats, explicit commands, move buffers and restoring live bodies have costs distinct from warm switching. Existing file reload, expanded-directory refresh, removal and auto-update safety checks can still do synchronous filesystem work outside paint. Native subscription setup and worktree enrichment grow with the paths involved. A very large scan can take many turns; a 30 s observation deadline can leave secondary information unavailable. An arbitrary silent ordinary-file change without an event or loss signal cannot be detected from Git metadata alone. A slow filesystem can delay the final drain.
 - UNVERIFIED: physical input-to-display latency, sustained 120 Hz, reproduction of the original installed-build allocator stall, live provider workload and hundreds of running PTYs. The tests used synthetic retained bodies, local PTY fixtures, a parked server and isolated local server tests. No claim of GLD-107 capacity qualification. The long-running native trial covers the production Git path and a controlled watch loop, not every service in a visible application.

@@ -416,6 +416,10 @@ its Find field, however, is a Guild-owned field and uses the shared adapter.
   shared watch owner; budget individual entries, not just repositories. Leave
   an executor for observations when writes block. Keep shown but unopened
   worktrees current without giving them status workers of their own.
+- Count Git starts from process launch, not just idle time. A plain inactive
+  `main` checkout with a commit and no remote gets at most seven reads before
+  watch repairs, including its opening auto-update. Status carries identity;
+  navigation must not enumerate Update sources. Recheck writes from live Git.
 - Never rebuild a session list per row or bind a hidden terminal to paint.
   Preserve order, measured geometry, input routing and generation ownership.
   Exercise `root::workspaces::responsiveness`, `root::git::shared_tests`,

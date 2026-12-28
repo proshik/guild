@@ -280,6 +280,16 @@ impl Runtime {
         self.shared.wake.notify_one();
         Some(ticket)
     }
+    /// A ready Local candidate can have one last poll ahead of Prepare. Observe
+    /// completion and take its reply under the same lock as the worker's handoff.
+    pub(crate) fn take_local_poll(&self) -> std::task::Poll<Option<Event>> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active.is_some() || state.pending.is_some() {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(state.completed.take())
+        }
+    }
     /// No operation or deferred cleanup remains on the worker.
     pub fn idle(&self) -> bool {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());

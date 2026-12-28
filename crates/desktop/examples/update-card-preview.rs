@@ -79,13 +79,13 @@ fn capture(root: &gpui::Entity<guild_desktop::Root>, window: &mut gpui::Window, 
                 if tick==8 && !gesture.is_empty() {
                     let position = guild_desktop::native_preview::updater::card_trigger(root.read(cx)).expect("update title button");
                     window.dispatch_event(PlatformInput::MouseMove(gpui::MouseMoveEvent {position,pressed_button:None,modifiers:Default::default()}),cx);
-                    if matches!(gesture.as_str(),"click" | "cancel" | "escape" | "categories") {
+                    if matches!(gesture.as_str(),"click" | "cancel" | "escape" | "categories" | "retry") {
                         window.dispatch_event(PlatformInput::MouseDown(gpui::MouseDownEvent {button:MouseButton::Left,position,click_count:1,..Default::default()}),cx);
                         window.dispatch_event(PlatformInput::MouseUp(gpui::MouseUpEvent {button:MouseButton::Left,position,click_count:1,..Default::default()}),cx);
                     }
                 }
                 let key = match (gesture.as_str(),tick) {
-                    ("cancel",26) => Some("enter"),
+                    ("retry",20 | 34) | ("cancel",26) => Some("enter"),
                     ("escape",26) => Some("escape"),
                     ("categories",26 | 28 | 30) => Some("tab"),
                     ("categories",32) => Some("shift-tab"),
@@ -112,7 +112,7 @@ fn capture(root: &gpui::Entity<guild_desktop::Root>, window: &mut gpui::Window, 
                     let mut out=std::io::BufWriter::new(File::create_new(path).unwrap());
                     frame.write_to(&mut out,image::ImageFormat::Png).unwrap();
                 }).await;
-                if !matches!(gesture.as_str(),"cancel"|"escape"|"categories") {break;}
+                if !matches!(gesture.as_str(),"cancel"|"escape"|"categories"|"retry") {break;}
             }
         }
         let _ = cx.update(|_,cx|cx.quit());

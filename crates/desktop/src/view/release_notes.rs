@@ -324,7 +324,9 @@ impl Offer {
     fn same_card(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Source(a), Self::Source(b)) => {
-                a.target.epoch == b.target.epoch && a.target.identity == b.target.identity
+                a.target.epoch == b.target.epoch
+                    && (a.target.identity == b.target.identity
+                        || (a.target.phase == Phase::Checking && other.failed()))
             }
             _ => self == other,
         }
@@ -353,6 +355,7 @@ impl Offer {
             return format!("{update} {}%", meter.percent);
         }
         ui.text(match status.target.phase {
+            Phase::Checking => Text::NetworkChecking,
             Phase::Verifying | Phase::Restoring => Text::UpdaterTitleVerifying,
             Phase::Failed(_) | Phase::Unverified => Text::UpdaterTitleFailed,
             Phase::Ready | Phase::Unsaved | Phase::Installing => Text::UpdaterRestart,
@@ -388,7 +391,7 @@ impl Root {
         }
         match offer {
             Offer::Source(status) => {
-                if status.target.action != Action::Download {
+                if !matches!(status.target.action, Action::Download | Action::Check) {
                     self.update.presentation.hide(cx);
                 }
                 self.activate_update(&status.target, window, cx);

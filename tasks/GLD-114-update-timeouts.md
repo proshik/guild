@@ -19,8 +19,12 @@ touches:
   - crates/desktop/src/view/titlebar.rs
   - crates/desktop/src/view/release_notes.rs
   - crates/desktop/src/i18n/**
+  - crates/desktop/src/system.rs
+  - crates/desktop/src/system/update_processes.rs
   - crates/desktop/src/native_preview/updater.rs
   - crates/desktop/examples/update-card-preview.rs
+  - crates/session/src/update/mod.rs
+  - crates/session/src/update/processes.rs
   - crates/session/src/update/bundle.rs
   - crates/session/src/update/bundle/macho.rs
   - justfile
@@ -133,6 +137,14 @@ The isolated Root reproduced stale Local consent, both explicit outcomes reverti
 The isolated preview covered eight frames: an unordered development build downloading at 64%, keyboard category changes, verification, Escape, readiness, Enter cancellation and a real permission-denied marker with the permissions remedy. No activation or OS input. Both Settings hosts exercised Tab and full Enter gestures in the Root test.
 
 The first checks caught a non-octal test mode and an overly broad throttle mapping. Restrict that mapping to transport/access failures and shorter throttles; the ten-page limit remains `Limit`. The corrected isolated `just check` passed formatting, strict Clippy, dependency boundaries, all updater tests and desktop (1,189 unit / 1,566 integration). No single full run was green: `grace_shutdown_kills_a_hup_resistant_job_in_the_leaders_group` returned Busy once, then passed alone and in the four-thread server suite. `history::opencode_s_own_exit_does_not_wait_for_what_it_left_running` took 3.165 s and 3.224 s against 3 s with four threads, passing alone and in the complete serial session and terminal run (681 session integration and 116 terminal tests passed). Remaining doc tests passed. Neither unrelated test nor its timing was changed.
+
+### Code review 2/2 — corrections on `69e9c41`
+
+All three regressions failed before the fixes. The producer replaced a running, disposable signed Standalone app without a server lease. On macOS, replacement now shares recovery's bounded same-owner executable check. The original pair remains intact while the child runs and restaging succeeds after exit. This snapshot cannot exclude a subsequent launch. Five targeted session tests passed, including the installation fence, aliases and moved executable.
+
+The isolated Root lost an unread Local poll failure when the marker returned just before confirmation. Take the reply under the worker's handoff lock or defer preparation without blocking the window. Recheck consent against the resulting candidate: a failure revokes it, an unchanged poll needs no second click. Retry also lost the title and card. The Root test verifies that background checks and failures stay out of the title bar, then drives Retry and Cancel with two Enter gestures. All four targeted desktop tests passed.
+
+Four native GPUI frames showed the localized Checking title, Nightly and Cancel, then the cancelled outcome with the card closed (English dark window and Russian light project tab). The diagnostic held the provider-free reply; no activation or OS input. The single isolated `just check` passed formatting, strict Clippy, dependency boundaries and the four-thread workspace suite, including both intermittent tests from the previous round. Desktop: 1,188 unit and 1,566 integration tests passed. Session: 100 unit and 681 tests in the main integration binary passed.
 
 ## Limits / non-goals
 

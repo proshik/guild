@@ -238,6 +238,7 @@ impl Root {
         self.update.selected = None;
         self.update.staged = None;
         self.update.staged_notes.clear();
+        self.update.after_local_poll = None;
         self.update.ready = false;
         self.update.installing = false;
         self.update.progress = None;
@@ -304,6 +305,10 @@ impl Root {
                 continue;
             }
             self.settle_source_event(event, cx);
+            if let Some((ticket, identity)) = self.update.after_local_poll.take() {
+                self.update.installing = false;
+                self.begin_source_prepare(ticket, identity, cx);
+            }
         }
         if self.update_preferences_ready() {
             if !self.update.inspected
@@ -794,7 +799,8 @@ impl Root {
             show_title: !matches!(phase, Phase::Blocked | Phase::Cancelled(_))
                 && (u.staged.is_some()
                     || (u.explicit
-                        && (u.downloading
+                        && (u.checking
+                            || u.downloading
                             || matches!(
                                 phase,
                                 Phase::Ready
@@ -1109,6 +1115,25 @@ impl Root {
     ) {
         if !self.update.ready || !self.source_pins(&confirmation, &identity) {
             return;
+        }
+        if identity.source() == Source::Local {
+            // Only Root submits jobs. Once idle, no new poll can start between
+            // consuming its reply and submitting Prepare in this window turn.
+            match self.update.runtime.as_ref().unwrap().take_local_poll() {
+                Poll::Pending => {
+                    self.update.after_local_poll = Some((confirmation, identity));
+                    self.update.installing = true;
+                    cx.notify();
+                    return;
+                }
+                Poll::Ready(Some(event)) if self.source_owns(event.ticket()) => {
+                    self.settle_source_event(event, cx);
+                    if !self.update.ready || !self.source_pins(&confirmation, &identity) {
+                        return;
+                    }
+                }
+                Poll::Ready(_) => (),
+            }
         }
         let Some(root) = self
             .update

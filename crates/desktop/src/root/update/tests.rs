@@ -799,6 +799,58 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         root.read_with(cx, |root, _| root.update_failure().is_none()),
         "successful Local poll must clear the preceding error"
     );
+    let marker = directory.join("guild-local-ready.json");
+    let absent = state.join("parked-marker");
+    for missing in [true, false] {
+        if missing {
+            std::fs::rename(&marker, &absent).unwrap();
+        }
+        root.update_in(cx, |root, window, cx| {
+            let runtime = root.update.runtime.as_ref().unwrap();
+            assert!(runtime.submit(Request::PollLocal(root.update.ticket.clone().unwrap())));
+            root.apply_source_update(false, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().is_some());
+        // Finish the poll but do not give the window a tick before the answer.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.read_with(cx, |root, _| root.update.runtime.as_ref().unwrap().idle()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if missing {
+            std::fs::rename(&absent, &marker).unwrap();
+        }
+        cx.simulate_prompt_answer("Replace and Restart");
+        cx.run_until_parked();
+        root.update(cx, |root, cx| {
+            if missing {
+                assert!(
+                    !root.update_installing(),
+                    "Prepare erased an unread poll failure"
+                );
+                assert_eq!(
+                    root.update_failure(),
+                    Some(&runtime::Failure::Preparation(
+                        crate::update::preparation::Failure::Incomplete
+                    ))
+                );
+            } else {
+                assert!(
+                    root.update_installing(),
+                    "an unchanged poll must not cost a second confirmation"
+                );
+                root.cancel_update(cx);
+            }
+            root.check_source_update(cx);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.read_with(cx, |root, _| root.update_download_ready()) {
+            root.update(cx, |root, cx| root.poll_update(cx));
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     root.update(cx, |root, cx| {
         root.begin_source_prepare(confirmation, confirmed, cx);
         assert!(
@@ -1788,6 +1840,16 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
     root.update(cx, |root, cx| {
         root.clear_source_candidate();
         root.update.stage = Stage::Check;
+        root.update.checking = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("titlebar-update").is_none(),
+        "routine checks stay in Settings"
+    );
+    root.update(cx, |root, cx| {
+        root.update.checking = false;
         root.update.error = Some(runtime::Failure::Remote(
             crate::update::remote::Error::Timeout,
         ));
@@ -1835,8 +1897,29 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
         root.read_with(cx, |root, _| root.update_checking()),
         "only the card's explicit retry starts a check"
     );
+    cx.executor().advance_clock(Duration::from_millis(550));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("titlebar-update").is_some(),
+        "manual retry lost the title"
+    );
+    assert!(
+        cx.debug_bounds("update-notes-action").is_some(),
+        "retry must keep Cancel in the open card"
+    );
+    root.read_with(cx, |root, _| {
+        let status = root.update_presentation();
+        assert_eq!(status.target.phase, Phase::Checking);
+        assert_eq!(status.target.action, Action::Cancel);
+        assert_eq!(root.notes_offer().unwrap().title(root.ui()), "Checking…");
+    });
+    enter(cx);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.update_presentation().target.phase),
+        Phase::Cancelled(Stage::Check)
+    );
+    assert!(cx.debug_bounds("update-notes-popover").is_none());
     root.update(cx, |root, cx| {
-        root.cancel_update(cx);
         root.clear_source_candidate();
         let ticket = root
             .update

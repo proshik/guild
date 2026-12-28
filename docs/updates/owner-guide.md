@@ -53,7 +53,11 @@ just build-stage '/absolute/path/completed-builds'
 ```
 
 This runs checks, builds and stages `Guild.app` and `guild-local-ready.json`.
-Keep both in the chosen folder. Guild checks that folder, not the source tree.
+Keep both in the chosen folder. Quit any copy running directly from that folder
+before restaging and keep it closed until publication completes. On macOS the
+producer checks for a running executable before replacing the staged app, but
+that snapshot cannot prevent a later launch. Guild checks the chosen folder,
+not the source tree.
 A ZIP from GitHub is not a Local build; use Remote for published releases.
 Untagged modern development builds are eligible. `just bundle` assembles
 without staging, installing, uploading or publishing. To stage an already built
@@ -258,6 +262,8 @@ that window's GPUI scene to `frame-24.png` in the marked state and exits.
 `GUILD_UPDATE_CARD_SURFACE=tab` uses the project host. Optional suffixes under
 `GUILD_UPDATE_CARD_` are `SIZE` (`wide` or `narrow`), `THEME` (`light` or `dark`),
 `LANGUAGE` (`ru`), `CONTENT` (`long`) and `GESTURE` (`hover`, `click`, `cancel`,
-`escape` or `categories`). Use gestures only with a visible title control, e.g.
-`downloading`. The last three send keys inside GPUI and save `frame-40.png`
-for comparison. A scene capture is not proof of foreground OS event delivery.
+`escape`, `categories` or `retry`). Use gestures only with a visible title
+control, e.g. `downloading`. The last four send keys inside GPUI and save
+`frame-40.png` for comparison. Pair `retry` with `error`: the example holds
+the provider-free reply so the two frames show Checking and cancellation.
+A scene capture is not proof of foreground OS event delivery.

@@ -64,6 +64,10 @@ pub(crate) struct Update {
     selected: Option<crate::update::control::Identity>,
     local_observation:
         Option<Result<crate::update::control::Identity, crate::update::runtime::Failure>>,
+    after_local_poll: Option<(
+        crate::update::control::Ticket,
+        crate::update::control::Identity,
+    )>,
     ready: bool,
     installing: bool,
     committed: bool,
@@ -138,6 +142,7 @@ impl Update {
             candidates: Vec::new(),
             selected: None,
             local_observation: None,
+            after_local_poll: None,
             ready: false,
             installing: false,
             committed: false,

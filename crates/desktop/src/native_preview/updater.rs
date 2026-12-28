@@ -136,9 +136,13 @@ pub fn card_root(window: &mut Window, cx: &mut gpui::App) -> Entity<Root> {
     let clock = window.spawn(cx, async move |cx| {
         let scenario =
             std::env::var("GUILD_UPDATE_CARD_STATE").unwrap_or_else(|_| "available".into());
+        // Keep the diagnostic worker's immediate Unavailable reply behind the
+        // two captured frames so Retry and Cancel run on the real Checking card.
+        let hold_retry = std::env::var_os("GUILD_UPDATE_CARD_CAPTURE").is_some()
+            && std::env::var("GUILD_UPDATE_CARD_GESTURE").as_deref() == Ok("retry");
         let mut seeded = false;
         loop {
-            if stop.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) || (seeded && hold_retry) {
                 break;
             }
             let done = cx.update(|_, cx| {

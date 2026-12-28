@@ -671,6 +671,14 @@ impl Publication {
         if self.published {
             return Err("Local publication already completed".into());
         }
+        let had = self.app.exists();
+        #[cfg(target_os = "macos")]
+        if had
+            && super::processes::in_use(&[self.app.join("Contents/MacOS/guild-desktop")])
+                .map_err(|_| "cannot verify whether the staged Guild.app is running")?
+        {
+            return Err("quit the staged Guild.app before replacing it".into());
+        }
         let intent = Ready {
             schema: 1,
             build_id: self.build.build_id,
@@ -681,7 +689,6 @@ impl Publication {
             &intent,
         )?;
         let previous = self.scratch.path().join("previous.app");
-        let had = self.app.exists();
         if had {
             fs::rename(&self.app, &previous)
                 .map_err(|_| "could not retain previous staged build")?;
@@ -917,6 +924,53 @@ mod tests {
         assert!(result.is_err());
         assert!(stage(&app, &alias, &cancel).is_err());
         assert!(!alias.join(".guild-stage.lock").exists());
+    }
+
+    #[test]
+    fn restaging_cannot_replace_a_running_standalone_app() {
+        if std::env::var_os("GUILD_STANDALONE_STAGE_CHILD").is_some() {
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            std::io::stdout().write_all(b"ready\n").unwrap();
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let original = fixture(&root.path().join("source"), &"a".repeat(40));
+        let next = fixture(&root.path().join("next"), &"b".repeat(40));
+        let directory = root.path().join("stage");
+        let cancel = AtomicBool::new(false);
+        let installed = stage(&original, &directory, &cancel).unwrap();
+        let mut child = Command::new(directory.join("Guild.app/Contents/MacOS/guild-desktop"))
+            .args([
+                "--exact",
+                "update::bundle::tests::restaging_cannot_replace_a_running_standalone_app",
+                "--nocapture",
+            ])
+            .env("GUILD_STANDALONE_STAGE_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"1").unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.ends_with("ready\n") {
+            line.clear();
+            assert!(std::io::BufRead::read_line(&mut output, &mut line).unwrap() > 0);
+        }
+        let attempt = stage(&next, &directory, &cancel);
+        let alive = child.try_wait().unwrap().is_none();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success() && alive);
+        assert!(
+            attempt.is_err(),
+            "a live standalone installation was replaced"
+        );
+        assert_eq!(local(&directory).unwrap().1, installed);
+        assert_eq!(
+            stage(&next, &directory, &cancel).unwrap().commit,
+            "b".repeat(40)
+        );
     }
 
     #[test]

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 pub mod installation;
 pub mod lock;
 mod preferences;
+#[cfg(target_os = "macos")]
+pub mod processes;
 pub use preferences::{PreferenceState, PreferenceStore};
 /// User-selected update transport.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

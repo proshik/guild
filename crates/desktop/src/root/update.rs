@@ -290,7 +290,17 @@ impl Root {
     /// no copy made and no helper waiting.
     pub(crate) fn apply_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update.source_updates {
-            self.apply_source_update(false, window, cx);
+            use crate::update::presentation::Action;
+            let status = self.update_presentation();
+            if status.show_title {
+                if matches!(status.target.action, Action::Download | Action::Install) {
+                    self.activate_update(&status.target, window, cx);
+                } else {
+                    self.notes_trigger(true, window, cx);
+                }
+            } else if !self.asking && !self.update.committed {
+                self.open_settings_at(crate::view::settings::Section::Updates, cx);
+            }
             return;
         }
         if self.update.applying.is_some() {

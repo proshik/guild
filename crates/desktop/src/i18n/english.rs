@@ -1214,6 +1214,8 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::UpdaterReplaceTitle => "Replace installed build?",
         Text::UpdaterReplaceAction => "Replace and Restart",
         Text::UpdaterUpToDate => "This build is already installed.",
+        Text::UpdaterTitleFailed => "Update failed",
+        Text::UpdaterTitleVerifying => "Verifying…",
         Text::UpdateButton => "Update",
         Text::WhatsNewTitle => "What's new in Guild",
         Text::WhatsNewContinue => "Continue",

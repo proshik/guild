@@ -717,6 +717,48 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    // Failed handoff admission must re-read the destination, even if the worker
+    // already retired the receipt. Never launch a helper or arm a real swap here.
+    root.update(cx, |root, cx| {
+        root.update.journal_started = true;
+        root.update.installing = true;
+        root.retire_installation(runtime::Failure::Transaction(transaction::Failure::Launch));
+        assert_eq!(root.update_presentation().target.action, Action::None);
+        root.check_source_update(cx);
+        assert!(!root.update_checking());
+    });
+    settled(&root, cx);
+    root.update(cx, |root, cx| {
+        assert_eq!(
+            root.update_presentation().target.phase,
+            Phase::Failed(Stage::Install)
+        );
+        assert!(!root.update_download_ready());
+        root.update.journal_started = true;
+        root.update.installing = true;
+        assert!(root.set_update_preferences(
+            Preferences {
+                channel: Channel::Nightly,
+                ..desired.clone()
+            },
+            cx
+        ));
+        assert!(!root.update.inspected);
+        assert_eq!(root.update_presentation().target.action, Action::None);
+    });
+    settled(&root, cx);
+    root.update(cx, |root, cx| {
+        assert!(!root.update.journal_started);
+        root.update.committed = true;
+        let ticket = root.update.ticket.clone();
+        root.cancel_update(cx);
+        assert_eq!(root.update.ticket, ticket);
+        assert_eq!(root.update_presentation().target.action, Action::None);
+        assert!(!root.set_update_preferences(desired.clone(), cx));
+        root.update.committed = false;
+        assert!(root.set_update_preferences(desired.clone(), cx));
+    });
+    settled(&root, cx);
     // Use the actual common Settings menus, rather than calling a preference setter.
     root.update(cx, |root, cx| {
         root.open_settings_at(crate::view::settings::Section::Updates, cx)
@@ -1452,6 +1494,73 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
         cx.debug_bounds("popover-content-Changed").is_some(),
         "reopening retains the category"
     );
+    let before = cx.debug_bounds("titlebar-update").unwrap();
+    let expected_focus = cx.update(|window, cx| window.focused(cx));
+    let current = root.update(cx, |root, cx| {
+        let ticket = root
+            .update
+            .selection
+            .as_mut()
+            .unwrap()
+            .gate_mut()
+            .begin()
+            .unwrap();
+        let view = root.update.candidates[0].clone();
+        assert!(root.accept_source_view(&ticket, view));
+        root.update.explicit = true;
+        root.update.downloading = true;
+        root.update.progress = Some(crate::update::remote::Progress::Downloading {
+            bytes: 24_956_109,
+            total: 38_904_951,
+        });
+        cx.notify();
+        ticket
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("titlebar-update").unwrap().size.width > before.size.width,
+        "title must reserve room for 64%"
+    );
+    assert!(
+        cx.debug_bounds("popover-content-Changed").is_some(),
+        "same build keeps the notes category"
+    );
+    assert_eq!(expected_focus, cx.update(|window, cx| window.focused(cx)));
+    let cancel = root.read_with(cx, |root, _| root.notes_offer().unwrap());
+    root.update_in(cx, |root, window, cx| {
+        assert!(!root.apply_notes_offer(&offer, window, cx));
+        root.update.progress = Some(crate::update::remote::Progress::Verifying);
+        assert!(!root.apply_notes_offer(&cancel, window, cx));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("popover-content-Changed").is_some());
+    let verifying = cx.debug_bounds("titlebar-update").unwrap();
+    cx.simulate_click(verifying.center(), Default::default());
+    cx.run_until_parked();
+    root.update_in(cx, |root, window, cx| {
+        root.apply_update(window, cx);
+        assert_eq!(root.update.ticket.as_ref(), Some(&current));
+        assert!(root.update_downloading());
+    });
+    cx.executor().advance_clock(Duration::from_millis(550));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-notes-action").is_some());
+    root.update(cx, |root, cx| {
+        root.update.downloading = false;
+        root.update.progress = None;
+        root.update.ready = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("titlebar-update").unwrap().size.width > verifying.size.width);
+    assert!(cx.debug_bounds("popover-content-Changed").is_some());
+    root.update(cx, |root, cx| {
+        root.update.ready = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let offer = root.read_with(cx, |root, _| root.notes_offer().unwrap());
     // Notes/selection epoch changes close the displayed surface before any action.
     let original = root.read_with(cx, |root, _| root.update.candidates[0].clone());
     root.update_in(cx, |root, window, cx| {
@@ -1463,7 +1572,7 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("update-notes-popover").is_none());
     root.update_in(cx, |root, window, cx| {
-        root.update.candidates[0] = original;
+        root.update.candidates[0] = original.clone();
         let preferences = root.update_preferences();
         let epoch = root
             .update
@@ -1481,6 +1590,72 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
                 .gate_mut()
                 .acknowledge(epoch, &preferences)
         );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    root.update(cx, |root, cx| {
+        root.clear_source_candidate();
+        root.update.stage = Stage::Check;
+        root.update.error = Some(runtime::Failure::Remote(
+            crate::update::remote::Error::Timeout,
+        ));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("titlebar-update").is_none(),
+        "routine failure stays in Settings"
+    );
+    root.update(cx, |root, cx| {
+        root.update.explicit = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let failed = cx
+        .debug_bounds("titlebar-update")
+        .expect("explicit failure needs no staged build");
+    cx.simulate_click(failed.center(), Default::default());
+    cx.executor().advance_clock(Duration::from_millis(550));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-notes-action").is_some());
+    assert!(!root.read_with(cx, |root, _| root.update_checking()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-notes-popover").is_none());
+    root.update_in(cx, |root, window, cx| root.apply_update(window, cx));
+    cx.executor().advance_clock(Duration::from_millis(550));
+    cx.run_until_parked();
+    assert!(!root.read_with(cx, |root, _| root.update_checking()));
+    assert!(cx.debug_bounds("update-notes-action").is_some());
+    cx.update(|window, cx| {
+        assert!(root.read(cx).update.presentation.holds_focus(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    assert!(
+        root.read_with(cx, |root, _| root.update_checking()),
+        "only the card's explicit retry starts a check"
+    );
+    root.update(cx, |root, cx| {
+        root.cancel_update(cx);
+        root.clear_source_candidate();
+        let ticket = root
+            .update
+            .selection
+            .as_mut()
+            .unwrap()
+            .gate_mut()
+            .begin()
+            .unwrap();
+        root.update.candidates = vec![original.clone()];
+        assert!(root.accept_source_view(&ticket, original));
         cx.notify();
     });
     cx.run_until_parked();

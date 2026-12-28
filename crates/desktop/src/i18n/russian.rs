@@ -1220,6 +1220,8 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::UpdaterReplaceTitle => "Заменить установленную сборку?",
         Text::UpdaterReplaceAction => "Заменить и перезапустить",
         Text::UpdaterUpToDate => "Эта сборка уже установлена.",
+        Text::UpdaterTitleFailed => "Ошибка обновления",
+        Text::UpdaterTitleVerifying => "Проверка…",
         Text::UpdateButton => "Обновить",
         Text::WhatsNewTitle => "Что нового в Guild",
         Text::WhatsNewContinue => "Продолжить",

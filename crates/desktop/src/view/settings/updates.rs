@@ -256,7 +256,7 @@ impl Root {
         }
         row.into_any_element()
     }
-    pub(super) fn update_detail(&self, value: String) -> gpui::AnyElement {
+    pub(in crate::view) fn update_detail(&self, value: String) -> gpui::AnyElement {
         div()
             .min_w_0()
             .text_size(theme::size::META)

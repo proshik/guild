@@ -999,6 +999,8 @@ labels! {
     /// staged build, as the title bar's button does.
     MenuUpdateGuild,
     /// The title bar's button, while a newer build is staged — M5.15.
+    UpdaterTitleFailed,
+    UpdaterTitleVerifying,
     UpdateButton,
     UpdaterReplaceTitle,
     UpdaterReplaceAction,

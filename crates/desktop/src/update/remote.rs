@@ -85,6 +85,10 @@ pub struct Discovery {
 /// Public progress contains byte counts and phase only, never URLs or credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
+    /// Revalidating a previously saved archive, not a fresh transfer.
+    Restoring,
+    /// Ready-cache lookup ended; requesting the detached signature.
+    Preparing,
     /// Streaming payload bytes under the signed length limit.
     Downloading {
         /// Completed byte count.

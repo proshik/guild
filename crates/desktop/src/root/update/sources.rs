@@ -114,6 +114,22 @@ impl Root {
     pub(crate) fn updater_default_directory(&self) -> PathBuf {
         self.update.state.join("update")
     }
+    pub(crate) fn stage_command(&self) -> Option<&str> {
+        if self.update_ready_to_check()
+            && !self.update_settings.editing_directory()
+            && self.update.displayed_preferences.source == Source::Local
+        {
+            self.update.stage_command.as_deref()
+        } else {
+            None
+        }
+    }
+    pub(crate) fn stage_probe_pending(&self) -> bool {
+        self.update
+            .stage_probe
+            .as_ref()
+            .is_some_and(|task| !task.is_ready())
+    }
     pub(crate) fn probe_stage_command(&mut self, copy: bool, cx: &mut Context<Self>) {
         if self.update_preferences().source != Source::Local || !self.update_ready_to_check() {
             return;
@@ -198,6 +214,7 @@ impl Root {
         self.update.inspecting = false;
         self.update.displayed_preferences = value;
         self.update.manual_choice = None;
+        self.update_settings.discard_directory();
         self.update.stage_command = None;
         self.update.stage_probe = None;
         if let Some(runtime) = &self.update.runtime {
@@ -663,7 +680,7 @@ impl Root {
         } else if u.installing {
             Phase::Installing
         } else if u.checking {
-            if matches!(u.progress, Some(Progress::Verifying)) {
+            if matches!(u.progress, Some(Progress::Restoring)) {
                 Phase::Restoring
             } else {
                 Phase::Checking
@@ -672,14 +689,17 @@ impl Root {
             match u.progress {
                 Some(Progress::Verifying) => Phase::Verifying,
                 Some(Progress::Downloading { bytes, total }) => {
-                    meter = transfer(bytes, total);
+                    meter = transfer(bytes, total).filter(|_| {
+                        self.selected_update().and_then(|v| v.archive_bytes) == Some(total)
+                    });
                     if meter.is_some() {
                         Phase::Downloading
                     } else {
                         Phase::Waiting
                     }
                 }
-                None => Phase::Preparing,
+                Some(Progress::Restoring) => Phase::Restoring,
+                Some(Progress::Preparing) | None => Phase::Preparing,
             }
         } else if u.cancelled {
             Phase::Cancelled(u.stage)
@@ -752,11 +772,15 @@ impl Root {
             Action::None => (),
             Action::Check => self.check_source_update(cx),
             Action::Cancel => self.cancel_update(cx),
-            Action::Install | Action::Download => self.apply_source_update(false, window, cx),
+            Action::Install | Action::Download => {
+                self.apply_source_update(self.update_reinstall(), window, cx)
+            }
         }
     }
-    pub(crate) fn update_no_newer(&self) -> bool {
-        self.update.no_newer
+    pub(crate) fn update_reinstall(&self) -> bool {
+        self.selected_update()
+            .and_then(|view| view.info.as_ref())
+            .is_some_and(|info| self.running_update_info() == Some(info))
     }
     /// Current signed/validated discovery results for release history selection.
     pub fn update_candidates(&self) -> &[runtime::View] {
@@ -943,6 +967,7 @@ impl Root {
             self.update.error = None;
             self.update.caching = false;
             self.update.downloading = true;
+            self.update.warning = None;
             self.update.stage = Stage::PrepareDownload;
             self.update.explicit = true;
             self.update.progress = None;
@@ -1193,9 +1218,7 @@ impl Root {
             (Source::Local, _) => Some(view.build),
             _ => None,
         };
-        let sections = guild_session::changelog::parse(&format!("## [Unreleased]\n{}", view.notes));
-        self.update.staged_notes =
-            guild_session::changelog::merged(&sections.iter().collect::<Vec<_>>());
+        self.update.staged_notes = crate::view::release_notes::parse_body(&view.notes);
         true
     }
 }

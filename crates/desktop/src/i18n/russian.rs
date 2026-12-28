@@ -629,21 +629,92 @@ pub(super) fn russian(text: Text) -> &'static str {
             "Проверяйте новые версии Guild. Скачанное обновление ждёт, пока вы решите перезапустить приложение."
         }
         Text::UpdaterSource => "Источник обновлений",
-        Text::UpdaterSourceHint => {
-            "Remote — опубликованные релизы. Local — готовые сборки на этом Mac."
-        }
+        Text::UpdaterSourceHint => "Guild загружает подписанные релизы с GitHub.",
         Text::UpdaterChannel => "Канал релизов",
         Text::UpdaterChannelHint => {
-            "Nightly — последние изменения. Stable — стабильные релизы, когда они доступны."
+            "Nightly содержит последние изменения. В Stable выходят только стабильные релизы."
         }
-        Text::UpdaterDirectory => "Каталог локальных сборок",
-        Text::UpdaterDirectoryHint => {
-            "Каталог с готовым Guild.app. Пустое поле — стандартный каталог сборок."
+        Text::UpdaterDirectory => "Папка локальной сборки",
+        Text::UpdaterDirectoryHint => "Очистите поле, чтобы использовать папку по умолчанию.",
+        Text::UpdaterLocalIntro => {
+            "Для опубликованных релизов выберите Remote. Guild сам скачает и проверит обновление."
         }
+        Text::UpdaterLocalHint => {
+            "Используйте сборку из исходного кода. ZIP-архивы с GitHub не подходят."
+        }
+        Text::UpdaterRun => "В корне исходников Guild выполните команду:",
+        Text::UpdaterCopy => "Скопировать команду",
+        Text::UpdaterPair => {
+            "В папке появятся Guild.app и guild-local-ready.json. Оставьте их вместе."
+        }
+        Text::UpdaterUnsafe => {
+            "Выберите доступную для записи папку вне Applications и работающего приложения."
+        }
+        Text::UpdaterLocalChecking => "Проверяем локальную сборку…",
+        Text::UpdaterLocalMissing => "Локальная сборка не найдена",
+        Text::UpdaterMissingHelp => "Выполните команду выше или выберите папку с готовой сборкой.",
+        Text::UpdaterLocalIncomplete => "Локальная сборка не завершена",
+        Text::UpdaterIncompleteHelp => {
+            "Повторите just build-stage. Не создавайте guild-local-ready.json вручную."
+        }
+        Text::UpdaterLocalUnreadable => "Не удаётся прочитать папку сборки",
+        Text::UpdaterUnreadableHelp => "Проверьте права доступа или выберите другую папку.",
+        Text::UpdaterLocalIncompatible => "Локальная сборка несовместима",
+        Text::UpdaterIncompatibleHelp => "Выберите сборку для этого Mac и вашей версии macOS.",
+        Text::UpdaterLocalInvalid => "Не удалось проверить локальную сборку",
+        Text::UpdaterInvalidHelp => {
+            "Повторите just build-stage или выберите другую готовую сборку."
+        }
+        Text::UpdaterChanged => "Выбранная сборка изменилась",
+        Text::UpdaterWait => "Ждём сведения о релизах. Можно продолжать работу.",
+        Text::UpdaterRestoring => "Проверяем сохранённое обновление…",
+        Text::UpdaterRestoreFailed => {
+            "Не удалось восстановить сохранённое обновление. Скачайте его заново."
+        }
+        Text::UpdaterAvailable => "Доступна версия {}",
+        Text::UpdaterAvailableHelp => "Перед установкой Guild проверит загрузку.",
+        Text::UpdaterPreparing => "Подготовка к загрузке {}…",
+        Text::UpdaterSignature => "Запрашиваем подпись архива на GitHub.",
+        Text::UpdaterWaiting => "Ждём первые байты архива.",
+        Text::UpdaterDownloading => "Загрузка {}",
+        Text::UpdaterVerifyHelp => "Загрузка завершена. Проверяем подпись, архив и приложение.",
+        Text::UpdaterReady => "Можно установить {}",
+        Text::UpdaterReadyHelp => {
+            "Подпись и приложение проверены. Перезапустите Guild, чтобы перейти на эту версию."
+        }
+        Text::UpdaterReadyLocal => {
+            "Приложение проверено. Перезапустите Guild, чтобы перейти на эту версию."
+        }
+        Text::UpdaterUnsavedHelp => {
+            "Можно установить сейчас. Если сначала закрыть Guild, возможно, придётся скачать обновление заново."
+        }
+        Text::UpdaterCheckCancelled => "Проверка отменена",
+        Text::UpdaterDownloadCancelled => "Загрузка отменена",
+        Text::UpdaterInstallCancelled => "Установка отменена",
+        Text::UpdaterCancelledHelp => {
+            "Установленная версия не изменилась. Чтобы начать заново, проверьте обновления."
+        }
+        Text::UpdaterCheckFailed => "Не удалось проверить обновления",
+        Text::UpdaterTimeout => {
+            "GitHub не ответил вовремя. Проверьте подключение или прокси и повторите попытку."
+        }
+        Text::UpdaterInterrupted => "Загрузка прервана",
+        Text::UpdaterVerifyFailed => "Не удалось проверить обновление",
+        Text::UpdaterInstallFailed => "Не удалось подготовить установку",
+        Text::UpdaterUnavailable => "Служба обновлений недоступна. Повторите проверку позже.",
+        Text::UpdaterCurrent => "У вас актуальная версия",
+        Text::UpdaterStableHelp => "Выберите Nightly, чтобы увидеть предварительные сборки.",
+        Text::UpdaterLater => "Повторите проверку позже.",
+        Text::UpdaterMissingChoice => "Выбранный релиз больше недоступен",
+        Text::UpdaterHistoryHelp => "Выберите релиз в сведениях о сборке.",
+        Text::UpdaterReplacementHelp => {
+            "Откройте сведения о сборке, чтобы проверить и заменить установленную версию."
+        }
+        Text::UpdaterRetryCheck => "Повторить проверку",
+        Text::UpdaterCheckAgain => "Проверить ещё раз",
         Text::UpdaterStatus => "Состояние обновления",
         Text::UpdaterStatusHint => "Проверка, загрузка и перезапуск используют выбранный источник.",
         Text::UpdaterAbsolutePath => "Укажите абсолютный путь к каталогу.",
-        Text::UpdaterDefaultDirectory => "Стандартный каталог сборок",
         Text::UpdaterPublicHelp => {
             "GitHub Releases · proshik/guild. Публичные релизы доступны без авторизации. Для приватного репозитория установите gh и выполните: gh auth login --hostname github.com"
         }
@@ -658,38 +729,35 @@ pub(super) fn russian(text: Text) -> &'static str {
         Text::UpdaterKeepRequested => "Сохранить новый выбор",
         Text::UpdaterKeepPrevious => "Сохранить прежний выбор",
         Text::UpdaterCheck => "Проверить обновления",
-        Text::UpdaterChecking => "Проверяется выбранный источник…",
+        Text::UpdaterChecking => "Ищем релизы {} на GitHub…",
         Text::UpdaterDownload => "Загрузить обновление",
         Text::UpdaterRestart => "Установить и перезапустить…",
         Text::UpdaterReinstall => "Переустановить…",
         Text::UpdaterInstalling => "Подготовка обновления и перезапуска…",
-        Text::UpdaterVerifying => "Проверка сборки…",
-        Text::UpdaterEmpty => "В выбранном источнике или канале нет подходящей сборки.",
+        Text::UpdaterVerifying => "Проверяем {}…",
+        Text::UpdaterEmpty => "Релизов {} пока нет",
         Text::UpdaterCurrentVersion => "Текущая версия",
         Text::UpdaterInstalled => "Установлена",
         Text::UpdaterNoNewer => "Более новой ревизии нет.",
-        Text::UpdaterLatest => "Последний проверенный релиз",
-        Text::UpdaterDetails => "Дополнительные настройки и сведения",
+        Text::UpdaterDetails => "Сведения о сборке",
         Text::UpdaterCandidate => "Выбранная сборка",
         Text::UpdaterHistory => "Доступные релизы",
         Text::UpdaterNotes => "Изменения",
         Text::UpdaterUnverified => {
             "Некоторые опубликованные релизы нельзя установить: подписанные метаданные отсутствуют, недействительны или не поддерживаются."
         }
-        Text::UpdaterCacheWarning => {
-            "Проверенная загрузка готова, но её кеш для следующего запуска не сохранился."
-        }
+        Text::UpdaterCacheWarning => "Обновление готово, но не сохранено на будущее",
         Text::UpdaterAccessError => {
             "Репозиторий приватный, недоступен или не найден. Проверьте авторизованный доступ gh и повторите."
         }
         Text::UpdaterNetworkError => {
-            "Источник обновлений недоступен. Проверьте соединение и повторите."
+            "Проверьте подключение или прокси и повторите проверку обновлений."
         }
         Text::UpdaterRateError => {
             "Достигнут лимит запросов GitHub. Повторите после указанного ниже времени сброса."
         }
         Text::UpdaterVerificationError => {
-            "Сборка не прошла проверку. Установленное приложение не заменено."
+            "Guild заблокировал установку. Проверьте обновления ещё раз."
         }
         Text::UpdaterStorageError => {
             "Не удалось подготовить файлы обновления. Проверьте свободное место и доступ к каталогам."

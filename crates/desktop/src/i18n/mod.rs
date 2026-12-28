@@ -564,10 +564,59 @@ labels! {
     UpdaterChannelHint,
     UpdaterDirectory,
     UpdaterDirectoryHint,
+    UpdaterLocalIntro,
+    UpdaterLocalHint,
+    UpdaterRun,
+    UpdaterCopy,
+    UpdaterPair,
+    UpdaterUnsafe,
+    UpdaterLocalChecking,
+    UpdaterLocalMissing,
+    UpdaterMissingHelp,
+    UpdaterLocalIncomplete,
+    UpdaterIncompleteHelp,
+    UpdaterLocalUnreadable,
+    UpdaterUnreadableHelp,
+    UpdaterLocalIncompatible,
+    UpdaterIncompatibleHelp,
+    UpdaterLocalInvalid,
+    UpdaterInvalidHelp,
+    UpdaterChanged,
+    UpdaterWait,
+    UpdaterRestoring,
+    UpdaterRestoreFailed,
+    UpdaterAvailable,
+    UpdaterAvailableHelp,
+    UpdaterPreparing,
+    UpdaterSignature,
+    UpdaterWaiting,
+    UpdaterDownloading,
+    UpdaterVerifyHelp,
+    UpdaterReady,
+    UpdaterReadyHelp,
+    UpdaterReadyLocal,
+    UpdaterUnsavedHelp,
+    UpdaterCheckCancelled,
+    UpdaterDownloadCancelled,
+    UpdaterInstallCancelled,
+    UpdaterCancelledHelp,
+    UpdaterCheckFailed,
+    UpdaterTimeout,
+    UpdaterInterrupted,
+    UpdaterVerifyFailed,
+    UpdaterInstallFailed,
+    UpdaterUnavailable,
+    UpdaterCurrent,
+    UpdaterStableHelp,
+    UpdaterLater,
+    UpdaterMissingChoice,
+    UpdaterHistoryHelp,
+    UpdaterReplacementHelp,
+    UpdaterRetryCheck,
+    UpdaterCheckAgain,
     UpdaterStatus,
     UpdaterStatusHint,
     UpdaterAbsolutePath,
-    UpdaterDefaultDirectory,
     UpdaterPublicHelp,
     UpdaterLoading,
     UpdaterSaving,
@@ -586,7 +635,6 @@ labels! {
     UpdaterInstalled,
     UpdaterCurrentVersion,
     UpdaterCandidate,
-    UpdaterLatest,
     UpdaterNoNewer,
     UpdaterDetails,
     UpdaterHistory,
@@ -2739,6 +2787,27 @@ impl Ui {
         }
     }
 
+    fn update_mib(self, bytes: u64) -> String {
+        let value = format!("{:.1}", bytes as f64 / 1_048_576.0);
+        match self.0 {
+            Language::English => value,
+            Language::Russian => value.replace('.', ","),
+        }
+    }
+    pub(crate) fn update_size(self, bytes: u64) -> String {
+        let unit = match self.0 {
+            Language::English => "MiB",
+            Language::Russian => "МиБ",
+        };
+        format!("{} {unit}", self.update_mib(bytes))
+    }
+    pub(crate) fn update_received(self, bytes: u64, total: u64) -> String {
+        let (received, total) = (self.update_mib(bytes), self.update_size(total));
+        match self.0 {
+            Language::English => format!("{received} of {total}"),
+            Language::Russian => format!("{received} из {total}"),
+        }
+    }
     /// Exact selected replacement, including its source and both named builds.
     pub fn update_replacement(self, installed: &str, candidate: &str, source: &str) -> String {
         match self.0 {

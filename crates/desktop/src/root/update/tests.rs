@@ -48,10 +48,42 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
     );
     cx.executor().allow_parking();
     let state = crate::paths::state_dir();
-    let mut made = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
+    let project = state.join("fresh-project");
+    std::fs::create_dir(&project).unwrap();
+    let mut tab = None;
+    let (_, tab_cx) = cx.add_window_view(|window, cx| {
         crate::editor::init(cx);
         crate::actions::install(cx);
+        let entity = cx.new(|cx| {
+            let mut root = Root::diagnostic(Default::default(), state.clone(), cx);
+            root.isolated_render = true;
+            root.enable_updater().unwrap();
+            root.active_project = Some(root.desk.add_project(&project));
+            root.open_settings_at(crate::view::settings::Section::Updates, cx);
+            root
+        });
+        tab = Some(entity.clone());
+        gpui_component::Root::new(entity, window, cx)
+    });
+    let tab = tab.unwrap();
+    settled(&tab, tab_cx);
+    tab_cx.simulate_resize(gpui::size(gpui::px(940.), gpui::px(660.)));
+    tab_cx.run_until_parked();
+    assert_eq!(
+        tab.read_with(tab_cx, |root, _| root.update_preferences()),
+        Preferences {
+            source: Source::Remote,
+            channel: Channel::Nightly,
+            local_directory: None
+        }
+    );
+    assert!(tab_cx.debug_bounds("setting-update-source").is_some());
+    assert!(tab_cx.debug_bounds("setting-update-channel").is_some());
+    assert!(tab_cx.debug_bounds("update-directory-field").is_none());
+    let finish = tab.update(tab_cx, |root, cx| root.finish_update(cx));
+    tab_cx.foreground_executor().block_test(finish);
+    let mut made = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
         let root = cx.new(|cx| {
             let mut root = Root::diagnostic(Default::default(), state.clone(), cx);
             root.isolated_render = true;
@@ -282,7 +314,7 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             },
             cx,
         );
-        assert!(!root.update_no_newer());
+        assert!(!root.update.no_newer);
         root.settle_source_event(
             Event::Checked {
                 ticket: ticket.clone(),
@@ -338,7 +370,7 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         assert_eq!(status.target.action, Action::Install);
         root.clear_source_candidate();
     });
-    // The card discloses notes and source settings independently.
+    // The card discloses notes and technical details independently.
     root.update(cx, |root, cx| {
         let mut view = views[0].clone();
         view.notes = "### Added\n- A real added entry.\n### Fixed\n- A real fixed entry.".into();
@@ -364,7 +396,33 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("update-cancel").is_none());
     assert!(cx.debug_bounds("update-notes-toggle").is_some());
     assert!(cx.debug_bounds("update-notes-body").is_none());
-    assert!(cx.debug_bounds("setting-update-source").is_none());
+    assert!(cx.debug_bounds("setting-update-source").is_some());
+    assert!(cx.debug_bounds("setting-update-channel").is_some());
+    assert!(cx.debug_bounds("update-directory-field").is_none());
+    for bytes in [0, 24_900_000] {
+        root.update(cx, |root, cx| {
+            root.update.downloading = true;
+            root.update.progress = Some(crate::update::remote::Progress::Downloading {
+                bytes,
+                total: 38_904_951,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("update-cancel").is_some());
+        assert_eq!(cx.debug_bounds("update-track").is_some(), bytes > 0);
+        if bytes > 0 {
+            let track = cx.debug_bounds("update-track").unwrap();
+            let fill = cx.debug_bounds("update-fill").unwrap();
+            assert!((fill.size.width - track.size.width * 0.64).abs() < gpui::px(1.));
+        }
+    }
+    root.update(cx, |root, cx| {
+        root.update.downloading = false;
+        root.update.progress = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
     let target = cx.debug_bounds("update-notes-toggle").unwrap().center();
     cx.simulate_click(target, gpui::Modifiers::default());
     cx.run_until_parked();
@@ -378,7 +436,12 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("update-notes-content-Fixed").is_some());
     assert_eq!(notes_bounds, cx.debug_bounds("update-notes-body").unwrap());
     assert!(cx.debug_bounds("update-notes-content-Added").is_none());
-    assert!(cx.debug_bounds("setting-update-source").is_none());
+    assert!(cx.debug_bounds("setting-update-source").is_some());
+    root.update(cx, |root, cx| {
+        root.settings_scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    cx.run_until_parked();
     let target = cx.debug_bounds("update-details-toggle").unwrap().center();
     cx.simulate_click(target, gpui::Modifiers::default());
     cx.run_until_parked();
@@ -394,7 +457,11 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
     cx.run_until_parked();
     // A selected category absent in another release must not hide its real notes.
     root.update(cx, |root, cx| {
-        root.update.candidates[0].notes = "### Changed\n- A different real entry.".into();
+        let mut view = root.update.candidates[0].clone();
+        view.notes = "### Changed\n- A different real entry.".into();
+        root.update.candidates[0] = view.clone();
+        let ticket = root.update.ticket.clone().unwrap();
+        assert!(root.accept_source_view(&ticket, view));
         cx.notify();
     });
     let target = cx.debug_bounds("update-notes-toggle").unwrap().center();
@@ -693,13 +760,13 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             Channel::Nightly,
         ),
         (
-            "setting-update-source",
+            "setting-update-channel",
             "menu-item-1",
-            Source::Local,
-            Channel::Nightly,
+            Source::Remote,
+            Channel::Stable,
         ),
         (
-            "setting-update-channel",
+            "setting-update-source",
             "menu-item-1",
             Source::Local,
             Channel::Stable,
@@ -770,6 +837,18 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             });
         }
     }
+    assert!(cx.debug_bounds("setting-update-channel").is_none());
+    let copy = cx
+        .debug_bounds("update-stage-copy")
+        .expect("acknowledged Local command");
+    cx.simulate_click(copy.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            format!("just build-stage '{}'", directory.display())
+        )
+    });
     let bounds = cx
         .debug_bounds("update-directory-field")
         .expect("real shared directory input");
@@ -783,6 +862,7 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         desired,
         "invalid draft cannot change the persisted directory"
     );
+    assert!(cx.debug_bounds("update-stage-copy").is_none());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert_eq!(
@@ -809,7 +889,51 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         cx.debug_bounds("setting-update-source").is_some(),
         "tab host renders the same source control at a narrow width"
     );
-    assert!(cx.debug_bounds("setting-update-channel").is_some());
+    assert!(cx.debug_bounds("setting-update-channel").is_none());
+    let field = cx.debug_bounds("update-directory-field").unwrap();
+    cx.simulate_click(field.center(), Default::default());
+    cx.simulate_keystrokes("cmd-a backspace enter");
+    settled(&root, cx);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.update_preferences().local_directory),
+        None
+    );
+    let copy = cx.debug_bounds("update-stage-copy").unwrap();
+    cx.simulate_click(copy.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            format!("just build-stage '{}'", state.join("update").display())
+        )
+    });
+    let browse = cx.debug_bounds("update-directory-browse").unwrap();
+    cx.simulate_click(browse.center(), Default::default());
+    cx.run_until_parked();
+    let edited = state.join("сборка ' $HOME");
+    root.update(cx, |root, cx| {
+        let mut preferences = root.update_preferences();
+        preferences.local_directory = Some(edited.clone());
+        assert!(root.set_update_preferences(preferences, cx));
+        assert!(root.stage_command().is_none());
+    });
+    cx.simulate_path_prompt_response(|_| Some(vec![state.join("obsolete")]));
+    cx.run_until_parked();
+    settled(&root, cx);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.update_preferences().local_directory),
+        Some(edited)
+    );
+    let browse = cx.debug_bounds("update-directory-browse").unwrap();
+    cx.simulate_click(browse.center(), Default::default());
+    cx.run_until_parked();
+    cx.simulate_path_prompt_response(|_| Some(vec![directory.clone()]));
+    cx.run_until_parked();
+    settled(&root, cx);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.update_preferences()),
+        desired
+    );
     root.update(cx, |root, _| {
         root.settings.language = guild_session::Language::English
     });
@@ -1011,6 +1135,8 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+        let ticket = root.update.ticket.clone().unwrap();
+        assert!(root.accept_source_view(&ticket, root.update.candidates[0].clone()));
         root.update.greeting = Some(crate::update::Greeting {
             version: "nightly-2026-11-01".into(),
             since: Some("nightly-2026-10-29".into()),
@@ -1161,6 +1287,8 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
     root.update(cx, |root, cx| {
         root.update.candidates[0].notes =
             "Свободный исходный текст.\nБез придуманных разделов.".into();
+        let ticket = root.update.ticket.clone().unwrap();
+        assert!(root.accept_source_view(&ticket, root.update.candidates[0].clone()));
         cx.notify();
     });
     cx.run_until_parked();
@@ -1170,12 +1298,16 @@ fn cohesive_release_notes(root: &Entity<Root>, cx: &mut VisualTestContext) {
     assert!(cx.debug_bounds("update-notes-raw").is_some());
     root.update(cx, |root, cx| {
         root.update.candidates[0].notes.clear();
+        let ticket = root.update.ticket.clone().unwrap();
+        assert!(root.accept_source_view(&ticket, root.update.candidates[0].clone()));
         cx.notify();
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("update-notes-toggle").is_none());
     root.update(cx, |root, cx| {
         root.update.candidates[0].notes = rich;
+        let ticket = root.update.ticket.clone().unwrap();
+        assert!(root.accept_source_view(&ticket, root.update.candidates[0].clone()));
         cx.notify();
     });
     cx.run_until_parked();

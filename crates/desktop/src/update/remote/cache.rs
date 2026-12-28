@@ -169,6 +169,7 @@ impl Provider {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&scope)
             .map_err(|_| Error::Storage)?;
+        progress(Progress::Restoring);
         bundle::copy_archive(
             &saved.join("archive.zip"),
             &directory.path().join("archive.zip"),
@@ -178,7 +179,6 @@ impl Provider {
         .map_err(|_| cancelled_or(cancel, Error::Verification))?;
         // No cached extracted app is trusted or reused. Only the authenticated
         // archive is re-extracted into this worker's fresh owned directory.
-        progress(Progress::Verifying);
         self.finish_download(candidate, directory, signature, cancel)
             .map(Some)
     }

@@ -717,16 +717,23 @@ impl Actor {
         let acquired = match restored {
             Ok(Some(acquired)) => acquired,
             Err(remote::Error::Cancelled) => return Err(Failure::Cancelled),
-            _ => provider
-                .download(&candidate, &self.config.work, cancel, &mut |event| {
-                    self.stage = match event {
-                        remote::Progress::Verifying => Stage::Verify,
-                        remote::Progress::Downloading { bytes: 0, .. } => Stage::PrepareDownload,
-                        remote::Progress::Downloading { .. } => Stage::Transfer,
-                    };
-                    progress(shared, &ticket, event)
-                })
-                .map_err(remote_failure)?,
+            _ => {
+                progress(shared, &ticket, remote::Progress::Preparing);
+                provider
+                    .download(&candidate, &self.config.work, cancel, &mut |event| {
+                        self.stage = match event {
+                            remote::Progress::Verifying => Stage::Verify,
+                            remote::Progress::Preparing
+                            | remote::Progress::Restoring
+                            | remote::Progress::Downloading { bytes: 0, .. } => {
+                                Stage::PrepareDownload
+                            }
+                            remote::Progress::Downloading { .. } => Stage::Transfer,
+                        };
+                        progress(shared, &ticket, event)
+                    })
+                    .map_err(remote_failure)?
+            }
         };
         check_cancel(cancel)?;
         let input = preparation::Candidate::remote(acquired).map_err(preparation_failure)?;

@@ -319,10 +319,18 @@ fn ready_cache_rechecks_signed_bytes_and_scope_after_restart_and_rejects_late_pu
     drop(acquired);
     // New provider instance has neither the prior download nor a network endpoint.
     let restarted = Provider::new("owner/guild", fixture.keys.clone()).unwrap();
+    let mut restoring = Vec::new();
     let restored = restarted
-        .restore(&candidate, &root, &cancel, &mut |_| {})
+        .restore(&candidate, &root, &cancel, &mut |event| {
+            restoring.push(event)
+        })
         .unwrap()
         .unwrap();
+    assert_eq!(
+        restoring,
+        [Progress::Restoring],
+        "restore must not announce completion of a new download"
+    );
     assert_eq!(
         guild_session::update::bundle::info(restored.bundle()).unwrap(),
         fixture.manifest.build

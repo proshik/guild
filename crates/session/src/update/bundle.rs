@@ -303,6 +303,37 @@ pub fn validate(
     expected: Option<&BuildInfo>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    validate_for_update(app, expected, cancel).map_err(|error| match error {
+        ValidationError::Incompatible(reason) => reason.into(),
+        ValidationError::Invalid(reason) => reason,
+    })
+}
+
+/// Only a proven platform mismatch warrants suggesting a different Mac or OS.
+#[derive(Debug)]
+pub enum ValidationError {
+    /// The executable architecture or minimum macOS excludes this machine.
+    Incompatible(&'static str),
+    /// Validation could not establish a usable, intact bundle.
+    Invalid(String),
+}
+impl From<String> for ValidationError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+impl From<&str> for ValidationError {
+    fn from(reason: &str) -> Self {
+        Self::Invalid(reason.into())
+    }
+}
+
+/// Run the same checks as [`validate`], preserving platform mismatch evidence for the updater.
+pub fn validate_for_update(
+    app: &Path,
+    expected: Option<&BuildInfo>,
+    cancel: &AtomicBool,
+) -> Result<(), ValidationError> {
     expanded_size(app, cancel)?;
     let root = app
         .canonicalize()
@@ -356,7 +387,9 @@ pub fn validate(
     if parse(minimum).ok_or("invalid minimum macOS")?
         > parse(&String::from_utf8_lossy(&current)).ok_or("unknown current macOS")?
     {
-        return Err("update requires a newer macOS version".into());
+        return Err(ValidationError::Incompatible(
+            "update requires a newer macOS version",
+        ));
     }
     let server = declared_sibling(app, SERVER_MARKER, SERVER_EXECUTABLE)?;
     let menu = declared_sibling(app, MENU_MARKER, MENU_EXECUTABLE)?;
@@ -469,6 +502,23 @@ pub fn copy(source: &Path, target: &Path, cancel: &AtomicBool) -> Result<(), Str
     )
     .map(|_| ())
 }
+/// Check the producer's location policy without creating the directory or taking a lock.
+pub fn staging_ancestor(destination: &Path) -> Result<Option<PathBuf>, String> {
+    let existing = destination
+        .ancestors()
+        .find(|p| p.exists())
+        .and_then(|p| p.canonicalize().ok());
+    if destination
+        .components()
+        .any(|p| p.as_os_str() == "Applications")
+        || existing
+            .as_ref()
+            .is_some_and(|p| p.components().any(|c| c.as_os_str() == "Applications"))
+    {
+        return Err("choose a staging directory outside Applications".into());
+    }
+    Ok(existing)
+}
 /// Publish a completed build under the one canonical-directory producer lock.
 pub fn stage(source: &Path, destination: &Path, cancel: &AtomicBool) -> Result<BuildInfo, String> {
     let mut publication = Publication::prepare(source, destination, cancel)?;
@@ -487,17 +537,7 @@ struct Publication {
 }
 impl Publication {
     fn prepare(source: &Path, destination: &Path, cancel: &AtomicBool) -> Result<Self, String> {
-        let existing = destination
-            .ancestors()
-            .find(|p| p.exists())
-            .and_then(|p| p.canonicalize().ok());
-        if destination
-            .components()
-            .any(|p| p.as_os_str() == "Applications")
-            || existing.is_some_and(|p| p.components().any(|c| c.as_os_str() == "Applications"))
-        {
-            return Err("choose a staging directory outside Applications".into());
-        }
+        staging_ancestor(destination)?;
         let lock = FileLock::acquire(destination, ".guild-stage.lock", Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
         let destination = destination

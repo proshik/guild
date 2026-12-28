@@ -21,6 +21,9 @@ pub(crate) struct Draft {
     picker: Option<gpui::Task<()>>,
 }
 impl Draft {
+    pub(crate) fn editing_directory(&self) -> bool {
+        self.directory.is_some() || self.invalid
+    }
     pub(crate) fn holds_focus(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
         self.focus
             .get()

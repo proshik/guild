@@ -114,6 +114,37 @@ impl Root {
     pub(crate) fn updater_default_directory(&self) -> PathBuf {
         self.update.state.join("update")
     }
+    pub(crate) fn probe_stage_command(&mut self, copy: bool, cx: &mut Context<Self>) {
+        if self.update_preferences().source != Source::Local || !self.update_ready_to_check() {
+            return;
+        }
+        let epoch = self.update_source_epoch();
+        let directory = self
+            .update_preferences()
+            .local_directory
+            .unwrap_or_else(|| self.updater_default_directory());
+        let bundle = self.update.bundle.clone();
+        let probe = cx
+            .background_executor()
+            .spawn(async move { crate::update::staging::command(&directory, bundle.as_deref()) });
+        self.update.stage_probe = Some(cx.spawn(async move |root, cx| {
+            let result = probe.await;
+            let _ = root.update(cx, |root, cx| {
+                if root.update_source_epoch() != epoch || !root.update_ready_to_check() {
+                    return;
+                }
+                if copy
+                    && let Some(command) = result.as_ref()
+                    && root.update.stage_command.as_ref() == Some(command)
+                    && !root.update_settings.editing_directory()
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.clone()));
+                }
+                root.update.stage_command = result;
+                cx.notify();
+            });
+        }));
+    }
     /// Saving coalesces edits; uncertain preference recovery and committed swaps freeze controls.
     pub fn update_source_editable(&self) -> bool {
         !self.update.stopped
@@ -167,6 +198,8 @@ impl Root {
         self.update.inspecting = false;
         self.update.displayed_preferences = value;
         self.update.manual_choice = None;
+        self.update.stage_command = None;
+        self.update.stage_probe = None;
         if let Some(runtime) = &self.update.runtime {
             runtime.clear();
         }
@@ -380,6 +413,7 @@ impl Root {
         self.update.ticket = Some(ticket);
         self.update.stage = Stage::Check;
         self.update.explicit = explicit;
+        self.probe_stage_command(false, cx);
         self.update.checking = true;
         self.update.looked = Some(Instant::now());
         cx.notify();

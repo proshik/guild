@@ -33,6 +33,7 @@ pub(crate) mod presentation;
 pub mod remote;
 pub mod runtime;
 pub mod selection;
+pub(crate) mod staging;
 pub mod swap;
 
 /// What a bundle says about itself, for About and the Update button: which

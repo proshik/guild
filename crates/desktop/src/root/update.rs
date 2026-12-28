@@ -48,6 +48,8 @@ pub(crate) struct Update {
     preference_work: Option<gpui::Task<crate::update::selection::Answer>>,
     runtime: Option<crate::update::runtime::Runtime>,
     state: PathBuf,
+    stage_probe: Option<gpui::Task<()>>,
+    stage_command: Option<String>,
     displayed_preferences: guild_session::update::Preferences,
     running_info: Option<guild_session::update::BuildInfo>,
     warning: Option<crate::update::remote::Error>,
@@ -119,6 +121,8 @@ impl Update {
             preference_work: None,
             runtime: None,
             state: crate::paths::state_dir(),
+            stage_probe: None,
+            stage_command: None,
             displayed_preferences: Default::default(),
             running_info: None,
             warning: None,
@@ -230,6 +234,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
         self.update.stopped = true;
+        self.update.stage_probe = None;
         self.update.startup = None;
         let task = self.update.acknowledging.take();
         if let Some(task) = &task {

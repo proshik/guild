@@ -17,6 +17,14 @@ use std::{
 pub enum Failure {
     /// Not a completed valid compatible Guild payload.
     Invalid,
+    /// Neither a staged application nor its completion marker exists.
+    Missing,
+    /// Only part of a modern publication is present.
+    Incomplete,
+    /// The selected folder could not be inspected.
+    Unreadable,
+    /// The minimum OS or executable architecture excludes this Mac.
+    Incompatible,
     /// The selected artifact changed before its final copy could be validated.
     Changed,
     /// Work was cancelled.
@@ -63,15 +71,7 @@ impl Candidate {
             return Err(Failure::Invalid);
         }
         let source = directory.join("Guild.app");
-        regular_app(&source)?;
-        let resources = source.join("Contents/Resources");
-        let info = if present(&directory.join("guild-local-ready.json"))?
-            || present(&resources.join("build-info.json"))?
-        {
-            Some(bundle::local(directory).map_err(|_| Failure::Invalid)?.1)
-        } else {
-            None
-        };
+        let info = local_info(directory, &source)?;
         let build = Build::of_bundle(&source).ok_or(Failure::Invalid)?;
         if info.is_none()
             && !build
@@ -82,8 +82,15 @@ impl Candidate {
             return Err(Failure::Invalid);
         }
         let seal = bundle::seal(&source, cancel).map_err(|_| classify(cancel, Failure::Invalid))?;
-        bundle::validate(&source, info.as_ref(), cancel)
-            .map_err(|_| classify(cancel, Failure::Invalid))?;
+        bundle::validate_for_update(&source, info.as_ref(), cancel).map_err(|reason| {
+            classify(
+                cancel,
+                match reason {
+                    bundle::ValidationError::Incompatible(_) => Failure::Incompatible,
+                    bundle::ValidationError::Invalid(_) => Failure::Invalid,
+                },
+            )
+        })?;
         if bundle::seal(&source, cancel).map_err(|_| classify(cancel, Failure::Invalid))? != seal {
             return Err(Failure::Changed);
         }
@@ -160,18 +167,10 @@ impl Candidate {
         if self.source != directory.join("Guild.app") {
             return Ok(false);
         }
-        regular_app(&self.source)?;
-        if let Some(expected) = &self.snapshot.info {
-            let (_, actual) = bundle::local(directory).map_err(|_| Failure::Invalid)?;
-            Ok(&actual == expected)
-        } else {
-            if present(&directory.join("guild-local-ready.json"))?
-                || present(&self.source.join("Contents/Resources/build-info.json"))?
-            {
-                return Ok(false);
-            }
-            Ok(Build::of_bundle(&self.source).as_ref() == Some(&self.snapshot.build))
-        }
+        let actual = local_info(directory, &self.source)?;
+        Ok(actual == self.snapshot.info
+            && (actual.is_some()
+                || Build::of_bundle(&self.source).as_ref() == Some(&self.snapshot.build)))
     }
     /// Make and validate the same final copy for both sources. Never touches the
     /// installed app. The runtime must recheck its ticket after this returns.
@@ -260,11 +259,30 @@ impl Prepared {
         &self.snapshot.identity
     }
 }
+fn local_info(directory: &Path, app: &Path) -> Result<Option<BuildInfo>, Failure> {
+    let marker = present(&directory.join("guild-local-ready.json"))?;
+    if !present(app)? {
+        return Err(if marker {
+            Failure::Incomplete
+        } else {
+            Failure::Missing
+        });
+    }
+    regular_app(app)?;
+    let embedded = present(&app.join("Contents/Resources/build-info.json"))?;
+    match (marker, embedded) {
+        (false, false) => Ok(None),
+        (true, true) => bundle::local(directory)
+            .map(|(_, info)| Some(info))
+            .map_err(|_| Failure::Invalid),
+        _ => Err(Failure::Incomplete),
+    }
+}
 fn present(path: &Path) -> Result<bool, Failure> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(Failure::Invalid),
+        Err(_) => Err(Failure::Unreadable),
     }
 }
 fn regular_app(app: &Path) -> Result<(), Failure> {

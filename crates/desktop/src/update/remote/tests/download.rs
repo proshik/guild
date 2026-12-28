@@ -496,6 +496,33 @@ fn local_and_remote_use_the_same_final_copy_and_reject_a_replaced_local_artifact
     ));
 }
 #[test]
+fn empty_local_folder_and_incomplete_publication_have_different_remedies() {
+    use crate::update::preparation::Candidate;
+    let root = tempfile::tempdir().unwrap();
+    let preferences = update::Preferences {
+        source: update::Source::Local,
+        ..Default::default()
+    };
+    let error = || {
+        Candidate::local(&preferences, root.path(), &AtomicBool::new(false))
+            .err()
+            .unwrap()
+    };
+    std::fs::create_dir(root.path().join("cache")).unwrap();
+    let absent = error();
+    std::fs::write(root.path().join("guild-local-ready.json"), "{}").unwrap();
+    use crate::update::preparation::Failure;
+    assert_eq!(absent, Failure::Missing);
+    assert_eq!(error(), Failure::Incomplete);
+    let file = root.path().join("not-a-directory");
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(
+        Candidate::local(&preferences, &file, &AtomicBool::new(false)).err(),
+        Some(Failure::Unreadable)
+    );
+}
+
+#[test]
 fn untagged_local_requires_completion_and_legacy_nightly_is_an_explicit_distinct_artifact() {
     use crate::update::preparation::{Candidate as PreparedCandidate, Failure};
     use guild_session::update::{Preferences, Source, bundle};
@@ -512,7 +539,7 @@ fn untagged_local_requires_completion_and_legacy_nightly_is_an_explicit_distinct
     let cancel = AtomicBool::new(false);
     assert!(matches!(
         PreparedCandidate::local(&preferences, Path::new("/unused"), &cancel),
-        Err(Failure::Invalid)
+        Err(Failure::Incomplete)
     ));
     // Legacy compatibility has no invented embedded UUID or timestamp-based order.
     std::fs::remove_file(resources.join("build-info.json")).unwrap();
@@ -640,11 +667,13 @@ fn local_completion_marker_does_not_bypass_native_compatibility_or_seal_validati
             local_directory: Some(stage),
             ..Preferences::default()
         };
-        assert!(
-            matches!(
-                PreparedCandidate::local(&preferences, Path::new("/unused"), &cancel),
-                Err(Failure::Invalid)
-            ),
+        let expected = match invalid {
+            "minimum-os" | "cli-architecture" => Failure::Incompatible,
+            _ => Failure::Invalid,
+        };
+        assert_eq!(
+            PreparedCandidate::local(&preferences, Path::new("/unused"), &cancel).err(),
+            Some(expected),
             "{invalid}"
         );
     }

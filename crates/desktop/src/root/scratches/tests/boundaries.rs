@@ -223,7 +223,7 @@ fn scratch_menu_from_local_diff_pointer(cx: &mut TestAppContext) {
     let (root, cx) = window(cx, dir.path());
     cx.simulate_keystrokes("ctrl-cmd-n");
     cx.run_until_parked();
-    cx.simulate_keystrokes("l e f t cmd-alt-shift-n");
+    cx.simulate_keystrokes("l e f t cmd-shift-n");
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();

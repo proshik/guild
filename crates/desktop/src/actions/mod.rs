@@ -515,8 +515,8 @@ fn defaults() -> Vec<(&'static str, keymap::Named)> {
         // after trying the window: the area deeds are one family.
         ("ctrl-cmd-shift-w", Named::CloseArea),
         ("cmd-o", Named::OpenSelectedApp),
-        ("cmd-shift-n", Named::NewProject),
-        ("cmd-alt-shift-n", Named::NewScratchFile),
+        ("cmd-alt-shift-n", Named::NewProject),
+        ("cmd-shift-n", Named::NewScratchFile),
         ("ctrl-cmd-n", Named::QuickNote),
         // The approved Open In pair; AddProject and GoToFile remain remappable.
         ("cmd-shift-o", Named::SelectOpenApp),
@@ -1132,15 +1132,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_overrides_can_take_the_search_default_strokes() {
+    fn explicit_overrides_can_take_search_and_scratch_default_strokes() {
         use keymap::Named;
         let bindings = effective_with(std::collections::BTreeMap::from([
+            (Named::NewProject, "cmd-shift-n".into()),
             (Named::Run, "cmd-shift-f".into()),
             (Named::FindInFiles, "alt-f".into()),
             (Named::ReloadFile, "cmd-shift-r".into()),
         ]));
         let keymap = gpui::Keymap::new(ordered(bindings, &[]));
         for (stroke, action) in [
+            ("cmd-shift-n", Named::NewProject),
             ("cmd-shift-f", Named::Run),
             ("cmd-shift-r", Named::ReloadFile),
             ("alt-f", Named::FindInFiles),
@@ -1209,7 +1211,11 @@ mod tests {
             if line.starts_with('#') || line.is_empty() {
                 continue;
             }
-            let (stroke, action) = line.split_once('\t').expect("stroke and action");
+            let (stroke, action) = match line.split_once('\t').expect("stroke and action") {
+                // New Scratch File took the original New Project shortcut.
+                ("cmd-shift-n", "NewProject") => ("cmd-alt-shift-n", "NewProject"),
+                binding => binding,
+            };
             assert!(
                 current
                     .iter()
@@ -1731,6 +1737,9 @@ mod tests {
         let keymap = gpui::Keymap::new(ordered(defaults_as_effective(), &[]));
         for (key, action) in [
             ("cmd-o", keymap::Named::OpenSelectedApp),
+            ("cmd-shift-n", keymap::Named::NewScratchFile),
+            ("cmd-alt-shift-n", keymap::Named::NewProject),
+            ("ctrl-cmd-n", keymap::Named::QuickNote),
             ("cmd-shift-o", keymap::Named::SelectOpenApp),
             ("cmd-k", keymap::Named::ShowCommitPanel),
             ("cmd-3", keymap::Named::ShowFindPanel),

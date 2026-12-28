@@ -50,14 +50,14 @@ fn scratch_shortcuts_create_once_and_restore_editor_focus(cx: &mut TestAppContex
         cx.notify();
         r.active_project.take()
     });
-    cx.simulate_keystrokes("cmd-alt-shift-n ctrl-cmd-n");
+    cx.simulate_keystrokes("cmd-shift-n ctrl-cmd-n");
     assert!(root.read_with(cx, |r, _| r.picker.is_none() && r.tabs.is_empty()));
     root.update(cx, |r, cx| {
         r.active_project = project;
         cx.notify()
     });
     cx.run_until_parked();
-    cx.simulate_keystrokes("cmd-alt-shift-n");
+    cx.simulate_keystrokes("cmd-shift-n");
     assert_eq!(
         root.read_with(cx, |r, _| r.picker_lit().len()),
         crate::highlight::Language::ALL.len() + 1
@@ -74,7 +74,7 @@ fn scratch_shortcuts_create_once_and_restore_editor_focus(cx: &mut TestAppContex
     });
     cx.simulate_keystrokes("escape");
     assert!(root.read_with(cx, |r, _| r.tabs.is_empty()));
-    cx.simulate_keystrokes("cmd-alt-shift-n j s o n enter");
+    cx.simulate_keystrokes("cmd-shift-n j s o n enter");
     cx.run_until_parked();
     let id = root.update(cx, |r, cx| {
         let Some(crate::Body::Scratch { id, tab }) = r.active_body() else {
@@ -129,7 +129,7 @@ fn scratch_shortcuts_create_once_and_restore_editor_focus(cx: &mut TestAppContex
         assert_eq!(views[0], views[1]);
         assert_eq!(views[1].read(cx).scratch_text(cx), "hi");
     });
-    cx.simulate_keystrokes("cmd-alt-shift-n j s o n enter");
+    cx.simulate_keystrokes("cmd-shift-n j s o n enter");
     cx.run_until_parked();
     let path = root.read_with(cx, |r, _| {
         let Some(crate::Body::Scratch { id, .. }) = r.active_body() else {
@@ -147,7 +147,7 @@ fn scratch_shortcuts_create_once_and_restore_editor_focus(cx: &mut TestAppContex
     )
     .unwrap();
     assert_eq!(catalog["open"].as_array().unwrap().len(), 2);
-    cx.simulate_keystrokes("cmd-alt-shift-n enter");
+    cx.simulate_keystrokes("cmd-shift-n enter");
     cx.run_until_parked();
     let cleared = root.read_with(cx, |r, _| {
         let Some(crate::Body::Scratch { id, .. }) = r.active_body() else {
@@ -329,7 +329,7 @@ fn scratch_organise_and_search_live_text(cx: &mut TestAppContext) {
     let (root, cx) = window(cx, fixture.path());
 
     let state = crate::paths::state_dir();
-    cx.simulate_keystrokes("cmd-alt-shift-n j s o n enter");
+    cx.simulate_keystrokes("cmd-shift-n j s o n enter");
     cx.run_until_parked();
     let id = root.read_with(cx, |r, _| match r.active_body().unwrap() {
         crate::Body::Scratch { id, .. } => *id,
@@ -441,7 +441,7 @@ fn scratch_selection_comes_from_the_focused_terminal_not_the_editor(cx: &mut Tes
         std::thread::yield_now();
     }
     cx.update(|w, cx| w.focus(&terminal.read(cx).focus_handle(cx), cx));
-    cx.simulate_keystrokes("cmd-alt-shift-n j s o n escape");
+    cx.simulate_keystrokes("cmd-shift-n j s o n escape");
     cx.run_until_parked();
     cx.update(|w, cx| assert!(terminal.read(cx).focus_handle(cx).is_focused(w)));
     terminal.update(cx, |v, cx| v.select_all(cx));
@@ -768,7 +768,7 @@ fn scratch_modal_blocks_destructive_shortcuts_and_quit_refuses_unsafe_storage(
     cx.run_until_parked();
     cx.simulate_keystrokes("x cmd-s");
     cx.run_until_parked();
-    cx.simulate_keystrokes("cmd-alt-shift-n cmd-w");
+    cx.simulate_keystrokes("cmd-shift-n cmd-w");
     cx.run_until_parked();
     assert_eq!(root.read_with(cx, |r, _| r.tabs.len()), 1);
     if root.read_with(cx, |r, _| r.picker.is_some()) {

@@ -13,7 +13,7 @@ use crate::picker::Lit;
 /// `main` beats `master` where a repository has both, which is what one
 /// mid-rename looks like: one of them has to be first, and the newer word
 /// is the one people are moving to.
-const DEFAULT_BRANCH: [&str; 2] = ["main", "master"];
+pub(crate) const DEFAULT_BRANCH: [&str; 2] = ["main", "master"];
 
 /// The order the lists are drawn in: the default branch, then git's.
 ///

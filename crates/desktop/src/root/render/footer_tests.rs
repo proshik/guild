@@ -3030,6 +3030,52 @@ fn update_branch_fixture(
     (project_dir, root.unwrap(), cx)
 }
 
+#[gpui::test]
+#[ignore = "run through isolated_fixed_footer_regressions"]
+fn fixed_update_confirmation_survives_an_unrelated_ref_change(cx: &mut TestAppContext) {
+    assert_eq!(std::env::var("GUILD_FOOTER_TEST").as_deref(), Ok("1"));
+    let (project_dir, root, cx) = update_branch_fixture(cx);
+    let snapshot = crate::git::branch_update::Snapshot::read(project_dir.path()).unwrap();
+    root.update(cx, |r, _| {
+        r.update_sources
+            .insert(r.active_project.unwrap(), Ok(snapshot));
+    });
+    let update = cx.debug_bounds("update-branch").unwrap();
+    cx.simulate_click(update.center(), Default::default());
+    let row = cx.debug_bounds("update-source-1").unwrap();
+    cx.simulate_click(row.center(), Default::default());
+    assert!(cx.has_pending_prompt());
+    crate::git::run(project_dir.path(), &["branch", "unrelated"]).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !root.update(cx, |r, cx| {
+        r.poll_git(cx);
+        r.git_status.contains_key(&r.active_project.unwrap())
+    }) {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.simulate_prompt_answer("Update");
+    cx.run_until_parked();
+    assert!(
+        root.read_with(cx, |r, _| r
+            .updating_branches
+            .contains_key(&r.active_project.unwrap())),
+        "confirmation discarded the unchanged source"
+    );
+    while root.update(cx, |r, cx| {
+        r.poll_git(cx);
+        !r.updating_branches.is_empty()
+    }) {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(root.read_with(cx, |r, _| {
+        r.consoles[&r.active_project.unwrap()]
+            .lines()
+            .any(|line| line.argv.iter().any(|a| a == "merge") && !line.failed)
+    }));
+}
+
 /// A click on ↓ opens the compact source popup under it and updates
 /// nothing; a source taken there is confirmed in a sheet, and only
 /// **Update** remembers it — Cancel leaves the choice as it was.

@@ -26,6 +26,105 @@ struct ProcessSnapshot {
 impl guild_session::store::Normalise for ProcessSnapshot {}
 
 #[test]
+fn queued_encoding_does_not_run_on_the_submitting_thread() {
+    #[derive(Default, Clone, serde::Deserialize)]
+    struct Witness {
+        #[serde(skip)]
+        sender: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
+    }
+    impl guild_session::store::Normalise for Witness {}
+    impl serde::Serialize for Witness {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.sender
+                .as_ref()
+                .unwrap()
+                .send(std::thread::current().id())
+                .unwrap();
+            serializer.serialize_unit()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let path = dir.path().join("snapshot");
+    Store::new(path.clone())
+        .save_soon(&Witness {
+            sender: Some(sender),
+        })
+        .unwrap();
+    guild_session::flush();
+    assert_eq!(std::fs::read(path).unwrap(), b"null");
+    assert_ne!(receiver.try_recv().unwrap(), std::thread::current().id());
+}
+
+#[test]
+fn first_checkpoint_and_agent_changes_wait_for_disk_only_on_the_writer() {
+    use guild_session::{Runs, SessionRecord, persist};
+    use std::sync::{Arc, Mutex, mpsc};
+    #[derive(Clone, Default, serde::Deserialize)]
+    struct Gate {
+        #[serde(skip)]
+        release: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
+    }
+    impl guild_session::store::Normalise for Gate {}
+    impl serde::Serialize for Gate {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let _ = self
+                .release
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+            s.serialize_unit()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("workspace.json");
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut desk = Desk::default();
+    desk.normalise();
+    let workspace = desk.active_workspace();
+    let project = desk.open_in(workspace, &root);
+    persist::read_unread(&mut desk);
+    let session = desk.add_session(SessionRecord::new(
+        "fixture".into(),
+        (workspace, project),
+        root.clone(),
+        Runs::Shell,
+    ));
+    let (send, release) = mpsc::channel();
+    Store::new(dir.path().join("gate"))
+        .save_soon(&Gate {
+            release: Some(Arc::new(Mutex::new(release))),
+        })
+        .unwrap();
+    let mut checkpoint = persist::Checkpoint::default();
+    checkpoint.save(&mut desk, &global).unwrap();
+    desk.mark_turn(session);
+    checkpoint.save(&mut desk, &global).unwrap();
+    desk.look_at(Some(project), Some(session));
+    assert!(checkpoint.navigation(&mut desk, &global).unwrap());
+    assert!(
+        !root.join(".guild").exists(),
+        "checkout IO ran on the submitting thread"
+    );
+    drop(send);
+    guild_session::flush();
+    let restored = persist::load(&global);
+    assert_eq!(restored.active_session(), Some(session));
+    assert!(restored.session(session).unwrap().had_turn);
+    assert!(
+        Store::<Desk>::new(global)
+            .load()
+            .unwrap()
+            .sessions()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
 fn a_save_leaves_another_writers_scratch_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let foreign = dir.path().join("workspace.json.tmp");

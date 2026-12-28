@@ -105,6 +105,8 @@ impl Root {
         // Git first: its workers answer on this same clock, and so do
         // the diff tabs' threads.
         self.poll_git(cx);
+        self.request_branch(cx);
+        self.request_group_reads(cx);
         if self
             .review_activity
             .poll(|| self.terminal_jobs.receipt_snapshot())
@@ -220,6 +222,8 @@ impl Root {
         // The state writer's thread cannot show a notice; this loop asks
         // it, so a failing disk is still seen rather than only logged.
         if let Some((path, reason)) = guild_session::take_failure() {
+            self.checkpoint.invalidate();
+            self.saved_strips.get_mut().clear();
             let text = format!(
                 "{} ({}: {reason})",
                 self.ui().text(crate::i18n::Text::NoticeStateNotSaved),
@@ -269,14 +273,12 @@ impl Root {
             self.fail(text);
             cx.notify();
         }
-        self.poll_integrations(window, cx);
-        let projects: Vec<(ProjectId, PathBuf)> = self
+        let projects: HashMap<ProjectId, PathBuf> = self
             .desk
             .projects()
             .map(|project| (project.id, project.path.clone()))
             .collect();
-        self.watchers
-            .retain(|id, _| projects.iter().any(|(open, _)| open == id));
+        self.watchers.retain(|id, _| projects.contains_key(id));
         for (id, path) in &projects {
             if self.watchers.contains_key(id) {
                 continue;
@@ -287,11 +289,14 @@ impl Root {
             // A project group's folder is watched for its tree alone.
             let watcher = if self.desk.is_project_group_root(*id) {
                 Watcher::start_without_git(path)
-            } else {
+            } else if self.status_workers.contains_key(id) {
                 Watcher::start(path)
+            } else {
+                Watcher::before_git(path)
             };
             self.watchers.insert(*id, watcher);
         }
+        self.poll_integrations(window, cx);
 
         let mut batches: Vec<(ProjectId, Batch)> = Vec::new();
         for (id, watcher) in &self.watchers {
@@ -303,6 +308,19 @@ impl Root {
             return;
         }
         for (project, batch) in batches {
+            if self
+                .tree_probe
+                .as_ref()
+                .is_some_and(|(seat, _)| seat.project == project)
+                && (batch.rescan || !batch.directories().is_empty())
+            {
+                self.tree_probe = None;
+                self.tree_followed = None;
+                cx.notify();
+            }
+            if batch.git && self.active_project == Some(project) {
+                self.branch_read = None;
+            }
             self.apply_batch(project, &batch, window, cx);
             if !self.integrations.external() {
                 continue;
@@ -322,12 +340,24 @@ impl Root {
             // is a commit or a stage. One ask per batch, coalesced by
             // the worker. Only a batch that touched `.git` also asks
             // the log again — M8.3.2's decision 4.
-            self.ask_git(project, batch.git(), cx);
+            self.git_batch(project, &batch, cx);
             // A `justfile` or a `package.json` the agent in the next tab
             // rewrote declares different commands now.
             self.rediscover(project, &batch, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn git_batch(&mut self, project: ProjectId, batch: &Batch, cx: &mut Context<Self>) {
+        if batch.rediscover {
+            self.worktree_reads.rediscover(project);
+        }
+        if batch.topology {
+            self.worktree_reads.changed(project, true);
+        }
+        if batch.git || !batch.directories().is_empty() {
+            self.ask_git(project, batch.git, cx);
+        }
     }
 
     /// One batch: the tree re-reads what it had read of the directories
@@ -345,6 +375,12 @@ impl Root {
             .iter_mut()
             .filter_map(|(seat, state)| (seat.project == project).then_some(state))
         {
+            if batch.rescan {
+                let expanded: Vec<_> = state.tree.expanded().map(PathBuf::from).collect();
+                for dir in expanded {
+                    state.tree.refresh(&dir);
+                }
+            }
             for dir in batch.directories() {
                 state.tree.refresh(dir);
             }
@@ -376,7 +412,7 @@ impl Root {
                     origin: crate::Origin::Project,
                     tab,
                     ..
-                } if batch.files().contains(path) => Some(tab.clone()),
+                } if batch.rescan || batch.files().contains(path) => Some(tab.clone()),
                 _ => None,
             })
             .collect();

@@ -143,6 +143,7 @@ impl Root {
     /// which is every project at startup — `persist::load` did it there.
     pub(crate) fn adopt_project(&mut self, project: ProjectId) {
         if self.desk.sessions_of(project).next().is_some() {
+            guild_session::persist::read_project(&mut self.desk, project);
             return;
         }
         let Some(path) = self.desk.project(project).map(|p| p.path.clone()) else {
@@ -158,7 +159,8 @@ impl Root {
         }
         self.commands.insert(project, state.commands);
 
-        if state.sessions.is_empty() {
+        guild_session::persist::read_project(&mut self.desk, project);
+        if state.sessions.is_empty() || !self.desk.holders(project).is_empty() {
             return;
         }
 
@@ -199,7 +201,7 @@ impl Root {
         self.branch_read = None;
         // The active tab becomes one of this project's, not another's.
         self.come_back();
-        self.save();
+        self.save_front();
         cx.notify();
     }
 
@@ -446,6 +448,8 @@ impl Root {
             return;
         }
         self.restored_moved_seats.remove(&seat);
+        self.saved_strips.get_mut().remove(&seat);
+        self.prepared_seats.remove(&seat);
         let holders = self.desk.holders(project);
         let released = holders.len() <= 1;
         let path = self

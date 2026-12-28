@@ -9,7 +9,7 @@ use gpui::{App, Bounds, WindowBounds, WindowOptions, px, size};
 use guild_session::{Settings, Store};
 
 use guild_desktop::i18n::Ui;
-use guild_desktop::{Root, actions, load_desk, logging, menu, paths};
+use guild_desktop::{PreparedDesk, Root, actions, logging, menu, paths};
 
 fn main() -> anyhow::Result<()> {
     let private_args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -69,6 +69,8 @@ fn main() -> anyhow::Result<()> {
     // M5.11's decision 22.
     guild_session::login_path::start();
 
+    let writer = startup.writer_guard();
+    let recent = PreparedDesk::read();
     gpui_kit::application()
         .with_assets(guild_desktop::icons::Icons)
         .run(|cx: &mut App| {
@@ -113,10 +115,9 @@ fn main() -> anyhow::Result<()> {
             // the shortcuts it shows next to the items. The recent list comes
             // from the state file — Root has not been created yet, and an
             // empty "Open Recent" on every launch would be a lie.
-            let recent = load_desk();
             menu::install(
                 Ui(settings.language),
-                &recent.recent().collect::<Vec<_>>(),
+                &recent.desk.recent().collect::<Vec<_>>(),
                 cx,
             );
 
@@ -149,7 +150,7 @@ fn main() -> anyhow::Result<()> {
             // Before the window, so that the Quit handler below can hold it
             // as well as the window's own closure.
             let root = cx.new(|cx| {
-                let mut root = Root::new(cx);
+                let mut root = Root::start(settings.clone(), recent, cx);
                 root.set_sound_player(guild_desktop::system::play_sound);
                 root.set_update_startup(update_startup);
                 root.set_running_update_info(running_update_info);
@@ -297,5 +298,7 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
         });
 
+    guild_session::flush();
+    drop(writer);
     Ok(())
 }

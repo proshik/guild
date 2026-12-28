@@ -7,18 +7,25 @@ use guild_session::{
 };
 use std::collections::HashSet;
 impl Root {
-    pub(super) fn sync_terminal_visibility(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_terminal_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.settings.adaptive_terminal_refresh {
+            self.terminal_visibility.clear();
             return;
         }
         let visible = self.visible_terminal_ids();
+        let mut next = std::collections::HashMap::with_capacity(self.terminal_visibility.len());
         for view in self.terminals() {
             let shown = visible.contains(&view.entity_id());
+            next.insert(view.entity_id(), shown);
+            if self.terminal_visibility.get(&view.entity_id()) == Some(&shown) {
+                continue;
+            }
             view.update(cx, |tab, cx| {
                 tab.set_surface_visible(shown, window, cx);
                 tab.set_refresh_enabled(true, window, cx);
             });
         }
+        self.terminal_visibility = next;
     }
     fn visible_terminal_ids(&self) -> HashSet<gpui::EntityId> {
         let mut visible = HashSet::new();

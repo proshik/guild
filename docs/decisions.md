@@ -937,3 +937,42 @@ here; the comment beside the citation carries the rule it names.
       IDE change, or input to project indexing, language servers or agents.
       Save to Project publishes a new, independent file without replacing an
       existing one. It never changes the editor's source.
+
+63. **An open project is not a polling job.**
+    [GLD-113](../tasks/GLD-113-desktop-responsiveness.md#design) keeps Git,
+    workspace layout and persistence in Desktop in both runtime modes.
+    - No all-repository Git refresh on a clock, activation, navigation or a
+      single write. The status of a checkout and a repository's shared list
+      have different owners. Canonical common directories share enrichment
+      as well as the list. Fold ordinary invalidations into one follow-up;
+      revoke pre-write and replaced-worker replies. Confirm CLI results with
+      a fresh authoritative snapshot, including when its value did not change.
+      The existing checkout turn, hunk barrier, auto-update and forge guards
+      still apply. Never infer a safe write from an incomplete read.
+    - Budget cold work too. Read checkout identity with status, and enrich
+      shared rows with the default candidates and checked-out refs, not every
+      potential source of an Update. Only a fresh negative result on the first
+      publication for the same root may settle an opening auto-update. Never
+      use it for a later run or as permission to fetch, merge or move a ref.
+      A simple committed `main` checkout without remotes costs at most seven
+      Git reads before registration repairs. Switching to it adds none.
+    - Keep one serial lane per root on at most four Git executors, not a
+      thread per root. Reserve read capacity even if Git hooks stop making
+      progress. Permit at most three priority picks before the oldest eligible
+      lane. Bound reads, secondary work and native event queues; slice fallback
+      checks **inside** large repositories. Register and reconcile Git metadata
+      off the window thread. A displayed but unopened checkout still owns a
+      source of file and private-index changes. A missed event is not permission
+      to run Git over the desk on every tick.
+    - Render and warm navigation consume memory, not filesystem or process
+      results obtained synchronously. Keep lookup work indexed; update only
+      changed terminal visibility. The 8.33 ms target is an entire frame at
+      120 Hz. Report handler, synthetic draw and physical display timings
+      separately; measure cold visits and the tail, not just medians.
+    - The single Store writer owns encoding, checkpoint merge and atomic
+      publication. A queued value participates in read-back, error reporting,
+      path drains and quit immediately. Preserve unrelated layouts, unread
+      seats, removal exclusions, move receipts and global recovery records.
+      Never substitute a delayed full-desk save for a placement update or
+      assume GPUI's shutdown timeout will drain a backlog. Accept transcript
+      results only for the same view, session, runtime and offset.

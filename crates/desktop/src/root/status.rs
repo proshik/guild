@@ -870,7 +870,7 @@ impl Root {
         }
 
         if records_changed {
-            self.save();
+            self.write();
         }
         if changed {
             cx.notify();

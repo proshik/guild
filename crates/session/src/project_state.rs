@@ -1253,6 +1253,124 @@ fn buffered_move(path: &Path) -> Option<ProjectState> {
         .flatten()
 }
 
+pub(crate) struct LayoutChange {
+    pub workspace: crate::WorkspaceId,
+    first: crate::WorkspaceId,
+    areas: crate::SavedAreas,
+    expanded: Option<Vec<PathBuf>>,
+    origins: std::collections::BTreeMap<crate::workflow::RunId, SessionId>,
+    receipt: Option<uuid::Uuid>,
+}
+
+impl LayoutChange {
+    pub fn apply(&self, state: &mut ProjectState) {
+        crate::persist::resolve_receipt(self.receipt, state);
+        let expanded = self
+            .expanded
+            .clone()
+            .unwrap_or_else(|| state.seat(self.workspace, self.first).expanded);
+        state.set_seat(
+            self.workspace,
+            self.first,
+            SeatState::from_areas(self.areas.clone(), expanded),
+        );
+        state.process_origins.extend(&self.origins);
+        if !state.process_origins.is_empty() {
+            let mut open = HashSet::new();
+            for seat in state.seats.values() {
+                for strip in seat.areas_or_one().strips.values() {
+                    for tab in &strip.tabs {
+                        for (_, body) in tab.panes_or_one().bodies() {
+                            if let Shows::Process { run } = body {
+                                open.insert(*run);
+                            }
+                        }
+                    }
+                }
+            }
+            state.process_origins.retain(|run, _| open.contains(run));
+        }
+    }
+}
+
+/// Merge only a restored seat, never a whole checkout reconstructed from a strip.
+/// Returns false when this desk does not own the seat yet.
+pub fn save_layout(
+    desk: &crate::Desk,
+    seat: crate::Seat,
+    areas: crate::SavedAreas,
+    expanded: Option<Vec<PathBuf>>,
+    origins: std::collections::BTreeMap<crate::workflow::RunId, SessionId>,
+) -> Result<bool, StoreError> {
+    if !desk.loaded.contains(&seat) {
+        return Ok(false);
+    }
+    let Some(project) = desk.project(seat.project) else {
+        return Ok(false);
+    };
+    let root = &project.path;
+    let path = file(root);
+    let change = LayoutChange {
+        workspace: seat.workspace,
+        first: desk.workspaces().first().map_or(seat.workspace, |w| w.id),
+        areas,
+        expanded,
+        origins,
+        receipt: desk.seat_move_receipts.get(&seat.project).copied(),
+    };
+    if move_buffers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&path)
+    {
+        if let Some(mut state) = load_for_change(root) {
+            change.apply(&mut state);
+            return save(root, &state).map(|_| true);
+        }
+        return Ok(false);
+    }
+    let removing = removals().lock().unwrap_or_else(|e| e.into_inner());
+    if !removing.is_empty() && removing.contains(&removal_key(root)) {
+        return Err(removal_busy(root));
+    }
+    crate::store::patch(path, crate::store::Change::Layout(Box::new(change))).map(|_| true)
+}
+
+pub(crate) fn save_records(
+    root: &Path,
+    change: std::sync::Arc<crate::persist::Records>,
+) -> Result<(), StoreError> {
+    let path = file(root);
+    if move_buffers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&path)
+    {
+        // The move publishes its own snapshot and replays the latest desk at settlement.
+        return Ok(());
+    }
+    let removing = removals().lock().unwrap_or_else(|e| e.into_inner());
+    if !removing.is_empty() && removing.contains(&removal_key(root)) {
+        return Err(removal_busy(root));
+    }
+    crate::store::patch(path, crate::store::Change::Records(change))
+}
+
+pub(crate) fn prepare_layout(path: &Path) -> Result<(), StoreError> {
+    let project = path
+        .parent()
+        .and_then(Path::parent)
+        .expect("project state path");
+    if !project.is_dir() {
+        return Err(StoreError::Write {
+            path: path.into(),
+            source: std::io::Error::other("project folder is unavailable"),
+        });
+    }
+    ignore_itself(project);
+    Ok(())
+}
+
 /// Read what is known about a project.
 ///
 /// A directory that has gone — moved, deleted, on a disk nobody mounted —

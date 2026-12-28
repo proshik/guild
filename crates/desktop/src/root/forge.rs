@@ -190,12 +190,12 @@ impl Root {
     /// shown.
     fn forge_take_in_the_column(&mut self, now: Instant) {
         let workspace = self.desk.active_workspace();
-        let mut shown: Vec<PathBuf> = Vec::new();
+        let mut shown = std::collections::HashSet::new();
         for group in self.column_repositories_for(workspace) {
             let Some(repo) = group.repository.clone() else {
                 continue;
             };
-            let rows: Vec<PathBuf> = group
+            let rows: std::collections::HashSet<PathBuf> = group
                 .rows
                 .iter()
                 .filter_map(|row| self.column_row_path(row))
@@ -218,16 +218,12 @@ impl Root {
                 })
                 .collect();
             self.forge.model.inputs(&repo, candidates, now);
-            shown.push(repo);
+            shown.insert(repo);
         }
         // A repository that left the column is hidden and stops its
         // refresh; the job is kept until its thread ends, and none starts
         // beside it.
-        for gone in self
-            .forge
-            .model
-            .retain(|repo| shown.iter().any(|kept| kept == repo))
-        {
+        for gone in self.forge.model.retain(|repo| shown.contains(repo)) {
             if let Some(job) = self.forge.jobs.get(&gone) {
                 job.cancel.stop();
             }

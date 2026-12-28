@@ -27,6 +27,13 @@ use std::sync::OnceLock;
 use crate::actions::*;
 use gpui::prelude::*;
 
+#[derive(PartialEq)]
+pub(crate) struct SavedStrip {
+    state: guild_session::SeatState,
+    expanded_known: bool,
+    origins: std::collections::BTreeMap<guild_session::workflow::RunId, SessionId>,
+}
+
 /// The tabs that can come back: a file that is no longer on disk is
 /// dropped from the list and named, and the index of the one in front
 /// moves with the others — or goes, if it was the one dropped. A diff
@@ -739,20 +746,36 @@ impl Root {
         self.store_workspace_strips(workspace, None);
     }
 
+    pub(crate) fn store_front(&self) {
+        if let Some(seat) = self.active_seat() {
+            self.store_workspace_strips(seat.workspace, Some(seat.project));
+        }
+    }
+
     fn store_workspace_strips(
         &self,
         workspace: guild_session::WorkspaceId,
         only: Option<ProjectId>,
     ) {
-        let first = self.first_workspace();
-        for project in self.desk.projects_of(workspace) {
-            if only.is_some_and(|id| id != project.id) || !project.path.is_dir() {
+        let mut by_project = std::collections::HashMap::<ProjectId, Vec<&Tab>>::new();
+        for tab in self.tabs.iter().filter(|tab| {
+            tab.seat.workspace == workspace && only.is_none_or(|id| id == tab.seat.project)
+        }) {
+            by_project.entry(tab.seat.project).or_default().push(tab);
+        }
+        let Some(holder) = self.desk.workspace(workspace) else {
+            return;
+        };
+        let ids = only
+            .as_ref()
+            .map(std::slice::from_ref)
+            .unwrap_or(&holder.projects);
+        for &project in ids {
+            if only.is_some() && !holder.projects.contains(&project) {
                 continue;
             }
-            let seat = Seat {
-                workspace,
-                project: project.id,
-            };
+            let tabs = by_project.remove(&project).unwrap_or_default();
+            let seat = Seat { workspace, project };
             // A seat the stage never heard of has no tabs, and one area
             // is what it would be read back as.
             let areas = self
@@ -760,10 +783,8 @@ impl Root {
                 .areas(seat)
                 .cloned()
                 .unwrap_or_else(guild_session::Areas::one);
-            let mine: Vec<(TabId, guild_session::AreaId, OpenTab)> = self
-                .tabs
+            let mine: Vec<(TabId, guild_session::AreaId, OpenTab)> = tabs
                 .iter()
-                .filter(|tab| tab.seat == seat)
                 .filter_map(|tab| {
                     // Every pane, the division with its fractions, and
                     // the focus — M12.8. A pane that is not written down
@@ -830,53 +851,47 @@ impl Root {
                 *saved.strip_mut(area) = guild_session::AreaState { tabs, active };
             }
 
-            let mut state = guild_session::project_state::load(&project.path);
-            guild_session::persist::resolve_seat_move(&self.desk, &mut state);
-            let mut origins = state.process_origins.clone();
-            for (run, snapshot) in &self.processes.runs {
-                if !self
-                    .tabs
-                    .iter()
-                    .filter(|t| t.project == project.id)
-                    .flat_map(Tab::bodies)
-                    .any(|body| matches!(body, Body::Process {run: open} if open == run))
-                {
-                    continue;
-                }
-                if let Some(origin) = snapshot
-                    .value
-                    .as_ref()
-                    .and_then(|v| v["origin"]["session"].as_str())
-                    .and_then(|s| s.parse().ok())
-                    .or(snapshot.origin_hint)
-                {
-                    origins.insert(*run, origin);
-                }
-            }
-            let old = state.seat(workspace, first);
-            let new = guild_session::SeatState::from_areas(saved, old.expanded.clone());
-            // Placement hints belong only to open views, including saved seats
-            // not currently restored in this window. Runtime history is separate.
-            state.set_seat(workspace, first, new.clone());
-            let mut open = std::collections::HashSet::new();
-            for seat in state.seats.values() {
-                for strip in seat.areas_or_one().strips.values() {
-                    for tab in &strip.tabs {
-                        for (_, body) in tab.panes_or_one().bodies() {
-                            if let Shows::Process { run } = body {
-                                open.insert(*run);
-                            }
-                        }
-                    }
-                }
-            }
-            origins.retain(|run, _| open.contains(run));
-            if new == old && origins == state.process_origins {
+            let origins: std::collections::BTreeMap<_, _> = tabs
+                .iter()
+                .flat_map(|tab| tab.bodies())
+                .filter_map(|body| {
+                    let Body::Process { run } = body else {
+                        return None;
+                    };
+                    let snapshot = self.processes.runs.get(run)?;
+                    let origin = snapshot
+                        .value
+                        .as_ref()
+                        .and_then(|v| v["origin"]["session"].as_str())
+                        .and_then(|s| s.parse().ok())
+                        .or(snapshot.origin_hint)?;
+                    Some((*run, origin))
+                })
+                .collect();
+            let expanded: Option<Vec<PathBuf>> = self
+                .trees
+                .get(&seat)
+                .map(|state| state.tree.expanded().map(Path::to_path_buf).collect());
+            let strip = SavedStrip {
+                state: guild_session::SeatState::from_areas(
+                    saved.clone(),
+                    expanded.clone().unwrap_or_default(),
+                ),
+                expanded_known: expanded.is_some(),
+                origins: origins.clone(),
+            };
+            let mut cache = self.saved_strips.borrow_mut();
+            if cache.get(&seat) == Some(&strip) {
                 continue;
             }
-            state.process_origins = origins;
-            if let Err(err) = guild_session::project_state::save(&project.path, &state) {
-                tracing::warn!(project = %project.path.display(), %err, "the tabs were not saved");
+            match guild_session::project_state::save_layout(
+                &self.desk, seat, saved, expanded, origins,
+            ) {
+                Ok(true) => {
+                    cache.insert(seat, strip);
+                }
+                Ok(false) => {}
+                Err(err) => tracing::warn!(?project, %err, "the tabs were not saved"),
             }
         }
     }
@@ -894,11 +909,12 @@ impl Root {
     /// has its strip written first, as the restore would show it. And a
     /// file that cannot be read to build on (`load_for_change`) is left
     /// alone: the tab stays in memory, and the visit writes it.
-    pub(crate) fn store_behind(&self, seat: Seat, session: SessionId) {
+    pub(crate) fn store_behind(&mut self, seat: Seat, session: SessionId) {
         if self.restored_workspaces.contains(&seat.workspace) {
-            self.store_tabs_of(seat.workspace);
+            self.store_workspace_strips(seat.workspace, Some(seat.project));
             return;
         }
+        self.prepared_seats.remove(&seat);
         let shows = Shows::Session(session);
         self.change_behind(seat, |saved, old| {
             if saved
@@ -929,7 +945,7 @@ impl Root {
     /// `guild agent stop` — keeping every other tab, area and front. A
     /// restored workspace writes its seats from memory, which no longer has
     /// the tab.
-    pub(crate) fn forget_behind(&self, seat: Seat, session: SessionId) {
+    pub(crate) fn forget_behind(&mut self, seat: Seat, session: SessionId) {
         if seat.workspace == self.active_workspace {
             return;
         }
@@ -939,6 +955,7 @@ impl Root {
             self.store_workspace_strips(seat.workspace, Some(seat.project));
             return;
         }
+        self.prepared_seats.remove(&seat);
         let shows = Shows::Session(session);
         self.change_behind(seat, |saved, _| {
             let mut changed = false;
@@ -1046,7 +1063,7 @@ impl Root {
         // A seat held but never read — a root opened again by a command,
         // a folder away when the desk was read — has its records read now,
         // so that its strip finds them (GLD-060).
-        guild_session::persist::read_unread(&mut self.desk);
+        guild_session::persist::read_workspace(&mut self.desk, self.active_workspace);
         let workspace = self.active_workspace;
         let projects: Vec<(ProjectId, PathBuf)> = self
             .desk
@@ -1122,8 +1139,11 @@ impl Root {
         path: &Path,
         cx: &mut Context<Root>,
     ) -> Option<TabId> {
-        let mut file = guild_session::project_state::load(path);
-        guild_session::persist::resolve_seat_move(&self.desk, &mut file);
+        let file = self.prepared_seats.remove(&seat).unwrap_or_else(|| {
+            let mut file = guild_session::project_state::load(path);
+            guild_session::persist::resolve_seat_move(&self.desk, &mut file);
+            std::sync::Arc::new(file)
+        });
         let state = file.seat(seat.workspace, self.first_workspace());
         // **The areas are read before this fallback**: a divided
         // seat whose areas are all empty writes `tabs: []`, and those
@@ -2597,7 +2617,7 @@ impl Root {
         // Transfer the keys before drawing the next tab. Waiting for focus-lost
         // can leave a hidden body's handle with an empty dispatch path.
         self.focusing_front = true;
-        self.save();
+        self.save_front();
         cx.notify();
     }
 }

@@ -240,7 +240,7 @@ impl Root {
         // A press on a terminal focuses it anyway; a press on a strip or
         // a start screen focuses nothing by itself.
         self.focusing_front = true;
-        self.save();
+        self.save_front();
         cx.notify();
     }
 
@@ -1030,7 +1030,7 @@ impl Root {
             return;
         }
         self.focusing_front = true;
-        self.save();
+        self.save_front();
         cx.notify();
     }
 

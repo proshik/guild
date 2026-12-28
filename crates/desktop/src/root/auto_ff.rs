@@ -19,7 +19,7 @@ use gpui::Context;
 use guild_session::ProjectId;
 
 use crate::Root;
-use crate::git::auto_ff::{Landed, Reason};
+use crate::git::auto_ff::{Landed, OpeningSkip, Reason};
 
 /// How long after a run lands the next one starts.
 pub(crate) const EVERY: Duration = Duration::from_secs(5 * 60);
@@ -98,8 +98,9 @@ impl Schedule {
     /// one is due at once; one no longer open stops being scheduled, and
     /// its run, if any, is cancelled and kept until it lands.
     pub fn reconcile(&mut self, open: &[PathBuf], now: Instant) {
+        let retained: std::collections::HashSet<_> = open.iter().collect();
         self.repositories.retain(|common, repository| {
-            if open.contains(common) {
+            if retained.contains(common) {
                 return true;
             }
             repository.due = None;
@@ -301,8 +302,9 @@ fn spawn(root: PathBuf, cancelled: Arc<AtomicBool>) -> mpsc::Receiver<Finished> 
             let shown = root.to_string_lossy().into_owned();
             let branch = crate::git::main_branch(&root);
             let mut ran = Vec::new();
-            let landed = crate::git::auto_ff::run_once(
+            let landed = crate::git::auto_ff::run_on(
                 &root,
+                branch.clone(),
                 &cancelled,
                 crate::git::branch_update::FETCH_DEADLINE,
                 |write, result| ran.push(line(&shown, write, result)),
@@ -378,6 +380,7 @@ impl Root {
     /// opened roots in that order.
     fn open_repositories(&self) -> Vec<(PathBuf, Vec<(ProjectId, PathBuf)>)> {
         let mut open: Vec<(PathBuf, Vec<(ProjectId, PathBuf)>)> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
         for project in self.desk.projects() {
             // A project group's folder: nothing of git but its branch label
             // runs for it — GLD-055 decision 7.
@@ -387,10 +390,11 @@ impl Root {
             let Some(common) = &project.repository else {
                 continue;
             };
-            match open.iter_mut().find(|(seen, _)| seen == common) {
-                Some((_, roots)) => roots.push((project.id, project.path.clone())),
-                None => open.push((common.clone(), vec![(project.id, project.path.clone())])),
-            }
+            let index = positions.entry(common).or_insert_with(|| {
+                open.push((common.clone(), Vec::new()));
+                open.len() - 1
+            });
+            open[*index].1.push((project.id, project.path.clone()));
         }
         open
     }
@@ -542,18 +546,37 @@ impl Root {
             .filter(|common| self.auto_ff.manual_running(common))
             .cloned()
             .collect();
-        let busy = |common: &Path| {
-            manual.iter().any(|seen| seen == common)
-                || open
+        let mut eligible = Vec::new();
+        for (common, roots) in &open {
+            let project = roots[0].0;
+            if manual.contains(common)
+                || self.worktree_reads.discovering(project)
+                || roots
                     .iter()
-                    .find(|(seen, _)| seen == common)
-                    .is_some_and(|(_, roots)| {
-                        roots
-                            .iter()
-                            .any(|(project, _)| self.updating_branches.contains_key(project))
-                    })
-        };
-        for common in self.auto_ff.starts(&commons, busy, now) {
+                    .any(|(project, _)| self.updating_branches.contains_key(project))
+            {
+                continue;
+            }
+            // Only the first shared reply, on the very tick it lands, can
+            // settle a negative plan. A fetch always needs a fresh plan.
+            if let Some(skip) = self.worktree_reads.opening_skip(common, project)
+                && self.auto_ff.repositories.get(common).is_some_and(|repo| {
+                    repo.running.is_none() && repo.due.is_some_and(|due| due <= now)
+                })
+            {
+                let (branch, outcome) = match skip {
+                    OpeningSkip::NoDefault => (None, Landed::NoPlan),
+                    OpeningSkip::NoUpstream(branch) => {
+                        (Some(branch), Landed::Skipped(Reason::NoUpstream))
+                    }
+                };
+                self.auto_ff.landed(common, branch, &outcome, now);
+                cx.notify();
+            } else {
+                eligible.push(common.clone());
+            }
+        }
+        for common in self.auto_ff.starts(&eligible, |_| false, now) {
             let Some((_, roots)) = open.iter().find(|(seen, _)| *seen == common) else {
                 continue;
             };

@@ -1,10 +1,4 @@
-//! What the window does with git: a status walk per project on a thread
-//! of its own, asked for on events and never waited for, and the map it
-//! answers with, which the tree and the Changes panel draw from. Since
-//! M8.3 the same thread carries out the writes: a write is followed by a
-//! walk, so the map that shows it is the next thing the window hears,
-//! and a write git refuses comes back in git's words and leaves the last
-//! map standing.
+//! Ordered project mailboxes share a bounded Git executor.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +8,7 @@ use gpui::Context;
 use guild_session::ProjectId;
 
 use crate::Root;
+mod pool;
 mod shared;
 use crate::git::blame::{self, Run};
 use crate::git::branches::{self, Branch};
@@ -31,14 +26,17 @@ use gpui::prelude::*;
 pub(crate) enum Ask {
     #[cfg(feature = "native-preview")]
     DiagnosticFence(mpsc::Sender<()>),
-    Common(mpsc::Sender<Result<PathBuf, GitError>>),
+    Open(mpsc::Sender<shared::Identity>),
+    Common(mpsc::Sender<shared::Identity>),
     SharedWorktrees {
         counted: Counted,
-        full: bool,
+        dirty: std::collections::HashSet<PathBuf>,
+        files_only: bool,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
         reply: mpsc::Sender<shared::ReadReply>,
     },
     Walk,
+    FilesChanged,
     UpdateSources,
     UpdateBranch(
         git::branch_update::Request,
@@ -100,7 +98,7 @@ pub(crate) enum Ask {
     /// **`full: false` is the cadence's ask** — 2026-09-24. It runs `git
     /// worktree list` and nothing else, counts the times and the lines
     /// again only when that list is not the one counted last, and answers
-    /// nothing when it is: see [`WORKTREES_EVERY`]. `full: true` counts
+    /// nothing when it is. `full: true` counts
     /// whatever the list says, and always answers.
     #[cfg(test)]
     Worktrees {
@@ -112,6 +110,7 @@ pub(crate) enum Ask {
 /// — with its short hash and summary, read right after it.
 pub(crate) enum Answer {
     Map(Result<StatusMap, GitError>),
+    Identity(Result<git::branch_update::Snapshot, GitError>),
     UpdateSources(Result<git::branch_update::Snapshot, GitError>),
     BranchUpdated(git::branch_update::Receipt),
     Refused(Write, GitError),
@@ -214,6 +213,7 @@ pub(crate) enum HunkEvent {
 /// piece of news.
 #[derive(Default)]
 pub(crate) struct Taken {
+    identity_only: bool,
     pub update_sources: Option<Result<git::branch_update::Snapshot, GitError>>,
     pub branch_updated: Option<git::branch_update::Receipt>,
     pub map: Option<Result<StatusMap, GitError>>,
@@ -276,12 +276,14 @@ fn after_death(restarts: u8) -> AfterDeath {
     }
 }
 
-/// One project's git thread: asked with a nudge or a write, answers
+/// One project's Git lane: asked with a nudge or a write, answers
 /// with a map. Asks that pile up while a walk runs collapse into one
 /// walk — after every write among them has been carried out, in order.
 pub(crate) struct StatusWorker {
+    opening: std::cell::Cell<Option<mpsc::Receiver<shared::Identity>>>,
     serial: u64,
-    asks: mpsc::Sender<Ask>,
+    path: PathBuf,
+    asks: pool::Mailbox,
     answers: mpsc::Receiver<Answer>,
     /// Where its git runs, for the Console's heading. Kept here rather
     /// than sent with every answer: it is the same string every time.
@@ -301,26 +303,27 @@ impl StatusWorker {
         rx
     }
 
-    /// Start a thread for the project at `root`, and ask it once.
+    /// Open a serial mailbox and ask once.
     pub(crate) fn start(root: PathBuf) -> Self {
+        Self::start_observing(root, None)
+    }
+
+    fn start_observing(
+        root: PathBuf,
+        initial_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
         let shown = root.to_string_lossy().into_owned();
-        let (asks_tx, asks_rx) = mpsc::channel::<Ask>();
         let (answers_tx, answers_rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("guild-git-status".into())
-            .spawn(move || serve(&root, &asks_rx, &answers_tx));
-        // A spawn that failed dropped the closure and the answering end
-        // with it, so the first `take` reads it as a death — one route for
-        // both ways a thread can be missing.
-        if let Err(err) = spawned {
-            tracing::warn!(%err, "the git thread could not be started");
-        }
-        let _ = asks_tx.send(Ask::Walk);
+        let asks_tx = pool::Mailbox::new(root.clone(), answers_tx, initial_read);
+        let (tx, rx) = mpsc::channel();
+        let _ = asks_tx.send(Ask::Open(tx));
         Self {
+            opening: std::cell::Cell::new(Some(rx)),
             serial: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
+            path: root,
             asks: asks_tx,
             answers: answers_rx,
             root: shown,
@@ -341,7 +344,9 @@ impl StatusWorker {
                     std::sync::atomic::AtomicU64::new(1 << 40);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
-            asks: asks_tx,
+            opening: Default::default(),
+            path: root.into(),
+            asks: pool::Mailbox::Fixture(asks_tx),
             answers: answers_rx,
             root: root.to_string_lossy().into_owned(),
             restarts: 0,
@@ -505,7 +510,14 @@ impl StatusWorker {
                 }
             };
             match answer {
-                Answer::UpdateSources(value) => taken.update_sources = Some(value),
+                Answer::Identity(value) => {
+                    taken.identity_only = true;
+                    taken.update_sources = Some(value);
+                }
+                Answer::UpdateSources(value) => {
+                    taken.identity_only = false;
+                    taken.update_sources = Some(value);
+                }
                 Answer::BranchUpdated(value) => taken.branch_updated = Some(value),
                 Answer::Map(map) => {
                     taken.hunk_events.push(HunkEvent::Map(map.is_ok()));
@@ -557,35 +569,74 @@ impl StatusWorker {
     }
 }
 
-/// The thread: wait for an ask, drain the others that arrived meanwhile,
-/// carry out the writes among them in order, walk once, answer. Ends
-/// when the worker is dropped. A directory that is not a repository, or
-/// a machine without git, answers the error to every ask and asks git
-/// again each time — the repository may appear.
+#[cfg(test)]
 fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>) {
-    #[cfg(test)]
-    let mut worktrees = Counted::default();
-    // A hunk write still waits for a usable map: every walk until one lands
-    // goes through the hunk's door, a watcher's included — review r5
-    // `arch+quality-2`.
-    let mut unsettled = false;
+    let mut execution = Execution::default();
     while let Ok(first) = asks.recv() {
-        let mut batch = vec![first];
-        while let Ok(more) = asks.try_recv() {
-            batch.push(more);
+        let batch = std::iter::once(first).chain(asks.try_iter()).collect();
+        if !execution.batch(root, batch, answers) {
+            break;
         }
+    }
+}
+
+#[derive(Default)]
+struct Execution {
+    initial_read: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(test)]
+    worktrees: Counted,
+    unsettled: bool,
+}
+
+impl Ask {
+    fn observation(&self) -> bool {
+        !matches!(
+            self,
+            Self::Run(_)
+                | Self::UpdateBranch(..)
+                | Self::PreparedCommit { .. }
+                | Self::FastForward { .. }
+        )
+    }
+}
+
+impl Execution {
+    fn batch(&mut self, root: &Path, batch: Vec<Ask>, answers: &mpsc::Sender<Answer>) -> bool {
+        if let Some(started) = self.initial_read.take() {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _budget = batch
+            .iter()
+            .all(Ask::observation)
+            .then(git::Observation::start);
+        let mut opening = None;
+        let mut identity = false;
         let mut walk = false;
         // A hunk write's walk settles the commit barrier: it goes through
         // the hunk's door — bounded, no monitor, nothing fetched.
-        let hunked = unsettled
+        let hunked = self.unsettled
             || batch
                 .iter()
                 .any(|ask| matches!(ask, Ask::Run(write) if write.hunk().is_some()));
         for ask in batch {
+            identity |= matches!(
+                &ask,
+                Ask::Walk
+                    | Ask::Run(_)
+                    | Ask::UpdateBranch(..)
+                    | Ask::FastForward { .. }
+                    | Ask::PreparedCommit { .. }
+            );
             let answer = match ask {
                 #[cfg(feature = "native-preview")]
                 Ask::DiagnosticFence(reply) => {
                     let _ = reply.send(());
+                    continue;
+                }
+                Ask::Open(reply) => {
+                    opening = Some(reply);
+                    walk = true;
+                    identity = true;
                     continue;
                 }
                 Ask::Common(reply) => {
@@ -594,19 +645,22 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
                             GitError::Failed(format!("canonical common Git directory: {e}"))
                         })
                     });
-                    let _ = reply.send(result);
+                    let _ = reply.send(result.map(|common| {
+                        (common, root.canonicalize().unwrap_or_else(|_| root.into()))
+                    }));
                     continue;
                 }
                 Ask::SharedWorktrees {
                     mut counted,
-                    full,
+                    dirty,
+                    files_only,
                     cancelled,
                     reply,
                 } => {
                     let result = if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                         None
                     } else {
-                        counted.read(root, full, Some(&cancelled))
+                        counted.refresh(root, files_only, dirty, &cancelled)
                     };
                     if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
                         let _ = reply.send((counted, result));
@@ -614,6 +668,7 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
                     continue;
                 }
                 Ask::UpdateSources => {
+                    identity = false;
                     Answer::UpdateSources(git::branch_update::Snapshot::read(root))
                 }
                 Ask::UpdateBranch(request, clean, _in_flight) => {
@@ -661,14 +716,14 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
                     let _ = done.send((landed, ran));
                     continue;
                 }
-                Ask::Walk => {
+                Ask::Walk | Ask::FilesChanged => {
                     walk = true;
                     continue;
                 }
                 Ask::Run(write) => {
                     walk = true;
                     if execute_write(root, write, answers).is_err() {
-                        return;
+                        return false;
                     }
                     continue;
                 }
@@ -698,13 +753,13 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
                                 Ok(paths) if paths.is_empty() => {}
                                 Ok(paths) => {
                                     if answers.send(Answer::CommitOutside(paths)).is_err() {
-                                        return;
+                                        return false;
                                     }
                                     break;
                                 }
                                 Err(err) => {
                                     if answers.send(Answer::Refused(write, err)).is_err() {
-                                        return;
+                                        return false;
                                     }
                                     break;
                                 }
@@ -713,7 +768,7 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
                         match execute_write_in(root, write, answers, held.is_some()) {
                             Ok(true) => {}
                             Ok(false) => break,
-                            Err(()) => return,
+                            Err(()) => return false,
                         }
                     }
                     // message owns the file through every write and releases it on all outcomes.
@@ -802,21 +857,56 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
                     Answer::Push(ahead(root, remote.as_deref(), target.as_deref()))
                 }
                 #[cfg(test)]
-                Ask::Worktrees { full } => match worktrees.read(root, full, None) {
+                Ask::Worktrees { full } => match self.worktrees.read(root, full, None) {
                     Some(answer) => Answer::Worktrees(answer),
                     None => continue,
                 },
             };
             if answers.send(answer).is_err() {
-                return;
+                return false;
             }
         }
         // A page of the log changes nothing; only a walk or a write
         // wants the map read again.
         if !walk {
-            continue;
+            return true;
         }
-        let answer = git::toplevel(root).and_then(|top| {
+        let top = if let Some(reply) = opening {
+            let (common, top) = git::worktrees::discover(root);
+            let _ = reply.send(
+                common
+                    .and_then(|dir| {
+                        dir.canonicalize()
+                            .map_err(|e| GitError::Failed(e.to_string()))
+                    })
+                    .map(|dir| (dir, root.canonicalize().unwrap_or_else(|_| root.into()))),
+            );
+            top
+        } else {
+            git::toplevel(root)
+        };
+        let status = top.as_ref().map_err(Clone::clone).and_then(|_| {
+            if hunked {
+                git::hunk::status(root)
+            } else if identity {
+                git::status_with_branch(root)
+            } else {
+                git::status(root)
+            }
+        });
+        if identity {
+            let value = top.as_ref().map_err(Clone::clone).and_then(|top| {
+                git::branch_update::Snapshot::from_status(
+                    root,
+                    top,
+                    status.as_deref().unwrap_or_default(),
+                )
+            });
+            if answers.send(Answer::Identity(value)).is_err() {
+                return false;
+            }
+        }
+        let answer = top.and_then(|top| {
             // A project that is a subdirectory of its repository gets
             // git's paths relative to the repository; the tree's are
             // relative to the project.
@@ -825,11 +915,7 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
                 .ok()
                 .and_then(|canonical| canonical.strip_prefix(&top).ok().map(Path::to_path_buf))
                 .unwrap_or_default();
-            let bytes = if hunked {
-                git::hunk::status(root)?
-            } else {
-                git::status(root)?
-            };
+            let bytes = status?;
             let mut entries = parse(&bytes).map_err(|err| GitError::Failed(err.to_string()))?;
             let mut staged_private = false;
             if let Some(store) = crate::scratch::private_prefix(&top) {
@@ -846,20 +932,8 @@ fn serve(root: &Path, asks: &mpsc::Receiver<Ask>, answers: &mpsc::Sender<Answer>
             if staged_private { elsewhere.push("scratches/".into()); }
             Ok(StatusMap::from_entries(inside).with_staged_elsewhere(elsewhere))
         });
-        unsettled = hunked && answer.is_err();
-        // Publish identity before its status map, so normal commits, switches
-        // and watched external changes cannot leave the Update button stale.
-        if answers
-            .send(Answer::UpdateSources(git::branch_update::Snapshot::read(
-                root,
-            )))
-            .is_err()
-        {
-            return;
-        }
-        if answers.send(Answer::Map(answer)).is_err() {
-            return;
-        }
+        self.unsettled = hunked && answer.is_err();
+        answers.send(Answer::Map(answer)).is_ok()
     }
 }
 
@@ -1021,6 +1095,8 @@ fn execute_write_in(
 /// cheap poll of 2026-09-24.
 #[derive(Default)]
 pub(crate) struct Counted {
+    opening_skip: Option<git::auto_ff::OpeningSkip>,
+    enriched: Vec<git::worktrees::Worktree>,
     /// The repository's git directory, asked once: a root's common dir
     /// does not change for the life of its thread. Not kept while git
     /// refuses — a folder may become a repository.
@@ -1036,15 +1112,44 @@ pub(crate) struct Counted {
 }
 
 impl Counted {
-    /// Both halves or neither: a common dir without a list draws a group
-    /// with no rows, and a list without one has no group to belong to.
-    /// M12.
-    ///
-    /// **Nothing, for a poll whose list is the one counted last.** The
-    /// times and the lines follow from the heads and the working trees;
-    /// a head that moved, a branch, a row more or less is a different list
-    /// and is counted again, and an edit that moves only a row's `+N −M`
-    /// waits for a full ask — the trade-off [`WORKTREES_EVERY`] records.
+    fn refresh(
+        &mut self,
+        root: &Path,
+        files_only: bool,
+        dirty: std::collections::HashSet<PathBuf>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Option<Result<(PathBuf, Vec<git::worktrees::Worktree>), GitError>> {
+        if files_only
+            && let Some(common) = &self.common
+            && !self.enriched.is_empty()
+        {
+            let base = self.enriched.first().and_then(|w| w.branch.clone())?;
+            let mut changed = false;
+            for path in dirty {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return None;
+                }
+                let path = path.canonicalize().unwrap_or(path);
+                if let Some(tree) = self
+                    .enriched
+                    .iter_mut()
+                    .filter(|w| w.shown() && path.starts_with(&w.path))
+                    .max_by_key(|w| w.path.as_os_str().len())
+                {
+                    let lines = git::worktrees::lines(&tree.path, &base).ok();
+                    changed |= tree.lines != lines;
+                    tree.lines = lines;
+                }
+            }
+            return changed.then(|| Ok((common.clone(), self.enriched.clone())));
+        }
+        let result = self.read(root, true, Some(cancelled));
+        if let Some(Ok((_, list))) = &result {
+            self.enriched.clone_from(list);
+        }
+        result
+    }
+
     fn read(
         &mut self,
         root: &Path,
@@ -1073,7 +1178,9 @@ impl Counted {
         }
         self.listed = Some(list.clone());
         self.config = config;
-        Some(Ok((common, counted(root, list, cancelled))))
+        let (list, opening_skip) = counted(root, list, cancelled);
+        self.opening_skip = opening_skip;
+        Some(Ok((common, list)))
     }
 }
 
@@ -1082,22 +1189,31 @@ fn counted(
     root: &Path,
     mut list: Vec<crate::git::worktrees::Worktree>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
-) -> Vec<crate::git::worktrees::Worktree> {
-    // When each head was committed, in one call for the whole list — M12
-    // task 16. A time is a nicety and the rows are not: a repository that
-    // will not describe its commits still has worktrees, so a refusal
-    // here leaves every `committed` at `None` and nothing else.
+) -> (
+    Vec<crate::git::worktrees::Worktree>,
+    Option<git::auto_ff::OpeningSkip>,
+) {
     if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-        return list;
+        return (list, None);
     }
-    let heads: Vec<String> = list.iter().filter_map(|tree| tree.head.clone()).collect();
-    if let Ok(times) = crate::git::worktrees::times(root, &heads) {
-        for tree in &mut list {
-            tree.committed = tree
-                .head
-                .as_ref()
-                .and_then(|head| times.iter().find(|(sha, _)| sha == head).map(|(_, at)| *at));
-        }
+    let mut tips = git::branch_tips(root, &list).unwrap_or_default();
+    // Detached or concurrently moved tips need an explicit lookup by object id.
+    let missing: Vec<_> = list
+        .iter()
+        .filter_map(|tree| tree.head.as_ref())
+        .filter(|oid| !tips.times.contains_key(*oid))
+        .cloned()
+        .collect();
+    if let Ok(times) = git::worktrees::times(root, &missing) {
+        tips.times.extend(times);
+    }
+    for tree in &mut list {
+        tree.committed = tree
+            .head
+            .as_ref()
+            .and_then(|oid| tips.times.get(oid))
+            .copied();
+        tree.main_branch = tips.main.is_some() && tree.branch == tips.main;
     }
     // The lines each drawn worktree added and removed since the main
     // worktree's branch — M12.4. The first record is the main worktree in
@@ -1116,16 +1232,8 @@ fn counted(
     // without them and nothing else.
     if !cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
         let _ = crate::git::worktrees::destinations(root, &mut list);
-        // The main branch, by the rule a new worktree starts from, is never
-        // asked for an MR: marked here, off the window's thread. A refusal
-        // marks nothing, and the branch is asked as any other.
-        if let Some(main) = crate::git::main_branch(root) {
-            for tree in &mut list {
-                tree.main_branch = tree.branch.as_deref() == Some(main.as_str());
-            }
-        }
     }
-    list
+    (list, tips.opening_skip)
 }
 
 /// The Push tab's four questions, asked on the git thread as one.
@@ -1214,38 +1322,6 @@ fn ahead(
     })
 }
 
-/// How often the worktrees are asked for while the window is the one
-/// being looked at — M12.
-///
-/// **Three seconds for the list alone, since 2026-09-24.** M12's task 0
-/// measured one `git worktree list` at about seven milliseconds and called
-/// the cadence free; M12.4 then added a `show` and a `merge-base` and a
-/// `diff` per worktree to the same ask, and every open root asked it. With
-/// eighteen projects open a focused window with every agent idle spent
-/// 10–20 % of a core, and as much again in git, on about thirty forks a
-/// second — no one call heavy, the count was the cost, and fork in a
-/// 200 MB threaded process is not cheap either.
-///
-/// So the cadence's ask is [`Ask::Worktrees`] with `full: false`: one
-/// process per root, and the times and the lines counted again only when
-/// the list moved — a worktree added or removed, a head or a branch moved,
-/// a lock taken. A root whose disk moved is counted on the next tick,
-/// and the window coming back, a write and a `guild` command count every
-/// root at once. Measured on twenty roots of twelve fixture repositories,
-/// debug builds: 140 git processes a round before, 20 after — 47 a second
-/// against 7, and the window's own CPU 8 % against 2.5 %.
-///
-/// **Since 2026-10-30:** Root admits canonical common Git directories and
-/// schedules one list per repository wave on an existing StatusWorker. The
-/// history above prices the old per-root scheduler; enrichment is shared too.
-/// A dirty subscriber or explicit refresh still requires current counts.
-///
-/// **The price, accepted**: an agent editing a worktree that is not open
-/// as a root moves that row's `+N −M` on the disk and not in the list, so
-/// the row catches up at the next activation, commit or move of its head
-/// rather than within three seconds.
-const WORKTREES_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
-
 /// The workers the root keeps, one per open project.
 pub(crate) type StatusWorkers = HashMap<ProjectId, StatusWorker>;
 
@@ -1268,32 +1344,30 @@ impl Root {
             .filter(|project| !self.desk.is_project_group_root(project.id))
             .map(|project| (project.id, project.path.clone()))
             .collect();
-        self.status_workers
-            .retain(|id, _| projects.iter().any(|(open, _)| open == id));
-        self.worktrees.retain(|common, _| {
-            self.desk
-                .projects()
-                .any(|p| p.repository.as_ref() == Some(common))
-        });
+        let open: std::collections::HashSet<_> = projects.iter().map(|(id, _)| *id).collect();
+        self.status_workers.retain(|id, _| open.contains(id));
+        let known: std::collections::HashSet<_> = self
+            .desk
+            .projects()
+            .filter_map(|p| p.repository.as_ref())
+            .collect();
+        self.worktrees.retain(|common, _| known.contains(common));
         let mut started = Vec::new();
         for (id, path) in &projects {
             if !self.status_workers.contains_key(id) {
-                self.status_workers
-                    .insert(*id, StatusWorker::start(path.clone()));
+                let initial_read = self.watchers.get(id).map(|w| w.initial_read.clone());
+                self.status_workers.insert(
+                    *id,
+                    StatusWorker::start_observing(path.clone(), initial_read),
+                );
                 started.push(*id);
             }
         }
         for project in started {
             self.git_thread_started(project, cx);
         }
-        // Every few seconds after that, while the window is where the
-        // person is looking: a worktree added in a terminal is somebody
-        // else's write, and nothing tells the window about it. M12.
-        let due = self
-            .worktrees_asked
-            .is_none_or(|asked| asked.elapsed() >= WORKTREES_EVERY);
-        if due && self.window_focused {
-            self.poll_worktrees();
+        for (id, worker) in &self.status_workers {
+            worker.asks.visible(Some(*id) == self.active_project);
         }
         let mut updates = Vec::new();
         let mut sources = Vec::new();
@@ -1322,7 +1396,7 @@ impl Root {
                 hunk_news.push((*id, taken.hunk_events));
             }
             if let Some(value) = taken.update_sources {
-                sources.push((*id, value));
+                sources.push((*id, value, taken.identity_only));
             }
             if let Some(value) = taken.branch_updated {
                 updates.push((*id, value));
@@ -1354,11 +1428,11 @@ impl Root {
                 pushes.push((*id, ahead));
             }
             if let Some(answer) = taken.worktrees {
-                worktree_lists.push((*id, answer));
+                worktree_lists.push((vec![*id], answer));
             }
             ran.extend(taken.ran.into_iter().map(|line| (*id, line)));
         }
-        for (project, value) in sources {
+        for (project, value, identity_only) in sources {
             if let Ok(snapshot) = &value
                 && let Some(default) = &snapshot.default
                 && !self
@@ -1372,7 +1446,15 @@ impl Root {
                 self.store_settings();
             }
             self.update_sources.insert(project, value);
-            self.held_update_sources_landed(project, cx);
+            if !identity_only {
+                self.held_update_sources_landed(project, cx);
+            } else if (self.active_project == Some(project)
+                && self.branch_face() == Some(crate::root::branches::Face::Sources)
+                || self.held_updates.get(&project) == Some(&crate::root::branches::Held::Asked))
+                && let Some(worker) = self.status_workers.get(&project)
+            {
+                worker.update_sources();
+            }
             if self.active_project == Some(project)
                 && self.branch_face() == Some(crate::root::branches::Face::Sources)
             {
@@ -1417,8 +1499,7 @@ impl Root {
         // there.
         for (project, line) in &ran {
             // Completion is a new boundary for this repository, even on refusal.
-            self.worktree_reads
-                .request_project(&self.status_workers, *project);
+            self.worktree_reads.request_project(*project);
             // A push or a switch from Guild asks its MRs again (GLD-063).
             if super::forge::asks_again(line) {
                 self.forge_wrote(*project);
@@ -1427,15 +1508,13 @@ impl Root {
         for (project, line) in ran {
             // A `guild` command may be holding a connection open for
             // exactly this write — M13.
-            self.answer_pending_write(&line);
+            self.answer_pending_write(project, &line);
             self.consoles.entry(project).or_default().push(line);
             if self.active_project == Some(project) {
                 self.show_console_end();
             }
         }
-        // Auto fast-forward after the Console's lines, so a hand-off's write
-        // is filed before its outcome is handled — decision 21.
-        self.poll_auto_ff(std::time::Instant::now(), cx);
+        self.refuse_lost_writes(&gone);
         for (project, result) in stash_lists {
             self.stashes_landed(project, result, cx);
         }
@@ -1561,12 +1640,13 @@ impl Root {
         // to, and the rows its group draws. **A failure leaves what
         // stands** — a column that blanked itself whenever git was busy
         // would be worse than one a few seconds behind. M12.
+        let mut identity_changed = false;
         let mut regrouped = false;
-        let mut answered = Vec::new();
+        let mut answered = std::collections::HashSet::new();
         // Resolve shared replies only after writes and worker replacements have
         // requested their newer epochs in this polling turn.
         worktree_lists.extend(self.worktree_reads.poll(&self.status_workers));
-        for (project, answer) in worktree_lists {
+        for (projects, answer) in worktree_lists {
             let Ok((common, list)) = answer else {
                 continue;
             };
@@ -1576,21 +1656,24 @@ impl Root {
                 .first()
                 .filter(|w| !w.bare && !w.prunable)
                 .map(|w| w.path.clone());
-            self.scoped_settings.identities.insert(
-                project,
-                Ok(crate::repository_settings::RepositoryIdentity {
-                    key: common.clone(),
-                    main,
-                    git: true,
-                }),
-            );
-            answered.push(common.clone());
-            if self.desk.set_repository(project, Some(common.clone())) {
-                // Remembered, so the next window draws the column grouped
-                // from its first frame rather than a second later.
-                self.save();
-                regrouped = true;
+            for project in projects {
+                self.scoped_settings.identities.insert(
+                    project,
+                    Ok(crate::repository_settings::RepositoryIdentity {
+                        key: common.clone(),
+                        main: main.clone(),
+                        git: true,
+                    }),
+                );
+                if self.desk.set_repository(project, Some(common.clone())) {
+                    // Remembered, so the next window draws the column grouped
+                    // from its first frame rather than a second later.
+                    identity_changed = true;
+                    regrouped = true;
+                }
             }
+            answered.insert(common.clone());
+            self.confirm_worktree_reads(&common);
             if self.worktrees.get(&common) != Some(&list) {
                 self.worktrees.insert(common.clone(), list);
                 regrouped = true;
@@ -1601,6 +1684,12 @@ impl Root {
             self.forge_snapshot_landed(&common);
         }
 
+        // Auto fast-forward after the Console's lines, so a hand-off's write
+        // is filed before its outcome is handled — decision 21.
+        self.poll_auto_ff(std::time::Instant::now(), cx);
+        if identity_changed {
+            self.write_placement();
+        }
         // **A worktree removed outside the window is closed by it** — a tool
         // outside Guild removing worktrees left the column drawing rows for
         // paths that no longer exist. Only on git's own answer for the
@@ -1643,7 +1732,7 @@ impl Root {
 
         // A `guild` command held until the list it will be read back from
         // agrees — M13.
-        if regrouped {
+        if !answered.is_empty() || !self.pending_settle.is_empty() {
             self.answer_settled(cx);
         }
 
@@ -1672,10 +1761,6 @@ impl Root {
         if self.push.knows(project) {
             self.ask_push(project);
         }
-        // And the column's: a group is drawn from what git lists, so a
-        // root's first ask is the one that fills it. M12.
-        self.worktree_reads
-            .request_project(&self.status_workers, project);
         // What a person is looking at, asked of a thread that may have
         // died with the ask in it: the branch popup's two lists, and an
         // opened commit's files and branches in the Log and in Push. Each
@@ -1737,38 +1822,23 @@ impl Root {
         self.fail(text);
     }
 
-    /// Ask every open root which repository it is in and what worktrees
-    /// it has, every row counted — M12. Never blocks; the answers come to
-    /// `poll_git`. For the moments something outside the list may have
-    /// moved: the window coming back, and a `guild` command that will
-    /// read the list back.
-    pub(crate) fn ask_worktrees(&mut self) {
-        self.worktree_reads.request(&self.status_workers, |_| true);
-        self.worktrees_stale.clear();
-        self.worktrees_asked = Some(std::time::Instant::now());
-    }
-
-    /// The cadence's ask — 2026-09-24: every root lists its worktrees,
-    /// and only a root whose disk moved since, or whose list did, counts
-    /// them again. See [`WORKTREES_EVERY`].
-    fn poll_worktrees(&mut self) {
-        self.worktree_reads
-            .request(&self.status_workers, |project| {
-                self.worktrees_stale.contains(&project)
-            });
-        self.worktrees_stale.clear();
-        self.worktrees_asked = Some(std::time::Instant::now());
-    }
-
-    /// Drive the production cadence without faking native activation in hidden trials.
-    #[cfg(feature = "native-preview")]
-    pub(crate) fn diagnostic_worktree_cadence(&mut self) {
-        if self
-            .worktrees_asked
-            .is_some_and(|at| at.elapsed() >= WORKTREES_EVERY)
+    pub(crate) fn prioritize_git(&self) {
+        if let Some(worker) = self
+            .active_project
+            .and_then(|id| self.status_workers.get(&id))
         {
-            self.poll_worktrees();
+            worker.asks.visible(true);
         }
+    }
+
+    #[cfg(test)]
+    fn ask_worktrees(&mut self) {
+        self.worktree_reads.request(&self.status_workers, |_| true);
+    }
+
+    #[cfg(test)]
+    fn poll_worktrees(&mut self) {
+        self.worktree_reads.request(&self.status_workers, |_| false);
     }
 
     /// Ask a project's worker for a fresh map — after a batch from the
@@ -1783,11 +1853,13 @@ impl Root {
     /// for everything.
     pub(crate) fn ask_git(&mut self, project: ProjectId, moved: bool, cx: &mut Context<Self>) {
         if let Some(worker) = self.status_workers.get(&project) {
-            worker.ask();
+            if moved {
+                worker.ask();
+            } else {
+                let _ = worker.asks.send(Ask::FilesChanged);
+            }
+            self.worktree_reads.changed(project, moved);
         }
-        // An edit moves this root's `+N −M` and not the list, so the
-        // cadence's next ask counts it again. M12.4, 2026-09-24.
-        self.worktrees_stale.insert(project);
         // A blame of the working tree names the lines not committed yet,
         // so it changes when the file does — every batch, not only a
         // move of `HEAD`.
@@ -2893,6 +2965,68 @@ mod tests {
     /// cleanup are for — answers its short hash and summary, and the walk
     /// after it shows nothing staged.
     #[test]
+    fn blocked_commits_leave_room_for_an_unrelated_status() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::root::isolation::isolated_test(concat!(
+            module_path!(),
+            "::blocked_commits_leave_room_for_an_unrelated_status"
+        )) {
+            return;
+        }
+        let other = scratch("reader");
+        let mut writers = Vec::new();
+        for _ in 0..4 {
+            let folder = scratch("writer");
+            let dir = folder.path().join("repo");
+            git::run(&dir, &["config", "user.name", "Fixture"]).unwrap();
+            git::run(&dir, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+            git::run(&dir, &["config", "core.hooksPath", ".git/hooks"]).unwrap();
+            let hook = dir.join(".git/hooks/pre-commit");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(&hook, "#!/bin/sh\ntouch entered\ni=0\nwhile [ ! -f release ] && [ $i -lt 300 ]; do sleep .05; i=$((i+1)); done\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.join("message"), "fixture").unwrap();
+            git::run(&dir, &["add", "message"]).unwrap();
+            let worker = StatusWorker::start(dir);
+            next(&worker);
+            writers.push((folder, worker));
+        }
+        for (_, worker) in &writers {
+            worker.run(Write::Commit {
+                message_file: "message".into(),
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writers
+            .iter()
+            .filter(|(f, _)| f.path().join("repo/entered").exists())
+            .count()
+            < 3
+        {
+            assert!(Instant::now() < deadline, "hooks did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reader = StatusWorker::start(other.path().join("repo"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let read = loop {
+            if let Some(map) = reader.take().map {
+                break map.is_ok();
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for (f, _) in &writers {
+            std::fs::write(f.path().join("repo/release"), "").unwrap();
+        }
+        for (_, worker) in &writers {
+            assert!(!next(worker).refused.is_empty());
+        }
+        assert!(read, "four writes starved the unrelated checkout");
+    }
+
+    #[test]
     fn a_commit_lands_with_its_message_intact() {
         let folder = scratch("commit");
         let dir = folder.path().join("repo");
@@ -3350,8 +3484,10 @@ mod tests {
     fn worker_on(answers: mpsc::Receiver<Answer>) -> (StatusWorker, mpsc::Receiver<Ask>) {
         let (asks, asked) = mpsc::channel();
         let worker = StatusWorker {
+            opening: Default::default(),
             serial: 0,
-            asks,
+            path: "/nowhere".into(),
+            asks: pool::Mailbox::Fixture(asks),
             answers,
             root: "/nowhere".to_owned(),
             restarts: 0,

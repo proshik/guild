@@ -130,9 +130,24 @@ pub mod workspaces;
 /// cancelled to ask them again. M5.11's decision 20.
 pub fn quit(cx: &mut gpui::App) {
     if !root::server::quit_after_backend_cleanup(cx) {
-        system::allow_termination();
-        cx.quit();
+        flush_then_quit(cx);
     }
+}
+
+// AppKit's terminate: need not return through main. The GPUI shutdown
+// callback has only 200 ms, less than a backlog of synced project writes.
+fn flush_then_quit(cx: &mut gpui::App) {
+    let flush = cx
+        .background_executor()
+        .spawn(async { guild_session::flush() });
+    cx.spawn(async move |cx| {
+        flush.await;
+        cx.update(|cx| {
+            system::allow_termination();
+            cx.quit();
+        });
+    })
+    .detach();
 }
 
 pub use root::server::DesktopStartup;
@@ -181,6 +196,12 @@ pub struct Root {
     /// The tabs below hold only what cannot be saved — live processes and
     /// views.
     desk: Desk,
+    checkpoint: guild_session::persist::Checkpoint,
+    saved_strips: std::cell::RefCell<std::collections::HashMap<Seat, root::tabs::SavedStrip>>,
+    prepared_seats: std::collections::HashMap<Seat, std::sync::Arc<guild_session::ProjectState>>,
+    transcript_probe: Option<gpui::Task<()>>,
+    probe_cursor: usize,
+    transcript_paths: std::collections::HashMap<SessionId, PathBuf>,
     /// Workspace whose seats are currently drawn.
     active_workspace: WorkspaceId,
     /// The trackpad gesture over the sidebar, measured and classified by
@@ -355,6 +376,8 @@ pub struct Root {
     overlays: guild_session::overlay::Board,
     // A server job can target a pane before the first job inventory reaches the window.
     retain_single_pane_ids: bool,
+    #[cfg(feature = "adaptive-terminal-refresh")]
+    terminal_visibility: std::collections::HashMap<gpui::EntityId, bool>,
     terminal_jobs: terminal_job::LiveJobs,
     pending_server_jobs: Vec<root::terminal_jobs::PendingServerJob>,
     review_activity: review_activity::Activity,
@@ -541,20 +564,9 @@ pub struct Root {
     /// What the column draws its rows from; a repository nobody has
     /// opened a root of is not in it.
     worktrees: std::collections::HashMap<std::path::PathBuf, Vec<git::worktrees::Worktree>>,
-    /// When the worktrees were last asked for. A window nobody is looking
-    /// at asks for nothing, and one that is asks every
-    /// `root::git::WORKTREES_EVERY` — for the list alone, since
-    /// 2026-09-24.
-    worktrees_asked: Option<std::time::Instant>,
     worktree_reads: root::git::WorktreeReads,
     /// Hunk writes in flight per project, and a commit held for them.
     hunk_flights: std::collections::HashMap<ProjectId, root::hunks::Flight>,
-    /// The projects whose disk moved since the last ask, which the next
-    /// one asks to count again: an edit changes a row's `+N −M` and not
-    /// the list, so the cheap poll alone would never see it. Asked on the
-    /// cadence rather than per batch, which the watcher sends ten times a
-    /// second while an agent writes.
-    worktrees_stale: std::collections::HashSet<guild_session::ProjectId>,
     /// The hidden column is out because the pointer is at the edge — M12
     /// task 10.
     ///
@@ -588,6 +600,7 @@ pub struct Root {
     /// given up is still answered when git finishes; the send simply goes
     /// nowhere, which is the right end for a question nobody is waiting on.
     pending_writes: Vec<(
+        ProjectId,
         crate::git::Write,
         std::sync::mpsc::Sender<guild_session::command::Answer>,
     )>,
@@ -915,6 +928,10 @@ pub struct Root {
     /// a person changes it, not sixty times a second.
     branch: Option<String>,
     branch_read: Option<Instant>,
+    branch_probe: Option<gpui::Task<()>>,
+    branch_project: Option<ProjectId>,
+    group_probe: Option<gpui::Task<()>>,
+    tree_probe: Option<(Seat, gpui::Task<()>)>,
     /// The window's own focus.
     ///
     /// Without it, a window showing a panel instead of a tab has nothing
@@ -1199,7 +1216,13 @@ impl Root {
         let settings = Store::<Settings>::new(paths::settings_file())
             .load()
             .unwrap_or_default();
-        let mut root = Self::from_state(settings, load_desk(), cx);
+        Self::start(settings, PreparedDesk::read(), cx)
+    }
+
+    /// Consume the same startup snapshot that supplied the recent-project menu.
+    pub fn start(settings: Settings, prepared: PreparedDesk, cx: &mut Context<Self>) -> Self {
+        let mut root =
+            Self::from_prepared(settings, prepared, root::isolation::Policy::Production, cx);
         root.start_ide(cx);
         root.start_hooks(
             root::server::modes(cx).0 == Some(guild_session::server::local::Mode::Standalone),
@@ -1210,21 +1233,44 @@ impl Root {
 
     // State construction is separate from process/socket startup so panel behavior
     // can be exercised with an in-memory desk and disposable projects.
+    #[cfg(test)]
     fn from_state(settings: Settings, desk: Desk, cx: &mut Context<Self>) -> Self {
         Self::from_state_with_policy(settings, desk, root::isolation::Policy::Production, cx)
     }
 
+    #[cfg(any(test, feature = "native-preview"))]
     fn from_state_with_policy(
         settings: Settings,
-        mut desk: Desk,
+        desk: Desk,
         integrations: root::isolation::Policy,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::from_prepared(
+            settings,
+            PreparedDesk {
+                desk,
+                projects: Default::default(),
+            },
+            integrations,
+            cx,
+        )
+    }
+
+    fn from_prepared(
+        settings: Settings,
+        prepared: PreparedDesk,
+        integrations: root::isolation::Policy,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let PreparedDesk { mut desk, projects } = prepared;
         network::publish(&settings.network);
         // First-run windows also need a real workspace to own an asynchronous clone.
         // Persisted desks already pass through this normalization.
         if desk.workspaces().is_empty() {
             desk.normalise();
+        }
+        if projects.is_empty() {
+            guild_session::persist::read_unread(&mut desk);
         }
         // Read before `settings` is moved into the struct below.
         let language = settings.language;
@@ -1272,14 +1318,30 @@ impl Root {
         let mut in_front = None;
         let mut log_views = std::collections::HashMap::new();
         for project in desk.projects() {
-            let state = guild_session::project_state::load(&project.path);
+            let state = projects.get(&project.id).cloned().unwrap_or_else(|| {
+                std::sync::Arc::new(guild_session::project_state::load(&project.path))
+            });
             if let Some(view) = state.log {
                 log_views.insert(project.id, view);
             }
             if Some(project.id) == active_project {
                 in_front = Some(state.panels.clone());
             }
-            commands.insert(project.id, state.commands);
+            commands.insert(project.id, state.commands.clone());
+        }
+        let mut prepared_seats = std::collections::HashMap::new();
+        for w in desk.workspaces() {
+            for &project in &w.projects {
+                if let Some(state) = projects.get(&project) {
+                    prepared_seats.insert(
+                        Seat {
+                            workspace: w.id,
+                            project,
+                        },
+                        state.clone(),
+                    );
+                }
+            }
         }
         // **The panels are the window's since M12.2**, and a layout that
         // lived in a project's file is not thrown away: the project in
@@ -1312,6 +1374,12 @@ impl Root {
 
             settings,
             desk,
+            checkpoint: Default::default(),
+            saved_strips: Default::default(),
+            prepared_seats,
+            transcript_probe: None,
+            probe_cursor: 0,
+            transcript_paths: Default::default(),
             active_workspace,
             workspace_swipe: swipe::Detector::default(),
             workspace_swipe_epoch: std::time::Instant::now(),
@@ -1336,10 +1404,8 @@ impl Root {
             next_codex_read: None,
             dock_badge: 0,
             worktrees: std::collections::HashMap::new(),
-            worktrees_asked: None,
             worktree_reads: Default::default(),
             hunk_flights: Default::default(),
-            worktrees_stale: std::collections::HashSet::new(),
             column_peeking: false,
             worktree_dragging: false,
             project_drag: Default::default(),
@@ -1528,6 +1594,8 @@ impl Root {
             overlays: Default::default(),
             retain_single_pane_ids: root::server::modes(cx).0
                 == Some(guild_session::server::local::Mode::ExperimentalServer),
+            #[cfg(feature = "adaptive-terminal-refresh")]
+            terminal_visibility: Default::default(),
             terminal_jobs: terminal_job::LiveJobs::load(state_dir.join("terminal-jobs.json")),
             pending_server_jobs: Vec::new(),
             review_activity: review_activity::Activity::new(
@@ -1572,6 +1640,10 @@ impl Root {
             },
             branch: None,
             branch_read: None,
+            branch_probe: None,
+            branch_project: None,
+            group_probe: None,
+            tree_probe: None,
             focus: cx.focus_handle(),
             dock_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             activating: None,
@@ -1616,6 +1688,9 @@ impl Root {
             if root.capture_server_bindings(cx) {
                 root.write();
             }
+            // AppKit can exit without returning from run. A last admission after
+            // the asynchronous drain must outlive GPUI's 200 ms future budget.
+            guild_session::flush();
             root.stop_every_process(cx);
             // The merge requests' refreshes are aborted — their glab
             // children asked to end with SIGTERM — and their threads waited
@@ -1709,6 +1784,33 @@ impl Root {
             .and_then(Tab::session)
     }
 
+    fn save_front(&mut self) {
+        self.note_front();
+        self.desk
+            .look_at(self.active_project, self.active_session());
+        if self.pending_workspace_move.is_some()
+            || !self.desk.recovering_workspace_receipt().is_empty()
+        {
+            self.save();
+            return;
+        }
+        self.write_placement();
+        self.store_front();
+    }
+
+    fn write_placement(&mut self) {
+        let global = self.integrations.state_dir().join("workspace.json");
+        if self.pending_workspace_move.is_some()
+            || !self.desk.recovering_workspace_receipt().is_empty()
+            || !matches!(
+                self.checkpoint.navigation(&mut self.desk, &global),
+                Ok(true)
+            )
+        {
+            self.write();
+        }
+    }
+
     fn save(&mut self) {
         // Nearly every change of the tab in front ends here, whichever
         // path made it — a click, a jump, a reopen into another project —
@@ -1744,10 +1846,11 @@ impl Root {
             .is_some_and(|pending| pending.publishing)
             || !self.desk.recovering_workspace_receipt().is_empty()
         {
-            guild_session::persist::save_checkouts(&mut self.desk);
+            self.checkpoint.invalidate();
+            self.checkpoint.queue_checkouts(&self.desk);
             return;
         }
-        if let Err(err) = guild_session::persist::save(
+        if let Err(err) = self.checkpoint.save(
             &mut self.desk,
             &self.integrations.state_dir().join("workspace.json"),
         ) {
@@ -2039,29 +2142,64 @@ pub(crate) enum Kind {
     Annotate,
 }
 impl Root {
-    /// Re-read the active project's branch, now and then.
-    ///
-    /// From disk, so not every frame: a file read sixty times a second for
-    /// something that changes when a person changes it is work nobody
-    /// asked for. The same two seconds the transcript probe uses — a
-    /// branch switched in a terminal shows up about as fast as one would
-    /// look up at the title bar.
-    fn refresh_branch(&mut self) {
+    fn request_branch(&mut self, cx: &mut Context<Self>) {
         if !self.integrations.external() {
             return;
         }
-        let due = self
-            .branch_read
-            .is_none_or(|read| read.elapsed() >= BRANCH_PROBE);
-        if !due {
+        let project = self.active_project;
+        if project != self.branch_project {
+            self.branch_project = project;
+            if self.branch_read.is_none() || self.branch_probe.is_some() || project.is_none() {
+                self.branch = None;
+            }
+        }
+        if self.branch_probe.is_some()
+            || self
+                .branch_read
+                .is_some_and(|at| at.elapsed() < BRANCH_PROBE)
+        {
             return;
         }
-
-        self.branch_read = Some(Instant::now());
-        self.branch = self
-            .active_project
+        let Some(path) = project
             .and_then(|id| self.desk.project(id))
-            .and_then(|project| git::branch(&project.path));
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+        self.branch_read = Some(Instant::now());
+        self.branch_probe = Some(cx.spawn(async move |root, cx| {
+            let branch = cx
+                .background_executor()
+                .spawn(async move { git::branch(&path) })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.branch_probe = None;
+                if root.active_project != project || root.branch_read.is_none() {
+                    root.branch_read = None;
+                    root.request_branch(cx);
+                } else if branch != root.branch {
+                    root.branch = branch;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
+/// Startup state read before the application event loop takes the main thread.
+pub struct PreparedDesk {
+    /// Global placement and the sessions of all readable seats.
+    pub desk: Desk,
+    projects: std::collections::HashMap<ProjectId, std::sync::Arc<guild_session::ProjectState>>,
+}
+impl PreparedDesk {
+    /// Keep the layouts from the first read until each seat is restored or changed.
+    pub fn read() -> Self {
+        let mut projects = std::collections::HashMap::new();
+        let desk = read_desk(|id, state| {
+            projects.insert(id, std::sync::Arc::new(state));
+        });
+        Self { desk, projects }
     }
 }
 
@@ -2072,12 +2210,15 @@ impl Root {
 /// one appears — otherwise a person's sessions would vanish on upgrade,
 /// and vanish silently.
 pub fn load_desk() -> Desk {
+    read_desk(|_, _| {})
+}
+fn read_desk(loaded: impl FnMut(ProjectId, guild_session::ProjectState)) -> Desk {
     let current = paths::workspace_file();
     if current.exists() {
         // The global file plus every project's own. A file still in the
         // old format carries its sessions here, and they move to their
         // projects on the next save.
-        return guild_session::persist::load(&current);
+        return guild_session::persist::load_with_projects(&current, loaded);
     }
 
     let legacy = paths::legacy_sessions_file();

@@ -189,6 +189,22 @@ impl Root {
         tab: &crate::Tab,
         cx: &Context<Root>,
     ) -> Option<(Kind, Status, String)> {
+        let index = self
+            .tabs
+            .iter()
+            .filter(|other| {
+                other.seat == tab.seat && other.area == tab.area && other.face().is_some()
+            })
+            .position(|other| other.id == tab.id)?;
+        self.column_tab_face_at(tab, index, cx)
+    }
+
+    pub(crate) fn column_tab_face_at(
+        &self,
+        tab: &crate::Tab,
+        index: usize,
+        cx: &Context<Root>,
+    ) -> Option<(Kind, Status, String)> {
         let face = self.accessible_face(tab)?;
         let (kind, status, named, _, _) = self.strip_face(tab, face, cx)?;
         let status = match self.loudest_body(tab) {
@@ -197,13 +213,6 @@ impl Root {
                 .map_or(status, |(_, status, ..)| status),
             _ => status,
         };
-        let index = self
-            .tabs
-            .iter()
-            .filter(|other| {
-                other.seat == tab.seat && other.area == tab.area && other.face().is_some()
-            })
-            .position(|other| other.id == tab.id)?;
         Some((
             kind,
             status,
@@ -489,7 +498,7 @@ impl Root {
                                         root.active_tab = Some(id);
                                         // The one in front is part of the state: a
                                         // restart shows it.
-                                        root.save();
+                                        root.save_front();
                                         // **And it takes the keys.** The press gave
                                         // them to the root, whose own focus tracking
                                         // wins where nothing focusable was pressed,
@@ -524,7 +533,7 @@ impl Root {
                                             root.tab_landing = None;
                                             root.note_place(cx);
                                             root.active_tab = Some(id);
-                                            root.save();
+                                            root.save_front();
                                             root.refocus(window, cx);
                                         }),
                                         move |cx| {

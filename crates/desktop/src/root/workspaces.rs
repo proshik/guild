@@ -7,6 +7,9 @@ use guild_session::{ProjectId, Seat, WorkspaceId};
 use crate::Root;
 use crate::actions::{NextWorkspace, PreviousWorkspace};
 
+#[cfg(test)]
+mod responsiveness;
+
 impl Root {
     pub(crate) fn workspace_refusal(&self, refusal: guild_session::Refused) -> String {
         match refusal {
@@ -152,6 +155,10 @@ impl Root {
             }
         }
         self.restored_workspaces.remove(&id);
+        self.saved_strips
+            .get_mut()
+            .retain(|seat, _| seat.workspace != id);
+        self.prepared_seats.retain(|seat, _| seat.workspace != id);
         self.restored_moved_seats
             .retain(|seat| seat.workspace != id);
         self.active_workspace = self.desk.active_workspace();
@@ -194,8 +201,7 @@ impl Root {
         // are now, not as the last save heard them — M12.8: `store_tabs`
         // reads both from the stage.
         self.note_front();
-        self.store_tabs();
-        self.store_expanded();
+        self.store_front();
         self.sidebar_speed = None;
         self.sidebar_speed_revealed = None;
         self.active_workspace = workspace;
@@ -204,8 +210,8 @@ impl Root {
         self.put_fields_away();
         self.restore_tabs(cx);
         self.come_back();
-        self.save();
-        self.rebuild_menu(cx);
+        self.forge_reconcile();
+        self.save_front();
         cx.notify();
         true
     }
@@ -231,11 +237,14 @@ impl Root {
         // within the same workspace, which it would not have. M12.7 final
         // fix.
         self.close_menu_for_switch();
+        if self.active_project != Some(seat.project) {
+            self.branch_read = None;
+        }
         self.active_project = Some(seat.project);
         self.desk.look_at(Some(seat.project), self.active_session());
         self.come_back();
         self.unfold_group_of(seat.project);
-        self.save();
+        self.save_front();
         cx.notify();
         true
     }
@@ -284,7 +293,7 @@ impl Root {
             // other pane of the tab already in front (12.2).
             self.focusing_front = true;
             self.active_tab = Some(tab);
-            self.save();
+            self.save_front();
             cx.notify();
             return true;
         }
@@ -321,21 +330,34 @@ impl Root {
 
     pub(crate) fn workspace_activity(
         &self,
-        workspace: WorkspaceId,
-    ) -> guild_session::status::Activity {
-        let sessions: Vec<_> = self
+    ) -> std::collections::HashMap<WorkspaceId, guild_session::status::Activity> {
+        let held: std::collections::HashSet<_> = self
             .desk
-            .projects_of(workspace)
-            .flat_map(|project| {
-                self.desk
-                    .sessions_of(Seat {
-                        workspace,
-                        project: project.id,
-                    })
-                    .map(|record| record.id)
+            .workspaces()
+            .iter()
+            .flat_map(|w| {
+                w.projects.iter().map(|&project| Seat {
+                    workspace: w.id,
+                    project,
+                })
             })
             .collect();
-        self.board.summary(sessions)
+        let mut sessions = std::collections::HashMap::<_, Vec<_>>::new();
+        for record in self.desk.sessions() {
+            if held.contains(&Seat {
+                workspace: record.workspace,
+                project: record.project,
+            }) {
+                sessions
+                    .entry(record.workspace)
+                    .or_default()
+                    .push(record.id);
+            }
+        }
+        sessions
+            .into_iter()
+            .map(|(workspace, ids)| (workspace, self.board.summary(ids)))
+            .collect()
     }
 
     /// Feed one precise wheel event from the sidebar into the measured
@@ -383,7 +405,7 @@ impl Root {
             crate::swipe::Motion::Follow(offset) => {
                 self.workspace_swipe_landing = self.workspace_swipe_landing.wrapping_add(1);
                 self.workspace_swipe_offset = offset;
-                self.notify_swipe_frame(cx);
+                self.notify_column_frame(cx);
             }
             crate::swipe::Motion::Land { to, from } => {
                 self.land_workspace_swipe(to, from, cx);
@@ -391,14 +413,14 @@ impl Root {
         }
     }
 
-    /// Redraw the swipe's pages without rebuilding the window: the offset is
+    /// Redraw the pages without rebuilding the docks: swipe and hover are
     /// the column region's to draw, so the region is what gets notified. The
     /// root still renders — GPUI dirties every view above a notifying one —
     /// but the docks, which observe the root, replay their caches instead of
     /// rebuilding on every frame of a swipe. A folded column is drawn inline
     /// by the root, not through the region — the region entry outlives the
     /// fold — so the root's own notify is what repaints it.
-    fn notify_swipe_frame(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn notify_column_frame(&mut self, cx: &mut Context<Self>) {
         let region = if self.settings.column_folded {
             None
         } else {
@@ -454,7 +476,7 @@ impl Root {
                         }
                         root.workspace_swipe_offset = 0.0;
                     }
-                    root.notify_swipe_frame(cx);
+                    root.notify_column_frame(cx);
                     true
                 });
                 if !matches!(alive, Ok(true)) {

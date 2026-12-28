@@ -112,6 +112,11 @@ impl DesktopStartup {
         })
     }
 
+    /// Hold the same writer generation until the final state queue has drained.
+    pub fn writer_guard(&self) -> Arc<DesktopWriter> {
+        self.writer.clone()
+    }
+
     /// Install the chosen backend before any restored body can start a process.
     pub fn install(mut self, cx: &mut App) {
         let (worker, error) = match &self.mode {
@@ -277,17 +282,13 @@ pub(crate) fn quit_after_backend_cleanup(cx: &mut App) -> bool {
 fn finish_backend_quit(cx: &mut App) {
     cx.defer(|cx| {
         let Some(finish) = drain_backend(cx) else {
-            crate::system::allow_termination();
-            cx.quit();
+            crate::flush_then_quit(cx);
             return;
         };
         let task = cx.background_executor().spawn(async move { finish() });
         cx.spawn(async move |cx| {
             task.await;
-            cx.update(|cx| {
-                crate::system::allow_termination();
-                cx.quit();
-            });
+            cx.update(crate::flush_then_quit);
         })
         .detach();
     });
@@ -3093,6 +3094,37 @@ mod tests {
             });
             assert!(slot.agent_ack.lock().unwrap().is_none());
         }
+
+        #[derive(Clone, Default, serde::Deserialize)]
+        struct Slow;
+        impl guild_session::store::Normalise for Slow {}
+        impl serde::Serialize for Slow {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                serializer.serialize_unit()
+            }
+        }
+        guild_session::flush();
+        let mut late = target.clone();
+        late.conversation = Uuid::new_v4().to_string();
+        *slot.binding.lock().unwrap() = Some(late.clone());
+        guild_session::Store::new(state.path().join("slow.json"))
+            .save_soon(&Slow)
+            .unwrap();
+        cx.quit();
+        let physical: guild_session::project_state::ProjectState =
+            serde_json::from_slice(&std::fs::read(checkout.join(".guild/state.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            physical
+                .sessions
+                .iter()
+                .find(|s| s.id == session)
+                .unwrap()
+                .server_runtime
+                .as_ref(),
+            Some(&late)
+        );
     }
 
     #[gpui::test]

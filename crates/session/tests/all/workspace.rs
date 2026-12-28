@@ -893,3 +893,79 @@ fn a_save_refused_by_an_unread_file_keeps_the_seat_whole() {
     assert!(third.session(gone).is_none(), "not read back");
     assert!(third.session(kept).is_some());
 }
+
+#[test]
+fn moving_after_remount_imports_source_history_before_the_live_checkpoint() {
+    use guild_session::persist;
+    let root = Scratch::new("guild-late-move-");
+    let global = root.join("workspace.json");
+    let path = root.join("project");
+    let away = root.join("away");
+    std::fs::create_dir(&path).unwrap();
+    let mut desk = Desk::default();
+    desk.normalise();
+    let to = desk.active_workspace();
+    let from = desk.add_workspace("Source", None).unwrap();
+    let project = desk.open_in(from, &path);
+    let kept = desk.add_session(shell("old", (from, project), &path));
+    desk.select_workspace(to);
+    persist::save(&mut desk, &global).unwrap();
+    guild_session::flush();
+    std::fs::rename(&path, &away).unwrap();
+    let mut live = persist::load(&global);
+    assert!(live.session(kept).is_none());
+    std::fs::rename(&away, &path).unwrap();
+    let op =
+        persist::prepare_workspace_move(&mut live.clone(), &global, from, to, &[project], None)
+            .unwrap();
+    op.publish(live.clone(), &global).unwrap();
+    op.apply(&mut live).unwrap();
+    persist::Checkpoint::default()
+        .save(&mut live, &global)
+        .unwrap();
+    guild_session::flush();
+    assert_eq!(records_on_disk(&path), vec![kept]);
+    assert_eq!(persist::load(&global).session(kept).unwrap().workspace, to);
+}
+
+#[test]
+fn checkpoint_keeps_a_disconnected_unchanged_checkout_across_an_agent_update() {
+    disconnected_checkout(true);
+}
+
+#[test]
+fn navigation_alone_keeps_a_disconnected_checkout() {
+    disconnected_checkout(false);
+}
+
+fn disconnected_checkout(agent_update: bool) {
+    let root = Scratch::new("guild-checkpoint-absent-");
+    let global = root.join("workspace.json");
+    let mut desk = Desk::default();
+    desk.normalise();
+    let workspace = desk.active_workspace();
+    let path = root.join("unmounted");
+    std::fs::create_dir(&path).unwrap();
+    let other = root.join("online");
+    std::fs::create_dir(&other).unwrap();
+    let first = desk.open_in(workspace, &path);
+    let second = desk.open_in(workspace, &other);
+    guild_session::persist::read_unread(&mut desk);
+    let kept = desk.add_session(shell("kept", (workspace, first), &path));
+    let active = desk.add_session(shell("active", (workspace, second), &other));
+    let mut checkpoint = guild_session::persist::Checkpoint::default();
+    checkpoint.save(&mut desk, &global).unwrap();
+    guild_session::flush();
+    std::fs::rename(&path, root.join("away")).unwrap();
+    if agent_update {
+        desk.mark_turn(active);
+        checkpoint.save(&mut desk, &global).unwrap();
+    }
+    desk.look_at(Some(second), Some(active));
+    assert!(checkpoint.navigation(&mut desk, &global).unwrap());
+    guild_session::flush();
+    let reopened = guild_session::persist::load(&global);
+    assert_eq!(reopened.session(active).unwrap().had_turn, agent_update);
+    assert!(reopened.session(kept).is_some());
+    assert!(!path.exists());
+}

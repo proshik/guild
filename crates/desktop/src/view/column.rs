@@ -167,6 +167,38 @@ impl Render for ProjectDragPreview {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ACTION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct ColumnPage<'a> {
+    workspace: guild_session::WorkspaceId,
+    index: &'a crate::root::column::ColumnIndex,
+    unfolded: std::collections::HashSet<&'a std::path::Path>,
+}
+
+impl<'a> ColumnPage<'a> {
+    fn new(
+        root: &'a Root,
+        workspace: guild_session::WorkspaceId,
+        index: &'a crate::root::column::ColumnIndex,
+    ) -> Self {
+        let unfolded = root
+            .desk
+            .workspace(workspace)
+            .into_iter()
+            .flat_map(|w| &w.unfolded_worktree_tabs)
+            .map(|p| p.as_path())
+            .collect();
+        Self {
+            workspace,
+            index,
+            unfolded,
+        }
+    }
+}
+
 impl Root {
     /// How wide the column is drawn — by `render_column` and by the cached
     /// region's own layout node, which must agree: GPUI lays a cached view
@@ -321,7 +353,7 @@ impl Root {
         };
         // A swipe draws two pages a frame; the tab counts they both read are
         // built once, not once per page.
-        let counts = self.column_tab_counts();
+        let index = self.column_index();
         div()
             .relative()
             .flex()
@@ -359,7 +391,7 @@ impl Root {
                 .size_full()
             })
             .child(
-                self.render_workspace_page(self.active_workspace, peeking, &counts, cx)
+                self.render_workspace_page(self.active_workspace, peeking, &index, cx)
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -367,7 +399,7 @@ impl Root {
                     .w(px(width)),
             )
             .children(neighbour.map(|(workspace, left)| {
-                self.render_workspace_page(workspace, peeking, &counts, cx)
+                self.render_workspace_page(workspace, peeking, &index, cx)
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -380,39 +412,36 @@ impl Root {
         &self,
         workspace: guild_session::WorkspaceId,
         _peeking: bool,
-        counts: &std::collections::HashMap<guild_session::Seat, usize>,
+        index: &crate::root::column::ColumnIndex,
         cx: &mut Context<Root>,
     ) -> gpui::Div {
+        let row_page = &ColumnPage::new(self, workspace, index);
         let sections = self.column_sections_for(workspace);
         let grouped = sections.iter().any(|section| section.head.is_some());
         let drawn = self.column_items_from(workspace, &sections);
-        let groups: Vec<Group> = sections
-            .into_iter()
-            .flat_map(|section| section.repositories)
-            .collect();
         let mut pinned = Vec::new();
-        if let Some(saved) = self.desk.workspace(workspace) {
-            // One path per row, looked up per pinned path: a swipe draws two
-            // pages a frame, and `column_row_path` clones a PathBuf each call.
-            let mut spots: std::collections::HashMap<std::path::PathBuf, Vec<(usize, usize)>> =
-                Default::default();
-            for (g, group) in groups.iter().enumerate() {
-                for (r, row) in group.rows.iter().enumerate() {
-                    if let Some(path) = self.column_row_path(row) {
-                        spots.entry(path).or_default().push((g, r));
-                    }
+        if let Some(saved) = self
+            .desk
+            .workspace(workspace)
+            .filter(|w| !w.pinned_worktrees.is_empty())
+        {
+            let mut spots = std::collections::HashMap::new();
+            for row in sections
+                .iter()
+                .flat_map(|s| &s.repositories)
+                .flat_map(|g| &g.rows)
+            {
+                if let Some(path) = self.column_row_path(row) {
+                    spots.entry(path).or_insert_with(Vec::new).push(row);
                 }
             }
             for path in &saved.pinned_worktrees {
-                if let Some(found) = spots.get(path) {
-                    for &(g, r) in found {
-                        let row = &groups[g].rows[r];
-                        let title = match row {
-                            Row::Opened { title, .. } | Row::Unopened { title, .. } => title,
-                        };
-                        if !matches!(title.name.as_str(), "main" | "master") {
-                            pinned.push(row.clone());
-                        }
+                for &row in spots.get(path).into_iter().flatten() {
+                    let title = match row {
+                        Row::Opened { title, .. } | Row::Unopened { title, .. } => title,
+                    };
+                    if !matches!(title.name.as_str(), "main" | "master") {
+                        pinned.push(row.clone());
                     }
                 }
             }
@@ -438,7 +467,7 @@ impl Root {
             let shapes = drawn
                 .iter()
                 .zip(&last)
-                .map(|(item, last)| self.column_item_shape(workspace, item, *last, counts))
+                .map(|(item, last)| self.column_item_shape(row_page, item, *last))
                 .collect();
             self.column_spacers.plan(
                 workspace,
@@ -446,6 +475,7 @@ impl Root {
                 self.column_frame(),
                 shapes,
                 self.workspace_swipe_offset != 0.,
+                self.project_drag.active.is_some(),
             )
         });
         // A row drawn last frame and a spacer now never hears its pointer
@@ -504,8 +534,8 @@ impl Root {
                                     ),
                                 )
                                 .children(pinned.iter().map(|row| {
-                                    let element = self.render_row(workspace, row, cx);
-                                    self.with_worktree_tabs(workspace, row, element, cx)
+                                    let element = self.render_row(row_page, row, cx);
+                                    self.with_worktree_tabs(row_page, row, element, cx)
                                 })),
                         ),
                 )
@@ -664,7 +694,7 @@ impl Root {
                                             let head_row = self.render_project_group_head(
                                                 workspace, head, first, cx,
                                             );
-                                            match self.render_group_folder(workspace, head, cx) {
+                                            match self.render_group_folder(row_page, head, cx) {
                                                 None => head_row
                                                     .ml(theme::column::TOP_INDENT)
                                                     .into_any_element(),
@@ -684,7 +714,7 @@ impl Root {
                                         }
                                         crate::column::Item::Repository { group, section } => self
                                             .render_group(
-                                                workspace,
+                                                row_page,
                                                 group,
                                                 *section,
                                                 last[index],
@@ -823,6 +853,7 @@ impl Root {
             .map(|workspace| (workspace.id, workspace.name.clone(), workspace.icon.clone()))
             .collect();
 
+        let activity_by_workspace = self.workspace_activity();
         let legacy = workspaces.len() > guild_session::workspace::CREATION_LIMIT;
         let buttons = div()
             .flex()
@@ -835,7 +866,7 @@ impl Root {
             .gap(theme::space::STATUS_BUTTON_GAP)
             .children(workspaces.into_iter().map(|(id, name, icon)| {
                 let selected = id == self.active_workspace;
-                let activity = self.workspace_activity(id);
+                let activity = activity_by_workspace.get(&id).copied().unwrap_or_default();
                 let hint = self.ui().activity_counts(&name, activity);
                 let asset = icon.as_deref().and_then(crate::icons::workspace_path);
                 div()
@@ -1029,13 +1060,14 @@ impl Root {
     /// first row.
     fn render_group(
         &self,
-        workspace: guild_session::WorkspaceId,
+        page: &ColumnPage<'_>,
         group: &Group,
         section: Option<guild_session::project_group::ProjectGroupId>,
         last: bool,
         first: bool,
         cx: &mut Context<Root>,
     ) -> gpui::Div {
+        let workspace = page.workspace;
         let theme = self.theme;
         let search = (workspace == self.active_workspace)
             .then_some(self.sidebar_speed.as_ref())
@@ -1110,7 +1142,14 @@ impl Root {
         let head_group = SharedString::from(format!("column-head-{}", group.key.display()));
         let fold_key = group.key.clone();
         let typing_name = renaming.is_some();
-        let folded_status = folded.then(|| self.column_group_status_in(workspace, group));
+        let folded_status = folded.then(|| {
+            self.board
+                .summary(crate::column::opened_in(group).flat_map(|project| {
+                    page.index
+                        .sessions(guild_session::Seat { workspace, project })
+                }))
+                .primary()
+        });
         let drag = DragProject {
             token: uuid::Uuid::new_v4(),
             workspace,
@@ -1487,22 +1526,23 @@ impl Root {
             )
             .when(!folded, |group_div| {
                 group_div.children(self.column_rows_shown(workspace, group).map(|row| {
-                    let element = self.render_ordered_row(workspace, group, row, cx);
-                    self.with_worktree_tabs(workspace, row, element, cx)
+                    let element = self.render_ordered_row(page, group, row, cx);
+                    self.with_worktree_tabs(page, row, element, cx)
                 }))
             })
     }
 
     fn render_ordered_row(
         &self,
-        workspace: guild_session::WorkspaceId,
+        page: &ColumnPage<'_>,
         group: &Group,
         row: &Row,
         cx: &mut Context<Root>,
     ) -> gpui::Stateful<gpui::Div> {
+        let workspace = page.workspace;
         use crate::root::column::DragWorktree;
         use guild_session::worktree_order::Insertion;
-        let element = self.render_row(workspace, row, cx);
+        let element = self.render_row(page, row, cx);
         let Some(path) = self.column_row_path(row) else {
             return element;
         };
@@ -1653,7 +1693,7 @@ impl Root {
                 if tab.is_some() && root.hovered_column_tab == tab {
                     root.hovered_column_tab = None;
                 }
-                cx.notify();
+                root.notify_column_frame(cx);
             });
         });
     }
@@ -1668,6 +1708,8 @@ impl Root {
         click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
+        #[cfg(test)]
+        ACTION_BUILDS.set(ACTION_BUILDS.get() + 1);
         let ActionLight {
             destructive,
             ground,
@@ -1778,11 +1820,11 @@ impl Root {
     /// it was committed to.
     fn render_row(
         &self,
-        workspace: guild_session::WorkspaceId,
+        page: &ColumnPage<'_>,
         row: &Row,
         cx: &mut Context<Root>,
     ) -> gpui::Stateful<gpui::Div> {
-        self.render_row_as(workspace, row, None, cx)
+        self.render_row_as(page, row, None, cx)
     }
 
     /// A bound group's folder as the first row under its header — GLD-055
@@ -1792,10 +1834,11 @@ impl Root {
     /// opened on its click (decision 20).
     fn render_group_folder(
         &self,
-        workspace: guild_session::WorkspaceId,
+        page: &ColumnPage<'_>,
         head: &crate::column::Head,
         cx: &mut Context<Root>,
     ) -> Option<gpui::Div> {
+        let workspace = page.workspace;
         let row = self.group_folder_row(workspace, head)?;
         let (meta, outside) = match self.group_folder_match(workspace, head.id) {
             Some(found) => (
@@ -1809,12 +1852,12 @@ impl Root {
             meta,
             outside,
         };
-        let element = self.render_row_as(workspace, &row, Some(look), cx);
+        let element = self.render_row_as(page, &row, Some(look), cx);
         Some(
             div()
                 .pl(theme::column::GROUP_INDENT)
                 .debug_selector(|| "group-folder-row".into())
-                .child(self.with_worktree_tabs(workspace, &row, element, cx)),
+                .child(self.with_worktree_tabs(page, &row, element, cx)),
         )
     }
 
@@ -1860,11 +1903,12 @@ impl Root {
     /// the group's menu on the right button.
     fn render_row_as(
         &self,
-        workspace: guild_session::WorkspaceId,
+        page: &ColumnPage<'_>,
         row: &Row,
         folder_look: Option<FolderLook>,
         cx: &mut Context<Root>,
     ) -> gpui::Stateful<gpui::Div> {
+        let workspace = page.workspace;
         let theme = self.theme;
         let ui = self.ui();
         let line_height = px(20. * self.settings.ui_font_size / crate::scale::BASE_UI_FONT_SIZE);
@@ -1884,9 +1928,7 @@ impl Root {
             } => (title, None, *committed, *lines),
         };
         // How long ago this worktree's head was committed. The clock is
-        // read once per row and not stored: a time that ages while the
-        // window is open is a time that has to be redrawn anyway, and the
-        // column is redrawn whenever git answers — every three seconds.
+        // read on draw, never stored in the repository snapshot.
         let age = committed.and_then(|at| {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1901,9 +1943,8 @@ impl Root {
         let activity = project
             .map(|project| {
                 self.board.summary(
-                    self.desk
-                        .sessions_of(guild_session::Seat { workspace, project })
-                        .map(|record| record.id),
+                    page.index
+                        .sessions(guild_session::Seat { workspace, project }),
                 )
             })
             .unwrap_or_default();
@@ -2027,107 +2068,120 @@ impl Root {
         // The chevron over the list of this worktree's tabs, and their
         // number while it is collapsed.
         let tabs_toggle = self.worktree_tabs_toggle(
-            workspace,
+            page,
             project.map(|_| folder.clone()),
-            self.worktree_tab_rows(workspace, row, cx).len(),
+            project.map_or(0, |project| {
+                page.index.count(guild_session::Seat { workspace, project })
+            }),
             actions_visible,
             row_ground,
             cx,
         );
-        let pinned = self.worktree_pinned(workspace, &folder);
-        let pin_allowed =
-            folder_look.is_none() && !matches!(title.name.as_str(), "main" | "master");
-        let new_session = folder_look.as_ref().map(|look| look.group);
-        let copy_path = folder.clone();
-        let pin_path = folder.clone();
-        let remove_path = folder.clone();
-        let primary = title.primary;
         let actions = div()
             .h(line_height)
             .flex_none()
             .flex()
             .items_center()
             .when(!actions_visible, |actions| actions.invisible().w_0())
-            .child(self.worktree_action(
-                "worktree-copy",
-                row_key(workspace, row),
-                "ui/menu-copy.svg",
-                ui.text(Text::MenuCopyPath).to_owned(),
-                ActionLight {
-                    destructive: false,
-                    ground: row_ground,
-                },
-                cx.listener(move |_root, _, _, cx| {
-                    cx.stop_propagation();
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                        copy_path.display().to_string(),
-                    ));
-                }),
-            ))
-            .when(pin_allowed, |actions| {
-                actions.child(
-                    self.worktree_action(
-                        "worktree-pin",
-                        row_key(workspace, row),
-                        "ui/head-pin.svg",
-                        ui.text(if pinned {
-                            Text::WorktreeUnpin
-                        } else {
-                            Text::WorktreePin
+            .when(
+                actions_visible
+                    || self
+                        .worktree_tooltip_owner
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|owner| *owner == row_key(workspace, row)),
+                |actions| {
+                    let pinned = self.worktree_pinned(workspace, &folder);
+                    let pin_allowed =
+                        folder_look.is_none() && !matches!(title.name.as_str(), "main" | "master");
+                    let new_session = folder_look.as_ref().map(|look| look.group);
+                    let copy_path = folder.clone();
+                    let pin_path = folder.clone();
+                    let remove_path = folder.clone();
+                    let primary = title.primary;
+                    actions
+                        .child(self.worktree_action(
+                            "worktree-copy",
+                            row_key(workspace, row),
+                            "ui/menu-copy.svg",
+                            ui.text(Text::MenuCopyPath).to_owned(),
+                            ActionLight {
+                                destructive: false,
+                                ground: row_ground,
+                            },
+                            cx.listener(move |_root, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy_path.display().to_string(),
+                                ));
+                            }),
+                        ))
+                        .when(pin_allowed, |actions| {
+                            actions.child(
+                                self.worktree_action(
+                                    "worktree-pin",
+                                    row_key(workspace, row),
+                                    "ui/head-pin.svg",
+                                    ui.text(if pinned {
+                                        Text::WorktreeUnpin
+                                    } else {
+                                        Text::WorktreePin
+                                    })
+                                    .to_owned(),
+                                    ActionLight {
+                                        destructive: false,
+                                        ground: row_ground,
+                                    },
+                                    cx.listener(move |root, _, _, cx| {
+                                        cx.stop_propagation();
+                                        root.toggle_worktree_pin(workspace, &pin_path, cx);
+                                    }),
+                                ),
+                            )
                         })
-                        .to_owned(),
-                        ActionLight {
-                            destructive: false,
-                            ground: row_ground,
-                        },
-                        cx.listener(move |root, _, _, cx| {
-                            cx.stop_propagation();
-                            root.toggle_worktree_pin(workspace, &pin_path, cx);
-                        }),
-                    ),
-                )
-            })
-            // A group's folder: a session in it, where a worktree has its
-            // removal — decision 13.
-            .when_some(new_session, |actions, group| {
-                actions.child(self.worktree_action(
-                    "group-folder-new",
-                    row_key(workspace, row),
-                    "ui/head-plus.svg",
-                    ui.text(Text::GroupFolderNewSession).to_owned(),
-                    ActionLight {
-                        destructive: false,
-                        ground: row_ground,
-                    },
-                    cx.listener(move |root, _, window, cx| {
-                        cx.stop_propagation();
-                        let at = window.mouse_position();
-                        root.new_group_session(workspace, group, at, window, cx);
-                    }),
-                ))
-            })
-            .when(!primary && new_session.is_none(), |actions| {
-                actions.child(self.worktree_action(
-                    "worktree-delete",
-                    row_key(workspace, row),
-                    "ui/menu-remove.svg",
-                    ui.text(Text::WorktreeDeleteTooltip).to_owned(),
-                    ActionLight {
-                        destructive: true,
-                        ground: row_ground,
-                    },
-                    cx.listener(move |root, _, window, cx| {
-                        cx.stop_propagation();
-                        root.remove_worktree_asking(
-                            remove_path.clone(),
-                            project,
-                            primary,
-                            window,
-                            cx,
-                        );
-                    }),
-                ))
-            });
+                        // A group's folder: a session in it, where a worktree has its
+                        // removal — decision 13.
+                        .when_some(new_session, |actions, group| {
+                            actions.child(self.worktree_action(
+                                "group-folder-new",
+                                row_key(workspace, row),
+                                "ui/head-plus.svg",
+                                ui.text(Text::GroupFolderNewSession).to_owned(),
+                                ActionLight {
+                                    destructive: false,
+                                    ground: row_ground,
+                                },
+                                cx.listener(move |root, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let at = window.mouse_position();
+                                    root.new_group_session(workspace, group, at, window, cx);
+                                }),
+                            ))
+                        })
+                        .when(!primary && new_session.is_none(), |actions| {
+                            actions.child(self.worktree_action(
+                                "worktree-delete",
+                                row_key(workspace, row),
+                                "ui/menu-remove.svg",
+                                ui.text(Text::WorktreeDeleteTooltip).to_owned(),
+                                ActionLight {
+                                    destructive: true,
+                                    ground: row_ground,
+                                },
+                                cx.listener(move |root, _, window, cx| {
+                                    cx.stop_propagation();
+                                    root.remove_worktree_asking(
+                                        remove_path.clone(),
+                                        project,
+                                        primary,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        })
+                },
+            );
 
         div()
             // **The row's own key, never its name.** Two repositories
@@ -2149,11 +2203,11 @@ impl Root {
                 if *hovered {
                     if root.hovered_worktree.as_ref() != Some(&hover_target) {
                         root.hovered_worktree = Some(hover_target.clone());
-                        cx.notify();
+                        root.notify_column_frame(cx);
                     }
                 } else if root.hovered_worktree.as_ref() == Some(&hover_target) {
                     root.hovered_worktree = None;
-                    cx.notify();
+                    root.notify_column_frame(cx);
                 }
             }))
             .flex()

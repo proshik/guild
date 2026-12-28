@@ -77,12 +77,33 @@ fn git_command() -> std::process::Command {
 pub fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     run_with_env(root, args, None)
 }
+
+thread_local! {
+    static OBSERVE_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// A lane's entire background batch shares one deadline, including nested
+/// enrichment reads. Never apply a read deadline to an admitted write.
+pub(crate) struct Observation;
+impl Observation {
+    pub fn start() -> Self {
+        OBSERVE_UNTIL.set(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        ));
+        Self
+    }
+}
+impl Drop for Observation {
+    fn drop(&mut self) {
+        OBSERVE_UNTIL.set(None);
+    }
+}
 pub(crate) fn run_with_env(
     root: &Path,
     args: &[&str],
     invocation: Option<&std::process::Command>,
 ) -> Result<Vec<u8>, GitError> {
-    run_before(root, args, invocation, None)
+    run_before(root, args, invocation, OBSERVE_UNTIL.get())
 }
 
 fn run_before(
@@ -110,10 +131,20 @@ fn run_before(
             }
         }
     }
+    // Let Git change directory after spawn. A pre-spawn chdir can force a
+    // threaded macOS client down the allocator-locking fork path.
+    if args.first() == Some(&"status") {
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    let directory = invocation.and_then(|c| c.get_current_dir()).unwrap_or(root);
+    if directory.as_os_str().is_empty() {
+        return Err(GitError::NoRepository);
+    }
     command
+        .arg("-C")
+        .arg(directory)
         .args(["-c", "core.quotePath=false"])
         .args(args)
-        .current_dir(invocation.and_then(|c| c.get_current_dir()).unwrap_or(root))
         .stdin(std::process::Stdio::null());
     if until.is_some() {
         command.env("GIT_NO_LAZY_FETCH", "1");
@@ -145,8 +176,7 @@ fn git_output(
     let Some(until) = until else {
         return command.output().map_err(start_error);
     };
-    let timed_out =
-        || GitError::Failed("Git timed out while preparing the conflict resolution.".into());
+    let timed_out = || GitError::Failed("Git operation timed out.".into());
     if resolution_stopping() {
         return Err(GitError::Failed("Guild is quitting.".into()));
     }
@@ -174,7 +204,7 @@ fn git_output(
         }
         if resolution_stopping() || std::time::Instant::now() >= until {
             if let Err(error) = process.terminate(std::time::Duration::from_millis(75)) {
-                tracing::warn!(%error, "a conflict resolution Git process could not be ended");
+                tracing::warn!(%error, "a Git process could not be ended");
             }
             return Err(if resolution_stopping() {
                 GitError::Failed("Guild is quitting.".into())
@@ -203,7 +233,7 @@ fn drain_git_output(
             Ok(count) if output.len() + count <= limit => output.extend_from_slice(&chunk[..count]),
             Ok(_) => {
                 return Err(GitError::Failed(
-                    "Git output exceeded the conflict resolution limit.".into(),
+                    "Git output exceeded the operation limit.".into(),
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
@@ -257,6 +287,20 @@ pub fn status(root: &Path) -> Result<Vec<u8>, GitError> {
     run(
         root,
         &["status", "--porcelain=v2", "-z", "--untracked-files=normal"],
+    )
+}
+
+pub(crate) fn status_with_branch(root: &Path) -> Result<Vec<u8>, GitError> {
+    run(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=normal",
+            "--branch",
+            "--no-ahead-behind",
+        ],
     )
 }
 
@@ -912,12 +956,7 @@ pub(crate) fn waiting_for_turn(checkout: &Path) -> usize {
 /// trimmed one names a folder that does not exist — and the bytes stay
 /// bytes: a path need not be UTF-8.
 pub(crate) fn checkout_of(root: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let top = run(root, &["rev-parse", "--show-toplevel"]).ok()?;
-    let top = top.strip_suffix(b"\n").unwrap_or(&top);
-    Path::new(std::ffi::OsStr::from_bytes(top))
-        .canonicalize()
-        .ok()
+    toplevel(root).ok()?.canonicalize().ok()
 }
 
 #[derive(Default)]
@@ -1287,6 +1326,20 @@ pub fn branches(root: &Path) -> Result<Vec<u8>, GitError> {
 /// ref answers with nothing, and the local branches by name. `None` when
 /// git will not say, which leaves the write its `HEAD`.
 pub fn main_branch(root: &Path) -> Option<String> {
+    branch_tips(root, &[]).ok()?.main
+}
+
+#[derive(Default)]
+pub(crate) struct BranchTips {
+    pub main: Option<String>,
+    pub opening_skip: Option<auto_ff::OpeningSkip>,
+    pub times: std::collections::HashMap<String, i64>,
+}
+
+pub(crate) fn branch_tips(
+    root: &Path,
+    trees: &[worktrees::Worktree],
+) -> Result<BranchTips, GitError> {
     let origin = run(
         root,
         &[
@@ -1298,16 +1351,59 @@ pub fn main_branch(root: &Path) -> Option<String> {
     )
     .ok()
     .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
-    let locals = run(
-        root,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-    )
-    .ok()?;
-    let locals: Vec<String> = String::from_utf8_lossy(&locals)
-        .lines()
-        .map(str::to_owned)
+    let names: std::collections::BTreeSet<_> = crate::branch_list::DEFAULT_BRANCH
+        .into_iter()
+        .chain(
+            origin
+                .as_deref()
+                .and_then(|s| s.split_once('/'))
+                .map(|(_, name)| name),
+        )
+        .chain(trees.iter().filter_map(|tree| tree.branch.as_deref()))
+        .map(|name| format!("refs/heads/{name}"))
         .collect();
-    crate::branch_list::main_branch(origin.as_deref(), &locals)
+    let format = if trees.is_empty() {
+        "--format=%(refname)%00%(refname:short)"
+    } else {
+        "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(committerdate:unix)%00%(symref)%00%(upstream:remotename)"
+    };
+    let mut args = vec!["for-each-ref", format];
+    args.extend(names.iter().map(String::as_str));
+    let bytes = run(root, &args)?;
+    let mut tips = BranchTips::default();
+    let mut locals = Vec::new();
+    let mut untracked = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let fields: Vec<_> = line.split('\0').collect();
+        let [reference, short, ..] = fields[..] else {
+            continue;
+        };
+        if !names.contains(reference) {
+            continue;
+        }
+        locals.push(short.to_owned());
+        let [_, _, oid, at, symbolic, remote] = fields[..] else {
+            continue;
+        };
+        if symbolic.is_empty()
+            && remote.is_empty()
+            && reference.strip_prefix("refs/heads/") == Some(short)
+        {
+            untracked.insert(short.to_owned());
+        }
+        if let Ok(time) = at.parse() {
+            tips.times.insert(oid.to_owned(), time);
+        }
+    }
+    tips.main = crate::branch_list::main_branch(origin.as_deref(), &locals);
+    tips.opening_skip = match &tips.main {
+        None => Some(auto_ff::OpeningSkip::NoDefault),
+        Some(name) if !name.starts_with('-') && untracked.contains(name) => {
+            Some(auto_ff::OpeningSkip::NoUpstream(name.clone()))
+        }
+        _ => None,
+    };
+    Ok(tips)
 }
 
 /// The stash, newest first, as bytes for [`stashes::parse`]: 7.2 ms on
@@ -1731,9 +1827,11 @@ pub fn blob(root: &Path, spec: &str) -> Result<Option<Vec<u8>>, GitError> {
 /// that is a subdirectory of its repository gets its status from here,
 /// with paths made relative to it.
 pub fn toplevel(dir: &Path) -> Result<PathBuf, GitError> {
+    use std::os::unix::ffi::OsStrExt;
     let bytes = run(dir, &["rev-parse", "--show-toplevel"])?;
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(PathBuf::from(text.trim()))
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(
+        bytes.strip_suffix(b"\n").unwrap_or(&bytes),
+    )))
 }
 
 /// How much of a commit hash stands in for a branch name.
@@ -1759,7 +1857,7 @@ pub fn branch(dir: &Path) -> Option<String> {
 /// answer winning** — git's own discovery. A project opened on a folder
 /// of its repository has no `.git` of its own, and its title bar was
 /// empty while every git command in it worked. Decision 18 of M5.11.
-fn git_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn git_dir(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find_map(git_dir_here)
 }
 

@@ -324,9 +324,9 @@ mod tests {
                 root
             });
             root.update(cx, |root, cx| {
-                let a = root.workspace_activity(workspace);
+                let a = root.workspace_activity()[&workspace];
                 assert_eq!((a.waiting, a.working, a.unread), (1, 0, 2));
-                assert_eq!(root.workspace_activity(other).working, 1);
+                assert_eq!(root.workspace_activity()[&other].working, 1);
                 assert!(
                     root.worktree_busy(project),
                     "another workspace still owns working work"

@@ -13,6 +13,27 @@ use guild_session::ProjectId;
 use crate::column::{Group, Row, groups};
 use crate::{Root, column};
 
+/// One draw's seat membership, shared by both pages of a swipe. Tab indices
+/// are valid only for this draw; names and faces are still built lazily.
+#[derive(Default)]
+pub(crate) struct ColumnIndex {
+    tabs: std::collections::HashMap<guild_session::Seat, Vec<column::TabFact<(usize, usize)>>>,
+    sessions: std::collections::HashMap<guild_session::Seat, Vec<guild_session::SessionId>>,
+}
+
+impl ColumnIndex {
+    pub(crate) fn count(&self, seat: guild_session::Seat) -> usize {
+        self.tabs.get(&seat).map_or(0, Vec::len)
+    }
+
+    pub(crate) fn sessions(
+        &self,
+        seat: guild_session::Seat,
+    ) -> impl Iterator<Item = guild_session::SessionId> + '_ {
+        self.sessions.get(&seat).into_iter().flatten().copied()
+    }
+}
+
 /// One tab under a worktree's row in the column.
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnTab {
@@ -27,6 +48,11 @@ pub(crate) struct ColumnTab {
     pub status: guild_session::status::Status,
     /// Whether it is the tab in front.
     pub front: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TAB_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Row drags carry paths, never opened-root IDs or project-header payloads.
@@ -171,18 +197,22 @@ impl Root {
         }
         if let Some(workspace) = self.desk.workspace(workspace) {
             for group in &mut found {
-                let paths = self.column_row_paths(group);
-                let saved = workspace
+                let Some(saved) = workspace
                     .worktree_order
                     .get(&group.key)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
+                    .filter(|order| !order.is_empty())
+                else {
+                    continue;
+                };
+                let paths = self.column_row_paths(group);
                 let primary = column::main_root(&group.key);
                 let ordered =
                     guild_session::worktree_order::apply(&paths, saved, primary.as_deref());
-                group.rows.sort_by_key(|row| {
+                let rank: std::collections::HashMap<_, _> =
+                    ordered.iter().enumerate().map(|(i, p)| (p, i)).collect();
+                group.rows.sort_by_cached_key(|row| {
                     self.column_row_path(row)
-                        .and_then(|path| ordered.iter().position(|item| item == &path))
+                        .and_then(|path| rank.get(&path).copied())
                         .unwrap_or(ordered.len())
                 });
             }
@@ -296,24 +326,6 @@ impl Root {
         self.board
             .summary(self.desk.sessions_of_root(project).map(|record| record.id))
             .busy()
-    }
-
-    /// The most urgent thing any opened row of a group is doing — what a
-    /// folded project's head wears, since its rows are not drawn to say it.
-    /// M12.5 decision 18.
-    pub(crate) fn column_group_status_in(
-        &self,
-        workspace: guild_session::WorkspaceId,
-        group: &Group,
-    ) -> guild_session::status::Status {
-        let sessions: Vec<_> = column::opened_in(group)
-            .flat_map(|project| {
-                self.desk
-                    .sessions_of(guild_session::Seat { workspace, project })
-                    .map(|record| record.id)
-            })
-            .collect();
-        self.board.summary(sessions).primary()
     }
 
     /// Fold a project in the column, or open it — a click on its head.
@@ -657,6 +669,7 @@ impl Root {
                 self.fail(error.to_string());
             }
         }
+        self.checkpoint.invalidate();
         // Persist the latest desk, never the worker's older copy.
         self.save();
         if result.is_err() {
@@ -753,6 +766,9 @@ impl Root {
             self.move_scratches(old, new, cx);
 
             let individually_restored = self.restored_moved_seats.remove(&old);
+            self.saved_strips.get_mut().remove(&old);
+            self.prepared_seats.remove(&old);
+            self.prepared_seats.remove(&new);
             if source_restored || individually_restored {
                 if !target_restored {
                     self.restored_moved_seats.insert(new);
@@ -804,78 +820,74 @@ impl Root {
         folded || collapsed || folder
     }
 
-    /// Whether the column lists `tab` under its worktree's row: it holds a
-    /// session, and its strip draws its face — whose session, if it has
-    /// one, has a record. `column_tabs` and `column_tab_counts` both ask
-    /// this, so a count is always the number of rows drawn. `known` is
-    /// the records' ids when the caller has them gathered.
-    fn column_lists_tab(
-        &self,
-        tab: &crate::Tab,
-        known: Option<&std::collections::HashSet<guild_session::SessionId>>,
-    ) -> bool {
+    fn column_lists_tab(&self, tab: &crate::Tab) -> bool {
+        #[cfg(test)]
+        TAB_CHECKS.set(TAB_CHECKS.get() + 1);
         tab.sessions().next().is_some()
             && tab.face().is_some_and(|face| {
-                face.session().is_none_or(|session| match known {
-                    Some(known) => known.contains(&session),
-                    None => self.desk.session(session).is_some(),
-                })
+                face.session()
+                    .is_none_or(|session| self.desk.session(session).is_some())
             })
     }
 
-    /// How many tabs `column_tabs` would list under each seat's row, in
-    /// one walk over the tabs and without naming any of them: what an
-    /// item's height depends on, asked for every item on every frame.
-    pub(crate) fn column_tab_counts(
-        &self,
-    ) -> std::collections::HashMap<guild_session::Seat, usize> {
-        let known = self.desk.sessions().map(|record| record.id).collect();
-        let mut counts = std::collections::HashMap::new();
-        for tab in self
-            .tabs
-            .iter()
-            .filter(|tab| self.column_lists_tab(tab, Some(&known)))
-        {
-            *counts.entry(tab.seat).or_insert(0) += 1;
+    pub(crate) fn column_index(&self) -> ColumnIndex {
+        let mut index = ColumnIndex::default();
+        for record in self.desk.sessions() {
+            let seat = guild_session::Seat {
+                workspace: record.workspace,
+                project: record.project,
+            };
+            index.sessions.entry(seat).or_default().push(record.id);
         }
-        counts
+        let mut positions = std::collections::HashMap::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if tab.face().is_none() {
+                continue;
+            }
+            // Files and other non-session faces still take a strip number.
+            let position = positions.entry((tab.seat, tab.area)).or_insert(0);
+            if self.column_lists_tab(tab) {
+                index
+                    .tabs
+                    .entry(tab.seat)
+                    .or_default()
+                    .push(column::TabFact {
+                        id: (i, *position),
+                        seat: tab.seat,
+                        area: tab.area,
+                        session: true,
+                    });
+            }
+            *position += 1;
+        }
+        index
     }
 
-    /// The tabs listed under an opened worktree's row: its session tabs,
-    /// in the strips' order, each as its strip draws it.
     pub(crate) fn column_tabs(
         &self,
+        index: &ColumnIndex,
         workspace: guild_session::WorkspaceId,
         project: ProjectId,
         cx: &Context<Root>,
     ) -> Vec<ColumnTab> {
         let seat = guild_session::Seat { workspace, project };
-        // Only this seat's tabs, which are all `worktree_tabs` keeps: the
-        // column asks for every row on every frame.
-        let facts: Vec<column::TabFact<crate::TabId>> = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.seat == seat)
-            .map(|tab| column::TabFact {
-                id: tab.id,
-                seat: tab.seat,
-                area: tab.area,
-                session: self.column_lists_tab(tab, None),
-            })
-            .collect();
+        let Some(facts) = index.tabs.get(&seat) else {
+            return Vec::new();
+        };
         let areas = self
             .stage
             .areas(seat)
             .map(|areas| areas.ids())
             .unwrap_or_default();
-        column::worktree_tabs(&facts, seat, &areas)
+        column::worktree_tabs(facts, seat, &areas)
             .into_iter()
-            .filter_map(|id| {
-                let tab = self.tabs.iter().find(|tab| tab.id == id)?;
+            .filter_map(|(i, position)| {
+                let tab = &self.tabs[i];
+                let id = tab.id;
                 // The pane in front of the tab, else its first session:
                 // the one a click brings forward.
                 let session = tab.session().or_else(|| tab.sessions().next())?;
-                let (kind, status, label) = self.column_tab_face(tab, cx)?;
+                let (kind, status, label) = self.column_tab_face_at(tab, position, cx)?;
                 let harness = match kind {
                     crate::Kind::Session(runs) => match runs {
                         guild_session::Runs::Claude(_) => guild_session::DefaultTab::Claude,
@@ -1598,7 +1610,9 @@ impl Root {
             branch: name.to_owned(),
             base,
         };
-        self.run_git_write(project, write.clone());
+        if !self.status_workers[&project].try_run(write.clone()) {
+            return Err("Git worker unavailable".into());
+        }
         Ok(write)
     }
 
@@ -2096,20 +2110,49 @@ pub(crate) struct GroupReads {
 }
 
 impl Root {
-    /// Re-read the bound folders' branches and the canonical paths the
-    /// match compares — every [`crate::BRANCH_PROBE`], or `now`.
-    pub(crate) fn refresh_group_reads(&mut self, now: bool) {
-        if !self.integrations.external() {
-            return;
-        }
-        let due = now
+    pub(crate) fn request_group_reads(&mut self, cx: &mut Context<Self>) {
+        if self.group_probe.is_some()
             || self
                 .group_reads
                 .read
-                .is_none_or(|read| read.elapsed() >= crate::BRANCH_PROBE);
-        if !due {
+                .is_some_and(|at| at.elapsed() < crate::BRANCH_PROBE)
+        {
             return;
         }
+        let inputs = self.group_inputs();
+        if inputs.0.is_empty() {
+            self.group_reads = GroupReads {
+                read: Some(std::time::Instant::now()),
+                ..Default::default()
+            };
+            return;
+        }
+        self.group_probe = Some(cx.spawn(async move |root, cx| {
+            let reads = cx
+                .background_executor()
+                .spawn(async move { GroupReads::load(inputs) })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.group_probe = None;
+                let changed = root.group_reads.branches != reads.branches
+                    || root.group_reads.canonical != reads.canonical;
+                root.group_reads = reads;
+                if changed {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    // Explicit group validation must supersede a background sample.
+    pub(crate) fn refresh_group_reads(&mut self) {
+        if self.integrations.external() {
+            self.group_probe = None;
+            self.group_reads = GroupReads::load(self.group_inputs());
+        }
+    }
+
+    fn group_inputs(&self) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
         let mut folders = Vec::new();
         let mut paths = Vec::new();
         for holder in self.desk.workspaces() {
@@ -2126,24 +2169,33 @@ impl Root {
                 }
             }
         }
-        let reads = &mut self.group_reads;
-        reads.read = Some(std::time::Instant::now());
-        reads.branches = folders
+        (folders, paths)
+    }
+}
+impl GroupReads {
+    fn load((folders, paths): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)) -> Self {
+        let branches = folders
             .into_iter()
             .map(|folder| {
                 let branch = crate::git::branch(&folder);
                 (folder, branch)
             })
             .collect();
-        reads.canonical = paths
+        let canonical = paths
             .into_iter()
             .filter_map(|path| {
                 let canonical = std::fs::canonicalize(&path).ok()?;
                 Some((path, canonical))
             })
             .collect();
+        Self {
+            read: Some(std::time::Instant::now()),
+            branches,
+            canonical,
+        }
     }
-
+}
+impl Root {
     /// What a group folder's row is called — decision 13: its branch when
     /// it is a git repository, its folder's name otherwise.
     pub(crate) fn group_folder_label(&self, folder: &std::path::Path) -> String {
@@ -2301,7 +2353,7 @@ impl Root {
         self.know_repository(root);
         self.adopt_project(root);
         self.drop_group_root_tooling(root, cx);
-        self.refresh_group_reads(true);
+        self.refresh_group_reads();
         self.save();
         self.rebuild_menu(cx);
         let old_root = old.and_then(|old| {
@@ -2463,7 +2515,7 @@ impl Root {
         cx: &mut Context<Root>,
     ) {
         self.move_repository_to_group(workspace, key, Some(id), cx);
-        self.refresh_group_reads(true);
+        self.refresh_group_reads();
     }
 
     /// The roots of groups that went because their last member left —

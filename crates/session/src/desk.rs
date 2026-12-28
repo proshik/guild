@@ -343,6 +343,10 @@ pub struct Desk {
     /// happen.
     #[serde(default, alias = "records")]
     sessions: Vec<SessionRecord>,
+    #[serde(skip)]
+    session_positions: std::sync::OnceLock<std::collections::HashMap<SessionId, usize>>,
+    #[serde(skip)]
+    project_positions: std::sync::OnceLock<std::collections::HashMap<ProjectId, usize>>,
     /// What the person was looking at when the window was closed.
     ///
     /// Part of the state rather than of the interface: coming back and
@@ -868,6 +872,7 @@ impl Desk {
                 holder.front = holder.projects.first().copied();
             }
         }
+        self.session_positions.take();
         self.sessions
             .retain(|session| session.workspace != workspace || session.project != project);
         self.loaded.remove(&Seat { workspace, project });
@@ -896,6 +901,7 @@ impl Desk {
         };
         let projects = self.workspaces[position].projects.clone();
         self.workspaces.remove(position);
+        self.session_positions.take();
         self.sessions.retain(|session| session.workspace != id);
         self.loaded.retain(|seat| seat.workspace != id);
         let mut released = Vec::new();
@@ -941,7 +947,15 @@ impl Desk {
 
     /// A project by its identifier.
     pub fn project(&self, id: ProjectId) -> Option<&Project> {
-        self.projects.iter().find(|project| project.id == id)
+        let index = self.project_positions.get_or_init(|| {
+            self.projects
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, p)| (p.id, i))
+                .collect()
+        });
+        self.projects.get(*index.get(&id)?)
     }
 
     /// Add a project and return its identifier.
@@ -958,6 +972,9 @@ impl Desk {
 
         let project = Project::new(path);
         let id = project.id;
+        if let Some(index) = self.project_positions.get_mut() {
+            index.entry(project.id).or_insert(self.projects.len());
+        }
         self.projects.push(project);
         id
     }
@@ -1008,7 +1025,9 @@ impl Desk {
     /// and an invisible record is nothing but a source of confusion in the
     /// counter.
     pub fn remove_project(&mut self, id: ProjectId) {
+        self.project_positions.take();
         self.projects.retain(|project| project.id != id);
+        self.session_positions.take();
         self.sessions.retain(|session| session.project != id);
         self.loaded.retain(|seat| seat.project != id);
         self.forget_missing_selection();
@@ -1047,7 +1066,15 @@ impl Desk {
 
     /// A session by its identifier.
     pub fn session(&self, id: SessionId) -> Option<&SessionRecord> {
-        self.sessions.iter().find(|session| session.id == id)
+        let index = self.session_positions.get_or_init(|| {
+            self.sessions
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, s)| (s.id, i))
+                .collect()
+        });
+        self.sessions.get(*index.get(&id)?)
     }
 
     /// A session by its identifier, to change in place — the crate's own
@@ -1063,6 +1090,9 @@ impl Desk {
         }
         let id = record.id;
         self.removed.remove(&id);
+        if let Some(index) = self.session_positions.get_mut() {
+            index.entry(id).or_insert(self.sessions.len());
+        }
         self.sessions.push(record);
         id
     }
@@ -1079,6 +1109,7 @@ impl Desk {
 
     /// Forget a session entirely.
     pub fn remove_session(&mut self, id: SessionId) {
+        self.session_positions.take();
         self.sessions.retain(|session| session.id != id);
         self.removed.insert(id);
         self.forget_missing_selection();
@@ -1094,17 +1125,28 @@ impl Desk {
         self.with_session(id, |session| session.had_turn = true);
     }
 
+    pub(crate) fn placement(&mut self) -> Self {
+        let records = std::mem::take(&mut self.sessions);
+        let positions = std::mem::take(&mut self.session_positions);
+        let placement = self.clone();
+        self.session_positions = positions;
+        self.sessions = records;
+        placement
+    }
+
     /// Take the sessions out, leaving the projects behind.
     ///
     /// For the split between what is written globally and what is written
     /// beside each project — see [`crate::persist`]. In memory a desk
     /// is still one thing, because that is what the window addresses.
     pub fn take_sessions(&mut self) -> Vec<SessionRecord> {
+        self.session_positions.take();
         std::mem::take(&mut self.sessions)
     }
 
     /// Put sessions back, from wherever they were read.
     pub fn absorb_sessions(&mut self, sessions: impl IntoIterator<Item = SessionRecord>) {
+        self.session_positions.take();
         self.sessions.extend(sessions);
     }
 
@@ -1117,6 +1159,7 @@ impl Desk {
             .iter()
             .position(|session| session.project == project)
             .unwrap_or(self.sessions.len());
+        self.session_positions.take();
         self.sessions.splice(at..at, sessions);
     }
 
@@ -1269,6 +1312,7 @@ impl Desk {
     /// a long list.
     pub fn forget_unresumable(&mut self) {
         let removed = &mut self.removed;
+        self.session_positions.take();
         self.sessions.retain(|session| {
             // There is nowhere to return to in a closed shell: it has no
             // conversation, while a row in the list would promise

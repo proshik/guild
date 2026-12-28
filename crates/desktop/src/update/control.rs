@@ -19,7 +19,7 @@ impl Permit {
     }
 }
 /// Work ownership is opaque to callers: clone the ticket into that work's callbacks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
     selection: Uuid,
     operation: Uuid,

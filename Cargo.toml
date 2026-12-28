@@ -23,6 +23,7 @@ time = { version = "0.3.55", features = ["parsing", "macros"] }
 # rustls and webpki roots are the HTTP client defaults.
 # The updater idle-read adapter uses ureq's public unversioned transport API.
 ureq = "=3.4.2"
+scoped-tls = "1.0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 thiserror = "2.0"

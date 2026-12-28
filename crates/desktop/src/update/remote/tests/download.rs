@@ -734,6 +734,104 @@ fn runtime_final(runtime: &crate::update::runtime::Runtime) -> crate::update::ru
 }
 
 #[test]
+fn a_background_poll_cannot_replace_an_undelivered_result() {
+    use crate::update::{
+        control::Gate,
+        runtime::{Config, Event, Request, Runtime},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut gate = Gate::pending(Default::default(), "owner/guild".into());
+    gate.acknowledge(gate.selection(), &Default::default());
+    let runtime = Runtime::spawn(
+        Config {
+            default_stage: root.path().join("stage"),
+            work: root.path().join("work"),
+            cache: root.path().join("cache"),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(runtime.drain().is_empty());
+    let ticket = gate.begin().unwrap();
+    runtime.submit(Request::Inspect {
+        ticket: ticket.clone(),
+        state: root.path().into(),
+        destination: None,
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    while !runtime.idle() {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert!(runtime.background(|| Request::PollLocal(ticket)).is_none());
+    assert!(matches!(
+        runtime.drain().as_slice(),
+        [Event::Inspected { .. }]
+    ));
+}
+
+#[test]
+fn terminal_download_failure_identifies_its_stage_without_a_progress_frame() {
+    use crate::update::{
+        control::Gate,
+        runtime::{Config, Event, Failure, Request, Runtime, Stage},
+    };
+    let fixture = signed_payload_fixture(false);
+    let mut summary = release("v1.2.0", false);
+    summary["assets"][2]["size"] = serde_json::json!(fixture.manifest.bytes);
+    for (stage, cause) in [
+        (Stage::PrepareDownload, Error::Network),
+        (Stage::Verify, Error::Verification),
+    ] {
+        let mut responses = vec![
+            (200, serde_json::to_vec(&vec![&summary]).unwrap()),
+            (200, fixture.metadata.clone()),
+            (200, fixture.metadata_sig.clone()),
+        ];
+        if stage == Stage::PrepareDownload {
+            responses.push((502, vec![]));
+        } else {
+            responses.extend([(200, b"invalid".to_vec()), (200, fixture.payload.clone())]);
+        }
+        let (origin, _, thread) = server_status(responses);
+        let mut provider = Provider::new("owner/guild", fixture.keys.clone()).unwrap();
+        provider.origin = origin;
+        let runtime = Runtime::spawn(
+            Config {
+                default_stage: fixture.root.path().join("stage"),
+                work: fixture.root.path().join("work"),
+                cache: fixture.root.path().join("cache"),
+            },
+            Some(provider),
+        )
+        .unwrap();
+        let prefs = guild_session::update::Preferences {
+            channel: Channel::Stable,
+            ..Default::default()
+        };
+        let mut gate = Gate::pending(prefs.clone(), "owner/guild".into());
+        gate.acknowledge(gate.selection(), &prefs);
+        runtime.submit(Request::Check(gate.begin().unwrap()));
+        let Event::Checked { candidates, .. } = runtime_final(&runtime) else {
+            panic!("check failed")
+        };
+        let ticket = gate.begin().unwrap();
+        let identity = candidates[0].identity.clone();
+        assert!(gate.accept(&ticket, identity.clone()));
+        runtime.submit(Request::Download { ticket, identity });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !runtime.idle() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        thread.join().unwrap();
+        assert!(
+            matches!(runtime.drain().as_slice(), [Event::Failed { stage: actual, error: Failure::Remote(error), .. }] if *actual == stage && *error == cause)
+        );
+    }
+}
+
+#[test]
 fn runtime_remote_cache_survives_worker_restart_but_owned_payloads_are_reaped() {
     use crate::update::{
         control::Gate,
@@ -764,6 +862,7 @@ fn runtime_remote_cache_survives_worker_restart_but_owned_payloads_are_reaped() 
         panic!("{event:?}")
     };
     assert!(ready.is_none());
+    assert_eq!(candidates[0].archive_bytes, Some(fixture.manifest.bytes));
     let identity = candidates[0].identity.clone();
     gate.accept(&checked, identity.clone());
     let ticket = gate.begin().unwrap();

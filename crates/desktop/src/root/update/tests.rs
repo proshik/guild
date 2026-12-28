@@ -126,6 +126,7 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             assert!(root.accept_source_view(
                 &ticket,
                 crate::update::runtime::View {
+                    archive_bytes: Some(38_904_951),
                     identity,
                     build: Build::from(&info),
                     info: Some(info),
@@ -152,6 +153,7 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         }
         info.revision_order = Some(order);
         crate::update::runtime::View {
+            archive_bytes: Some(38_904_951),
             identity: crate::update::control::Identity {
                 artifact: crate::update::control::Artifact::Build(info.build_id),
                 origin: crate::update::control::Origin::Remote {
@@ -183,6 +185,8 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             } else {
                 views[1..].to_vec()
             };
+            root.update.no_newer =
+                crate::update::presentation::no_newer(Some(&installed), &root.update.candidates, 0);
             root.open_settings_at(crate::view::settings::Section::Updates, cx);
         });
         cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(1100.)));
@@ -207,6 +211,133 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             "installed status must not imply discovery is up to date while revision 51 exists"
         );
     }
+    root.update(cx, |root, cx| {
+        let ticket = root
+            .update
+            .selection
+            .as_mut()
+            .unwrap()
+            .gate_mut()
+            .begin()
+            .unwrap();
+        root.update.ticket = Some(ticket.clone());
+        root.update.manual_choice = Some(views[2].identity.clone());
+        root.settle_source_event(
+            Event::Checked {
+                ticket: ticket.clone(),
+                candidates: views[..1].to_vec(),
+                unverified: 0,
+                ready: Some(views[0].identity.clone()),
+                cache_warning: None,
+            },
+            cx,
+        );
+        assert!(
+            root.selected_update().is_none(),
+            "a removed history choice must not silently select latest"
+        );
+        assert!(!root.update_download_ready());
+        let mut latest = views[0].clone();
+        latest.info.as_mut().unwrap().revision_order = Some(52);
+        latest.identity.artifact = crate::update::control::Artifact::Build(uuid::Uuid::new_v4());
+        root.update.manual_choice = Some(views[0].identity.clone());
+        root.settle_source_event(
+            Event::Checked {
+                ticket,
+                candidates: vec![latest, views[0].clone()],
+                unverified: 0,
+                ready: None,
+                cache_warning: None,
+            },
+            cx,
+        );
+        assert!(
+            root.update.staged().is_none(),
+            "an older choice is not the latest title offer"
+        );
+        root.update.manual_choice = None;
+        root.clear_source_candidate();
+    });
+    root.update(cx, |root, cx| {
+        use crate::update::{
+            presentation::{Action, Phase},
+            remote::{Error, Progress},
+        };
+        let ticket = root
+            .update
+            .selection
+            .as_mut()
+            .unwrap()
+            .gate_mut()
+            .begin()
+            .unwrap();
+        root.update.manual_choice = None;
+        root.settle_source_event(
+            Event::Checked {
+                ticket: ticket.clone(),
+                candidates: views[1..].to_vec(),
+                unverified: 1,
+                ready: None,
+                cache_warning: None,
+            },
+            cx,
+        );
+        assert!(!root.update_no_newer());
+        root.settle_source_event(
+            Event::Checked {
+                ticket: ticket.clone(),
+                candidates: views.to_vec(),
+                unverified: 0,
+                ready: None,
+                cache_warning: None,
+            },
+            cx,
+        );
+        let available = root.update_presentation();
+        assert_eq!(available.target.action, Action::Download);
+        root.update.downloading = true;
+        root.update.explicit = true;
+        assert_eq!(root.update_presentation().target.phase, Phase::Preparing);
+        for bytes in [0, 1, 38_904_950, 38_904_951] {
+            root.settle_source_event(
+                Event::Progress {
+                    ticket: ticket.clone(),
+                    progress: Progress::Downloading {
+                        bytes,
+                        total: 38_904_951,
+                    },
+                },
+                cx,
+            );
+            let status = root.update_presentation();
+            assert_eq!(status.transfer.is_some(), bytes > 0);
+            assert_eq!(status.target.action, Action::Cancel);
+            assert!(!root.update_download_ready());
+        }
+        root.settle_source_event(
+            Event::Progress {
+                ticket: ticket.clone(),
+                progress: Progress::Verifying,
+            },
+            cx,
+        );
+        assert_eq!(root.update_presentation().target.phase, Phase::Verifying);
+        root.update.downloading = false;
+        root.update.ready = true;
+        root.update.caching = true;
+        root.settle_source_event(
+            Event::Failed {
+                ticket,
+                stage: Stage::Cache,
+                error: runtime::Failure::Remote(Error::Storage),
+            },
+            cx,
+        );
+        let status = root.update_presentation();
+        assert_eq!(status.target.phase, Phase::Unsaved);
+        assert_eq!(status.target.action, Action::Install);
+        root.clear_source_candidate();
+    });
     // The card discloses notes and source settings independently.
     root.update(cx, |root, cx| {
         let mut view = views[0].clone();
@@ -467,6 +598,26 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
             &AtomicBool::new(false),
         )
         .unwrap();
+    root.update(cx, |root, cx| {
+        root.update.bundle = Some(native_app.clone());
+        root.update.installing = true;
+        root.update.journal_started = true;
+        root.cancel_update(cx);
+        assert!(!root.update_ready_to_check());
+        assert!(root.update.journal_started);
+        root.check_source_update(cx);
+        assert!(!root.update.checking);
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    while root.read_with(cx, |root, _| root.update_recovery().is_none()) {
+        root.update(cx, |root, cx| root.poll_update(cx));
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    root.update(cx, |root, _| {
+        assert_eq!(root.update_recovery().unwrap().id(), receipt.id());
+        assert!(!root.update_ready_to_check());
+    });
     let terminal = journal
         .abort_prepared(receipt.id(), &AtomicBool::new(false))
         .unwrap();
@@ -745,6 +896,7 @@ fn real_root_update_preferences(cx: &mut TestAppContext) {
         root.update.ticket = Some(ticket);
         root.update.selected = Some(identity.clone());
         root.update.candidates = vec![crate::update::runtime::View {
+            archive_bytes: Some(38_904_951),
             identity,
             build: build.clone(),
             info: Some(info),

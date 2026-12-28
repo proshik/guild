@@ -2,7 +2,8 @@
 use super::*;
 use crate::update::{
     control::{Identity, Ticket},
-    runtime::{self, Event, Request},
+    presentation::{Action, Phase, Status, Target, transfer},
+    runtime::{self, Event, Request, Stage},
     selection,
 };
 use guild_session::update::{PreferenceStore, Preferences, Source};
@@ -175,6 +176,12 @@ impl Root {
         true
     }
     fn clear_source_candidate(&mut self) {
+        if self.update.journal_started {
+            self.update.inspected = false;
+        }
+        self.update.no_newer = false;
+        self.update.cancelled = false;
+        self.update.explicit = false;
         self.update.ticket = None;
         self.update.candidates.clear();
         self.update.selected = None;
@@ -256,27 +263,27 @@ impl Root {
                         .is_none_or(|last| last.elapsed() >= LOOK_EVERY))
             {
                 if !self.update.inspecting {
-                    self.clear_source_candidate();
-                    self.update.activated = None;
-                    let ticket = self
-                        .update
-                        .selection
-                        .as_mut()
-                        .unwrap()
-                        .gate_mut()
-                        .begin()
-                        .unwrap();
-                    self.update.ticket = Some(ticket.clone());
+                    let selection = self.update.selection.as_mut().unwrap();
+                    let Some(ticket) =
+                        self.update
+                            .runtime
+                            .as_ref()
+                            .unwrap()
+                            .background(|| Request::Inspect {
+                                ticket: selection.gate_mut().begin().unwrap(),
+                                state: self.update.state.clone(),
+                                destination: self.update.bundle.clone(),
+                            })
+                    else {
+                        return;
+                    };
+                    if !self.update.journal_started {
+                        self.clear_source_candidate();
+                        self.update.activated = None;
+                    }
+                    self.update.ticket = Some(ticket);
                     self.update.inspecting = true;
-                    self.update
-                        .runtime
-                        .as_ref()
-                        .unwrap()
-                        .submit(Request::Inspect {
-                            ticket,
-                            state: self.update.state.clone(),
-                            destination: self.update.bundle.clone(),
-                        });
+                    cx.notify();
                 }
                 return;
             }
@@ -285,45 +292,44 @@ impl Root {
             }
             let epoch = self.update.selection.as_ref().unwrap().gate().selection();
             if self.update.activated != Some(epoch) {
-                self.update.activated = Some(epoch);
-                self.check_source_update(cx);
-            } else if self.update_preferences().source == Source::Local
-                && !self.update.installing
-                && self
-                    .update
-                    .runtime
-                    .as_ref()
-                    .is_some_and(runtime::Runtime::idle)
-                && self
-                    .update
-                    .looked
-                    .is_none_or(|last| last.elapsed() >= LOOK_EVERY)
-            {
-                self.update.looked = Some(Instant::now());
-                if let Some(ticket) = self.update.ticket.clone() {
-                    self.update
-                        .runtime
-                        .as_ref()
-                        .unwrap()
-                        .submit(Request::PollLocal(ticket));
-                } else {
-                    self.check_source_update(cx);
-                }
-            } else if self.update_preferences().source == Source::Remote
-                && !self.update.installing
+                self.start_check(false, cx);
+            } else if !self.update.installing
                 && !self.asking
-                && !self.update_auto_retry_blocked()
-                && self
-                    .update
-                    .runtime
-                    .as_ref()
-                    .is_some_and(runtime::Runtime::idle)
-                && self
-                    .update
-                    .looked
-                    .is_some_and(|last| last.elapsed() >= Duration::from_secs(30 * 60))
+                && !self.update.checking
+                && !self.update.downloading
             {
-                self.check_source_update(cx);
+                match self.update_preferences().source {
+                    Source::Local
+                        if self
+                            .update
+                            .looked
+                            .is_none_or(|last| last.elapsed() >= LOOK_EVERY) =>
+                    {
+                        if let Some(ticket) = self.update.ticket.clone() {
+                            if self
+                                .update
+                                .runtime
+                                .as_ref()
+                                .unwrap()
+                                .background(|| Request::PollLocal(ticket))
+                                .is_some()
+                            {
+                                self.update.looked = Some(Instant::now());
+                            }
+                        } else {
+                            self.start_check(false, cx);
+                        }
+                    }
+                    Source::Remote
+                        if !self.update_auto_retry_blocked()
+                            && self.update.looked.is_some_and(|last| {
+                                last.elapsed() >= Duration::from_secs(30 * 60)
+                            }) =>
+                    {
+                        self.start_check(false, cx);
+                    }
+                    _ => (),
+                }
             }
         }
     }
@@ -344,32 +350,59 @@ impl Root {
         }
     }
     pub(crate) fn check_source_update(&mut self, cx: &mut Context<Self>) {
-        if !self.update_ready_to_check() {
+        self.start_check(true, cx);
+    }
+    fn start_check(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        if !self.update_ready_to_check()
+            || self.update_checking()
+            || self.update.downloading
+            || self.update_installing()
+            || self.asking
+        {
             return;
         }
-        let ticket = self
-            .update
-            .selection
-            .as_mut()
-            .and_then(|selection| selection.gate_mut().begin());
-        let Some(ticket) = ticket else {
-            return;
+        let selection = self.update.selection.as_mut().unwrap();
+        let runtime = self.update.runtime.as_ref().unwrap();
+        let ticket = if explicit {
+            let ticket = selection.gate_mut().begin().unwrap();
+            runtime.submit(Request::Check(ticket.clone()));
+            ticket
+        } else {
+            let Some(ticket) =
+                runtime.background(|| Request::Check(selection.gate_mut().begin().unwrap()))
+            else {
+                return;
+            };
+            ticket
         };
-        self.update.activated = Some(self.update.selection.as_ref().unwrap().gate().selection());
+        self.update.activated = Some(selection.gate().selection());
         self.clear_source_candidate();
-        self.update.ticket = Some(ticket.clone());
+        self.update.ticket = Some(ticket);
+        self.update.stage = Stage::Check;
+        self.update.explicit = explicit;
         self.update.checking = true;
         self.update.looked = Some(Instant::now());
-        if let Some(runtime) = &self.update.runtime {
-            runtime.submit(Request::Check(ticket));
-        }
         cx.notify();
+    }
+    fn retire_installation(&mut self, error: runtime::Failure) {
+        self.update.runtime.as_ref().unwrap().clear();
+        self.update.selection.as_mut().unwrap().gate_mut().cancel();
+        self.clear_source_candidate();
+        self.update.error = Some(error);
+        self.update.stage = Stage::Install;
+        self.update.explicit = true;
+        self.update.looked = Some(Instant::now());
     }
     fn settle_source_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Inspected { receipt, .. } => {
                 self.update.inspected = true;
                 self.update.inspecting = false;
+                self.update.journal_started = false;
+                if receipt.is_some() {
+                    self.clear_source_candidate();
+                    self.update.activated = None;
+                }
                 self.update.recovery_checked = Some(Instant::now());
                 if self.update.recovery.as_ref().map(|receipt| receipt.id())
                     != receipt.as_ref().map(|receipt| receipt.id())
@@ -383,11 +416,14 @@ impl Root {
                 // A prior failed poll revoked GUI install authority. An unchanged
                 // cached fingerprint cannot restore it; revalidate the full input.
                 if self.update.error.is_some() || !self.update.ready {
-                    self.check_source_update(cx);
+                    self.start_check(false, cx);
                 }
                 return;
             }
-            Event::Cached { .. } => {
+            Event::Cached { ticket, identity } => {
+                if !self.update.caching || !self.source_pins(&ticket, &identity) {
+                    return;
+                }
                 self.update.caching = false;
                 self.update.warning = None;
             }
@@ -403,18 +439,23 @@ impl Root {
                 self.update.error = None;
                 self.update.looked = Some(Instant::now());
                 self.update.candidates = candidates;
-                let selected = self
-                    .update
-                    .manual_choice
-                    .as_ref()
-                    .and_then(|id| {
-                        self.update
-                            .candidates
-                            .iter()
-                            .find(|view| &view.identity == id)
-                    })
-                    .or_else(|| self.update.candidates.first())
-                    .cloned();
+                self.update.stage = Stage::Check;
+                self.update.unverified = unverified;
+                self.update.no_newer = crate::update::presentation::no_newer(
+                    self.running_update_info(),
+                    &self.update.candidates,
+                    unverified,
+                );
+                self.update.cancelled = false;
+                let selected = match self.update.manual_choice.as_ref() {
+                    Some(id) => self
+                        .update
+                        .candidates
+                        .iter()
+                        .find(|view| &view.identity == id),
+                    None => self.update.candidates.first(),
+                }
+                .cloned();
                 if let Some(view) = selected {
                     self.update.ready = ready.as_ref() == Some(&view.identity);
                     self.accept_source_view(&ticket, view);
@@ -424,13 +465,12 @@ impl Root {
                     self.update.ready = false;
                 }
                 self.update.warning = cache_warning;
-                self.update.unverified = unverified;
             }
             Event::Downloaded { ticket, candidate } => {
-                self.update.downloading = false;
-                if self.update.selected.as_ref() != Some(&candidate.identity) {
+                if !self.update.downloading || !self.source_pins(&ticket, &candidate.identity) {
                     return;
                 }
+                self.update.downloading = false;
                 if !self.accept_source_view(&ticket, *candidate) {
                     cx.notify();
                     return;
@@ -448,6 +488,7 @@ impl Root {
                         .gate()
                         .permit(&ticket, identity)
                 {
+                    self.update.stage = Stage::Cache;
                     self.update.caching = true;
                     self.update
                         .runtime
@@ -468,6 +509,7 @@ impl Root {
                     self.update.installing = false;
                     return;
                 };
+                self.update.journal_started = true;
                 self.update
                     .runtime
                     .as_ref()
@@ -499,22 +541,32 @@ impl Root {
                 if !self.source_pins(&ticket, &identity) {
                     return;
                 }
-                self.update.committed = true;
                 match token.arm() {
-                    Ok(()) => crate::quit(cx),
+                    Ok(()) => {
+                        self.update.committed = true;
+                        crate::quit(cx);
+                    }
                     Err(failure) => {
-                        self.update.committed = false;
-                        self.update.installing = false;
-                        self.update.error = Some(runtime::Failure::Transaction(failure));
-                        self.update.runtime.as_ref().unwrap().clear();
+                        self.retire_installation(runtime::Failure::Transaction(failure))
                     }
                 }
             }
-            Event::Progress { progress, .. } => self.update.progress = Some(progress),
-            Event::Failed { error, .. } => {
+            Event::Progress { progress, .. } => {
+                if !self.update.downloading && !self.update.checking {
+                    return;
+                }
+                self.update.progress = Some(progress);
+            }
+            Event::Failed { error, stage, .. } => {
+                self.update.stage = stage;
+                if stage == Stage::Check && !self.update.checking {
+                    self.update.explicit = false;
+                    self.update.cancelled = false;
+                }
                 if self.update.inspecting {
                     self.update.inspecting = false;
                     self.update.inspected = true;
+                    self.update.journal_started = false;
                     self.update.recovery_error = Some(match &error {
                         runtime::Failure::Transaction(failure) => *failure,
                         _ => transaction::Failure::Storage,
@@ -523,15 +575,22 @@ impl Root {
                 if let Some(notice) = error.installation_notice() {
                     self.warn(self.ui().text(notice).into());
                 }
+                if stage == Stage::Install && self.update.journal_started {
+                    self.retire_installation(error);
+                    cx.notify();
+                    return;
+                }
                 self.update.checking = false;
                 self.update.downloading = false;
-                if self.update.caching
+                if stage == Stage::Cache
+                    && self.update.caching
                     && let runtime::Failure::Remote(error) = &error
                 {
                     self.update.warning = Some(error.clone());
                 } else {
                     self.update.error = Some(error);
                     self.update.ready = false;
+                    self.update.staged = None;
                 }
                 self.update.caching = false;
                 self.update.progress = None;
@@ -559,13 +618,122 @@ impl Root {
     pub fn update_installing(&self) -> bool {
         self.update.installing || self.update.committed
     }
+    pub(crate) fn update_presentation(&self) -> Status {
+        use crate::update::remote::Progress;
+        let u = &self.update;
+        let mut meter = None;
+        let phase = if u.committed {
+            Phase::Installing
+        } else if !self.update_ready_to_check() || u.inspecting {
+            Phase::Blocked
+        } else if u.installing {
+            Phase::Installing
+        } else if u.checking {
+            if matches!(u.progress, Some(Progress::Verifying)) {
+                Phase::Restoring
+            } else {
+                Phase::Checking
+            }
+        } else if u.downloading {
+            match u.progress {
+                Some(Progress::Verifying) => Phase::Verifying,
+                Some(Progress::Downloading { bytes, total }) => {
+                    meter = transfer(bytes, total);
+                    if meter.is_some() {
+                        Phase::Downloading
+                    } else {
+                        Phase::Waiting
+                    }
+                }
+                None => Phase::Preparing,
+            }
+        } else if u.cancelled {
+            Phase::Cancelled(u.stage)
+        } else if u.error.is_some() {
+            Phase::Failed(u.stage)
+        } else if u.selected.is_none() {
+            if u.manual_choice.is_some() {
+                Phase::MissingChoice
+            } else if u.unverified > 0 {
+                Phase::Unverified
+            } else {
+                Phase::Empty
+            }
+        } else if u.ready && u.warning.is_some() && u.stage == Stage::Cache {
+            Phase::Unsaved
+        } else if u.staged.is_some() || (u.ready && u.explicit && u.stage != Stage::Check) {
+            if u.ready {
+                Phase::Ready
+            } else {
+                Phase::Available
+            }
+        } else if (u.no_newer || u.displayed_preferences.source == Source::Local)
+            && u.running_info.is_some()
+            && self.selected_update().and_then(|v| v.info.as_ref()) == u.running_info.as_ref()
+        {
+            Phase::Installed
+        } else if u.no_newer {
+            Phase::NoNewer
+        } else {
+            Phase::Replacement
+        };
+        let action = match phase {
+            Phase::Blocked => Action::None,
+            Phase::Installing if u.committed => Action::None,
+            Phase::Checking
+            | Phase::Restoring
+            | Phase::Preparing
+            | Phase::Waiting
+            | Phase::Downloading
+            | Phase::Verifying
+            | Phase::Installing => Action::Cancel,
+            Phase::Available => Action::Download,
+            Phase::Ready | Phase::Unsaved => Action::Install,
+            _ => Action::Check,
+        };
+        Status {
+            target: Target {
+                epoch: self.update_source_epoch(),
+                ticket: u.ticket.clone(),
+                identity: u.selected.clone(),
+                phase,
+                action,
+            },
+            transfer: meter,
+            show_title: !matches!(phase, Phase::Blocked | Phase::Cancelled(_))
+                && (u.staged.is_some()
+                    || (u.explicit && matches!(phase, Phase::Failed(_) | Phase::Unverified))),
+        }
+    }
+    pub(crate) fn activate_update(
+        &mut self,
+        target: &Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asking || &self.update_presentation().target != target {
+            return;
+        }
+        match target.action {
+            Action::None => (),
+            Action::Check => self.check_source_update(cx),
+            Action::Cancel => self.cancel_update(cx),
+            Action::Install | Action::Download => self.apply_source_update(false, window, cx),
+        }
+    }
+    pub(crate) fn update_no_newer(&self) -> bool {
+        self.update.no_newer
+    }
     /// Current signed/validated discovery results for release history selection.
     pub fn update_candidates(&self) -> &[runtime::View] {
         &self.update.candidates
     }
     /// Select history by immutable identity and refresh current release availability.
     pub fn select_update(&mut self, identity: &Identity, cx: &mut Context<Self>) -> bool {
-        if !self.update_preferences_ready()
+        if !self.update_ready_to_check()
+            || self.update_checking()
+            || self.update_downloading()
+            || self.asking
             || self.update.installing
             || !self
                 .update
@@ -596,7 +764,16 @@ impl Root {
             .as_ref()
             .map(|selection| selection.gate().selection());
         self.update.inspecting = false;
+        let stage = if self.update.installing {
+            Stage::Install
+        } else if self.update.downloading {
+            Stage::Transfer
+        } else {
+            Stage::Check
+        };
         self.clear_source_candidate();
+        self.update.cancelled = true;
+        self.update.stage = stage;
         self.update.looked = Some(Instant::now());
         cx.notify();
     }
@@ -678,7 +855,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.update_ready_to_check() || self.update.installing || self.asking {
+        if !self.update_ready_to_check()
+            || self.update_checking()
+            || self.update_downloading()
+            || self.update.installing
+            || self.asking
+        {
             return;
         }
         if self.update.bundle.is_none() {
@@ -727,6 +909,8 @@ impl Root {
             self.update.error = None;
             self.update.caching = false;
             self.update.downloading = true;
+            self.update.stage = Stage::PrepareDownload;
+            self.update.explicit = true;
             self.update.progress = None;
             self.update
                 .runtime
@@ -850,6 +1034,8 @@ impl Root {
         }
         self.update.ticket = Some(ticket.clone());
         self.update.installing = true;
+        self.update.stage = Stage::Install;
+        self.update.explicit = true;
         self.update.caching = false;
         self.update.error = None;
         self.update.progress = None;
@@ -948,6 +1134,7 @@ impl Root {
             ));
             return false;
         }
+        self.update.ticket = Some(ticket.clone());
         self.update.selected = Some(view.identity.clone());
         let comparison = view.info.as_ref().and_then(|info| {
             guild_session::update::compare(
@@ -958,7 +1145,16 @@ impl Root {
             .ok()
         });
         self.update.staged = match (view.identity.source(), comparison) {
-            (Source::Remote, Some(guild_session::update::Comparison::Newer)) => Some(view.build),
+            (Source::Remote, Some(guild_session::update::Comparison::Newer))
+                if self.update.manual_choice.is_none()
+                    || self
+                        .update
+                        .candidates
+                        .first()
+                        .is_some_and(|first| first.identity == view.identity) =>
+            {
+                Some(view.build)
+            }
             (Source::Local, Some(guild_session::update::Comparison::Installed)) => None,
             (Source::Local, _) => Some(view.build),
             _ => None,
@@ -992,6 +1188,7 @@ impl Root {
             info.revision_order = Some(51);
         }
         let mut view = runtime::View {
+            archive_bytes: Some(38_904_951),
             identity: Identity {
                 artifact: crate::update::control::Artifact::Build(info.build_id),
                 origin: crate::update::control::Origin::Remote {

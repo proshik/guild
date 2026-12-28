@@ -129,7 +129,7 @@ pub(super) fn agent(
     let remaining = request
         .deadline
         .checked_duration_since(Instant::now())
-        .ok_or(Error::Network)?;
+        .ok_or(Error::Timeout)?;
     let config = ureq::Agent::config_builder()
         .proxy(proxy)
         .timeout_global(Some(remaining))

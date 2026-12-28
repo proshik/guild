@@ -368,24 +368,8 @@ impl Root {
                 .into_any_element(),
             );
         }
-        // A negative discovery status needs evidence for every candidate, not
-        // merely the absence of a proven newer revision. Local keeps its policy.
-        let no_newer_known = self.update_preferences().source == Source::Local
-            || self.running_update_info().is_some_and(|running| {
-                self.update_candidates().iter().all(|candidate| {
-                    candidate.info.as_ref().is_some_and(
-                        |info| match guild_session::update::compare(Some(running), info, false) {
-                            Ok(guild_session::update::Comparison::Installed) => true,
-                            Ok(guild_session::update::Comparison::Replacement) => {
-                                running.commit == info.commit
-                                    || matches!((running.revision_order, info.revision_order),
-                                        (Some(a), Some(b)) if b < a)
-                            }
-                            _ => false,
-                        },
-                    )
-                })
-            });
+        let no_newer_known =
+            self.update_preferences().source == Source::Local || self.update_no_newer();
         if let Some(view) = self.selected_update() {
             let latest = self
                 .update_candidates()
@@ -465,6 +449,8 @@ impl Root {
             .selected_update()
             .and_then(|view| view.info.as_ref())
             .is_some_and(|info| self.running_update_info() == Some(info));
+        let status_snapshot = self.update_presentation();
+        let target = status_snapshot.target;
         let active = self.update_checking() || self.update_downloading() || busy;
         let replaceable = self.selected_update().is_some()
             && !reinstall
@@ -486,13 +472,17 @@ impl Root {
             )
             .debug_selector(|| "update-cancel".into())
             .disabled(!ready)
-            .on_click(cx.listener(|root, _, _, cx| root.cancel_update(cx)))
+            .on_click(
+                cx.listener(move |root, _, window, cx| root.activate_update(&target, window, cx)),
+            )
         } else if install {
             setting_button(self.theme, "update-install", ui.text(action).into(), false)
                 .debug_selector(|| "update-install".into())
-                .on_click(cx.listener(move |root, _, window, cx| {
-                    root.apply_source_update(reinstall, window, cx)
-                }))
+                .on_click(
+                    cx.listener(move |root, _, window, cx| {
+                        root.activate_update(&target, window, cx)
+                    }),
+                )
         } else {
             setting_button(
                 self.theme,
@@ -502,11 +492,9 @@ impl Root {
             )
             .debug_selector(|| "update-check".into())
             .disabled(!ready)
-            .on_click(cx.listener(|root, _, _, cx| {
-                if root.update_ready_to_check() && !root.update_installing() {
-                    root.check_source_update(cx);
-                }
-            }))
+            .on_click(
+                cx.listener(move |root, _, window, cx| root.activate_update(&target, window, cx)),
+            )
         };
         let status = div()
             .w_full()
@@ -666,6 +654,7 @@ impl Root {
                 && self.selected_update().is_some()
                 && self.update_failure().is_none()
             {
+                let expected = self.update_presentation().target;
                 details = details.child(
                     setting_button(
                         self.theme,
@@ -681,7 +670,9 @@ impl Root {
                         false,
                     )
                     .on_click(cx.listener(move |root, _, window, cx| {
-                        root.apply_source_update(reinstall, window, cx)
+                        if root.update_presentation().target == expected {
+                            root.apply_source_update(reinstall, window, cx);
+                        }
                     })),
                 );
             }
@@ -712,11 +703,14 @@ impl Root {
                     technical = technical.child(self.update_detail(self.update_build_detail(info)));
                 }
             }
-            if self.update_candidates().len() > 1 {
+            if self.update_candidates().len() > 1
+                || (self.selected_update().is_none() && !self.update_candidates().is_empty())
+            {
                 technical =
                     technical.child(self.update_detail(ui.text(Text::UpdaterHistory).into()));
                 for (index, view) in self.update_candidates().iter().enumerate() {
                     let identity = view.identity.clone();
+                    let expected = self.update_presentation().target;
                     technical = technical.child(
                         setting_button(
                             self.theme,
@@ -729,7 +723,9 @@ impl Root {
                         .min_w_0()
                         .justify_start()
                         .on_click(cx.listener(move |root, _, _, cx| {
-                            root.select_update(&identity, cx);
+                            if root.update_presentation().target == expected {
+                                root.select_update(&identity, cx);
+                            }
                         }))
                         .into_any_element(),
                     );

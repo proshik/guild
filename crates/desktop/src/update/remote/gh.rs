@@ -120,7 +120,7 @@ pub(super) fn request(
                 .min(idle_deadline)
                 .saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Error::Network);
+                return Err(Error::Timeout);
             }
             match rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
                 Ok(Ok(data)) if data.is_empty() => break,

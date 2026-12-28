@@ -28,6 +28,7 @@ pub mod helper;
 /// First Remote provider identity, independent of a checkout or gh defaults.
 pub const REPOSITORY: &str = "proshik/guild";
 pub mod preparation;
+pub(crate) mod presentation;
 /// Remote source discovery and acquisition.
 pub mod remote;
 pub mod runtime;

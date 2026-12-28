@@ -25,6 +25,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub enum Error {
     /// Request failed or returned an unsupported response.
     Network,
+    /// A transport timeout or an expired absolute deadline.
+    Timeout,
     /// Work was cancelled.
     Cancelled,
     /// Repository may be private or missing; authorized gh access is required.
@@ -501,13 +503,7 @@ impl Provider {
                 .header("X-GitHub-Api-Version", "2026-03-10")
                 .header("User-Agent", "Guild-Updater")
                 .call()
-                .map_err(|_| {
-                    if cancel.load(Ordering::Acquire) {
-                        Error::Cancelled
-                    } else {
-                        Error::Network
-                    }
-                })?;
+                .map_err(|error| transport_error(error, cancel))?;
             check_deadline(cancel, deadline)?;
             let status = response.status().as_u16();
             let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
@@ -551,13 +547,9 @@ impl Provider {
             let mut buffer = [0u8; 16384];
             loop {
                 check_cancel(cancel)?;
-                let n = reader.read(&mut buffer).map_err(|_| {
-                    if cancel.load(Ordering::Acquire) {
-                        Error::Cancelled
-                    } else {
-                        Error::Network
-                    }
-                })?;
+                let n = reader
+                    .read(&mut buffer)
+                    .map_err(|error| transport_error(error.into(), cancel))?;
                 check_deadline(cancel, deadline)?;
                 if n == 0 {
                     break;
@@ -642,10 +634,21 @@ struct Request<'a> {
     deadline: Instant,
     idle: Duration,
 }
+fn transport_error(error: ureq::Error, cancel: &AtomicBool) -> Error {
+    if cancel.load(Ordering::Acquire) {
+        Error::Cancelled
+    } else if matches!(error, ureq::Error::Timeout(_))
+        || matches!(error, ureq::Error::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut)
+    {
+        Error::Timeout
+    } else {
+        Error::Network
+    }
+}
 fn check_deadline(cancel: &AtomicBool, deadline: Instant) -> Result<(), Error> {
     check_cancel(cancel)?;
     if Instant::now() >= deadline {
-        return Err(Error::Network);
+        return Err(Error::Timeout);
     }
     Ok(())
 }

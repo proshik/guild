@@ -296,7 +296,7 @@ fn stalled_http_body_is_an_idle_timeout_instead_of_a_successful_metadata_read() 
         &Default::default(),
     );
     server.join().unwrap();
-    assert_eq!(result, Err(Error::Network));
+    assert_eq!(result, Err(Error::Timeout));
     assert_eq!(bytes, b"x");
 }
 
@@ -327,7 +327,7 @@ fn slow_body_progress_cannot_extend_a_deadline_across_a_redirect() {
         Instant::now() + Duration::from_millis(800),
     );
     server.join().unwrap();
-    assert_eq!(result, Err(Error::Network));
+    assert_eq!(result, Err(Error::Timeout));
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
 
@@ -1154,7 +1154,7 @@ printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]'
         .err()
         .unwrap();
     thread.join().unwrap();
-    assert_eq!(error, Error::Network);
+    assert_eq!(error, Error::Timeout);
     assert!(
         started.elapsed() < Duration::from_secs(6),
         "transport switch must not reset discovery deadline"

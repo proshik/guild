@@ -50,9 +50,8 @@ impl Provider {
             path: &endpoint,
             limit: manifest.bytes,
             asset: true,
-            timeout: deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(Error::Network)?,
+            deadline,
+            idle: super::IDLE_TIMEOUT,
         };
         progress(Progress::Downloading {
             bytes: 0,

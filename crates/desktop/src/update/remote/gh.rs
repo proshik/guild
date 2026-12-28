@@ -1,5 +1,5 @@
 //! Noninteractive authorized transport: gh owns credentials and redirects.
-use super::{Error, Request, check_cancel};
+use super::{Error, Request, check_cancel, check_deadline};
 use guild_session::process::ProcessGroup;
 use std::{
     ffi::OsStr,
@@ -40,9 +40,10 @@ pub(super) fn request(
         path,
         limit,
         asset,
-        timeout,
+        deadline,
+        idle,
     } = *request;
-    check_cancel(cancel)?;
+    check_deadline(cancel, deadline)?;
     let executable = override_path
         .map(Path::to_path_buf)
         .map(Ok)
@@ -78,6 +79,7 @@ pub(super) fn request(
         .policy(guild_session::network::Scope::Guild)
         .map_err(|_| Error::Invalid)?;
     crate::network::apply_policy(&mut command, proxy.as_ref());
+    check_deadline(cancel, deadline)?;
     let mut child = ProcessGroup::spawn(&mut command).map_err(|_| Error::MissingGh)?;
     let mut stdout = child.take_stdout().ok_or(Error::Network)?;
     let stderr = child.take_stderr().ok_or(Error::Network)?;
@@ -107,23 +109,24 @@ pub(super) fn request(
         let mut bytes = Vec::new();
         stderr.take(65537).read_to_end(&mut bytes).is_ok() && bytes.len() <= 65536
     });
-    let deadline = Instant::now() + timeout;
-    let mut last_input = Instant::now();
+    let mut idle_deadline = Instant::now() + idle;
     let mut header = Vec::new();
     let mut headers_done = false;
     let mut total = 0u64;
     let result = (|| {
         loop {
             check_cancel(cancel)?;
-            if Instant::now() >= deadline
-                || (headers_done && last_input.elapsed() > Duration::from_secs(1))
-            {
+            let remaining = deadline
+                .min(idle_deadline)
+                .saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(Error::Network);
             }
-            match rx.recv_timeout(Duration::from_millis(10)) {
+            match rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
                 Ok(Ok(data)) if data.is_empty() => break,
                 Ok(Ok(data)) => {
-                    last_input = Instant::now();
+                    check_deadline(cancel, deadline.min(idle_deadline))?;
+                    idle_deadline = Instant::now() + idle;
                     let mut payload = data.as_slice();
                     if !headers_done {
                         header.extend_from_slice(&data);
@@ -168,10 +171,7 @@ pub(super) fn request(
             return Err(Error::Access);
         }
         loop {
-            check_cancel(cancel)?;
-            if Instant::now() >= deadline {
-                return Err(Error::Network);
-            }
+            check_deadline(cancel, deadline.min(idle_deadline))?;
             match child.try_wait().map_err(|_| Error::Network)? {
                 Some(status) => {
                     return if status.success() {

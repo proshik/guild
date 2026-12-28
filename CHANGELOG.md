@@ -7,6 +7,9 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Fixed
+- Remote update checks and downloads no longer fail after a one-second pause on slow connections or behind a proxy.
+
 ## [nightly-2026-12-28] - 2026-12-28
 
 ### Added

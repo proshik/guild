@@ -3075,6 +3075,7 @@ dependencies = [
  "portable-pty",
  "raw-window-handle",
  "ropey",
+ "scoped-tls",
  "serde",
  "serde_json",
  "sha2 0.10.9",

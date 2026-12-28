@@ -30,7 +30,7 @@ the caller — becomes the server's.
 
 ## Acceptance
 
-- [ ] WHEN supported `guild agent list|wait|send`, session or terminal-job
+- [x] WHEN supported `guild agent list|wait|send`, session or terminal-job
       commands reach the server THEN the CLI preserves its existing JSON
       and exit semantics. A runtime-only action can work without an attached
       window, subject to provenance and input restrictions. A request for
@@ -38,7 +38,7 @@ the caller — becomes the server's.
       only to the qualified local Desktop; for a fresh request without it,
       return `WindowRequired` before a reservation or effect. No headless
       git or workflow.
-- [ ] WHEN the bundled `guild` runs inside a server-managed agent with no
+- [x] WHEN the bundled `guild` runs inside a server-managed agent with no
       manually supplied `GUILD_SOCKET` THEN it discovers and qualifies the
       endpoint for that session's state directory, preserving caller
       provenance. Replace the Desktop while the agent stays alive; the same
@@ -47,11 +47,11 @@ the caller — becomes the server's.
       endpoint for another state directory, or one from a stale owner/boot
       grants no authority and receives no mutation. No fallback to ambient
       Desktop sockets or another state directory.
-- [ ] WHEN the bundled `guild` runs inside an ordinary server-owned shell
+- [x] WHEN the bundled `guild` runs inside an ordinary server-owned shell
       without an exported `GUILD_SOCKET` THEN `guild status` reaches the
       correct state directory before and after Desktop replacement. The
       shell does not inherit a managed agent's privileges.
-- [ ] WHEN that managed caller uses `guild session new`, simple `guild session resume
+- [x] WHEN that managed caller uses `guild session new`, simple `guild session resume
       SESSION`, `guild worktree create NAME --from-file PATH`, `guild agent
       send`, or a supported attached workflow command THEN the visible
       result, target and CLI output match Standalone, including input and
@@ -59,35 +59,35 @@ the caller — becomes the server's.
       `WindowRequired` with no effect; a lost reply from an already admitted
       deed is resolved by its receipt or reported unknown, never replayed
       or reclassified as a fresh `WindowRequired`.
-- [ ] WHEN a client subscribes THEN it receives a snapshot with a sequence
+- [x] WHEN a client subscribes THEN it receives a snapshot with a sequence
       number and every change after it, in order; WHEN it reconnects with its
       last sequence number THEN it receives what it missed, or a new snapshot
       when that is gone.
-- [ ] WHEN a mutation is retried with the exact operation ID, caller and
+- [x] WHEN a mutation is retried with the exact operation ID, caller and
       arguments inside its advertised lifetime THEN return its original
       pending state or result, not a second effect. Changed intent conflicts.
       An expired or wrong-boot request is unknown without a matching durable
       receipt; the existing durable job and continuation contracts stay intact.
-- [ ] WHEN a qualified Desktop's reply is lost after a guarded deed THEN
+- [x] WHEN a qualified Desktop's reply is lost after a guarded deed THEN
       the original Desktop writer retains the result by operation ID and
       reconciles it with the server on reattach. A retry checks the admission
       before deciding whether a window is required. If the writer is lost
       and the outcome cannot be proved, return unknown; a replacement writer
       does not repeat the action.
-- [ ] WHEN a caller names a session THEN the server checks provenance
+- [x] WHEN a caller names a session THEN the server checks provenance
       (decision 35) against its own records; the 0600 socket stays the outer
       gate.
-- [ ] WHEN a client and the server meet THEN the handshake carries the
+- [x] WHEN a client and the server meet THEN the handshake carries the
       protocol generation and capabilities GLD-010 decided, because the same
       API later goes through the ssh bridge (GLD-065) between two builds:
       an unknown field is skipped, an unknown enum value does not break the
       client, a method missing on one side disables only its own action, and
       an incompatible generation is refused with a plain "update Guild on
       machine X" — each tested.
-- [ ] WHEN the server describes a session THEN it may carry the session's
+- [x] WHEN the server describes a session THEN it may carry the session's
       project and worktree path, an optional field (GLD-066's column is built
       from it); a client that does not know it ignores it.
-- [ ] A command still calls the deed a person's gesture calls: nothing new
+- [x] A command still calls the deed a person's gesture calls: nothing new
       spells a git verb or parses git's output (`AGENTS.md`, "`guild` is a
       door").
 
@@ -205,7 +205,7 @@ hooks, inherited sockets, personal status line or real providers throughout.
       worktree plus task, send and workflow through the existing Desktop paths
       in `root/{tabs,command,agent_submit,workflow,server}.rs`. Check real PTYs,
       caller/target refusals, jobs, continuation and the workflow queue.
-- [ ] **Integration.** Exercise the Checks below with marked diagnostic windows,
+- [x] **Integration.** Exercise the Checks below with marked diagnostic windows,
       stand-ins and an independent state directory. Review the branch, verify
       corrections, run isolated `just check`, update development notes and
       Unreleased, and record evidence and limitations here.
@@ -230,6 +230,44 @@ hooks, inherited sockets, personal status line or real providers throughout.
 - `just check` (`guild-cli` still links only `guild-session` and
   `serde_json`, or `just boundaries` is updated deliberately, with the reason
   in decisions).
+
+### Evidence and limits (macOS, 2026-12-29)
+
+- Independent specification review before implementation clarified routing,
+  admission order and authority above. One independent code review found five
+  important issues. Reproduced and fixed stale completion after send, workspace
+  moves orphaning launches, excessive launch capability requirements, reads
+  exhausting mutation capacity and unsupported recovery being advertised.
+  Regression tests: `isolated_common_api_launch_and_guarded_send`,
+  `unprompted_launch_does_not_need_startup_or_reconnect` and
+  `common_api_parallel_reads_leave_space_for_window_mutations`.
+- Isolated `just check` passed after those fixes, including CLI socket tests,
+  server control, handshake, receipts, Desktop and dependency boundaries.
+  The separately gated `session-server-preview` built and passed Clippy with
+  warnings denied. The final preview refused non-executable stand-ins.
+- Ran the [native command trial](../docs/desktop-dev.md#common-command-api-standalone-and-experimental-server)
+  with fresh private state and HOME, no inherited sockets or status line,
+  global hooks disabled and local stand-ins only. The shell and managed agent
+  invoked the built CLI on both backends. Verified status, literal Unicode
+  prompts, wait/send/stop, same-conversation resume, worktree plus task,
+  duplicate job start and wait, workflow start/retry/status. Server retained
+  both caller PIDs and the same workflow run across Desktop replacement.
+  Detached reads worked and four fresh window requests returned
+  `WindowRequired` (exit 1). Substitution of a second live endpoint failed
+  (exit 4) without creating the foreign workspace.
+- The native RPC probe discarded replies after worktree creation with a task
+  and after input. Exact retries returned the original results while attached,
+  detached and on a replacement. One post-checkout witness, one process start
+  and one prompt. An evicted cursor returned a current baseline. Separately,
+  the Desktop fixture interrupted the writer link at workspace creation;
+  server control tests cover losing the writer itself, wrong boot, changed
+  intent and one review handoff. No provider or external review was launched.
+- Early trials exposed startup timing and a stand-in reading only part of an
+  HTTP status line. The final trial waits for the isolated IDE announcement
+  and reads the complete line. An earlier missing resumed-child witness was
+  not independently explained; both final server resumes were witnessed.
+  Deferred minor: detached Pi `agent read` lacks a verified transcript path.
+  No claim of live harness or full native workflow adapter parity.
 
 ## Limits / non-goals
 

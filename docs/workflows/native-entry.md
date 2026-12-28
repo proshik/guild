@@ -1,7 +1,8 @@
 # Ordinary development in Guild
 
-Applies equally to Claude, Codex and OpenCode. Preserve GUILD_SESSION and
-GUILD_SOCKET; never choose another caller/socket. Discover before design with
+Applies equally to Claude, Codex and OpenCode. Preserve GUILD_SESSION and the
+launch environment (GUILD_SOCKET in Standalone, GUILD_SERVER_ROUTE in server
+mode); never choose another caller or endpoint. Discover before design with
 `guild workflow capabilities --json`. A v1 capabilities reply with entry_before_design:true, finalize_checks:true and start, status,
 show, checkpoint, review, retry, cancel selects native mode ONCE for this task.
 Positively absent host/CLI or unsupported capabilities selects portable before registration.

@@ -26,8 +26,28 @@ pub fn run(from_menu: bool) -> anyhow::Result<()> {
     );
     let manual = state.join("manual-menu").is_file();
     ensure!(!from_menu || manual, "Open requires the manual menu trial");
+    let commands = manual && state.join("api-trial").is_file();
+    if commands {
+        use std::os::unix::fs::PermissionsExt as _;
+        ensure!(
+            state.starts_with("/private/tmp")
+                && state.join("bin").canonicalize()? == state.join("bin")
+                && fixture.join(".owned-gld-012-fixture").is_file()
+                && std::env::var_os("PATH").is_some_and(
+                    |path| std::env::split_paths(&path).next() == Some(state.join("bin"))
+                )
+                && guild_session::HarnessKind::ALL.iter().all(|h| {
+                    state
+                        .join("bin")
+                        .join(h.program())
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o100 != 0)
+                }),
+            "API trial requires a private directory and all four stand-ins"
+        );
+    }
     let survey = state.join("survey").is_file();
-    if !survey && !from_menu {
+    if !commands && !survey && !from_menu {
         let writer = StateDirectory::open(&state)?.writer()?;
         ensure!(
             writer.mode()? == Mode::ExperimentalServer,
@@ -88,6 +108,11 @@ pub fn run(from_menu: bool) -> anyhow::Result<()> {
                     crate::menu::install(crate::i18n::Ui(root.settings.language), &[], cx);
                 }
                 root.settings.copy_on_select = false;
+                if commands {
+                    root.settings.development_workflows = true;
+                    root.attach_test_hooks(&state.join("trial-hooks"));
+                    root.resolve_project_identity(project, false, cx);
+                }
                 if restore_layout {
                     root.restore_tabs(cx);
                 }
@@ -131,6 +156,68 @@ pub fn run(from_menu: bool) -> anyhow::Result<()> {
                     },
                 )
                 .unwrap();
+            if commands {
+                let trial = root.clone();
+                let finish = state.join(format!("finish-{}", std::process::id()));
+                let ide = state.join("home/.claude/ide");
+                let mut announced = restore_layout || root::server::embedded(cx);
+                cx.spawn(async move |cx| {
+                    let mut opened = restore_layout;
+                    let deadline = Instant::now() + Duration::from_secs(150);
+                    loop {
+                        let marker = finish.clone();
+                        let directory = ide.clone();
+                        let (stop, ready) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                (
+                                    marker.is_file(),
+                                    announced
+                                        || std::fs::read_dir(directory).is_ok_and(|entries| {
+                                            entries.flatten().any(|entry| {
+                                                entry
+                                                    .path()
+                                                    .extension()
+                                                    .is_some_and(|ext| ext == "lock")
+                                            })
+                                        }),
+                                )
+                            })
+                            .await;
+                        if stop || Instant::now() >= deadline {
+                            break;
+                        }
+                        announced = ready;
+                        trial.update(cx, |root, cx| {
+                            root.poll_git(cx);
+                            root.poll_status(cx);
+                            root.sync_from_views(cx);
+                            if !opened
+                                && announced
+                                && root.repository_identity(project).is_some()
+                                && (root::server::embedded(cx)
+                                    || matches!(
+                                        root::server::connection(cx),
+                                        Some(root::server::Connection::Running { .. })
+                                    ))
+                            {
+                                opened = true;
+                                root.open_tab(project, Runs::Shell, cx);
+                                root.open_tab(
+                                    project,
+                                    Runs::Claude(guild_session::SessionMode::Terminal),
+                                    cx,
+                                );
+                            }
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                    }
+                    cx.update(crate::quit);
+                })
+                .detach();
+            }
             if manual {
                 let quitting = root.clone();
                 cx.on_action(move |_: &crate::actions::Quit, cx: &mut App| {
@@ -268,7 +355,7 @@ pub fn run(from_menu: bool) -> anyhow::Result<()> {
                     Duration::from_secs(60),
                 )
                 .await;
-                let _ = cx.update(crate::quit);
+                cx.update(crate::quit);
             })
             .detach();
         });
@@ -314,7 +401,7 @@ async fn inspect_ui(
                     let button = if detail == Some("right") { Right } else { Left };
                     let input = match verb {
                         "down" => PlatformInput::MouseDown(gpui::MouseDownEvent { button, position, click_count: 1, modifiers, ..Default::default() }),
-                        "up" => PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, click_count: 1, modifiers, ..Default::default() }),
+                        "up" => PlatformInput::MouseUp(gpui::MouseUpEvent { button, position, click_count: 1, modifiers }),
                         "wheel" => {
                             let lines: f32 = detail.context("missing scroll delta")?.parse()?;
                             ensure!(lines.is_finite() && lines.abs() <= 100., "invalid scroll delta");

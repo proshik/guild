@@ -118,15 +118,16 @@ installing the OpenCode status plugin. Its local socket and per-session Claude
 hooks still work. Keep the real login shell and PATH so installed harnesses
 remain available; do not isolate the window by replacing `XDG_CONFIG_HOME`.
 
-Dev windows launched from a harness subprocess should remove its inherited
-`NO_COLOR` from the child launch environment. Keep `GUILD_SESSION` and
-`GUILD_SOCKET` intact; Guild assigns its own socket and identity to the sessions
-it starts. Terminal color capability is still set by the native emulator.
+When starting a separate dev window from a harness, remove `NO_COLOR` and
+inherited Guild launch variables from the **child** environment. Do not edit
+the calling session's environment. Terminal color capability is still set by
+the native emulator.
 
 `guild-desktop` opens the window; it refuses command arguments before startup.
 Use its sibling `target/debug/guild` for `instructions`, `status` and `review`.
-The target window comes from `GUILD_SOCKET`, even when a different `guild` binary
-is used. Ordinary Guild sessions can launch explicitly authorized manual reviews
+The launch selects the owner, not the path to the binary: `GUILD_SOCKET` in
+Standalone, `GUILD_SERVER_ROUTE` in Experimental server mode. Ordinary Guild
+sessions can launch explicitly authorized manual reviews
 of prepared changes in their own checkout, retaining verified observation
 ownership. Assigned builders continue to use their registered begin/ready task;
 manual review does not refresh their allowance or create a late baseline.
@@ -177,13 +178,14 @@ run_gld012() (
 run_gld012 &
 ```
 
-Do not pass an inherited `GUILD_SOCKET` to Desktop, the server or its agents.
-The managed hook socket is not the Desktop command socket. For a controlled
-`guild` probe from a stand-in, set `GUILD_SOCKET` **only on that invocation**
-to the verified test Desktop's `guild-hooks-<desktop-pid>.sock`, keeping the
-stand-in's own `GUILD_SESSION`. Verify the PID and socket again after restart;
-stop if either is uncertain. This tests an explicit local route, not automatic
-CLI discovery or the common server API (GLD-014).
+Do not pass inherited `GUILD_SOCKET`, `GUILD_SERVER_ROUTE`, `GUILD_RUNTIME`,
+`GUILD_SESSION` or `GUILD_HOOK_SOCKET` to Desktop or the server. Do not copy
+any of them to the test clients. Run the sibling `guild` from inside each
+stand-in or its login shell, with the environment the launch actually got.
+Standalone supplies the window socket. Server supplies a per-terminal route;
+the managed hook socket is not a command socket. Do not print, persist or
+share the route. A stale or mismatched selector is a refusal, not a reason
+for the test to export a replacement.
 
 If the fixture project is not already open, open `$trial/project` with Open
 Folder. Open **Claude Code, Codex, OpenCode and Pi** individually from the tab
@@ -254,6 +256,32 @@ Keep a second agent working between Stop and confirmation to exercise the
 changed list. Stop only the matching trial server. For the separate headless
 power test run `cargo test -p guild-server --test control only_working_agents
 -- --ignored --nocapture` in an isolated environment. It reads `pmset` only.
+
+### Common command API: Standalone and Experimental server
+
+Use the diagnostic `session-server-preview` build and the private `env -i`
+layout of the menu and lifetime trial above. Use **separate** fresh 0700 state
+roots under `/private/tmp` for each backend. Put the example and its matching
+`guild`, `guild-server` and `guild-ide` siblings in `state/bin`. Verify the four
+harnesses there are executable fixture scripts, not links to installed tools.
+Initialize `fixture/` as a local Git repository with a first commit including
+`.owned-gld-012-fixture`. Keep `manual-menu` and the preview ownership marker,
+add an empty `api-trial` marker and omit `experimental-server` for Standalone.
+
+Start in `fixture/`. The diagnostic window enables workflows for the trial
+and opens a shell and a Claude stand-in once the project and backend are
+ready. On relaunch it restores the saved layout instead. Use a private shell
+profile and a stand-in that call the sibling CLI themselves; the menu echo
+fixture alone does not drive commands. Record PIDs and results, not launch
+credentials. Check `status --json` in both processes and have the agent run
+session new/resume, wait/send/stop, worktree creation with a task, terminal
+jobs and workflow start/status. Keep provider calls disabled.
+
+Create `finish-<preview PID>` in that state to quit only this window (automatic
+quit after 150 seconds). With Server, check runtime reads and fresh window
+refusals before relaunching within idle grace. Require the original processes,
+the same workflow run on an exact retry and a working new window command.
+This checks the command path, not menu gestures, signing or live providers.
 
 ### Compact controls
 

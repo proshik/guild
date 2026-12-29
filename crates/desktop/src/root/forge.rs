@@ -497,14 +497,12 @@ mod tests {
 
     /// A stand-in glab: logs each call, answers `[]`, or what `mode` says.
     fn stand_in(mode: &str) -> (tempfile::TempDir, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("glab");
         let body = format!(
-            "#!/bin/sh\ndir=\"$(dirname \"$0\")\"\nprintf '%s\\n' \"$*\" >> \"$dir/calls.log\"\ntrap 'exit 143' TERM\n{mode}\necho '[]'\n"
+            "dir=\"$(dirname \"$0\")\"\nprintf '%s\\n' \"$*\" >> \"$dir/calls.log\"\ntrap 'exit 143' TERM\n{mode}\necho '[]'\n"
         );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::root::isolation::fixture_script(&script, &body);
         (dir, script)
     }
 

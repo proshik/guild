@@ -37,6 +37,7 @@ fn the_sessions_page_lists_by_urgency_settles_and_takes_keys(cx: &mut TestAppCon
         let workspace = desk.active_workspace();
         let project = desk.open_in(workspace, dir.path());
         let seat = Seat { workspace, project };
+        let now = now_ms();
         let make = |desk: &mut Desk, name: &str, runs: Runs, ago: u64| {
             let id = desk.add_session(SessionRecord::new(
                 name.into(),
@@ -50,7 +51,7 @@ fn the_sessions_page_lists_by_urgency_settles_and_takes_keys(cx: &mut TestAppCon
                 began: false,
                 ended: false,
             };
-            desk.observe_reported_activity(id, changed, now_ms() - ago);
+            desk.observe_reported_activity(id, changed, now - ago);
             id
         };
         let claude = Runs::Claude(SessionMode::Terminal);
@@ -88,8 +89,17 @@ fn the_sessions_page_lists_by_urgency_settles_and_takes_keys(cx: &mut TestAppCon
             }
             r.board
                 .report(waiting, Some(Reported::Blocked(Some(Kind::Question))));
-            r.board.report(old_work, Some(Reported::Working));
-            r.board.report(new_work, Some(Reported::Working));
+            // These turns are already in progress; fresh transitions would mask saved activity.
+            r.board.seed(old_work, Some(Reported::Working));
+            r.board.seed(new_work, Some(Reported::Working));
+            for id in [old_work, new_work] {
+                let last_activity = r.desk.session(id).unwrap().last_activity.unwrap();
+                assert_eq!(
+                    r.session_last(id),
+                    Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(last_activity)),
+                    "the working fixture must use its recorded activity"
+                );
+            }
             r.board.report(done, Some(Reported::Done));
             r.settled.pasts.push(crate::root::settled::SettledPast {
                 managed_pi: None,

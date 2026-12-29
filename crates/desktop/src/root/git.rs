@@ -2966,7 +2966,6 @@ mod tests {
     /// after it shows nothing staged.
     #[test]
     fn blocked_commits_leave_room_for_an_unrelated_status() {
-        use std::os::unix::fs::PermissionsExt;
         if !crate::root::isolation::isolated_test(concat!(
             module_path!(),
             "::blocked_commits_leave_room_for_an_unrelated_status"
@@ -2983,8 +2982,10 @@ mod tests {
             git::run(&dir, &["config", "core.hooksPath", ".git/hooks"]).unwrap();
             let hook = dir.join(".git/hooks/pre-commit");
             std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-            std::fs::write(&hook, "#!/bin/sh\ntouch entered\ni=0\nwhile [ ! -f release ] && [ $i -lt 300 ]; do sleep .05; i=$((i+1)); done\nexit 1\n").unwrap();
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::root::isolation::fixture_script(
+                &hook,
+                "touch entered\ni=0\nwhile [ ! -f release ] && [ $i -lt 300 ]; do sleep .05; i=$((i+1)); done\nexit 1\n",
+            );
             std::fs::write(dir.join("message"), "fixture").unwrap();
             git::run(&dir, &["add", "message"]).unwrap();
             let worker = StatusWorker::start(dir);

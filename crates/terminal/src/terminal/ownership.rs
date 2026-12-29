@@ -333,9 +333,17 @@ pub fn quiescent_session(leader: u32) -> Result<(), String> {
 }
 pub(super) fn quiescent_session_observed(
     leader: u32,
-    mut observed: impl FnMut(),
+    observed: impl FnMut(),
 ) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    quiescent_session_until(leader, deadline, observed)
+}
+
+pub(super) fn quiescent_session_until(
+    leader: u32,
+    deadline: std::time::Instant,
+    mut observed: impl FnMut(),
+) -> Result<(), String> {
     let mut previous = None;
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };

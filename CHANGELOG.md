@@ -7,6 +7,9 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Fixed
+- Closing an agent tab or quitting Guild on macOS no longer waits for a terminal process that has already exited and left no jobs running.
+
 ## [nightly-2026-12-28-90ce412] - 2026-12-28
 
 ### Changed

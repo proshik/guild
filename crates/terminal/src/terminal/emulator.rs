@@ -253,22 +253,41 @@ impl Drop for Hangup {
 }
 
 impl Hangup {
-    /// Whether everything is gone: the leader ended, and every other
-    /// group empty.
-    fn gone(&self) -> bool {
+    /// Whether everything in scope has ended while the leader is still reserved.
+    fn gone(&self, verify_session_until: Option<std::time::Instant>) -> bool {
         self.leader.is_none_or(ended_unreaped)
             && self.groups.iter().all(|&group| {
-                // Darwin killpg ignores zombies, including our retained leader. Its
-                // group can still contain a running process that ignored the hangup.
-                let absent = unsafe { libc::killpg(group, 0) } < 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-                absent && (Some(group) == self.leader || unsafe { libc::kill(group, 0) } < 0)
+                if unsafe { libc::killpg(group, 0) } == 0 {
+                    return false;
+                }
+                match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ESRCH) => {
+                        Some(group) == self.leader || unsafe { libc::kill(group, 0) } < 0
+                    }
+                    // Darwin filters zombies. Only excuse EPERM for the lone
+                    // leader observed with WNOWAIT above. A verified close can
+                    // kill detached groups too: a single census can miss a fork
+                    // and cut their grace short. Keep the original deadline.
+                    #[cfg(target_os = "macos")]
+                    Some(libc::EPERM) if Some(group) == self.leader => {
+                        job::only_leader_in_group(group)
+                            && verify_session_until.is_none_or(|deadline| {
+                                super::ownership::quiescent_session_until(
+                                    group as u32,
+                                    deadline,
+                                    || {},
+                                )
+                                .is_ok()
+                            })
+                    }
+                    _ => false,
+                }
             })
     }
 
     fn kill_survivors(&mut self, verify_session: bool) {
         let Some(leader) = self.leader else { return };
-        if !verify_session && self.gone() {
+        if !verify_session && self.gone(None) {
             return;
         }
         let targets = cleanup_targets(
@@ -1263,7 +1282,10 @@ impl Emulator {
             // Darwin can wait for tty output to drain during leader exit. The
             // UI reader is already stopped: drain bounded chunks here without
             // parsing/painting. Never wait for EOF or expand group authority.
-            while std::time::Instant::now() < deadline && !hangup.gone() && discard.is_some() {
+            while std::time::Instant::now() < deadline
+                && !hangup.gone(verify_session.then_some(deadline))
+                && discard.is_some()
+            {
                 if let Some(file) = &mut discard {
                     let mut buffer = [0u8; 8192];
                     for _ in 0..8 {
@@ -1280,7 +1302,9 @@ impl Emulator {
             drop(discard);
             drop(master_anchor);
             let settle = std::time::Instant::now() + std::time::Duration::from_millis(500);
-            while std::time::Instant::now() < settle && !hangup.gone() {
+            while std::time::Instant::now() < settle
+                && !hangup.gone(verify_session.then_some(settle))
+            {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let reserved = !verify_session
@@ -2197,6 +2221,99 @@ pub fn command_line(pid: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hangup_is_done_with_a_lone_exited_leader_before_reaping_it() {
+        let mut terminal = Emulator::spawn_server(
+            CommandBuilder::new("/usr/bin/true"),
+            Path::new("/"),
+            GridSize::new(80, 24),
+            Launch::default(),
+        )
+        .unwrap();
+        let leader = terminal.process_id().unwrap() as libc::pid_t;
+        assert!(wait_for(|| ended_unreaped(leader)));
+        let hangup = terminal.hang_up().unwrap();
+        assert!(hangup.gone(None), "nothing left to wait for or kill");
+        assert!(
+            hangup.gone(Some(std::time::Instant::now() + HANG_UP_GRACE)),
+            "the whole session is quiescent"
+        );
+        assert!(ended_unreaped(leader), "the PID must still be reserved");
+    }
+
+    #[test]
+    fn hangup_cannot_dismiss_a_second_unreaped_group_member() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        // Both children must stay waitable by this test: Darwin reports EPERM
+        // for two zombies just as it does for one.
+        let mut leader = Command::new("/bin/cat")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = leader.id() as libc::pid_t;
+        let mut member = Command::new("/usr/bin/true")
+            .process_group(group)
+            .spawn()
+            .unwrap();
+        drop(leader.stdin.take());
+        let ready =
+            wait_for(|| ended_unreaped(group) && ended_unreaped(member.id() as libc::pid_t));
+        let gone = Hangup {
+            ownership: super::super::ownership::Cleanup::retain(Some(group), &[group]),
+            leader: Some(group),
+            groups: vec![group],
+        }
+        .gone(None);
+        member.wait().unwrap();
+        leader.wait().unwrap();
+        assert!(ready);
+        assert!(!gone, "the leader was not alone in its group");
+    }
+
+    #[test]
+    fn verified_hangup_still_stops_a_detached_group_after_leader_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "set -m; trap '' HUP; /bin/sleep 30 & echo $! > member",
+        ]);
+        let mut terminal = Emulator::spawn_server(
+            command,
+            dir.path(),
+            GridSize::new(80, 24),
+            Launch::default(),
+        )
+        .unwrap();
+        let leader = terminal.process_id().unwrap() as libc::pid_t;
+        assert!(wait_for(|| ended_unreaped(leader)));
+        let member: libc::pid_t = std::fs::read_to_string(dir.path().join("member"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::getsid(member) }, leader);
+        assert_eq!(unsafe { libc::getpgid(member) }, member);
+        let hangup = terminal.hang_up().unwrap();
+        assert!(!hangup.groups.contains(&member));
+        drop(hangup);
+        let started = std::time::Instant::now();
+        let over = terminal.let_go_verified().unwrap();
+        assert_eq!(
+            over.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true)
+        );
+        assert!(job::group_gone(member));
+        assert!(job::group_gone(leader));
+        assert!(
+            started.elapsed() >= HANG_UP_GRACE,
+            "a live session member lost its grace"
+        );
+    }
 
     #[test]
     fn cleanup_targets_follow_censused_members_not_old_tty_groups() {

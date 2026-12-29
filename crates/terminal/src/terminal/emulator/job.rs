@@ -113,7 +113,7 @@ pub(super) fn finish_failed_start(
     .is_ok()
 }
 
-fn only_leader_in_group(leader: libc::pid_t) -> bool {
+pub(super) fn only_leader_in_group(leader: libc::pid_t) -> bool {
     let mut members = [0 as libc::pid_t; 2];
     // Darwin can answer EPERM to killpg(0) for a lone zombie. Two slots
     // distinguish the reserved leader from a group with another member.

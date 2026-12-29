@@ -339,6 +339,7 @@ pub(crate) struct ManagedLaunch {
     previous: Option<AgentReconnect>,
     startup: Option<Startup>,
     pub geometry: [u16; 2],
+    display: Display,
     pub network: guild_session::network::Network,
 }
 
@@ -422,7 +423,7 @@ impl ManagedLaunch {
                 args,
                 cwd: self.record.cwd.clone(),
                 geometry: self.geometry,
-                display: Display::default(),
+                display: self.display.clone(),
                 proxy,
             },
             identity,
@@ -499,6 +500,7 @@ impl crate::Root {
                     conversation,
                     previous,
                     startup,
+                    display: crate::terminal::palette::Palette::new(self.theme).display(None),
                     geometry: [
                         size.cols.clamp(2, 512) as u16,
                         size.rows.clamp(1, 256) as u16,
@@ -1249,9 +1251,10 @@ pub(crate) struct Snapshot {
     effects: VecDeque<Arc<Effect>>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Fit {
-    size: [u16; 2],
+    // A never-painted attachment knows the palette but not its geometry.
+    size: Option<[u16; 2]>,
     display: Display,
 }
 
@@ -1340,7 +1343,7 @@ impl Remote {
 
     #[cfg(feature = "native-policy-probe")]
     pub fn live_fitted_geometry(&self) -> Option<[u16; 2]> {
-        let desired = self.slot.desired.lock().unwrap().as_ref()?.size;
+        let desired = self.slot.desired.lock().unwrap().as_ref()?.size?;
         let snapshot = self.snapshot();
         let actual = snapshot.screen?.header.geometry;
         (snapshot.live && desired == actual).then_some(actual)
@@ -1370,8 +1373,16 @@ impl Remote {
         std::mem::take(&mut self.slot.view.lock().unwrap().effects)
     }
 
+    pub fn set_display(&self, display: Display) {
+        let mut desired = self.slot.desired.lock().unwrap();
+        desired.get_or_insert_with(Fit::default).display = display;
+    }
+
     pub fn fit(&mut self, size: [u16; 2], display: Display) {
-        let fit = Fit { size, display };
+        let fit = Fit {
+            size: Some(size),
+            display,
+        };
         let mut desired = self.slot.desired.lock().unwrap();
         if desired.as_ref() != Some(&fit) {
             *desired = Some(fit);
@@ -2875,11 +2886,13 @@ impl Actor {
                     && view.fit.as_ref() != Some(&fit)
                     && !(view.agent.is_some() && slot.view.lock().unwrap().exited)
                 {
-                    let resized = view.projection.current().unwrap().header.geometry != fit.size;
+                    let geometry = view.projection.current().unwrap().header.geometry;
+                    let size = fit.size.unwrap_or(geometry);
+                    let resized = geometry != size;
                     if resized {
                         slot.publish(None, false, None, Vec::new());
                     }
-                    if let Err(error) = client.resize(terminal, fit.size, &fit.display) {
+                    if let Err(error) = client.resize(terminal, size, &fit.display) {
                         if view.agent.is_none() || !error.code(rpc::ADMISSION_REFUSED) {
                             return Err(error);
                         }
@@ -3730,6 +3743,7 @@ mod tests {
             },
             "the isolated IDE adapter never announced its port",
         );
+        cx.update(crate::editor::init);
         let first = cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx));
         let runs = [
             Runs::Claude(SessionMode::Terminal),
@@ -3738,6 +3752,7 @@ mod tests {
             Runs::Pi(SessionMode::Terminal),
         ];
         let mut starting = first.update(cx, |root, cx| {
+            root.theme = crate::theme::Theme::light();
             for runs in runs {
                 root.open_tab(project, runs, cx);
             }
@@ -4030,6 +4045,17 @@ mod tests {
                 2
             );
         }
+        let expect_colours = |expected: &[u8]| {
+            let actual = until(
+                || {
+                    let bytes = std::fs::read(checkout.join(".fixture-colours")).ok()?;
+                    (bytes.len() >= expected.len()).then_some(bytes)
+                },
+                "unpainted managed terminal did not receive its palette",
+            );
+            assert_eq!(actual, expected);
+        };
+        expect_colours(b"\x1b]11;rgb:f8f8/fafa/fcfc\x07");
         let reporting = saved
             .iter()
             .find(|target| target.harness == HarnessKind::Claude)
@@ -4138,6 +4164,7 @@ mod tests {
                 cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
             });
             desktop.update(cx, |root, cx| {
+                root.theme = crate::theme::Theme::dark();
                 root.window_focused = false;
                 root.set_sound_player(sound);
                 for target in &saved {
@@ -4182,6 +4209,12 @@ mod tests {
             },
             "replacement Desktop did not project the four original runtimes",
         );
+        expect_colours(b"\x1b]11;rgb:f8f8/fafa/fcfc\x07\x1b[?997;1n");
+        second.update(cx, |root, cx| {
+            root.settings.theme_mode = Some(crate::theme::Mode::Light);
+            root.apply_theme_in_effect(true, cx);
+        });
+        expect_colours(b"\x1b]11;rgb:f8f8/fafa/fcfc\x07\x1b[?997;1n\x1b[?997;2n");
         until(
             || {
                 second.update(cx, |root, cx| {

@@ -34,7 +34,10 @@ impl Emulator {
         cell_pixels: Option<[u16; 2]>,
         colours: &[[u8; 3]],
     ) -> Option<String> {
-        let colour = if let super::Reply::Colour(index, _) = query {
+        let colour = if matches!(query, super::Reply::Scheme) {
+            let &[r, g, b] = colours.get(257)?;
+            ansi::Rgb { r, g, b }
+        } else if let super::Reply::Colour(index, _) = query {
             let term = self.term.lock().unwrap();
             term.colors()[*index].or_else(|| {
                 let &[r, g, b] = colours.get(*index)?;

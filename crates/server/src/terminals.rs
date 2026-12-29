@@ -333,15 +333,23 @@ impl Terminal {
         self.closing.as_ref().is_some_and(|close| close.unverified)
     }
 
-    fn answer(&mut self, query: &reply::Reply) -> bool {
-        let Some(answer) =
-            self.emulator
-                .answer_query(query, self.display.cell_pixels, &self.display.colours)
-        else {
-            return false;
+    fn answer(&mut self, query: reply::Reply) {
+        // A palette probe can ask for all 16 ANSI colours plus foreground and
+        // background. Jobs without a view must still get independent replies.
+        const PROBE_WAITING: usize = 32;
+        let limit = if matches!(query, reply::Reply::Size(_)) {
+            reply::SIZES_WAITING
+        } else {
+            PROBE_WAITING
         };
-        self.emulator.send(answer.as_bytes());
-        true
+        if let Some(answer) =
+            self.emulator
+                .answer_query(&query, self.display.cell_pixels, &self.display.colours)
+        {
+            self.emulator.send(answer.as_bytes());
+        } else if self.waiting.len() < limit {
+            self.waiting.push(query);
+        }
     }
 
     pub(crate) fn resize(&mut self, geometry: [u16; 2], display: Option<Display>) {
@@ -350,12 +358,18 @@ impl Terminal {
             self.view = None;
             self.emulator.resize(size);
         }
-        if let Some(display) = display {
+        if let Some(mut display) = display {
+            if display.colours.is_empty() {
+                display.colours = std::mem::take(&mut self.display.colours);
+            } else if let Some(&previous) = self.display.colours.get(257) {
+                let light = reply::light_background(display.colours[257]);
+                if !self.exited && light != reply::light_background(previous) {
+                    self.emulator.colour_scheme_changed(light);
+                }
+            }
             self.display = display;
             for query in std::mem::take(&mut self.waiting) {
-                if !self.answer(&query) {
-                    self.waiting.push(query);
-                }
+                self.answer(query);
             }
         }
     }
@@ -1308,11 +1322,9 @@ impl Terminals {
             terminal.emulator.flush_stale_sync();
             for _ in 0..256 {
                 match terminal.emulator.next_event() {
-                    Some(TerminalEvent::Reply(query)) => {
-                        if !terminal.answer(&query) && terminal.waiting.len() < reply::SIZES_WAITING
-                        {
-                            terminal.waiting.push(query);
-                        }
+                    Some(TerminalEvent::Reply(query)) => terminal.answer(query),
+                    Some(TerminalEvent::SchemeChanged { foreground, light }) => {
+                        terminal.emulator.send_scheme_change(foreground, light);
                     }
                     Some(TerminalEvent::Exited) => {
                         terminal.exited = true;
@@ -1432,6 +1444,170 @@ fn unverified_cleanup() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_scheme_does_not_follow_a_foreground_job_back_to_the_shell() {
+        check_foreground_return(false);
+        check_foreground_return(true);
+    }
+
+    fn check_foreground_return(buffered: bool) {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut terminals = Terminals::default();
+        if buffered {
+            std::fs::write(cwd.path().join("buffer"), []).unwrap();
+        }
+        let script = r#"
+import os, signal, time, tty
+signal.alarm(15)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+tty.setraw(0)
+child = os.fork()
+if child == 0:
+    os.setpgrp()
+    os.tcsetpgrp(0, os.getpgrp())
+    signal.alarm(15)
+    frame = b'\x1b[?2026h' if os.path.exists('buffer') else b''
+    os.write(1, frame + b'\x1b[?2031hsubscribed')
+    while not os.path.exists('leave'):
+        time.sleep(.005)
+    os._exit(1)
+os.waitpid(child, 0)
+os.tcsetpgrp(0, os.getpgrp())
+open('shell-ready', 'x').close()
+with open('received', 'wb', buffering=0) as f:
+    while True:
+        byte = os.read(0, 1)
+        f.write(byte)
+        if byte == b'!': break
+"#;
+        let command = Command {
+            program: "/usr/bin/python3".into(),
+            path: None,
+            cwd: cwd.path().into(),
+            name: "Shell".into(),
+            session: None,
+            args: vec!["-I".into(), "-c".into(), script.into()],
+            geometry: [40, 5],
+            display: Default::default(),
+            proxy: None,
+        };
+        let id = terminals
+            .open(
+                command,
+                None,
+                LaunchEnvironment {
+                    endpoint: &Endpoint::local(
+                        &guild_session::server::local::StateDirectory::open(cwd.path()).unwrap(),
+                        "fixture",
+                    )
+                    .unwrap(),
+                    record: None,
+                    pi_prompt: None,
+                    hook_socket: None,
+                    state: cwd.path(),
+                    ide_port: None,
+                },
+                None,
+            )
+            .unwrap();
+        let terminal = terminals.get(id).unwrap();
+        let wait = |ready: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !ready() {
+                assert!(Instant::now() < until, "foreground fixture timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        if buffered {
+            wait(&|| terminal.emulator.sync_deadline().is_some());
+        } else {
+            wait(&|| {
+                terminal
+                    .emulator
+                    .term()
+                    .lock()
+                    .unwrap()
+                    .grid()
+                    .display_iter()
+                    .map(|cell| cell.c)
+                    .collect::<String>()
+                    .contains("subscribed")
+            });
+        }
+        terminal.emulator.colour_scheme_changed(true);
+        std::fs::write(cwd.path().join("leave"), []).unwrap();
+        wait(&|| cwd.path().join("shell-ready").exists());
+        if buffered {
+            wait(&|| terminal.emulator.flush_stale_sync());
+        }
+        terminal.emulator.colour_scheme_changed(false);
+        terminals.tick(|_| unreachable!(), |_| {});
+        assert!(terminals.get(id).unwrap().emulator.send(b"!"));
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let bytes = std::fs::read(cwd.path().join("received")).unwrap_or_default();
+            if bytes.ends_with(b"!") || Instant::now() >= until {
+                assert_eq!(bytes, b"!");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        terminals.stop().unwrap();
+    }
+
+    #[test]
+    fn colour_scheme_waits_for_display_then_changes_without_resizing() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut terminals = Terminals::default();
+        let script = r"stty raw -echo
+            printf '\033[?2031h\033]11;?\007\033[?996n\033[5n\033[c'
+            exec dd bs=1 of=answers 2>/dev/null";
+        let spec = serde_json::from_value(serde_json::json!({
+            "version": 1, "request_id": "palette-probe", "program": "/bin/sh",
+            "args": ["-c", script], "cwd": cwd.path(),
+            "target": {"kind": "pane", "id": guild_session::PaneId::new()}
+        }))
+        .unwrap();
+        let id = terminals.open_job(&spec, Vec::new(), "fixture").unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let independent = "\x1b[0n\x1b[?6c";
+        loop {
+            terminals.tick(|_| unreachable!(), |_| {});
+            let actual = std::fs::read_to_string(cwd.path().join("answers")).unwrap_or_default();
+            if actual.len() >= independent.len() || Instant::now() >= until {
+                assert_eq!(actual, independent, "DSR and DA1 must not wait for a view");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let display = |bg| {
+            let mut colours = vec![[0; 3]; 259];
+            colours[257] = bg;
+            Some(Display {
+                colours,
+                cell_pixels: None,
+            })
+        };
+        let terminal = terminals.get(id).unwrap();
+        terminal.resize([80, 24], display([248, 250, 252]));
+        terminal.resize([80, 24], display([248, 250, 252]));
+        terminal.resize([80, 24], display([25, 26, 28]));
+        terminal.resize([80, 24], display([248, 250, 252]));
+        let expected = format!(
+            "{independent}\x1b]11;rgb:f8f8/fafa/fcfc\x07\x1b[?997;2n\x1b[?997;1n\x1b[?997;2n"
+        );
+        loop {
+            terminals.tick(|_| unreachable!(), |_| {});
+            let actual = std::fs::read_to_string(cwd.path().join("answers")).unwrap_or_default();
+            if actual.len() >= expected.len() || Instant::now() >= until {
+                assert_eq!(actual, expected);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        terminals.stop().unwrap();
+    }
 
     #[test]
     fn an_unverified_close_does_not_invalidate_a_neighboring_terminal() {

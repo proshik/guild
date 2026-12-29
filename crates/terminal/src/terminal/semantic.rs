@@ -54,7 +54,21 @@ pub enum Semantic {
     /// blocked is not in front any more.
     PromptStarted,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scheme {
+    Frame(bool),
+    Subscribe(bool),
+    ReportMode,
+    Query,
+}
+
+// VTE forwards DEC private modes but not private DSR. Only this exact CSI
+// becomes a private marker, replayed by the same processor as the mode changes.
+const SCHEME_QUERY: &[u8] = b"\x1b[?996n";
+
 struct Forward<'a, H, F> {
+    nonce: &'a str,
+    scheme: &'a dyn Fn(Scheme),
     handler: &'a mut H,
     allow_input: Option<fn(&H, char) -> bool>,
     semantic: F,
@@ -66,6 +80,7 @@ enum State {
     #[default]
     Ground,
     Escape,
+    SchemePrefix(usize),
     String,
     StringEscape,
     Osc,
@@ -74,6 +89,7 @@ enum State {
     OverflowEscape,
 }
 pub struct ShellProcessor<H> {
+    scheme: Box<dyn Fn(Scheme) + Send + Sync>,
     allow_input: Option<fn(&H, char) -> bool>,
     processor: Processor<StdSyncHandler>,
     state: State,
@@ -97,6 +113,7 @@ impl<H: Handler> ShellProcessor<H> {
     /// Nonce is a fresh random session UUID, never exposed to the child.
     pub fn new(nonce: String) -> Self {
         Self {
+            scheme: Box::new(|_| {}),
             allow_input: None,
             processor: Processor::new(),
             state: State::Ground,
@@ -111,6 +128,13 @@ impl<H: Handler> ShellProcessor<H> {
             sequence: 0,
             visible_advanced: false,
         }
+    }
+    pub(super) fn with_scheme_handler(
+        mut self,
+        handler: impl Fn(Scheme) + Send + Sync + 'static,
+    ) -> Self {
+        self.scheme = Box::new(handler);
+        self
     }
     pub fn visible_advanced(&self) -> bool {
         self.visible_advanced
@@ -128,6 +152,8 @@ impl<H: Handler> ShellProcessor<H> {
     pub fn stop_sync(&mut self, handler: &mut H, semantic: impl FnMut(&mut H, Semantic)) {
         self.processor.stop_sync(&mut Forward {
             handler,
+            nonce: &self.nonce,
+            scheme: &*self.scheme,
             allow_input: self.allow_input,
             semantic,
             pending: &mut self.pending,
@@ -148,6 +174,8 @@ impl<H: Handler> ShellProcessor<H> {
         self.processor.advance(
             &mut Forward {
                 handler,
+                nonce: &self.nonce,
+                scheme: &*self.scheme,
                 allow_input: self.allow_input,
                 semantic,
                 pending: &mut self.pending,
@@ -265,7 +293,20 @@ impl<H: Handler> ShellProcessor<H> {
                     output.push(b);
                 }
             }
+            SchemePrefix(n) => {
+                if b != SCHEME_QUERY[n] {
+                    output.extend_from_slice(&SCHEME_QUERY[..n]);
+                    self.state = Ground;
+                    self.normalize(b, output);
+                } else if n + 1 == SCHEME_QUERY.len() {
+                    Self::title(&self.nonce, output);
+                    self.state = Ground;
+                } else {
+                    self.state = SchemePrefix(n + 1);
+                }
+            }
             Escape => match b {
+                b'[' => self.state = SchemePrefix(2),
                 b']' => {
                     self.held.extend_from_slice(b"\x1b]");
                     self.state = Osc;
@@ -386,6 +427,48 @@ mod tests {
             events,
         )
     }
+    #[test]
+    fn fragmented_scheme_queries_replay_only_in_their_synchronized_frame() {
+        let (mut term, events) = fixture();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reports = requests.clone();
+        let mut parser =
+            ShellProcessor::new("private-nonce".into()).with_scheme_handler(move |request| {
+                reports.lock().unwrap().push(request);
+            });
+        for byte in b"\x1b[?2026h\x1b[?2031h\x1b[?996n\x1b[?2031$p\x1b[?2031l\x1b[5n" {
+            parser.advance(&mut term, &[*byte], |_, _| {});
+        }
+        assert_eq!(*requests.lock().unwrap(), [Scheme::Frame(true)]);
+        parser.stop_sync(&mut term, |_, _| {});
+        assert_eq!(
+            std::mem::take(&mut *requests.lock().unwrap()),
+            [
+                Scheme::Frame(true),
+                Scheme::Subscribe(true),
+                Scheme::Query,
+                Scheme::ReportMode,
+                Scheme::Subscribe(false),
+                Scheme::Frame(false),
+            ]
+        );
+        parser.advance(&mut term, b"\x1b[?2031h\x1b]133;A\x07", |_, _| {});
+        assert_eq!(
+            std::mem::take(&mut *requests.lock().unwrap()),
+            [Scheme::Subscribe(true), Scheme::Subscribe(false)]
+        );
+        parser.advance(
+            &mut term,
+            b"[?996n\x1b[996n\x1b[?996;1n\x1b[?99\x18\x1b]2;[?996n\x07\x1b[?996\x1b[6n",
+            |_, _| {},
+        );
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["reply:\x1b[0n", "title:[?996n", "reply:\x1b[1;7R"]
+        );
+    }
+
     #[test]
     fn replay_orders_metadata_and_preserves_normal_titles_and_reports() {
         for split in 1..70 {

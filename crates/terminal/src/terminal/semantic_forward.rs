@@ -2,12 +2,19 @@
 use super::*;
 impl<H: Handler, F: FnMut(&mut H, Semantic)> Handler for Forward<'_, H, F> {
     fn set_title(&mut self, a0: Option<String>) {
+        if a0.as_deref() == Some(self.nonce) {
+            (self.scheme)(Scheme::Query);
+            return;
+        }
         if let Some(key) = a0.as_ref()
             && let Some((created, event)) = self
                 .pending
                 .remove(key)
                 .or_else(|| self.status_pending.remove(key))
         {
+            if matches!(&event, Semantic::Command(p) if p.starts_with('A')) {
+                (self.scheme)(Scheme::Subscribe(false));
+            }
             // A status report has no screen position to go stale.
             if created.elapsed() < std::time::Duration::from_secs(1)
                 || matches!(event, Semantic::ProgramStatus(_))
@@ -165,6 +172,7 @@ impl<H: Handler, F: FnMut(&mut H, Semantic)> Handler for Forward<'_, H, F> {
         self.handler.set_tabs(a0);
     }
     fn reset_state(&mut self) {
+        (self.scheme)(Scheme::Subscribe(false));
         (self.semantic)(self.handler, Semantic::Reset);
         self.handler.reset_state();
         self.handler.set_title(None);
@@ -188,14 +196,32 @@ impl<H: Handler, F: FnMut(&mut H, Semantic)> Handler for Forward<'_, H, F> {
         self.handler.report_mode(a0);
     }
     fn set_private_mode(&mut self, a0: PrivateMode) {
+        if let PrivateMode::Named(NamedPrivateMode::SyncUpdate) = a0 {
+            (self.scheme)(Scheme::Frame(true));
+        }
+        if let PrivateMode::Unknown(2031) = a0 {
+            (self.scheme)(Scheme::Subscribe(true));
+            return;
+        }
         self.handler.set_private_mode(a0);
         (self.semantic)(self.handler, Semantic::CheckScreen);
     }
     fn unset_private_mode(&mut self, a0: PrivateMode) {
+        if let PrivateMode::Named(NamedPrivateMode::SyncUpdate) = a0 {
+            (self.scheme)(Scheme::Frame(false));
+        }
+        if let PrivateMode::Unknown(2031) = a0 {
+            (self.scheme)(Scheme::Subscribe(false));
+            return;
+        }
         self.handler.unset_private_mode(a0);
         (self.semantic)(self.handler, Semantic::CheckScreen);
     }
     fn report_private_mode(&mut self, a0: PrivateMode) {
+        if let PrivateMode::Unknown(2031) = a0 {
+            (self.scheme)(Scheme::ReportMode);
+            return;
+        }
         self.handler.report_private_mode(a0);
     }
     fn set_scrolling_region(&mut self, a0: usize, a1: Option<usize>) {

@@ -12,6 +12,7 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ### Fixed
 - Closing an agent tab or quitting Guild on macOS no longer waits for a terminal process that has already exited and left no jobs running.
+- Terminal apps that follow the system colour scheme can switch between Guild's light and dark themes without restarting, even in background tabs.
 
 ## [nightly-2026-12-28-90ce412] - 2026-12-28
 

@@ -55,11 +55,28 @@ pub enum Reply {
     /// A colour by its index — 0 to 255, then 256 foreground, 257
     /// background, 258 cursor — which the palette completes.
     Colour(usize, Formatter<Rgb>),
+    /// The host scheme, independent of any background set by OSC 11.
+    Scheme,
     /// The text area in pixels, which the cell completes.
     Size(Formatter<WindowSize>),
 }
 
-/// The bytes to send back for `reply`.
+/// The server receives the palette, not the Desktop's theme setting.
+pub fn light_background([r, g, b]: [u8; 3]) -> bool {
+    299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) >= 128_000
+}
+
+pub(super) fn scheme_report(light: bool) -> String {
+    if light {
+        "\x1b[?997;2n"
+    } else {
+        "\x1b[?997;1n"
+    }
+    .into()
+}
+
+/// The bytes to send back for `reply`. For a scheme query `colour` must
+/// supply the host palette rather than any application overrides.
 ///
 /// **`None` only for a size asked while there is no `area`** — before the
 /// first paint there is no cell, and the pty is still the size it was
@@ -72,6 +89,10 @@ pub fn answer(
 ) -> Option<String> {
     match reply {
         Reply::Text(text) => Some(text.clone()),
+        Reply::Scheme => {
+            let Rgb { r, g, b } = colour(257);
+            Some(scheme_report(light_background([r, g, b])))
+        }
         Reply::Colour(index, formatter) => Some((formatter.0)(colour(*index))),
         Reply::Size(formatter) => area.map(|area| (formatter.0)(area)),
     }

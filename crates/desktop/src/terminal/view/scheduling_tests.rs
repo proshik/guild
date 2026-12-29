@@ -2,6 +2,58 @@ use super::*;
 use gpui::TestAppContext;
 
 #[gpui::test]
+fn hidden_terminal_receives_colour_scheme_changes_without_input_or_paint(cx: &mut TestAppContext) {
+    use crate::theme::Theme;
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("answers");
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args([
+        "-c",
+        r"stty raw -echo; printf '\033[?2026h\033[?2031h\033[?2026l\033]11;#000000\007\033]11;?\007\033[?996n'; exec dd bs=1 of=answers 2>/dev/null",
+    ]);
+    let tab = cx.update(|cx| {
+        open_command(
+            command,
+            dir.path(),
+            Look::of(&Default::default(), Theme::light()),
+            None,
+            cx,
+        )
+        .unwrap()
+    });
+    let mut expected = String::new();
+    let mut expect = |cx: &mut TestAppContext, more: &str| {
+        expected.push_str(more);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            let actual = std::fs::read_to_string(&path).unwrap_or_default();
+            if actual.len() >= expected.len() || std::time::Instant::now() >= until {
+                assert_eq!(actual, expected);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    expect(cx, "\x1b]11;rgb:0000/0000/0000\x07\x1b[?997;2n");
+    tab.update(cx, |tab, cx| {
+        tab.set_theme(Theme::light(), cx);
+        tab.set_theme(Theme::dark(), cx);
+        tab.set_theme(Theme::dark(), cx);
+        tab.set_theme(Theme::light(), cx);
+    });
+    expect(cx, "\x1b[?997;1n\x1b[?997;2n");
+    tab.update(cx, |tab, cx| {
+        assert_eq!(tab.input_epoch(), 0);
+        tab.stop(cx);
+        tab.set_theme(Theme::dark(), cx);
+        assert!(tab.pending_input_refusal.is_none());
+    });
+}
+
+#[gpui::test]
 fn quiet_hidden_terminal_has_no_fast_ui_clock(cx: &mut TestAppContext) {
     // Real PTY workers can wake this test from an OS thread.
     cx.executor().allow_parking();

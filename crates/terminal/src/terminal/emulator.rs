@@ -186,6 +186,10 @@ pub enum TerminalEvent {
     /// to it — M5.12 task 6. Answered on the tab's clock, never here on the
     /// reader thread: a colour needs the palette and a pixel size the cell.
     Reply(super::reply::Reply),
+    SchemeChanged {
+        foreground: i32,
+        light: bool,
+    },
     /// The process exited.
     Exited,
 }
@@ -398,6 +402,7 @@ pub type SharedTerm = Arc<Mutex<Term<Listener>>>;
 
 struct InputOperation {
     bytes: Vec<u8>,
+    scheme_foreground: Option<i32>,
     grant: Option<Arc<crate::transport::WriteGrant>>,
     observation: Option<InputObservation>,
 }
@@ -767,6 +772,10 @@ impl Emulator {
         let readiness_file = pty_writer
             .try_clone()
             .map_err(|e| TerminalError::Pty(e.into()))?;
+        let readiness_file = Arc::new(readiness_file);
+        // The parser can outlive the PTY reader. Never retain its descriptor
+        // after shutdown, or use its number after it has been recycled.
+        let scheme_pty = Arc::downgrade(&readiness_file);
         let readiness =
             crate::transport::Interruptible::new(readiness_file, io_workers.stop.clone())
                 .map_err(|e| TerminalError::Pty(e.into()))?;
@@ -841,8 +850,8 @@ impl Emulator {
         io_workers.handles.push(std::thread::Builder::new().name("pty-input".into()).spawn(move || {
             while let Some(mut permit) = input.pop(true, &write_stop) {
                 let operation = permit.value.take().unwrap();
-                let written = match operation.grant {
-                    Some(grant) => {
+                let written = match (operation.grant, operation.scheme_foreground) {
+                    (Some(grant), _) => {
                         let mut observation = operation.observation;
                         let mut started = false;
                         let written = pty_writer.write_granted_checked(
@@ -868,7 +877,19 @@ impl Emulator {
                         }
                         written.map(|_| ())
                     }
-                    None => pty_writer.write_all(&operation.bytes),
+                    (None, Some(foreground)) => {
+                        let Ok(grant) = crate::transport::WriteGrant::new() else { continue };
+                        pty_writer.write_granted_checked(
+                            &operation.bytes,
+                            &grant,
+                            |fd| {
+                                // SAFETY: the writer lends its own master fd after POLLOUT.
+                                write_events.subscribed(foreground) && unsafe { libc::tcgetpgrp(fd) } == foreground
+                            },
+                            || {},
+                        ).map(|_| ())
+                    }
+                    (None, None) => pty_writer.write_all(&operation.bytes),
                 };
                 if let Err(err) = written {
                     if !write_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -922,8 +943,24 @@ impl Emulator {
             launch.hostname,
         )));
         let reader_shell = shell_state.clone();
+        let scheme_sender = sender.clone();
         let parser = Arc::new(Mutex::new(
             super::semantic::ShellProcessor::new(guild_session::SessionId::new().to_string())
+                .with_scheme_handler(move |request| {
+                    use super::semantic::Scheme;
+                    use std::os::fd::AsRawFd as _;
+                    let foreground = match request {
+                        Scheme::Frame(true) | Scheme::Subscribe(true) | Scheme::ReportMode => {
+                            scheme_pty.upgrade().and_then(|pty| {
+                                // SAFETY: the upgraded reader alias owns the fd for this call.
+                                let group = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
+                                (group > 0).then_some(group)
+                            })
+                        }
+                        _ => None,
+                    };
+                    scheme_sender.scheme(request, foreground);
+                })
                 .with_input_gate(super::semantic::within_cell),
         ));
         let reader_parser = Arc::clone(&parser);
@@ -1845,6 +1882,27 @@ impl Emulator {
         self.events.has_semantics()
     }
 
+    /// Queue a change beside the program's own replies, never as a keystroke.
+    pub fn colour_scheme_changed(&self, light: bool) {
+        self.events.scheme_changed(light);
+    }
+
+    pub fn send_scheme_change(&self, foreground: i32, light: bool) {
+        if let Some(writer) = self.writer.borrow().as_ref() {
+            let bytes = super::reply::scheme_report(light).into_bytes();
+            let len = bytes.len();
+            let _ = writer.try_push(
+                InputOperation {
+                    bytes,
+                    scheme_foreground: Some(foreground),
+                    grant: None,
+                    observation: None,
+                },
+                len,
+            );
+        }
+    }
+
     pub fn next_event(&self) -> Option<TerminalEvent> {
         self.events.next()
     }
@@ -1995,6 +2053,7 @@ impl Emulator {
                 q.try_push_before(
                     InputOperation {
                         bytes: bytes.to_vec(),
+                        scheme_foreground: None,
                         grant,
                         observation,
                     },
@@ -2664,6 +2723,49 @@ os._exit(0)
         assert!(
             caller_set_path(&same, inherited.as_deref()),
             "set to the inherited value, and named in the list"
+        );
+    }
+
+    #[test]
+    fn colour_scheme_reports_follow_the_programs_queries_in_order() {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            concat!(
+                r"printf '\033[?2031$p\033[?2004;2031h\033[?2031$p\033[?2004$p'; ",
+                r"printf '\033[?2031l\033[?2031$p\033[?2031h\033c\033[?2031$p'; ",
+                r"printf '\033]11;#000000\007\033]11;?\007\033[?996n\033[c'; read -r _",
+            ),
+        ]);
+        let emulator =
+            Emulator::spawn_fixture(command, Path::new("/"), GridSize::new(80, 8)).unwrap();
+        let mut replies = Vec::new();
+        let mut colours = [[0; 3]; 259];
+        colours[257] = [248, 250, 252];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            for event in emulator.drain_events() {
+                if let TerminalEvent::Reply(query) = event {
+                    replies.push(emulator.answer_query(&query, None, &colours).unwrap());
+                }
+            }
+            if replies.last().is_some_and(|s| s == "\x1b[?6c") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            replies,
+            [
+                "\x1b[?2031;2$y",
+                "\x1b[?2031;1$y",
+                "\x1b[?2004;1$y",
+                "\x1b[?2031;2$y",
+                "\x1b[?2031;2$y",
+                "\x1b]11;rgb:0000/0000/0000\x07",
+                "\x1b[?997;2n",
+                "\x1b[?6c",
+            ]
         );
     }
 

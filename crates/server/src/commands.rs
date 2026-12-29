@@ -148,7 +148,18 @@ impl Owner<'_> {
         }
         // The attachment can change between command.runtime and command.execute.
         let Some(attachment) = self.command_desktop() else {
-            return self.without_desktop(&command);
+            let answer = self.without_desktop(&command)?;
+            let bytes = serde_json::to_vec(&answer)
+                .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid session answer"))?;
+            if bytes.len() > RESULT_BYTES {
+                return Err(FULL);
+            }
+            let receipts = &mut self.commands.receipts;
+            receipts
+                .admit(key, operation, &intent, bytes.len(), now)
+                .map_err(receipt_error)?;
+            receipts.finish(operation, &bytes).map_err(receipt_error)?;
+            return Ok(answer);
         };
         let record = caller.and_then(|t| t.record);
         if record.is_some_and(|r| r.task)

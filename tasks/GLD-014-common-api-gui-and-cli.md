@@ -131,7 +131,10 @@ are to `e38ae0c`, relative to `crates/`.
   its writer lease is valid. Until then, or if Desktop becomes unavailable
   between `command.runtime` and a fresh `command.execute`, answer those two
   reads from runtime state, including retained exits. Existing admissions
-  still take precedence. Showing, launching or resuming a tab, sending
+  still take precedence. Unlike the ID-free `command.runtime` query, a
+  successful `command.execute` read binds its ID to the original intent and
+  result before replying, even without Desktop. `WindowRequired` reserves
+  nothing. Showing, launching or resuming a tab, sending
   guarded input to a task, job presentation/launch, overlays, workspace,
   worktree and workflow actions need the exact writer. Reuse GLD-012's launch,
   native input and job paths; ordinary send is not durable continuation and

@@ -226,8 +226,11 @@ fn common_api_runtime_reads_recheck_the_window_after_routing_without_replacing_r
             call(&mut cli, 11, "command.receipt", fresh[0].clone())["error"]["code"],
             -32006
         );
-        let detached = fresh.map(|q| execute(&mut cli, q));
-        assert_eq!(detached.map(result), expected);
+        let detached = fresh.clone().map(|q| result(execute(&mut cli, q)));
+        assert_eq!(detached, expected);
+        let receipts = fresh
+            .clone()
+            .map(|q| call(&mut cli, 11, "command.receipt", q));
 
         drop(writer);
         let replacement = state.writer().unwrap();
@@ -240,7 +243,22 @@ fn common_api_runtime_reads_recheck_the_window_after_routing_without_replacing_r
         );
         assert_eq!(requests().map(|q| result(execute(&mut cli, q))), expected);
         let proof = json!({"attachment":attached["attachment"],"boot":boot});
-        assert!(result(call(&mut desktop, 12, "desktop.command", proof)).is_null());
+        assert!(result(call(&mut desktop, 12, "desktop.command", proof.clone())).is_null());
+
+        let conflicts = fresh.clone().map(|mut request| {
+            request["command"] =
+                json!({"command":"workspace_create","name":"substituted","select":false});
+            execute(&mut cli, request)["error"]["code"].clone()
+        });
+        let replay = fresh.map(|request| execute(&mut cli, request));
+        assert_eq!(
+            receipts.each_ref().map(|r| &r["result"]),
+            detached.each_ref(),
+            "{receipts:?}; conflicts: {conflicts:?}; replay: {replay:?}"
+        );
+        assert_eq!(conflicts, [json!(-32007), json!(-32007)]);
+        assert_eq!(replay.map(result), detached);
+        assert!(result(call(&mut desktop, 13, "desktop.command", proof)).is_null());
     });
 }
 

@@ -507,7 +507,10 @@ impl Root {
     /// 300 ms pause autosave waits for — one rule about when a person has
     /// stopped typing, not two.
     pub(crate) fn flush_documents(&mut self, cx: &mut Context<Self>) {
-        let now = std::time::Instant::now();
+        self.flush_documents_at(std::time::Instant::now(), cx);
+    }
+
+    fn flush_documents_at(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
         for (key, generation) in self.document_work.due(now) {
             let Some(doc) = self
                 .documents
@@ -3593,23 +3596,35 @@ mod lifetime_tests {
                 .filter(|v| v["method"] == "textDocument/didSave")
                 .count()
         };
-        edit("fn edited() { /* 🦀 */ }\n", visual);
-        control.update(|cx| entity.update(cx, |r, cx| r.flush_documents(cx)));
+        let deadline = |control: &mut TestAppContext| {
+            control.update(|cx| {
+                let doc = &entity.read(cx).documents[&(project, "source.rs".into())];
+                doc.dirty_at.expect("the edit must arm debounce") + crate::autosave::PAUSE
+            })
+        };
+        let flush_at = |control: &mut TestAppContext, at| {
+            control.update(|cx| entity.update(cx, |r, cx| r.flush_documents_at(at, cx)));
+        };
+        let changes = |control: &mut TestAppContext| {
+            document_events(control, &entity, project)
+                .into_iter()
+                .filter(|v| v["method"] == "textDocument/didChange")
+                .collect::<Vec<_>>()
+        };
+        let edited = "fn edited() { /* 🦀 */ }\n";
+        edit(edited, visual);
+        let due = deadline(&mut control);
+        flush_at(&mut control, due - Duration::from_nanos(1));
         assert!(
-            !document_events(&mut control, &entity, project)
-                .iter()
-                .any(|v| v["method"] == "textDocument/didChange"),
+            changes(&mut control).is_empty(),
             "typing must retain debounce"
         );
-        std::thread::sleep(crate::autosave::PAUSE + Duration::from_millis(20));
-        control.update(|cx| entity.update(cx, |r, cx| r.flush_documents(cx)));
-        assert_eq!(
-            document_events(&mut control, &entity, project)
-                .iter()
-                .filter(|v| v["method"] == "textDocument/didChange")
-                .count(),
-            1
-        );
+        flush_at(&mut control, due);
+        let sent = changes(&mut control);
+        assert_eq!(sent.len(), 1, "the edit must be sent at the deadline");
+        assert_eq!(sent[0]["params"]["contentChanges"][0]["text"], edited);
+        flush_at(&mut control, due + crate::autosave::PAUSE);
+        assert_eq!(changes(&mut control), sent, "a later tick must not resend");
         visual.update(|_, cx| file.update(cx, |f, cx| f.save(cx).unwrap()));
         visual.run_until_parked();
         assert_eq!(saves(&document_events(&mut control, &entity, project)), 1);
@@ -3695,8 +3710,8 @@ mod lifetime_tests {
         edit("fn announced() {}\n", visual);
         control.update(|cx| entity.update(cx, |r, cx| r.announce_documents((project, "rust"), cx)));
         edit("fn autosaved() {}\n", visual);
-        std::thread::sleep(crate::autosave::PAUSE + Duration::from_millis(20));
-        control.update(|cx| entity.update(cx, |r, cx| r.flush_documents(cx)));
+        let due = deadline(&mut control);
+        flush_at(&mut control, due);
         let announced = document_events(&mut control, &entity, project);
         assert!(
             announced

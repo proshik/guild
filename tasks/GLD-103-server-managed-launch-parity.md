@@ -180,13 +180,17 @@ budget and the prohibition on paid checks still apply.
   In two isolated native windows, Standalone and Experimental Server each
   started exactly one Claude stand-in with the selected model/effort and the
   same literal wrapper value. This trial did not drive Retry or keyboard input.
-- `just check`: fmt, Clippy, boundaries, Desktop library (1174 passed, 369
-  ignored) and Desktop integration (1566 passed, nine ignored) passed. The run
-  stopped at server control (62 passed, two failed, two ignored):
+- The first complete attempt at `just check` stopped at server control:
   `a_hidden_job_survives_reattach_and_recovers_its_original_receipt` and
   `stop_rechecks_a_new_job_and_saves_its_final_receipt` observed empty fixture
   files after the files appeared. Both passed when run separately without an
-  intervening code change. The full workspace check is not green.
+  intervening code change; neither fixture was changed for this task.
+- After the server Retry and exit-code projection changes (`adfd2ae`), the
+  isolated `just check` finished with status 0. Desktop library: 1174 passed,
+  369 ignored; Desktop integration: 1566 passed, nine ignored; server
+  control: 67 passed, two ignored. The latter includes the Retry fixture's
+  exact exit code 23 and both Terminal Jobs tests from the earlier attempt.
+  Ignored scenarios are not included in the verification claim.
 - The Penpot proposal `GLD-103 — Experimental Server — failed agent Retry`
   reuses the existing banner above the retained output. It was exported and
   checked visually; approval is pending. No Retry presentation changes have

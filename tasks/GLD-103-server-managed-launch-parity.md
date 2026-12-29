@@ -143,7 +143,23 @@ budget and the prohibition on paid checks still apply.
   executable removed the old server inventory row before returning an error.
   The revised server retains that exact exited row, then accepts a qualified
   replacement once. The neighboring stopped Claude/Codex startup cases passed.
-- One spec review completed with six findings. Stopped recovery refuses a
+- `managed_launch_refuses_a_missing_wrapper_before_admitting_its_pty`: the
+  original launch returned a terminal when the wrapper was missing. The
+  initialized qualification shell now refuses before PTY admission and invokes
+  neither wrapper nor harness. The same operation retains that refusal; a new
+  operation after installing the wrapper starts it and the harness once. A
+  second regression exposed expansion of literal `$HOME` and a trailing line
+  break splitting the wrapper from the harness. The Server passes parsed
+  prefix words as literal arguments; Standalone's prefix behavior is unchanged.
+- `managed_retry_replaces_only_the_exact_failed_generation_with_its_wrapper`:
+  before the change the wire rejected the retry field. The Server now rejects
+  a running or stale generation and a changed launch prefix. A fresh Retry
+  of an unbound, non-task Codex fixture retains its exact server session and
+  wrapper, starts a new PTY generation without an original prompt, and can
+  recover the same launch receipt. Desktop Retry is not connected to this
+  admission yet; this fixture does not exercise the unbound Claude history
+  check or a bound Retry.
+- One spec review completed with six findings. Ordinary stopped recovery refuses a
   wrapped predecessor or requested wrapper rather than silently starting bare
   or discarding saved output when the shell fails qualification. Configured
   OpenCode still needs its policy applied to the history check. The

@@ -396,6 +396,36 @@ struct Open {
 }
 
 impl Open {
+    fn retry_target(&self) -> Option<guild_session::server::client::RetryTarget> {
+        self.options.as_ref()?.retry
+    }
+
+    fn qualify_wrapper(&self, until: Instant) -> Result<(), Failure> {
+        if let Some(prefix) = self.wrapper_prefix() {
+            if prefix.len() > 8192 || prefix.contains('\0') {
+                return Err((rpc::ADMISSION_REFUSED, "invalid managed launch prefix"));
+            }
+            let path = terminals::launch_path(self.command.path.as_deref())?;
+            guild_terminal::terminal::launch_prefix::qualify_managed(
+                prefix,
+                &self.command.cwd,
+                &terminals::managed_shell(),
+                &path,
+                until,
+            )
+            .map_err(|reason| (rpc::ADMISSION_REFUSED, reason))?;
+        }
+        Ok(())
+    }
+
+    fn wrapper_prefix(&self) -> Option<&str> {
+        self.agent
+            .as_ref()
+            .filter(|agent| agent.harness != guild_session::HarnessKind::Pi)?;
+        let prefix = self.options.as_ref()?.prefix.trim();
+        (!prefix.is_empty()).then_some(prefix)
+    }
+
     fn uses_ide(&self) -> bool {
         self.agent
             .as_ref()
@@ -432,22 +462,42 @@ impl PendingLaunch {
             ready.recv_timeout(budget).map_err(|_| IDE_NOT_READY)?;
         }
         let Some(stopped) = &self.stopped else {
+            self.open.qualify_wrapper(until)?;
             return Ok(None);
         };
-        let target = self.open.previous.as_ref().expect("qualified source");
-        if stopped.wrapped
-            || self
-                .open
-                .options
-                .as_ref()
-                .is_some_and(|options| !options.prefix.is_empty())
+        let retry_target;
+        let target = if let Some(retry) = self.open.retry_target() {
+            self.open.qualify_wrapper(until)?;
+            let agent = self.open.agent.as_ref().expect("qualified retry");
+            if !agent.resume {
+                stopped.inspect_fresh_retry(&self.open.command, agent, until)?;
+                return Ok(None);
+            }
+            retry_target = AgentReconnect {
+                boot: retry.boot,
+                terminal: retry.terminal,
+                workspace: agent.workspace,
+                harness: agent.harness,
+                conversation: agent.conversation.clone().expect("qualified continuation"),
+            };
+            &retry_target
+        } else {
+            if !stopped.prefix.is_empty() || self.open.wrapper_prefix().is_some() {
+                return Err((
+                    rpc::ADMISSION_REFUSED,
+                    "stopped launch cannot verify the required wrapper before replacing the saved screen",
+                ));
+            }
+            self.open.previous.as_ref().expect("qualified source")
+        };
+        if target.harness == guild_session::HarnessKind::OpenCode
+            && (!stopped.prefix.is_empty()
+                || self
+                    .open
+                    .options
+                    .as_ref()
+                    .is_some_and(|options| options.opencode_inline.is_some()))
         {
-            return Err((
-                rpc::ADMISSION_REFUSED,
-                "stopped launch cannot verify the required wrapper before replacing the saved screen",
-            ));
-        }
-        if target.harness == guild_session::HarnessKind::OpenCode && self.open.options.is_some() {
             return Err((
                 rpc::ADMISSION_REFUSED,
                 "OpenCode stopped history cannot be verified with this launch policy",
@@ -1920,13 +1970,6 @@ impl Owner<'_> {
                 false,
             );
         }
-        let needs_proof = open
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.resume && agent.harness != guild_session::HarnessKind::Pi);
-        if !needs_proof && open.previous.is_some() {
-            return reply(id, Err((-32602, "unexpected stopped agent source")));
-        }
         let admission = self.receipts.admit_from(
             Pool::Ordinary,
             attachment.writer,
@@ -1938,41 +1981,21 @@ impl Owner<'_> {
         if !matches!(admission, Ok(Admission::New)) {
             return Decision::Reply(recorded(id, admission), false);
         }
-        let stopped = if needs_proof {
-            let agent = open.agent.as_ref().unwrap();
-            let source = open
-                .previous
-                .as_ref()
-                .ok_or(recovery::UNPROVEN)
-                .and_then(|target| {
-                    if target.boot != self.endpoint.boot
-                        || Some(target.terminal.session) != open.command.session
-                        || target.workspace != agent.workspace
-                        || target.harness != agent.harness
-                        || Some(target.conversation.as_str()) != agent.conversation.as_deref()
-                    {
-                        return Err(recovery::UNPROVEN);
-                    }
-                    self.terminals.stopped(target)
-                });
-            match source {
-                Ok(stopped) => Some(stopped),
-                Err(error) => {
-                    return Decision::Reply(
-                        self.finish_mutation(id, open.operation, Err(error)),
-                        false,
-                    );
-                }
+        let stopped = match self.launch_source(&open) {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                return Decision::Reply(
+                    self.finish_mutation(id, open.operation, Err(error)),
+                    false,
+                );
             }
-        } else {
-            None
         };
         let ide = self
             .ide
             .as_mut()
             .filter(|_| open.uses_ide())
             .and_then(|adapter| adapter.wait_for(open.attachment));
-        if stopped.is_some() || ide.is_some() {
+        if stopped.is_some() || ide.is_some() || open.wrapper_prefix().is_some() {
             self.prepare(&open, &id);
             return Decision::PrepareLaunch(Box::new(PendingLaunch {
                 id,
@@ -1984,6 +2007,46 @@ impl Owner<'_> {
         let operation = open.operation;
         let result = self.launch(open, None, None);
         Decision::Reply(self.finish_mutation(id, operation, result), false)
+    }
+
+    fn launch_source(&mut self, open: &Open) -> Result<Option<recovery::Stopped>, Failure> {
+        if let Some(retry) = open.retry_target() {
+            let agent = open.agent.as_ref().ok_or(recovery::UNPROVEN)?;
+            if retry.boot != self.endpoint.boot
+                || Some(retry.terminal.session) != open.command.session
+                || open.previous.is_some()
+                || open.prompt.is_some()
+                || agent.harness == guild_session::HarnessKind::Pi
+            {
+                return Err(recovery::UNPROVEN);
+            }
+            let prefix = open.wrapper_prefix().unwrap_or_default();
+            return self
+                .terminals
+                .failed_retry(retry.terminal, agent, prefix)
+                .map(Some);
+        }
+        let Some(agent) = open
+            .agent
+            .as_ref()
+            .filter(|agent| agent.resume && agent.harness != guild_session::HarnessKind::Pi)
+        else {
+            return if open.previous.is_none() {
+                Ok(None)
+            } else {
+                Err((-32602, "unexpected stopped agent source"))
+            };
+        };
+        let target = open.previous.as_ref().ok_or(recovery::UNPROVEN)?;
+        if target.boot != self.endpoint.boot
+            || Some(target.terminal.session) != open.command.session
+            || target.workspace != agent.workspace
+            || target.harness != agent.harness
+            || Some(target.conversation.as_str()) != agent.conversation.as_deref()
+        {
+            return Err(recovery::UNPROVEN);
+        }
+        self.terminals.stopped(target).map(Some)
     }
 
     fn finish_launch(
@@ -2015,6 +2078,19 @@ impl Owner<'_> {
         stopped: Option<&recovery::Stopped>,
         boundary: Option<StartupBoundary>,
     ) -> Result<Value, Failure> {
+        let replacement = if let Some(stopped) = stopped {
+            if self.launch_source(&open)?.as_ref() != Some(stopped) {
+                return Err(recovery::UNPROVEN);
+            }
+            let terminal = open
+                .retry_target()
+                .map(|target| target.terminal)
+                .or_else(|| open.previous.as_ref().map(|target| target.terminal))
+                .expect("qualified predecessor");
+            Some((terminal, stopped))
+        } else {
+            None
+        };
         if let Some(agent) = &open.agent
             && agent.harness != guild_session::HarnessKind::Pi
             && let Some(prompt) = open.prompt.take()
@@ -2049,7 +2125,7 @@ impl Owner<'_> {
                 ide_port,
                 options: open.options.as_ref(),
             },
-            open.previous.as_ref().zip(stopped),
+            replacement,
         )?;
         if let Some(boundary) = boundary
             && let Some(agent) = self.terminals.get(terminal)?.agent.as_mut()

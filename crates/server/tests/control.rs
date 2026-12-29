@@ -665,6 +665,167 @@ fn managed_launch_cannot_drop_unnegotiated_policy() {
     });
 }
 
+#[test]
+fn managed_launch_refuses_a_missing_wrapper_before_admitting_its_pty() {
+    use std::os::unix::fs::PermissionsExt as _;
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        result(call(
+            &mut desktop,
+            1,
+            "hello",
+            json!({
+                "build":"fixture", "generations":[1], "capabilities":["agent.runtime.v1","agent.launch-policy.v1"]
+            }),
+        ));
+        let a = desktop_attachment(&mut desktop, writer.generation());
+        let cwd = state.path();
+        let program = cwd.join("claude");
+        let wrapper = cwd.join("wrapper");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nprintf 'agent\\n' >> launches\nmv launches started\nread line\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let session = Uuid::new_v4();
+        let mut request = json!({"attachment":a["attachment"], "operation":operation(&a),
+            "command":{"name":"Claude", "session":session, "program":program,"cwd":cwd,"geometry":[40,10]},
+            "agent":{"harness":"claude","conversation":session,"workspace":Uuid::new_v4(),"resume":false},
+            "options":{"prefix":format!("{} $HOME\n", wrapper.display())}});
+        let refused = call(&mut desktop, 3, "agent.open", request.clone());
+        assert_eq!(
+            refused["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED,
+            "{refused}"
+        );
+        assert_eq!(
+            result(call(&mut desktop, 4, "session.list", json!({})))["sessions"],
+            json!([])
+        );
+        assert!(!cwd.join("launches").exists());
+        assert!(!cwd.join("started").exists());
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nprintf 'wrapper:%s:%s\\n' \"$1\" \"$#\" >> launches\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            call(&mut desktop, 5, "agent.open", request.clone())["error"],
+            refused["error"]
+        );
+        request["operation"] = operation(&a);
+        let opened = result(call(&mut desktop, 6, "agent.open", request));
+        let started = cwd.join("started");
+        wait_for_file(&started);
+        assert_eq!(
+            std::fs::read_to_string(started).unwrap(),
+            "wrapper:$HOME:2\nagent\n"
+        );
+        let listed = result(call(&mut desktop, 7, "session.list", json!({})));
+        assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["sessions"][0]["terminal"], opened["terminal"]);
+    });
+}
+
+#[test]
+fn managed_retry_replaces_only_the_exact_failed_generation_with_its_wrapper() {
+    use guild_session::server::rpc::ADMISSION_REFUSED;
+    use std::os::unix::fs::PermissionsExt as _;
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let welcome = result(call(
+            &mut desktop,
+            1,
+            "hello",
+            json!({
+                "build":"fixture", "generations":[1], "capabilities":["agent.runtime.v1","agent.launch-policy.v1"]
+            }),
+        ));
+        let a = desktop_attachment(&mut desktop, writer.generation());
+        let cwd = state.path();
+        let program = cwd.join("codex");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+while [ "$1" = -c ]; do shift 2; done
+if [ "$1" = fail ]; then
+  printf 'first generation failed\n'
+  while [ ! -f fail-now ]; do sleep .01; done
+  exit 23
+fi
+printf '%s:%s:%s\n' "$RETRY_ROUTE" "$#" "$*" > retry.pending
+mv retry.pending retried
+read line
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let session = Uuid::new_v4();
+        let fresh = json!({"attachment":a["attachment"], "operation":operation(&a),
+            "command":{"name":"Codex", "session":session, "program":program,"cwd":cwd,"geometry":[40,10],"args":["fail"]},
+            "agent":{"harness":"codex","workspace":Uuid::new_v4(),"resume":false},
+            "options":{"prefix":"/usr/bin/env RETRY_ROUTE=required"}});
+        let terminal =
+            result(call(&mut desktop, 3, "agent.open", fresh.clone()))["terminal"].clone();
+        let request = || {
+            let mut retry = fresh.clone();
+            retry["operation"] = operation(&a);
+            retry["command"]["args"] = json!(["retry"]);
+            retry["options"]["retry"] =
+                json!({"boot":welcome["endpoint"]["boot"],"terminal":terminal});
+            retry
+        };
+        assert_eq!(
+            call(&mut desktop, 4, "agent.open", request())["error"]["code"],
+            ADMISSION_REFUSED
+        );
+        std::fs::write(cwd.join("fail-now"), []).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let listed = result(call(&mut desktop, 5, "session.list", json!({})));
+            if listed["sessions"][0]["running"] == false {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "{listed}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stale = request();
+        stale["options"]["retry"]["terminal"]["generation"] = json!(Uuid::new_v4());
+        assert_eq!(
+            call(&mut desktop, 6, "agent.open", stale)["error"]["code"],
+            ADMISSION_REFUSED
+        );
+        let mut changed = request();
+        changed["options"]["prefix"] = json!("/usr/bin/env RETRY_ROUTE=changed");
+        assert_eq!(
+            call(&mut desktop, 7, "agent.open", changed)["error"]["code"],
+            ADMISSION_REFUSED
+        );
+        assert!(!cwd.join("retried").exists());
+        let retained = result(call(&mut desktop, 8, "session.list", json!({})));
+        assert_eq!(retained["sessions"][0]["terminal"], terminal);
+        assert_eq!(retained["sessions"][0]["agent_exit_code"], 23);
+        let retry = request();
+        let admitted = result(call(&mut desktop, 9, "agent.open", retry.clone()));
+        assert_ne!(admitted["terminal"], terminal);
+        assert_eq!(admitted["terminal"]["session"], json!(session));
+        assert_eq!(
+            result(call(&mut desktop, 10, "agent.receipt", retry)),
+            admitted
+        );
+        let retried = cwd.join("retried");
+        wait_for_file(&retried);
+        assert_eq!(
+            std::fs::read_to_string(retried).unwrap(),
+            "required:1:retry\n"
+        );
+    });
+}
+
 fn managed_hello(client: &mut BufReader<UnixStream>) {
     let welcome = result(call(
         client,

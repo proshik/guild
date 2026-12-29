@@ -26,10 +26,34 @@ const HISTORY: Failure = (
 pub(crate) struct Stopped {
     pub cwd: PathBuf,
     pub leader: Option<u32>,
-    pub wrapped: bool,
+    pub prefix: String,
 }
 
 impl Stopped {
+    pub fn inspect_fresh_retry(
+        &self,
+        command: &Command,
+        agent: &guild_session::server::client::ManagedAgent,
+        until: Instant,
+    ) -> Result<(), Failure> {
+        self.inspect_generation(command)?;
+        if agent.harness == HarnessKind::Claude {
+            let conversation = agent.conversation.as_deref().ok_or(HISTORY)?;
+            inspect_unused_claude(conversation, until)?;
+        }
+        Ok(())
+    }
+
+    fn inspect_generation(&self, command: &Command) -> Result<(), Failure> {
+        if command.cwd.canonicalize().ok().as_ref() != Some(&self.cwd) {
+            return Err(HISTORY);
+        }
+        if let Some(leader) = self.leader {
+            ownership::quiescent_session(leader).map_err(|_| UNPROVEN)?;
+        }
+        Ok(())
+    }
+
     pub fn inspect(
         &self,
         target: &AgentReconnect,
@@ -37,17 +61,51 @@ impl Stopped {
         startup: bool,
         until: Instant,
     ) -> Result<Option<SessionStartBoundary>, Failure> {
-        if command.cwd.canonicalize().ok().as_ref() != Some(&self.cwd) {
-            return Err(HISTORY);
-        }
-        if let Some(leader) = self.leader {
-            ownership::quiescent_session(leader).map_err(|_| UNPROVEN)?;
-        }
+        self.inspect_generation(command)?;
         if target.harness == HarnessKind::OpenCode {
             return inspect_opencode(target, &self.cwd, command, until).map(|()| None);
         }
         inspect_history(target, &self.cwd, startup, until).map_err(|_| HISTORY)
     }
+}
+
+fn inspect_unused_claude(id: &str, until: Instant) -> Result<(), Failure> {
+    use std::io::ErrorKind::NotFound;
+    uuid::Uuid::parse_str(id).map_err(|_| HISTORY)?;
+    let projects = guild_session::transcript::projects_dir();
+    match std::fs::read_dir(projects) {
+        Ok(entries) => {
+            for entry in entries {
+                if Instant::now() >= until {
+                    return Err(HISTORY);
+                }
+                let entry = entry.map_err(|_| HISTORY)?;
+                let kind = entry.file_type().map_err(|_| HISTORY)?;
+                if kind.is_dir() || kind.is_symlink() {
+                    match entry.path().join(format!("{id}.jsonl")).symlink_metadata() {
+                        Err(error) if error.kind() == NotFound => {}
+                        _ => return Err(HISTORY),
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == NotFound => {}
+        Err(_) => return Err(HISTORY),
+    }
+    let mut ps = std::process::Command::new("/bin/ps");
+    ps.args(["-axww", "-o", "pid=,ppid=,args="]);
+    let out = continuation::inspect_command(ps, until).map_err(|_| UNPROVEN)?;
+    if !out.status.success() || !out.stderr.is_empty() {
+        return Err(UNPROVEN);
+    }
+    let output = std::str::from_utf8(&out.stdout).map_err(|_| UNPROVEN)?;
+    if !continuation::checked_holders(output, id)
+        .map_err(|_| UNPROVEN)?
+        .is_empty()
+    {
+        return Err(UNPROVEN);
+    }
+    Ok(())
 }
 
 fn inspect_history(

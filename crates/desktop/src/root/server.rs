@@ -446,6 +446,7 @@ impl ManagedLaunch {
             .then(|| ManagedOptions {
                 prefix: prefix.into(),
                 opencode_inline,
+                retry: None,
             }),
         ))
     }
@@ -3491,6 +3492,7 @@ mod tests {
             sessions: vec![Entry {
                 agent: None,
                 agent_bound: false,
+                agent_exit_code: None,
                 terminal: id,
                 name: "Shell".into(),
                 running: true,

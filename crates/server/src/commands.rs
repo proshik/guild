@@ -358,6 +358,7 @@ impl Terminals {
             "terminal":entry.id,"name":entry.name,"running":!entry.exited,"closing":entry.is_closing(),
             "cleanup_unverified":entry.cleanup_unverified(),"agent":entry.agent.as_ref().map(|agent|&agent.identity),
             "agent_bound":entry.agent.as_ref().is_some_and(|agent|agent.bound),
+            "agent_exit_code":entry.agent_exit_code(),
             "project":entry.record.map(|r|r.project),"worktree":entry.worktree,
         })).collect::<Vec<_>>()})
     }

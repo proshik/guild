@@ -193,6 +193,15 @@ pub struct ManagedOptions {
     pub prefix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_inline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryTarget>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryTarget {
+    pub boot: Uuid,
+    pub terminal: TerminalId,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -364,6 +373,8 @@ pub struct Entry {
     pub agent: Option<ManagedAgent>,
     #[serde(default)]
     pub agent_bound: bool,
+    #[serde(default)]
+    pub agent_exit_code: Option<u32>,
     pub terminal: TerminalId,
     pub name: String,
     pub running: bool,

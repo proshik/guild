@@ -136,6 +136,7 @@ pub(crate) struct Terminal {
     pub agent: Option<Agent>,
     job_cleanup: Option<CleanupReceipt>,
     pub exited: bool,
+    agent_exit: Option<portable_pty::ExitStatus>,
     released_quiescent: bool,
     pub view: Option<crate::viewing::View>,
     pub display: Display,
@@ -148,7 +149,7 @@ pub(crate) struct Agent {
     pub identity: ManagedAgent,
     pub bound: bool,
     pub(super) hook_nonce: Uuid,
-    wrapped: bool,
+    prefix: String,
     cwd: PathBuf,
     codex: Option<CodexRuntime>,
     pub codex_startup: Option<StartupBoundary>,
@@ -198,6 +199,33 @@ impl Terminal {
             )
     }
 
+    pub(super) fn agent_exit_code(&self) -> Option<u32> {
+        self.agent_exit
+            .as_ref()
+            .filter(|exit| exit.signal().is_none())
+            .map(|exit| exit.exit_code())
+    }
+
+    fn stopped_generation(&self, failed: bool) -> Result<Stopped, Failure> {
+        let agent = self.agent.as_ref().ok_or(recovery::UNPROVEN)?;
+        if self.is_closing()
+            || self.agent_exit.is_none()
+            || failed && !self.agent_exit_code().is_some_and(|code| code != 0)
+        {
+            return Err(recovery::UNPROVEN);
+        }
+        let leader = if self.released_quiescent {
+            None
+        } else {
+            Some(self.emulator.recovery_leader().ok_or(recovery::UNPROVEN)?)
+        };
+        Ok(Stopped {
+            cwd: agent.cwd.clone(),
+            leader,
+            prefix: agent.prefix.clone(),
+        })
+    }
+
     pub(crate) fn live_owner(
         &self,
         target: &AgentReconnect,
@@ -243,7 +271,10 @@ impl Terminal {
     }
 
     pub(super) fn wrapped_reader(&self, target: &AgentReconnect, epoch: u64) -> Option<(u32, i32)> {
-        let agent = self.agent.as_ref().filter(|agent| agent.wrapped)?;
+        let agent = self
+            .agent
+            .as_ref()
+            .filter(|agent| agent.pi.is_none() && !agent.prefix.is_empty())?;
         self.task_reader(agent, target, epoch).ok()
     }
 
@@ -288,7 +319,8 @@ impl Terminal {
     ) -> Result<(Receiver<InputDelivery>, u64), Failure> {
         let agent = self.agent.as_ref().ok_or(NOT_READY)?;
         let owner = self.task_reader(agent, target, epoch)?;
-        if agent.wrapped && reader.as_ref().is_none_or(|reader| reader.owner() != owner) {
+        if !agent.prefix.is_empty() && reader.as_ref().is_none_or(|reader| reader.owner() != owner)
+        {
             return Err((
                 rpc::ADMISSION_REFUSED,
                 "automatic send cannot verify the foreground reader of this wrapped runtime; type in its tab",
@@ -395,13 +427,37 @@ struct Retired {
     terminal: TerminalId,
     identity: ManagedAgent,
     cwd: PathBuf,
-    wrapped: bool,
+    prefix: String,
 }
 
 fn matches_agent(identity: &ManagedAgent, target: &AgentReconnect) -> bool {
     identity.workspace == target.workspace
         && identity.harness == target.harness
         && identity.conversation.as_deref() == Some(target.conversation.as_str())
+}
+
+pub(super) fn managed_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+pub(super) fn launch_path(path: Option<&str>) -> Result<std::ffi::OsString, Failure> {
+    let path = path
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let exe =
+        std::env::current_exe().map_err(|_| (rpc::ADMISSION_REFUSED, "server path unavailable"))?;
+    let directory = exe
+        .parent()
+        .ok_or((rpc::ADMISSION_REFUSED, "server path unavailable"))?;
+    std::env::join_paths(
+        std::iter::once(directory.to_owned())
+            .chain(std::env::split_paths(&path).filter(|part| part != directory)),
+    )
+    .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid CLI path"))
 }
 
 pub(crate) struct LaunchEnvironment<'a> {
@@ -490,24 +546,12 @@ impl Terminals {
             .iter_mut()
             .find(|entry| entry.id == target.terminal)
         {
-            let agent = entry
+            entry
                 .agent
                 .as_ref()
                 .filter(|agent| agent.bound && matches_agent(&agent.identity, target))
                 .ok_or(recovery::UNPROVEN)?;
-            if !entry.exited || entry.is_closing() || entry.emulator.exit_status().is_none() {
-                return Err(recovery::UNPROVEN);
-            }
-            let leader = if entry.released_quiescent {
-                None
-            } else {
-                Some(entry.emulator.recovery_leader().ok_or(recovery::UNPROVEN)?)
-            };
-            return Ok(Stopped {
-                cwd: agent.cwd.clone(),
-                leader,
-                wrapped: agent.wrapped,
-            });
+            return entry.stopped_generation(false);
         }
         if self
             .entries
@@ -524,9 +568,37 @@ impl Terminals {
             .map(|record| Stopped {
                 cwd: record.cwd.clone(),
                 leader: None,
-                wrapped: record.wrapped,
+                prefix: record.prefix.clone(),
             })
             .ok_or(recovery::UNPROVEN)
+    }
+
+    pub(super) fn failed_retry(
+        &mut self,
+        terminal: TerminalId,
+        requested: &ManagedAgent,
+        prefix: &str,
+    ) -> Result<Stopped, Failure> {
+        let entry = self.get(terminal).map_err(|_| recovery::UNPROVEN)?;
+        let agent = entry.agent.as_ref().ok_or(recovery::UNPROVEN)?;
+        if agent.identity.workspace != requested.workspace
+            || agent.identity.harness != requested.harness
+            || agent.identity.conversation != requested.conversation
+            || agent.bound != requested.resume
+            || agent.pi.is_some()
+            || !agent.bound
+                && agent.identity.conversation.is_none()
+                && entry.record.is_some_and(|record| record.task)
+        {
+            return Err(recovery::UNPROVEN);
+        }
+        if agent.prefix != prefix.trim() {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "launch prefix changed since this agent failed",
+            ));
+        }
+        entry.stopped_generation(true)
     }
 
     pub(crate) fn open(
@@ -534,7 +606,7 @@ impl Terminals {
         command: Command,
         mut agent: Option<ManagedAgent>,
         environment: LaunchEnvironment<'_>,
-        resume: Option<(&AgentReconnect, &Stopped)>,
+        replacement: Option<(TerminalId, &Stopped)>,
     ) -> Result<TerminalId, Failure> {
         let LaunchEnvironment {
             endpoint,
@@ -551,10 +623,7 @@ impl Terminals {
             .as_ref()
             .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Pi);
         let prefix = options.map_or("", |options| options.prefix.as_str());
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/sh".into());
+        let shell = managed_shell();
         let options_refused = (
             rpc::ADMISSION_REFUSED,
             "configured managed launch policy could not be verified",
@@ -605,16 +674,20 @@ impl Terminals {
                 .map_err(|reason| (rpc::ADMISSION_REFUSED, reason))?;
             Vec::new()
         };
-        let predecessor = resume.map(|(target, _)| target.terminal);
-        if let Some((target, checked)) = resume
-            && self.stopped(target)? != *checked
-        {
-            return Err(recovery::UNPROVEN);
-        }
+        let predecessor = replacement.map(|(terminal, _)| terminal);
+        let record = if options.is_some_and(|options| options.retry.is_some()) {
+            let entry = self.get(predecessor.ok_or(recovery::UNPROVEN)?)?;
+            entry.record.map(|mut record| {
+                record.had_turn |= entry.agent.as_ref().is_some_and(|agent| agent.turns > 0);
+                record
+            })
+        } else {
+            record
+        };
         if let Some(agent) = &agent {
             if self.unverified_start
                 || !self.failed_starts.is_empty()
-                || (agent.resume && !pi) != resume.is_some()
+                || agent.resume && !pi && replacement.is_none()
             {
                 return Err((
                     rpc::ADMISSION_REFUSED,
@@ -669,21 +742,7 @@ impl Terminals {
             builder.env("CLAUDE_CODE_SSE_PORT", port.to_string());
         }
         builder.args(command.args);
-        let path = command
-            .path
-            .map(std::ffi::OsString::from)
-            .or_else(|| std::env::var_os("PATH"))
-            .unwrap_or_default();
-        let exe = std::env::current_exe()
-            .map_err(|_| (rpc::ADMISSION_REFUSED, "server path unavailable"))?;
-        let directory = exe
-            .parent()
-            .ok_or((rpc::ADMISSION_REFUSED, "server path unavailable"))?;
-        let path = std::env::join_paths(
-            std::iter::once(directory.to_owned())
-                .chain(std::env::split_paths(&path).filter(|part| part != directory)),
-        )
-        .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid CLI path"))?;
+        let path = launch_path(command.path.as_deref())?;
         builder.env("PATH", &path);
         let managed_cwd = agent
             .as_ref()
@@ -695,7 +754,7 @@ impl Terminals {
                     "managed working directory is unavailable",
                 )
             })?;
-        if resume.is_some_and(|(_, checked)| managed_cwd.as_ref() != Some(&checked.cwd)) {
+        if replacement.is_some_and(|(_, checked)| managed_cwd.as_ref() != Some(&checked.cwd)) {
             return Err(recovery::UNPROVEN);
         }
         let pi = if pi {
@@ -819,13 +878,13 @@ impl Terminals {
                     "terminal shell integration could not start",
                 )
             })?;
-        if let Some((target, checked)) = resume
+        if let Some((terminal, checked)) = replacement
             && let Some(leader) = checked.leader
         {
             let index = self
                 .entries
                 .iter()
-                .position(|entry| entry.id == target.terminal)
+                .position(|entry| entry.id == terminal)
                 .ok_or(recovery::UNPROVEN)?;
             self.entries[index]
                 .emulator
@@ -878,7 +937,7 @@ impl Terminals {
                 identity,
                 bound: false,
                 hook_nonce,
-                wrapped: pi.is_none() && !prefix.trim().is_empty(),
+                prefix: prefix.trim().into(),
                 cwd: managed_cwd.expect("managed launch has a checkout"),
                 codex: None,
                 codex_startup: None,
@@ -903,6 +962,7 @@ impl Terminals {
             agent,
             job_cleanup: None,
             exited: false,
+            agent_exit: None,
             released_quiescent: false,
             view: None,
             display: command.display,
@@ -967,6 +1027,7 @@ impl Terminals {
             agent: None,
             job_cleanup: Some(cleanup),
             exited: false,
+            agent_exit: None,
             released_quiescent: false,
             view: None,
             display: Display::default(),
@@ -1386,7 +1447,7 @@ impl Terminals {
                                     terminal: terminal.id,
                                     identity: agent.identity.clone(),
                                     cwd: agent.cwd.clone(),
-                                    wrapped: agent.wrapped,
+                                    prefix: agent.prefix.clone(),
                                 });
                             }
                             self.board.forget(terminal.id.session);
@@ -1430,6 +1491,14 @@ impl Terminals {
                     Some(_) => {}
                     None => break,
                 }
+            }
+            if terminal.exited
+                && terminal.agent.is_some()
+                && terminal.agent_exit.is_none()
+                && let Some(exit) = terminal.emulator.exit_status()
+            {
+                terminal.agent_exit = Some(exit);
+                self.revision += 1;
             }
             if let Some(agent) = &mut terminal.agent {
                 let progress = agent.input.progress();

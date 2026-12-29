@@ -45,6 +45,56 @@ pub fn managed_program(prefix: &str) -> Result<Option<String>, &'static str> {
     Ok(Some(program.clone()))
 }
 
+/// Check an initialized shell without running the prefix or passing it launch authority.
+pub fn qualify_managed(
+    prefix: &str,
+    cwd: &Path,
+    shell: &str,
+    path: &std::ffi::OsStr,
+    until: std::time::Instant,
+) -> Result<(), &'static str> {
+    let Some(program) = managed_program(prefix)? else {
+        return Ok(());
+    };
+    let refused = "launch prefix executable or function is unavailable";
+    if !supported_shell(shell) || std::time::Instant::now() >= until {
+        return Err(refused);
+    }
+    let marker = uuid::Uuid::new_v4().to_string();
+    let mut command = std::process::Command::new(shell);
+    command
+        .args([
+            "-l",
+            "-i",
+            "-c",
+            r#"export PATH="$1"; command -v "$2" >/dev/null 2>&1 && printf '\n%s\n' "$3""#,
+            "guild-qualify-prefix",
+        ])
+        .arg(path)
+        .arg(program)
+        .arg(&marker)
+        .current_dir(cwd)
+        .env("PATH", path);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GUILD_") {
+            command.env_remove(key);
+        }
+    }
+    let output = super::continuation::inspect_command(command, until).map_err(|_| refused)?;
+    if output.status.success() && output.stdout.ends_with(format!("\n{marker}\n").as_bytes()) {
+        Ok(())
+    } else {
+        Err(refused)
+    }
+}
+
+fn supported_shell(shell: &str) -> bool {
+    matches!(
+        Path::new(shell).file_name().and_then(|name| name.to_str()),
+        Some("zsh" | "bash" | "sh")
+    )
+}
+
 pub fn wrap_managed(
     command: CommandBuilder,
     prefix: &str,
@@ -53,7 +103,8 @@ pub fn wrap_managed(
     network: &guild_session::network::Environment,
 ) -> anyhow::Result<CommandBuilder> {
     let program = managed_program(prefix).map_err(anyhow::Error::msg)?;
-    wrap_command(command, prefix, cwd, shell, network, program.as_deref())
+    let prefix = shell_words::join(shell_words::split(prefix)?);
+    wrap_command(command, &prefix, cwd, shell, network, program.as_deref())
 }
 
 fn wrap_command(
@@ -67,9 +118,8 @@ fn wrap_command(
     if prefix.trim().is_empty() {
         return Ok(command);
     }
-    match Path::new(shell).file_name().and_then(|name| name.to_str()) {
-        Some("zsh" | "bash" | "sh") => {}
-        _ => anyhow::bail!("Launch prefix requires zsh, bash or sh; selected shell is unsupported"),
+    if !supported_shell(shell) {
+        anyhow::bail!("Launch prefix requires zsh, bash or sh; selected shell is unsupported");
     }
     // Explicit overrides, plus inherited Guild context, must survive rc files.
     // Values travel in private environment slots, never in process arguments.

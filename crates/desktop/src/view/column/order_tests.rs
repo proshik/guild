@@ -93,6 +93,205 @@ fn mount(cx: &mut TestAppContext) -> Fixture<'_> {
 
 #[gpui::test]
 #[ignore = "run through isolated_worktree_order_regressions"]
+fn cached_column_only_the_adjoining_light_card_edge_is_stronger(cx: &mut TestAppContext) {
+    let fixture = mount(cx);
+    let root = fixture.root.clone();
+    let cx = &mut *fixture.cx;
+    for palette in theme::Theme::all() {
+        for (left, bottom, folded) in [
+            (false, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            root.update(cx, |r, cx| {
+                r.theme = palette;
+                r.settings.column_folded = folded;
+                let panels = r.settings.panels.get_or_insert_default();
+                panels.left.open = left;
+                panels.bottom.open = bottom;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let work = cx.debug_bounds("work-surface").unwrap();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                let edge = work.left().scale(scale);
+                let gutter = gpui::Hsla::from(rgb(palette.text.gutter));
+                let quads = window.painted_quads();
+                let strong: Vec<_> = quads
+                    .iter()
+                    .filter(|q| {
+                        q.border_color == gutter
+                            && q.border_widths.left.0 > 0.
+                            // GPUI splits a rounded border into separately masked strips.
+                            && q.content_mask.bounds.top() <= q.bounds.center().y
+                            && q.bounds.center().y < q.content_mask.bounds.bottom()
+                            && q.bounds.size.height.0 > 60. * scale
+                    })
+                    .collect();
+                let expected = if !folded && palette.kind.is_light() {
+                    1 + usize::from(bottom)
+                } else {
+                    0
+                };
+                assert_eq!(
+                    strong.len(),
+                    expected,
+                    "{:?}, left={left}, bottom={bottom}, folded={folded}",
+                    palette.kind
+                );
+                for q in strong {
+                    assert_eq!(q.bounds.left(), edge);
+                    assert_eq!(q.border_widths.left.0, scale);
+                    assert!(q.corner_radii.top_left.0 > 0.);
+                    assert!(
+                        q.content_mask.bounds.right() < q.bounds.center().x
+                            || q.border_widths.right.0 == 0.,
+                        "do not recolor the far edge"
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[gpui::test]
+#[ignore = "run through isolated_worktree_order_regressions"]
+fn cached_column_workspace_name_and_action_have_separate_targets(cx: &mut TestAppContext) {
+    let fixture = mount(cx);
+    let root = fixture.root.clone();
+    let cx = &mut *fixture.cx;
+    let palette = theme::Theme::light();
+    root.update(cx, |r, cx| {
+        r.theme = palette;
+        r.settings.column_width = 180.;
+        r.desk.rename_workspace(
+            r.active_workspace,
+            "A workspace name longer than the column",
+        );
+        r.desk.set_icon(r.active_workspace, Some("folder")).unwrap();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let name = cx.debug_bounds("workspace-name").unwrap();
+    assert_eq!(name.left(), px(36.));
+    assert_eq!(
+        cx.debug_bounds("workspace-mark").unwrap().center().x,
+        px(19.)
+    );
+    assert!(name.right() < cx.debug_bounds("project-sort").unwrap().left());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: name.center(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: name.center(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    root.read_with(cx, |r, _| assert!(matches!(&r.workspace_field, Some(crate::view::workspaces::WorkspaceField::Rename {id,..}) if *id==r.active_workspace)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    for selector in ["project-sort", "session-filter"] {
+        if selector == "session-filter" {
+            root.update(cx, |r, cx| {
+                r.toggle_column_mode(cx);
+                r.session_filter.toggle_project("repo");
+            });
+            cx.run_until_parked();
+        }
+        let button = cx.debug_bounds(selector).unwrap();
+        cx.simulate_mouse_move(button.center(), None, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let hover = gpui::Hsla::from(theme::control_hover(palette, palette.surface.backdrop));
+            assert!(
+                window.painted_quads().iter().any(|q| q
+                    .bounds
+                    .contains(&button.center().scale(window.scale_factor()))
+                    && q.background.as_solid() == Some(hover)),
+                "{selector} must light over the navigation ground"
+            );
+        });
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.workspace_field.is_none());
+            assert!(matches!(
+                (selector, &r.context_menu.as_ref().unwrap().target),
+                (
+                    "project-sort",
+                    crate::view::menu::Target::ProjectSort { .. }
+                ) | (
+                    "session-filter",
+                    crate::view::menu::Target::SessionFilter { .. }
+                )
+            ));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+#[ignore = "run through isolated_worktree_order_regressions"]
+fn cached_column_heading_drop_skips_pinned_rows(cx: &mut TestAppContext) {
+    let fixture = mount(cx);
+    let root = fixture.root.clone();
+    let cx = &mut *fixture.cx;
+    let other = fixture.dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let workspace = root.update(cx, |r, cx| {
+        let workspace = r.active_workspace;
+        r.desk.open_in(workspace, &other);
+        r.desk.toggle_worktree_pin(workspace, &fixture.a);
+        cx.notify();
+        workspace
+    });
+    cx.run_until_parked();
+    let source = cx
+        .debug_bounds(Box::leak(
+            format!("project-header-{}", other.display()).into_boxed_str(),
+        ))
+        .unwrap()
+        .center();
+    let top = cx.debug_bounds("work-surface").unwrap().top();
+    let target = gpui::point(px(70.), top + px(15.));
+    let left = gpui::MouseButton::Left;
+    cx.simulate_mouse_down(source, left, Default::default());
+    cx.simulate_mouse_move(
+        source + gpui::point(px(0.), px(6.)),
+        left,
+        Default::default(),
+    );
+    cx.run_until_parked();
+    cx.simulate_mouse_move(target, left, Default::default());
+    cx.run_until_parked();
+    let list = cx.debug_bounds("column-list").unwrap();
+    let line = cx
+        .debug_bounds("column-drop-line")
+        .expect("a place before the first unpinned item");
+    assert!(line.top() >= list.top() && line.bottom() <= list.top() + px(4.));
+    cx.simulate_mouse_up(target, left, Default::default());
+    cx.run_until_parked();
+    root.read_with(cx, |r, _| {
+        assert_eq!(
+            crate::column::tops(&r.column_sections_for(workspace))[0],
+            crate::column::Top::Repository(other)
+        );
+        assert!(r.worktree_pinned(workspace, &fixture.a));
+    });
+}
+
+#[gpui::test]
+#[ignore = "run through isolated_worktree_order_regressions"]
 fn cached_column_drag_reorders_unopened_paths_without_navigation(cx: &mut TestAppContext) {
     let fixture = mount(cx);
     let dir = &fixture.dir;
@@ -769,6 +968,16 @@ fn cached_column_long_project_headers_keep_controls_inside(cx: &mut TestAppConte
                 let menu = cx.debug_bounds("project-header-menu").unwrap();
                 let new = cx.debug_bounds("project-header-new").unwrap();
                 assert_eq!(new.right(), head.right() - px(10.));
+                let sort = cx.debug_bounds("project-sort").unwrap();
+                assert!((sort.center().x - new.center().x).abs() < px(0.6));
+                assert_eq!(
+                    cx.debug_bounds("project-header-tile").unwrap().center().x,
+                    px(19.)
+                );
+                assert_eq!(
+                    cx.debug_bounds("project-header-label").unwrap().left(),
+                    px(36.)
+                );
                 assert_eq!(menu.right(), new.left() - px(8.));
                 assert_eq!(menu.size, gpui::size(px(18.), px(18.)));
                 assert_eq!(new.size, gpui::size(px(18.), px(18.)));
@@ -1550,10 +1759,9 @@ fn cached_column_hover_copy_pin_and_unpin_preserve_selection(cx: &mut TestAppCon
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some(path.display().to_string())
     );
+    let pin_selector = Box::leak(format!("worktree-pin-{selector}").into_boxed_str());
     let pin = cx
-        .debug_bounds(Box::leak(
-            format!("worktree-pin-{selector}").into_boxed_str(),
-        ))
+        .debug_bounds(pin_selector)
         .expect("hover pin is drawn")
         .center();
     cx.simulate_click(pin, Default::default());
@@ -1564,9 +1772,21 @@ fn cached_column_hover_copy_pin_and_unpin_preserve_selection(cx: &mut TestAppCon
         assert_eq!(r.desk.projects().count(), 1);
     });
     let pinned_bounds = cx.debug_bounds(selector).unwrap();
+    let list = cx.debug_bounds("column-list").unwrap();
+    assert_eq!(
+        list.top() - pinned_bounds.bottom(),
+        px(5.),
+        "only the gap and hairline follow the pins"
+    );
     assert!(
         pinned_bounds.top() < bounds.top(),
         "pin moves the row above Projects"
+    );
+    cx.simulate_mouse_move(gpui::point(px(400.), px(100.)), None, Default::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(pin_selector).is_none(),
+        "pin actions must not follow the row into its new section"
     );
     let unpin = gpui::point(
         pinned_bounds.right() - px(38.),
@@ -1574,15 +1794,11 @@ fn cached_column_hover_copy_pin_and_unpin_preserve_selection(cx: &mut TestAppCon
     );
     cx.simulate_mouse_move(unpin, gpui::MouseButton::Left, Default::default());
     cx.run_until_parked();
-    let unpin = cx
-        .debug_bounds(Box::leak(
-            format!("worktree-pin-{selector}").into_boxed_str(),
-        ))
-        .unwrap()
-        .center();
+    let unpin = cx.debug_bounds(pin_selector).unwrap().center();
     cx.simulate_click(unpin, Default::default());
     cx.run_until_parked();
     root.read_with(cx, |r, _| assert!(!r.worktree_pinned(workspace, &path)));
+    assert!(cx.debug_bounds(pin_selector).is_none());
     assert_eq!(cx.debug_bounds(selector).unwrap().top(), bounds.top());
     root.update(cx, |r, cx| {
         r.toggle_worktree_pin(workspace, &fixture.main, cx)
@@ -2546,6 +2762,8 @@ fn cached_column_project_groups_drag_collapse_and_persist(cx: &mut TestAppContex
         .expect("the group's count");
     let chevron = cx.debug_bounds("project-group-chevron").unwrap();
     assert!(group_head.contains(&icon.center()) && icon.right() <= name.left());
+    assert_eq!(icon.center().x, px(19.));
+    assert_eq!(name.left(), px(36.));
     assert!(name.right() <= count.left() && count.right() <= chevron.left());
     assert!(
         group_head.bottom() <= first.top(),
@@ -3643,13 +3861,16 @@ fn cached_column_recorded_drag_problems(cx: &mut TestAppContext) {
         line.top() >= list.top(),
         "the first line is not cut off: {line:?} in {list:?}"
     );
-    release(cx, edge);
+    let heading = cx.debug_bounds("column-workspace-heading").unwrap();
+    assert_eq!(list.top() - heading.top(), px(30.));
+    let heading = heading.center();
+    to(cx, heading);
+    assert_eq!(cx.debug_bounds("column-drop-line"), Some(line));
+    release(cx, heading);
     assert_eq!(tops(cx), [Top::Group(group), repo("ember"), repo("cedar")]);
 
-    // 1. A project to the place before the first item, from the heading
-    // above the list.
+    // A project to the place before the first item, from the same heading.
     let source = cx.debug_bounds(header("cedar")).unwrap().center();
-    let heading = cx.debug_bounds("column-projects-heading").unwrap().center();
     press(cx, source);
     to(cx, heading);
     assert_eq!(hint(cx), Some((Listed::Group(group), Zone::Before)));

@@ -92,7 +92,7 @@ impl Root {
                         .pl(px(10.0))
                         .pt(px(4.0))
                         .text_size(theme::size::META)
-                        .text_color(rgb(palette.text.faint))
+                        .text_color(rgb(theme::column_hint(palette)))
                         .child(self.ui().text(Text::AgentsNone).to_owned()),
                 )
             })
@@ -250,7 +250,7 @@ impl Root {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(ink(false)))
             .hover(|head| {
-                head.bg(theme::control_hover(palette, palette.surface.panel))
+                head.bg(theme::column_hover(palette))
                     .text_color(rgb(ink(true)))
             })
             .child(
@@ -426,7 +426,7 @@ impl Root {
         let draw = move |hovered: bool| {
             let ink = super::row_ink(palette, selected, hovered);
             row.when(hovered && !selected, |row| {
-                row.bg(theme::control_hover(palette, palette.surface.panel))
+                row.bg(theme::column_hover(palette))
             })
             .child(
                 div()
@@ -532,16 +532,7 @@ impl Root {
                     .path("ui/project-sort.svg")
                     .size(theme::size::META),
             )
-            .custom(
-                crate::view::controls::ghost(self.theme, filtered, cx).foreground(
-                    rgb(if filtered {
-                        self.theme.text.primary
-                    } else {
-                        self.theme.text.faint
-                    })
-                    .into(),
-                ),
-            )
+            .custom(self.column_action_style(filtered, cx))
             .debug_selector(|| "session-filter".into())
             .tooltip(self.ui().text(Text::SessionFilter).to_owned())
             .relative()

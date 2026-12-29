@@ -81,13 +81,14 @@ impl Root {
             // is the air *between* projects. Collapsed, nothing is under it;
             // with a folder, the folder's row is, in the same list item.
             .when_some(head_overlap(head), |row, overlap| row.mb(overlap))
-            .px(theme::column::HEADER_PADDING)
+            .pl(theme::column::HEADER_PADDING_LEFT)
+            .pr(theme::column::HEADER_PADDING_RIGHT)
             .rounded(px(8.0))
             .cursor_pointer()
             .text_size(theme::size::BODY)
             .text_color(rgb(theme.text.secondary))
-            .when(candidate, |row| row.bg(rgb(theme.surface.raised)))
-            .hover(|row| row.bg(crate::theme::control_hover(theme, theme.surface.panel)))
+            .when(candidate, |row| row.bg(rgb(theme::column_raised(theme))))
+            .hover(|row| row.bg(crate::theme::column_hover(theme)))
             // The middle takes a project into the group; the edges are the
             // places before and after the group, for a project or a group.
             .when(hint == Some(Zone::Middle), |row| {
@@ -376,7 +377,7 @@ impl Root {
             .hover(|button| {
                 button.bg(crate::theme::control_hover_over(
                     theme,
-                    crate::theme::control_hover(theme, theme.surface.panel),
+                    crate::theme::column_hover(theme),
                 ))
             })
             .on_click(on_click)

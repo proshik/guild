@@ -427,7 +427,7 @@ impl Root {
                     .overflow_hidden()
                     .relative()
                     .child(panel)
-                    .children(card_corners(&theme)),
+                    .children(card_corners(&theme, !self.settings.column_folded)),
             )
             .into_any_element()
     }
@@ -438,7 +438,7 @@ impl Root {
     /// **in the bottom dock's shape**, 6 from the nearest area, and the
     /// areas divide the room between them. The grip over the gap is
     /// `side_grips`', drawn last by the row that holds the cards.
-    pub(crate) fn render_side_card(&self, panel: impl IntoElement) -> gpui::AnyElement {
+    pub(crate) fn render_side_card(&self, panel: impl IntoElement, dock: Dock) -> gpui::AnyElement {
         let theme = self.theme;
         div()
             .flex()
@@ -452,7 +452,10 @@ impl Root {
             .overflow_hidden()
             .relative()
             .child(panel)
-            .children(card_corners(&theme))
+            .children(card_corners(
+                &theme,
+                dock == Dock::Left && !self.settings.column_folded,
+            ))
             .into_any_element()
     }
 
@@ -1032,14 +1035,18 @@ pub(crate) const GRIP_REACH: f32 = 9.0;
 ///   padding instead, which is the room the border takes.
 ///
 /// Neither takes the mouse: a div with no handlers registers no hitbox.
-pub(crate) fn card_corners(theme: &theme::Theme) -> [gpui::AnyElement; 2] {
-    card_corners_edged(theme, rgb(theme.surface.divider).into())
+fn card_corners(theme: &theme::Theme, beside_column: bool) -> [gpui::AnyElement; 2] {
+    card_corners_edged(theme, rgb(theme.surface.divider).into(), beside_column)
 }
 
 /// `card_corners` with the edge in a colour of the caller's: the focused
 /// area of a divided seat is framed in the patina the focused pane's
 /// outline is drawn in (M12.8, §6.36).
-pub(crate) fn card_corners_edged(theme: &theme::Theme, edge: gpui::Hsla) -> [gpui::AnyElement; 2] {
+pub(crate) fn card_corners_edged(
+    theme: &theme::Theme,
+    edge: gpui::Hsla,
+    beside_column: bool,
+) -> [gpui::AnyElement; 2] {
     let radius = theme::radius::WORK;
     let mut band = div()
         .absolute()
@@ -1057,11 +1064,40 @@ pub(crate) fn card_corners_edged(theme: &theme::Theme, edge: gpui::Hsla) -> [gpu
         edges.bottom = Some(width);
         edges.left = Some(width);
     }
-    let outline = div()
+    let outline = if beside_column && theme.kind.is_light() {
+        // A GPUI quad has one border colour. Clip the same rounded outline
+        // into disjoint strips so the left arcs are not painted twice.
+        let left = rgb(theme.text.gutter).into();
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let radius = radius.to_pixels(window.rem_size());
+                let mut near = bounds;
+                near.size.width = radius.min(bounds.size.width / 2.);
+                let mut rest = bounds;
+                rest.origin.x = near.right();
+                rest.size.width -= near.size.width;
+                for (mask, color) in [(near, left), (rest, edge)] {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |window| {
+                        window.paint_quad(
+                            gpui::outline(bounds, color, gpui::BorderStyle::Solid)
+                                .corner_radii(radius),
+                        );
+                    });
+                }
+            },
+        )
         .absolute()
         .inset_0()
-        .rounded(radius)
-        .border_1()
-        .border_color(edge);
-    [band.into_any_element(), outline.into_any_element()]
+        .into_any_element()
+    } else {
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(radius)
+            .border_1()
+            .border_color(edge)
+            .into_any_element()
+    };
+    [band.into_any_element(), outline]
 }

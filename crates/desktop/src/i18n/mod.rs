@@ -907,13 +907,8 @@ labels! {
     SessionsKeys,
     NewWorktreePlaceholder,
     ColumnOpen,
-    /// The sidebar's heading over its projects — M12.4.
-    SidebarProjects,
-    SidebarSessions,
     ColumnShowSessions,
     ColumnShowProjects,
-    /// The same heading while the workspace has a project group.
-    SidebarProjectsAndGroups,
     ProjectSort,
     ProjectSortRecent,
     ProjectSortMost,

@@ -24,13 +24,24 @@ fn column_names_and_metadata_read_on_the_actual_row_fill() {
     });
     for palette in palettes {
         let t = palette.text;
-        let panel = rgb(palette.surface.panel);
-        let chosen = theme::column_selected(palette);
-        let lit = theme::control_hover(palette, palette.surface.panel);
-        let (selected_meta, hover) = if palette.kind.is_light() {
-            (t.tertiary, t.secondary)
+        let ground = if palette.kind.is_light() {
+            palette.surface.backdrop
         } else {
-            (t.secondary, t.primary)
+            palette.surface.panel
+        };
+        let panel = rgb(ground);
+        let chosen = theme::column_selected(palette);
+        assert_eq!(
+            chosen,
+            panel.blend(rgb(palette.accent.patina).opacity(0.05))
+        );
+        let lit = theme::column_hover(palette);
+        assert_eq!(lit, theme::control_hover(palette, ground));
+        let selected_meta = t.secondary;
+        let hover = if palette.kind.is_light() {
+            t.secondary
+        } else {
+            t.primary
         };
         for (selected, hovered, fill, name, meta) in [
             (false, false, panel, t.secondary, t.tertiary),

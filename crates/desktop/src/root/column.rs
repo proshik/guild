@@ -1509,27 +1509,6 @@ impl Root {
         cx.notify();
     }
 
-    /// What the column's heading says over `workspace`'s page: the mode,
-    /// and in Projects whether the list holds groups too.
-    pub(crate) fn column_heading(
-        &self,
-        workspace: guild_session::WorkspaceId,
-    ) -> crate::i18n::Text {
-        use crate::i18n::Text;
-        if self.settings.column_mode == guild_session::settings::ColumnMode::Sessions {
-            return Text::SidebarSessions;
-        }
-        if self
-            .column_sections_for(workspace)
-            .iter()
-            .any(|section| section.head.is_some())
-        {
-            Text::SidebarProjectsAndGroups
-        } else {
-            Text::SidebarProjects
-        }
-    }
-
     /// Make a worktree of the repository the root in front belongs to,
     /// on a branch of the name that was typed — M12.
     ///

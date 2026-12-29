@@ -553,7 +553,7 @@ fn contrast_is_wcag_s() {
 #[test]
 fn a_column_control_lights_over_its_hovered_row() {
     for theme in Theme::all() {
-        let row = control_hover(theme, theme.surface.panel);
+        let row = column_hover(theme);
         let lit = control_hover_over(theme, row);
         let (row, lit) = (u32::from(row) >> 8, u32::from(lit) >> 8);
         assert!(
@@ -571,16 +571,16 @@ fn a_column_control_lights_over_its_hovered_row() {
 
 /// The column's selection: one faint fill
 /// shared by the selected worktree's card and the tab in front under it
-/// (both drawn with `column_selected`), barely above the panel, the card's
+/// (both drawn with `column_selected`), barely apart from the ground, the card's
 /// outline carrying it; the hover a louder neutral fill, apart from it;
-/// and a tab's name legible on the panel and on the selection.
+/// and a tab's name legible on the ground and on the selection.
 #[test]
 fn the_column_s_selection_is_quiet_and_its_hover_louder() {
     for theme in Theme::all() {
         let rgb24 = |colour: Rgba| u32::from(colour) >> 8;
-        let panel = theme.surface.panel;
+        let panel = column_ground(theme);
         let selected = rgb24(column_selected(theme));
-        let hover = rgb24(control_hover(theme, panel));
+        let hover = rgb24(column_hover(theme));
         let quiet = contrast(selected, panel);
         assert!(
             (1.02..=1.10).contains(&quiet),

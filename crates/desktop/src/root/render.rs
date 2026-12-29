@@ -394,11 +394,11 @@ impl Render for Root {
         // Each in a card of its own beside the areas — M12.8.
         let left = panels.left.open.then(|| {
             let panel = self.side_dock(guild_session::Dock::Left, cx);
-            self.render_side_card(panel)
+            self.render_side_card(panel, guild_session::Dock::Left)
         });
         let right = panels.right.open.then(|| {
             let panel = self.side_dock(guild_session::Dock::Right, cx);
-            self.render_side_card(panel)
+            self.render_side_card(panel, guild_session::Dock::Right)
         });
         // The bottom dock's panel is a region too, inside a card drawn
         // here; its layout node is its own height.
@@ -634,15 +634,8 @@ impl Render for Root {
             .flex()
             .flex_col()
             .size_full()
-            // **One surface for the whole frame** — the column, the docks,
-            // the strip and the status bar are all `surface.panel`, and the
-            // only thing that divides them is a hairline. Until M12's task
-            // 12 the window had three greys where the meaning was one:
-            // `app` behind the frame, `panel` on the panels and `sunken`
-            // under the status bar, which read as a strip belonging to
-            // something else. What a tab draws inside itself — a terminal,
-            // an editor, a diff — still paints its own ground: that is the
-            // work, and it is allowed to differ from the frame around it.
+            // The frame stays on panel even where Light's navigation has
+            // its own ground (decision 36), including between rounded cards.
             .bg(rgb(theme.surface.panel))
             .text_color(rgb(theme.text.primary))
             .text_size(theme::size::UI)
@@ -874,7 +867,11 @@ impl Render for Root {
                                         row.child(card)
                                             .child(div().flex_none().w(theme::space::WORK_BETWEEN))
                                     })
-                                    .child(self.render_areas(window, cx))
+                                    .child(self.render_areas(
+                                        !self.settings.column_folded && !panels.left.open,
+                                        window,
+                                        cx,
+                                    ))
                                     .when_some(right, |row, card| {
                                         row.child(div().flex_none().w(theme::space::WORK_BETWEEN))
                                             .child(card)

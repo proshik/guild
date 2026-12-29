@@ -11,8 +11,7 @@ pub(crate) enum Surface {
     Column,
     Footer,
     List(WorkspaceId),
-    /// The *Projects* heading above the list: the place before its first
-    /// item for a drag, reached a little above the first row.
+    /// The workspace header targets the first ordinary item, even with pins in between.
     Heading(WorkspaceId),
 }
 

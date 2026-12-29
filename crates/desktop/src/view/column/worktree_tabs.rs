@@ -257,7 +257,7 @@ impl Root {
                         card.bg(crate::theme::column_selected(theme))
                     })
                     .when(!tab.front && hovered, |card| {
-                        card.bg(crate::theme::control_hover(theme, theme.surface.panel))
+                        card.bg(crate::theme::column_hover(theme))
                     })
                     // The keys go where the tab's own path sends them, not
                     // to the column the press landed in.

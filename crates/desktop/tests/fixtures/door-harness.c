@@ -36,7 +36,7 @@ static int holds(const char *path, const char *needle) {
 }
 
 int main(int argc, char **argv) {
-    (void)argc;
+    if (argc == 2 && strcmp(argv[1], "--warm") == 0) return 0;
     const char *dir = getenv("GUILD_LAUNCH_FIXTURE_DIR");
     const char *session = getenv("GUILD_SESSION");
     if (!dir || !session) return 2;

@@ -31,10 +31,12 @@ class Cancellation(unittest.TestCase):
                 (fixture / name).write_text('fixture\n')
             pid_file = root / 'child.pid'
             fake = root / 'fake'
-            fake.write_text('#!' + sys.executable + '\nimport os,time\n'
+            fake.write_text('#!' + sys.executable + '\nimport os,sys,time\n'
+                            + 'if sys.argv[1:] == ["--warm"]: sys.exit(0)\n'
                             + f'open({str(pid_file)!r}, "w").write(str(os.getpid()))\n'
                             + 'time.sleep(30)\n')
             fake.chmod(0o700)
+            subprocess.run([fake, '--warm'], check=True)
             runner = subprocess.Popen([sys.executable, str(RUNNER), '--binary', str(fake),
                                        '--fixture', str(fixture), '--state', str(root / 'state'),
                                        '--output', str(root / 'output'), '--protocol', protocol,

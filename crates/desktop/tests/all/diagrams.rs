@@ -2,14 +2,12 @@ use guild_desktop::diagrams::{Engine, Resources};
 #[test]
 fn cancellation_and_deadline_stop_a_helper_that_never_answers() {
     use std::{
-        os::unix::fs::PermissionsExt,
         sync::atomic::AtomicBool,
         time::{Duration, Instant},
     };
     let dir = tempfile::tempdir().unwrap();
     let helper = dir.path().join("helper");
-    std::fs::write(&helper, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::fixture_script::install(&helper, "exec /bin/sleep 30\n");
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
     let error = guild_desktop::diagrams::transport::render(

@@ -51,6 +51,8 @@ mod file_index;
 mod file_selection;
 mod files_tree;
 mod find_in_files;
+#[path = "../fixtures/fixture_script.rs"]
+mod fixture_script;
 mod font_list;
 mod fonts;
 mod forge;

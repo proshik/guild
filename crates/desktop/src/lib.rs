@@ -2325,6 +2325,10 @@ pub mod markdown;
 pub mod speed_search;
 
 #[cfg(test)]
+#[path = "../tests/fixtures/fixture_script.rs"]
+mod fixture_script;
+
+#[cfg(test)]
 #[path = "../../../test-support/lsp_fixture.rs"]
 mod lsp_fixture;
 

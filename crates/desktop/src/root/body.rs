@@ -444,6 +444,9 @@ mod tests {
         for name in ["claude", "opencode"] {
             std::fs::copy(bin.join("codex"), bin.join(name)).unwrap();
         }
+        for name in ["codex", "claude", "opencode"] {
+            crate::fixture_script::warm(&bin.join(name));
+        }
         std::fs::write(dir.join(".zshrc"), "dp() { export GUILD_LAUNCH_FIXTURE_WRAPPED=codex; \"$@\"; }\ndp_claude() { export GUILD_LAUNCH_FIXTURE_WRAPPED=claude; \"$@\"; }\ndp_opencode() { export GUILD_LAUNCH_FIXTURE_WRAPPED=opencode; \"$@\"; }\ncodex() { return 77; }\nalias codex='dp codex'\n").unwrap();
         std::fs::write(dir.join("fixture.sb"), "(version 1)\n(allow default)\n(deny network*)\n(allow network-outbound (remote unix-socket))\n(allow network-inbound (local unix-socket))\n(allow network-bind (local unix-socket))\n(deny process-exec (literal \"/usr/bin/security\"))\n").unwrap();
         let output = std::process::Command::new("/usr/bin/sandbox-exec")
@@ -735,6 +738,9 @@ mod tests {
                 .success()
         );
         std::fs::copy(bin.join("codex"), bin.join("opencode")).unwrap();
+        for name in ["codex", "opencode"] {
+            crate::fixture_script::warm(&bin.join(name));
+        }
         std::fs::write(dir.join("fixture.sb"), "(version 1)\n(allow default)\n(deny network*)\n(allow network-outbound (remote unix-socket))\n(allow network-inbound (local unix-socket))\n(allow network-bind (local unix-socket))\n(deny process-exec (literal \"/usr/bin/security\"))\n").unwrap();
         for present in [true, false] {
             // A directory of its own per run: the first run's doors are

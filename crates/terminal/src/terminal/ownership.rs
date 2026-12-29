@@ -152,24 +152,15 @@ mod cleanup_tests {
     fn open_plain_terminal_background_holder_is_not_closing_ownership() {
         let fixture = tempfile::tempdir().unwrap();
         let pidfile = fixture.path().join("pid");
-        use std::os::unix::fs::PermissionsExt;
-        let fake = fixture.path().join("claude");
         std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\necho $$ > {}\n/bin/sleep 30\n",
-                pidfile.display()
-            ),
+            fixture.path().join("claude"),
+            "echo $$ > pid\n/bin/sleep 30\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut command = CommandBuilder::new("/bin/zsh");
         command.args([
             "-fic",
-            &format!(
-                "{} --resume foreign-background-fixture --print fixture & wait",
-                fake.display()
-            ),
+            "/bin/sh ./claude --resume foreign-background-fixture --print fixture & wait",
         ]);
         let mut terminal =
             Emulator::spawn_fixture(command, fixture.path(), GridSize::new(80, 24)).unwrap();
@@ -196,21 +187,15 @@ mod cleanup_tests {
     fn orphaned_holder_retains_only_active_cleanup_ownership() {
         let fixture = tempfile::tempdir().unwrap();
         let pidfile = fixture.path().join("pid");
-        use std::os::unix::fs::PermissionsExt;
-        let fake = fixture.path().join("codex");
         std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\ntrap '' HUP\necho $$ > {}\nwhile :; do /bin/sleep 1; done\n",
-                pidfile.display()
-            ),
+            fixture.path().join("codex"),
+            "trap '' HUP\necho $$ > pid\nwhile :; do /bin/sleep 1; done\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut command = CommandBuilder::new("/bin/zsh");
         command.args([
             "-fic",
-            &format!("{} resume orphaned-owned-fixture; true", fake.display()),
+            "/bin/sh ./codex resume orphaned-owned-fixture; true",
         ]);
         let mut terminal =
             Emulator::spawn_fixture(command, fixture.path(), GridSize::new(80, 24)).unwrap();
@@ -259,11 +244,9 @@ mod cleanup_tests {
     fn holder_exiting_after_ps_is_reobserved_before_resume() {
         let fixture = tempfile::tempdir().unwrap();
         let fake = fixture.path().join("codex");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&fake, "#!/bin/sh\nwhile :; do /bin/sleep 1; done\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut command = std::process::Command::new(&fake);
-        command.args(["resume", "snapshot-exit-fixture"]);
+        std::fs::write(&fake, "while :; do /bin/sleep 1; done\n").unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg(&fake).args(["resume", "snapshot-exit-fixture"]);
         let child = std::sync::Mutex::new(
             guild_session::process::ProcessGroup::spawn(&mut command).unwrap(),
         );

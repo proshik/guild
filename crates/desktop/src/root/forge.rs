@@ -502,7 +502,7 @@ mod tests {
         let body = format!(
             "dir=\"$(dirname \"$0\")\"\nprintf '%s\\n' \"$*\" >> \"$dir/calls.log\"\ntrap 'exit 143' TERM\n{mode}\necho '[]'\n"
         );
-        crate::root::isolation::fixture_script(&script, &body);
+        crate::fixture_script::install(&script, &body);
         (dir, script)
     }
 

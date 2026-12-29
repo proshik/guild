@@ -71,14 +71,12 @@ use crate::child_lifetime;
 fn stand_in(dir: &Scratch, body: &str) -> PathBuf {
     let script = dir.join("codex");
     let text = format!(
-        "#!/bin/sh\n\
-         [ \"$1\" = app-server ] || exit 3\n\
+        "[ \"$1\" = app-server ] || exit 3\n\
          read hello; read ready; read ask\n\
          case \"$ask\" in *account/rateLimits/read*) ;; *) exit 4 ;; esac\n\
          {body}\n"
     );
-    std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    crate::fixture_script::install(&script, &text);
     script
 }
 

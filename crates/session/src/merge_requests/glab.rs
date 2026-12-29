@@ -1319,12 +1319,19 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ntrap '' TERM\nsleep 2\ntouch {}/survived\necho '[]'\n",
+                "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\ntrap '' TERM\nsleep 2\ntouch {}/survived\necho '[]'\n",
                 dir.path().display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            std::process::Command::new(&script)
+                .arg("--warm")
+                .status()
+                .unwrap()
+                .success()
+        );
         let (held, spawned) = std::sync::mpsc::channel();
         *AT_SPAWN.lock().unwrap() = Some(Arc::new(move |pid| {
             let _ = held.send(pid);

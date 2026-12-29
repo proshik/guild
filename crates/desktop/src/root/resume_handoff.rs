@@ -1769,6 +1769,7 @@ mod tests {
         std::fs::write(
             &fake,
             r#"#!/bin/sh
+[ "$1" = --warm ] && exit 0
 printf '%s\0' "$0" "$@" > "$HANDOFF_ATTEMPT"
 printf '%s\0' "$@" > "$HANDOFF_CAPTURE"
 # Codex accepts global policy options before its resume subcommand.
@@ -1786,6 +1787,7 @@ printf '%s' "$GUILD_SESSION" > "$HANDOFF_OWNER"
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fixture_script::warm(&fake);
         let stdout = dir.path().join("stdout");
         let stderr = dir.path().join("stderr");
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());

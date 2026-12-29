@@ -166,7 +166,6 @@ fn isolated_live_harness_limitations_name_the_actual_adapter() {
     run_fixture("live-limitations");
 }
 fn run_fixture(case: &str) {
-    let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
     let owned = tempfile::Builder::new()
         .prefix("gr-")
         .tempdir_in("/tmp")
@@ -182,12 +181,10 @@ fn run_fixture(case: &str) {
         std::fs::write(&implementation, format!("{prefix}{FAKE_TAIL}")).unwrap();
         // A normal supported shell wrapper is the foreground group leader;
         // Python implements only this isolated no-provider harness protocol.
-        std::fs::write(
-            bin.join(format!("{name}.sh")),
-            format!("/usr/bin/python3 '{}' \"$@\"\n", implementation.display()),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(&launch, bin.join(name)).unwrap();
+        crate::fixture_script::install(
+            &bin.join(name),
+            &format!("/usr/bin/python3 '{}' \"$@\"\n", implementation.display()),
+        );
     }
     // Recipes build the current CLI in this target/profile before desktop tests.
     // Bare cargo users must do the same; the explicit override supports isolated
@@ -1271,14 +1268,14 @@ fn public_cli_fixture(cx: &mut TestAppContext) {
         });
         std::fs::remove_file(folder.join("exit")).unwrap();
         if *kind == HarnessKind::OpenCode {
-            use std::os::unix::fs::PermissionsExt;
             let foreign_bin = base.join("foreign");
             std::fs::create_dir(&foreign_bin).unwrap();
             let program = foreign_bin.join("opencode");
-            std::fs::write(&program,"#!/bin/sh\ntouch \"$GUILD_RECOVERY_FIXTURE/foreign-ready\"\nwhile [ ! -e \"$GUILD_RECOVERY_FIXTURE/release-foreign\" ]; do /bin/sleep .01; done\n").unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let mut foreign_command = Command::new(program);
-            foreign_command.args(["--session", "ses_other"]);
+            std::fs::write(&program,"touch \"$GUILD_RECOVERY_FIXTURE/foreign-ready\"\nwhile [ ! -e \"$GUILD_RECOVERY_FIXTURE/release-foreign\" ]; do /bin/sleep .01; done\n").unwrap();
+            let mut foreign_command = Command::new("/bin/sh");
+            foreign_command
+                .arg(program)
+                .args(["--session", "ses_other"]);
             let mut foreign =
                 guild_session::process::ProcessGroup::spawn(&mut foreign_command).unwrap();
             until(&root, cx, |_, _| base.join("foreign-ready").exists());

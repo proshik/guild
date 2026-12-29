@@ -3455,17 +3455,14 @@ mod foreground_process_tests {
             .expect("a scratch folder");
         let dir = folder.path();
         let claude = dir.join("claude");
-        std::fs::write(&claude, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        std::fs::write(&claude, "sleep 30\n").unwrap();
 
         let mut command = CommandBuilder::new("/bin/sh");
         command.arg("-c");
         // A shell that waits, then runs the program in the foreground the
         // way a person's shell does when `claude` is typed.
-        command.arg(format!("sleep 1; exec {}", claude.display()));
-        let emulator =
-            Emulator::spawn(command, Path::new("/"), GridSize::new(80, 5)).expect("sh starts");
+        command.arg("sleep 1; exec /bin/sh ./claude");
+        let emulator = Emulator::spawn(command, dir, GridSize::new(80, 5)).expect("sh starts");
 
         let early = emulator.foreground_process().and_then(command_line);
         assert!(

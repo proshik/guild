@@ -1549,6 +1549,14 @@ fn agent_read_opencode_exports_only_the_mapped_conversation() {
 printf '%s' '{"info":{"id":"ses_exact"},"messages":[{"type":"assistant","content":[{"type":"text","text":"OpenCode reply"}]}]}'
 "#).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The empty invocation fails before exporting anything; the CLI's export is timed.
+    assert_eq!(
+        std::process::Command::new(&program)
+            .status()
+            .unwrap()
+            .code(),
+        Some(9)
+    );
     let socket = dir.path().join("s.sock");
     let mut a = agent("done", true);
     a.harness = Some(guild_session::HarnessKind::OpenCode);

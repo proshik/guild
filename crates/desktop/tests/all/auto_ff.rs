@@ -487,15 +487,12 @@ fn a_failed_fetch_is_followed_by_no_write() {
 /// The manual update's timeout fixture: an ssh that never answers.
 #[test]
 fn a_fetch_past_its_deadline_is_stopped_and_followed_by_no_write() {
-    use std::os::unix::fs::PermissionsExt;
     let repo = behind();
     git_at(&repo.local, &["switch", "-q", "-c", "feature"]);
-    let script = repo.local.with_file_name("ssh");
-    std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    git_at(&repo.local, &["config", "ssh.variant", "ssh"]);
     git_at(
         &repo.local,
-        &["config", "core.sshCommand", script.to_str().unwrap()],
+        &["config", "core.sshCommand", "/bin/sh -c 'sleep 5'"],
     );
     git_at(
         &repo.local,

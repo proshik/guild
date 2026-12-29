@@ -402,12 +402,13 @@ mod tests {
             overlay::Target,
             terminal_job::{JobState, Presentation},
         };
-        use std::os::unix::fs::PermissionsExt;
         let (dir, root, cx) = mount(cx);
         let (owner, body) = history_session(&root, dir.path(), cx);
         let program = dir.path().join("saved-viewer");
-        std::fs::write(&program, "#!/bin/sh\nstty -echo\nprintf 'VIEWER_READY\\n'\nread -r answer\nprintf 'VIEWER_DIAGNOSTIC\\n'\nexit $(cat viewer-code)\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::fixture_script::install(
+            &program,
+            "stty -echo\nprintf 'VIEWER_READY\\n'\nread -r answer\nprintf 'VIEWER_DIAGNOSTIC\\n'\nexit $(cat viewer-code)\n",
+        );
         let original = cx.update(|_, cx| {
             root.update(cx, |r, cx| {
                 let spec = serde_json::from_value(serde_json::json!({

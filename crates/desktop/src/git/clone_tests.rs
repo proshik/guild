@@ -462,17 +462,13 @@ fn clone_worker_drop_cancels_and_joins_its_process_group() {
 
 #[test]
 fn clone_worker_real_git_silent_ssh_override_is_terminated() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
-    let ssh = tmp.path().join("ssh-helper");
-    std::fs::write(&ssh, "#!/bin/sh\nsleep 30\n").unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
     let req = Request::new("git@example.invalid:repo.git", &tmp.path().join("final")).unwrap();
     let mut command = Command::new("git");
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_SSH_COMMAND", &ssh)
+        .env("GIT_SSH_COMMAND", "/bin/sh -c 'sleep 30'")
         .env("GIT_SSH_VARIANT", "ssh")
         .args(
             super::super::Write::Clone {

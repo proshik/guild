@@ -596,19 +596,15 @@ fn archive_view_uses_saved_metadata_after_restart_and_reuses_live_viewer(
     // Real PTY workers can wake this test from an OS thread.
     cx.executor().allow_parking();
     use guild_session::{overlay::Target, terminal_job::RevmuxArchive};
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let program = temp.path().join("custom-review-viewer");
-    std::fs::write(
+    crate::fixture_script::install(
         &program,
-        r#"#!/bin/sh
-printf '%s\n' "$@" > viewer-args
+        r#"printf '%s\n' "$@" > viewer-args
 while IFS= read -r line; do [ "$line" = q ] && break; done
 printf '{"saved":true}\n'
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let path = temp.path().join("receipts.json");
     let owner = SessionId::new();
     let conversation = SessionId::new();

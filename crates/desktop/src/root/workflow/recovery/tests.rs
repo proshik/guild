@@ -24,7 +24,13 @@ time.sleep(30)
     for name in ["claude", "codex", "opencode"] {
         let p = bin.join(name);
         std::fs::write(&p, script).unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let version = std::process::Command::new(p)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+        assert_eq!(version.stdout, b"2.1.0\n");
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([

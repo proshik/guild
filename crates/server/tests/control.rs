@@ -586,6 +586,15 @@ fn managed_hello(client: &mut BufReader<UnixStream>) {
     assert_eq!(welcome["capabilities"], json!(["agent.runtime.v1"]));
 }
 
+fn warm_fixture(program: &std::path::Path) {
+    let status = std::process::Command::new(program)
+        .arg("--warm")
+        .env_clear()
+        .status()
+        .unwrap();
+    assert!(status.success(), "warming {}: {status}", program.display());
+}
+
 #[test]
 fn first_claude_waits_for_the_adapter_to_apply_this_attachment_once() {
     use std::{fs, io::BufRead, os::unix::fs::PermissionsExt};
@@ -595,6 +604,7 @@ fn first_claude_waits_for_the_adapter_to_apply_this_attachment_once() {
         &adapter,
         r#"#!/usr/bin/python3 -I
 import json, pathlib, socket, sys, time
+if sys.argv[1:] == ['--warm']: sys.exit(0)
 state, boot = pathlib.Path(sys.argv[2]), sys.argv[3]
 s = socket.socket(socket.AF_UNIX)
 s.connect((state / 'address').read_text())
@@ -619,11 +629,12 @@ f.read(1)
     let claude = dir.path().join("claude");
     fs::write(
         &claude,
-        "#!/bin/sh\nprintf '%s:%s\\n' \"$CLAUDE_CODE_SSE_PORT\" \"$*\" >> launches\nprintf 'ready\\n'\nread line\n",
+        "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\nprintf '%s:%s\\n' \"$CLAUDE_CODE_SSE_PORT\" \"$*\" >> launches\nprintf 'ready\\n'\nread line\n",
     )
     .unwrap();
     for binary in [&adapter, &claude] {
         fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
+        warm_fixture(binary);
     }
     let launches = dir.path().join("launches");
     let launch = |attachment: &Value| {
@@ -2299,9 +2310,18 @@ fn notification_reply_can_be_recovered_without_advancing_unread_state() {
 #[test]
 fn a_hidden_job_survives_reattach_and_recovers_its_original_receipt() {
     use guild_session::server::rpc::{OPERATION_CONFLICT, UNKNOWN_OUTCOME};
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let cwd = fixture.path().canonicalize().unwrap();
+    let archive_viewer = cwd.join("archive-viewer");
+    std::fs::write(
+        &archive_viewer,
+        "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\nprintf '%s\\n' \"$@\" > viewed\nprintf 'archive-view-only\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&archive_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+    warm_fixture(&archive_viewer);
     with_server(|state, socket, _| {
-        let fixture = tempfile::tempdir().unwrap();
-        let cwd = fixture.path().canonicalize().unwrap();
         let writer = state.writer().unwrap();
         let mut desktop = connect(socket);
         managed_hello(&mut desktop);
@@ -2319,14 +2339,6 @@ fn a_hidden_job_survives_reattach_and_recovers_its_original_receipt() {
         ))["terminal"]
             .clone();
         let project = Uuid::new_v4();
-        let archive_viewer = cwd.join("archive-viewer");
-        std::fs::write(
-            &archive_viewer,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > viewed\nprintf 'archive-view-only\\n'\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&archive_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut start = json!({"attachment":attach["attachment"],"operation":operation(&attach),
             "caller":caller,"owner":owner,"project":project,
             "context":{"program_cwd":cwd,"root_path":cwd.join("long-context/".repeat(100))},
@@ -3229,6 +3241,7 @@ fn signed_bundled_processes_hold_the_same_installation_until_both_exit() {
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--warm")) return 0;
     if (argc != 4 || chdir(argv[2])) return 1;
     dprintf(0, "{\"op\":\"work\",\"seq\":1,\"boot\":\"%s\"}\n", argv[1]);
     char reply[256];
@@ -3252,6 +3265,12 @@ int main(int argc, char **argv) {
     sign(&helper);
     sign(&app);
     let server = bundle::verified_server(&app, &cancel).unwrap();
+    warm_fixture(&helper);
+    // Without --state-dir the copied server exits before touching the installation lock.
+    let warm = Command::new(&server).output().unwrap();
+    assert!(
+        !warm.status.success() && String::from_utf8_lossy(&warm.stderr).contains("--state-dir")
+    );
     let prepare = |name: &str| {
         let state = StateDirectory::open(&root.path().join(name)).unwrap();
         let expected = Endpoint::local(&state, "fixture").unwrap();

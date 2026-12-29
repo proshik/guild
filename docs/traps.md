@@ -345,6 +345,11 @@ native fixture as having completed a turn.
   `ab3767b` too — not a regression. Run each fixture script once before a
   test's clock starts (`[ "$1" = warm ] && exit 0`, or the glab stand-in's
   own early exit) and keep the deadline what it proves.
+- **A successful `killpg` does not mean the shell ran its `TERM` trap.**
+  In two glab fixture failures the foreground `sleep` had started less than
+  0.5 ms before `killpg`. The shell was still waiting ten seconds later.
+  Use `sleep … &` and `wait "$!"` in a cancellable stand-in: the shell can
+  interrupt its `wait` builtin to run the trap.
 
 - **Diagnostic encoding is not the command's exit status.** Strict UTF-8
   conversion of stderr turned an exit-zero dependency query into a failure.

@@ -3562,7 +3562,6 @@ mod tests {
     }
 
     fn run_managed_tabs_fixture(resume_opencode: bool, common: bool) {
-        let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
         let fixture = tempfile::Builder::new()
             .prefix("gld-ms-")
             .tempdir_in("/tmp")
@@ -3579,12 +3578,10 @@ mod tests {
                 include_bytes!("../../tests/fixtures/server-harness.py"),
             )
             .unwrap();
-            std::fs::write(
-                dir.join("bin").join(format!("{name}.sh")),
-                format!("exec /usr/bin/python3 '{}' \"$@\"\n", script.display()),
-            )
-            .unwrap();
-            std::os::unix::fs::symlink(&launch, dir.join("bin").join(name)).unwrap();
+            crate::fixture_script::install(
+                &dir.join("bin").join(name),
+                &format!("exec /usr/bin/python3 '{}' \"$@\"\n", script.display()),
+            );
         }
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

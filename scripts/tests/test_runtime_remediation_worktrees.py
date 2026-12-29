@@ -21,10 +21,12 @@ class Cancellation(unittest.TestCase):
             fakes = []
             for name in ('app', 'sampler'):
                 fake = root / name
-                fake.write_text('#!' + sys.executable + '\nimport os,time\n'
+                fake.write_text('#!' + sys.executable + '\nimport os,sys,time\n'
+                                + 'if sys.argv[1:] == ["--warm"]: sys.exit(0)\n'
                                 + f'open({str(root / (name + ".pid"))!r}, "w").write(str(os.getpid()))\n'
                                 + 'time.sleep(30)\n')
                 fake.chmod(0o700)
+                subprocess.run([fake, '--warm'], check=True)
                 fakes.append(fake)
             runner = subprocess.Popen([sys.executable, str(RUNNER), '--binary', str(fakes[0]),
                                        '--sampler', str(fakes[1]), '--fixture', str(root),

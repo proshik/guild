@@ -281,9 +281,11 @@ fn the_tap_never_holds_the_status_line_up() {
     let done = dir.join("post-done");
     let adapter = installed.statusline.with_file_name("guild-usage-post.sh");
     std::fs::write(&adapter, format!(
-        "#!/bin/sh\nwhile IFS= read -r line || [ -n \"$line\" ]; do :; done\n: > {}\nwhile [ ! -f {} ]; do /bin/sleep 0.01; done\n: > {}\n",
+        "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\nwhile IFS= read -r line || [ -n \"$line\" ]; do :; done\n: > {}\nwhile [ ! -f {} ]; do /bin/sleep 0.01; done\n: > {}\n",
         hooks::shell_quote(&ready), hooks::shell_quote(&release), hooks::shell_quote(&done))).unwrap();
+    crate::fixture_script::warm(&adapter);
     let script = installed.statusline.clone();
+    assert!(run(&script, None, None, "{}").status.success());
     let (send, receive) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let _ = send.send(run(&script, Some(&socket), Some("printf mine"), PAYLOAD));

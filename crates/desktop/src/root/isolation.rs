@@ -44,20 +44,6 @@ impl crate::Root {
     }
 }
 
-#[cfg(test)]
-pub(super) fn fixture_script(path: &std::path::Path, body: &str) {
-    let launch =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
-    std::os::unix::fs::symlink(launch, path).unwrap();
-    let mut source = path.as_os_str().to_owned();
-    source.push(".sh");
-    // Even the shared launcher is new on a fresh checkout. Keep macOS's first
-    // exec outside the deadline without running the hook or logging a call.
-    std::fs::write(&source, "").unwrap();
-    assert!(std::process::Command::new(path).status().unwrap().success());
-    std::fs::write(source, body).unwrap();
-}
-
 /// Production-policy fixtures must also own their global files. A private
 /// diagnostic directory cannot protect a constructor deliberately using the
 /// production policy (including panel adoption before its first frame).

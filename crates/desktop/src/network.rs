@@ -509,9 +509,7 @@ mod tests {
     fn diagnostic_parent_deadline_reaps_owned_child() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("curl");
-        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 60 &\nwait\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::fixture_script::install(&script, "cat >/dev/null\nsleep 60 &\nwait\n");
         let n = Network {
             mode: Mode::Custom,
             address: "http://127.0.0.1:8080".into(),

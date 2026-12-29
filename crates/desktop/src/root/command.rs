@@ -2966,7 +2966,6 @@ mod background_launch_tests {
             assert!(crate::root::isolation::isolated_test_with(name, &[]));
             return Some(dir.into());
         }
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let startup = dir.path().join("zdotdir");
         let bin = dir.path().join("bin");
@@ -2978,16 +2977,12 @@ mod background_launch_tests {
         for file in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
             std::fs::write(startup.join(file), "").unwrap();
         }
-        let executable = |path: PathBuf, text: String| {
-            std::fs::write(&path, text).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        executable(bin.join("claude"), "#!/bin/sh\nexit 0\n".into());
+        crate::fixture_script::install(&bin.join("claude"), "exit 0\n");
         let here = dir.path().display();
-        executable(
-            dir.path().join("prefix"),
-            format!(
-                "#!/bin/sh\nrestart=$(cat '{here}/restart')\n: > '{here}/launched/'\"$$\"\n\
+        crate::fixture_script::install(
+            &dir.path().join("prefix"),
+            &format!(
+                "restart=$(cat '{here}/restart')\n: > '{here}/launched/'\"$$\"\n\
                  i=0; while [ ! -e \"{here}/stop-$restart\" ] && [ $i -lt 600 ]; do \
                  sleep 0.1; i=$((i+1)); done\nexit 0\n"
             ),

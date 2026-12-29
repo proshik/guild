@@ -22,7 +22,12 @@ echo "$n" >> "$dir/concurrency.log"
 name="$(printf '%s' "$endpoint" | tr '/?&=:%' '______')"
 # The whole group deaf to SIGTERM: only a SIGKILL ends it.
 if [ -f "$dir/fixtures/$name.deaf" ]; then trap '' TERM; fi
-if [ -f "$dir/fixtures/$name.sleep" ]; then sleep "$(cat "$dir/fixtures/$name.sleep")"; fi
+if [ -f "$dir/fixtures/$name.sleep" ]; then
+  # A foreground sleep can defer the shell's TERM trap when the signal
+  # races its launch. The wait builtin is interruptible.
+  sleep "$(cat "$dir/fixtures/$name.sleep")" &
+  wait "$!"
+fi
 echo "$endpoint" >> "$dir/finished.log"
 rmdir "$dir/running/$$"
 # What glab prints with --include: the status line and headers, then the body.

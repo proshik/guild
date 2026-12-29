@@ -2982,7 +2982,7 @@ mod tests {
             git::run(&dir, &["config", "core.hooksPath", ".git/hooks"]).unwrap();
             let hook = dir.join(".git/hooks/pre-commit");
             std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-            crate::root::isolation::fixture_script(
+            crate::fixture_script::install(
                 &hook,
                 "touch entered\ni=0\nwhile [ ! -f release ] && [ $i -lt 300 ]; do sleep .05; i=$((i+1)); done\nexit 1\n",
             );
@@ -3438,15 +3438,13 @@ mod tests {
     /// output among them — and no commit.
     #[test]
     fn a_failing_hook_is_a_refusal_in_gits_words() {
-        use std::os::unix::fs::PermissionsExt;
         let folder = scratch("hook");
         let dir = folder.path().join("repo");
         git::run(&dir, &["config", "user.name", "Guild"]).unwrap();
         git::run(&dir, &["config", "user.email", "guild@example.invalid"]).unwrap();
         std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
         let hook = dir.join(".git/hooks/pre-commit");
-        std::fs::write(&hook, "#!/bin/sh\necho 'nope, not today' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fixture_script::install(&hook, "echo 'nope, not today' >&2\nexit 1\n");
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         std::fs::write(dir.join("msg"), "Try\n").unwrap();
         let worker = StatusWorker::start(dir.clone());

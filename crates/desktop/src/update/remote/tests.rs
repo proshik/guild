@@ -422,9 +422,6 @@ printf 'def'
 }
 fn fake_gh(body: &[u8], failure: bool) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let launch =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
-    std::os::unix::fs::symlink(launch, dir.path().join("gh")).unwrap();
     std::fs::write(dir.path().join("body"), body).unwrap();
     let script = if failure {
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\nprintf 'fixture-credential-must-not-leak' >&2\nexit 1\n"
@@ -432,7 +429,7 @@ fn fake_gh(body: &[u8], failure: bool) -> tempfile::TempDir {
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\nprintf 'HTTP/2.0 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n'\ncat \"$(dirname \"$0\")/body\"\nprintf 'fixture-credential-must-not-leak' >&2\n"
     };
     // Fixed scripts only; neither shell source nor args contain production credentials.
-    std::fs::write(dir.path().join("gh.sh"), script).unwrap();
+    crate::fixture_script::install(&dir.path().join("gh"), script);
     dir
 }
 #[test]

@@ -526,17 +526,24 @@ fn codex_cache_does_not_leak_a_session_between_folders() {
 /// Its data directory is made too: an opencode that has sessions has one.
 fn opencode(dir: &Scratch, body: &str) {
     std::fs::create_dir_all(dir.join("opencode-data")).unwrap();
+    install_opencode(dir, "session list --format json", body);
+}
+
+fn install_opencode(dir: &Scratch, expected: &str, body: &str) {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let script = bin.join("opencode");
+    let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
+    let program = bin.join("opencode");
+    std::os::unix::fs::symlink(launch, &program).unwrap();
     std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"session list --format json\" ] || exit 3\n{body}\n"
-        ),
+        bin.join("opencode.sh"),
+        format!("[ \"$1 $2 $3 $4\" = \"{expected}\" ] || exit 3\n{body}\n"),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Even the shared launcher is new in a fresh checkout. Let macOS assess it
+    // before the deadline, with no arguments so the fixture body cannot run.
+    let warm = std::process::Command::new(program).status().unwrap();
+    assert_eq!(warm.code(), Some(3));
 }
 
 #[test]
@@ -745,19 +752,15 @@ fn opencode_export_reads_exact_assistant_text_without_reasoning() {
 /// executable only returns saved JSON; it cannot start a session or a provider.
 #[test]
 fn opencode_recovery_export_qualifies_location_without_ambiguous_identity() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = Scratch::new("history-opencode-qualification-");
     let stores = stores(&dir);
     let folder = dir.join("project");
     std::fs::create_dir_all(&folder).unwrap();
-    let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let exporter = bin.join("opencode");
-    std::fs::write(&exporter, format!(
-        "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"session export ses_exact --standalone\" ] || exit 3\nexec /bin/cat '{}'\n",
-        dir.join("export.json").display()
-    )).unwrap();
-    std::fs::set_permissions(&exporter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    install_opencode(
+        &dir,
+        "session export ses_exact --standalone",
+        &format!("exec /bin/cat '{}'", dir.join("export.json").display()),
+    );
     let current = serde_json::json!({"info":{"id":"ses_exact","location":{"directory":folder}},"messages":[]});
     let mut cases = vec![("v2 location", current.clone(), true)];
     let mut both = current.clone();

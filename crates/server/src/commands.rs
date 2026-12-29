@@ -1,5 +1,5 @@
 use crate::{
-    Failure, Owner, RECEIPT_RETRY, parse,
+    Attachment, Failure, Owner, RECEIPT_RETRY, parse,
     peer::Peer,
     terminals::{Terminal, Terminals},
 };
@@ -86,6 +86,34 @@ impl Owner<'_> {
         });
     }
 
+    fn command_desktop(&self) -> Option<Attachment> {
+        self.interactive.filter(|a| {
+            self.commands.ready == Some(a.id)
+                && self
+                    .state
+                    .qualifies_desktop(a.pid, a.writer)
+                    .unwrap_or(false)
+        })
+    }
+
+    fn without_desktop(&self, command: &Command) -> Result<Value, Failure> {
+        let answer = match command {
+            Command::Status => Answer::Status {
+                projects: vec![],
+                terminal_backend: Some(TerminalBackend::ExperimentalServer {
+                    connection: ServerConnection::Running {
+                        boot: self.endpoint.boot,
+                    },
+                }),
+            },
+            Command::AgentList => Answer::Agents {
+                agents: self.terminals.runtime_agents(self.endpoint.boot),
+            },
+            _ => return Err(WINDOW),
+        };
+        serde_json::to_value(answer).map_err(|_| (rpc::ADMISSION_REFUSED, "invalid session answer"))
+    }
+
     pub(super) fn command(&mut self, method: &str, mut params: Value) -> Result<Value, Failure> {
         let origin: Origin = parse(params["origin"].take())?;
         let caller = self.caller(&origin)?;
@@ -118,16 +146,10 @@ impl Owner<'_> {
             Admission::New if method == "command.receipt" => return Err(UNKNOWN),
             Admission::New => {}
         }
-        let attachment = self
-            .interactive
-            .filter(|a| {
-                self.commands.ready == Some(a.id)
-                    && self
-                        .state
-                        .qualifies_desktop(a.pid, a.writer)
-                        .unwrap_or(false)
-            })
-            .ok_or(WINDOW)?;
+        // The attachment can change between command.runtime and command.execute.
+        let Some(attachment) = self.command_desktop() else {
+            return self.without_desktop(&command);
+        };
         let record = caller.and_then(|t| t.record);
         if record.is_some_and(|r| r.task)
             && matches!(
@@ -409,17 +431,13 @@ impl Owner<'_> {
             return Err(DENIED);
         }
         let answer = match command {
-            Command::Status if self.interactive.is_none() => Answer::Status {
-                projects: vec![],
-                terminal_backend: Some(TerminalBackend::ExperimentalServer {
-                    connection: ServerConnection::Running {
-                        boot: self.endpoint.boot,
-                    },
-                }),
-            },
-            Command::AgentList if self.interactive.is_none() => Answer::Agents {
-                agents: self.terminals.runtime_agents(self.endpoint.boot),
-            },
+            Command::Status | Command::AgentList => {
+                return if self.command_desktop().is_some() {
+                    Ok(Value::Null)
+                } else {
+                    self.without_desktop(&command)
+                };
+            }
             Command::Terminal {
                 request: TerminalCommand::Status { id },
                 ..
@@ -440,7 +458,6 @@ impl Owner<'_> {
                     },
                 }
             }
-            Command::Status | Command::AgentList => return Ok(Value::Null),
             _ => return Err((-32602, "not a runtime query")),
         };
         serde_json::to_value(answer).map_err(|_| (rpc::ADMISSION_REFUSED, "invalid session answer"))

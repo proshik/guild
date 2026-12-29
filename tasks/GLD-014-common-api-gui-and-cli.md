@@ -126,8 +126,12 @@ are to `e38ae0c`, relative to `crates/`.
   fields and features are inert; unknown actions fail locally. Negotiate
   methods separately, with an actionable generation refusal.
 - Without a window serve runtime inventory/list/wait and owned job status,
-  not saved tabs or repository state. With a window use Desktop's complete
-  desk for status and list. Showing, launching or resuming a tab, sending
+  not saved tabs or repository state. Use Desktop's complete desk for status
+  and list only after the current attachment's first command pull and while
+  its writer lease is valid. Until then, or if Desktop becomes unavailable
+  between `command.runtime` and a fresh `command.execute`, answer those two
+  reads from runtime state, including retained exits. Existing admissions
+  still take precedence. Showing, launching or resuming a tab, sending
   guarded input to a task, job presentation/launch, overlays, workspace,
   worktree and workflow actions need the exact writer. Reuse GLD-012's launch,
   native input and job paths; ordinary send is not durable continuation and

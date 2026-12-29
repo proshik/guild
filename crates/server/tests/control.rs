@@ -119,6 +119,132 @@ fn common_api_detached_runtime_checks_the_actual_launch() {
 }
 
 #[test]
+fn common_api_runtime_reads_survive_restore_before_the_first_command_pull() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let boot = common_hello(&mut desktop)["endpoint"]["boot"].clone();
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let shell = fixture_shell(&mut desktop, &attached, state.path(), "exit 0");
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        while result(call(&mut desktop, 4, "session.list", json!({})))["sessions"][0]["running"]
+            != false
+        {
+            assert!(std::time::Instant::now() < until, "PTY did not report exit");
+        }
+        let mut cli = connect(socket);
+        common_hello(&mut cli);
+        let origin = json!({"boot":boot});
+        let query = |name: &str| json!({"origin":origin,"command":{"command":name}});
+        let [status, agents] = ["status", "agent_list"]
+            .map(|name| result(call(&mut cli, 2, "command.runtime", query(name))));
+        assert_eq!(status["answer"], "status");
+        assert_eq!(status["projects"], json!([]));
+        assert_eq!(status["terminal_backend"]["boot"], boot);
+        assert_eq!(agents["answer"], "agents");
+        assert_eq!(agents["agents"][0]["session"], shell["session"]);
+        assert_eq!(agents["agents"][0]["exited"], true);
+        assert_eq!(agents["agents"][0]["open"], true);
+
+        let epoch = result(call(&mut cli, 3, "command.epoch", json!({"origin":origin})));
+        let mutation = json!({"origin":origin,"operation":operation(&epoch),"command":{"command":"workspace_create","name":"new","select":false}});
+        assert_eq!(
+            call(&mut cli, 4, "command.execute", mutation.clone())["error"]["message"],
+            "WindowRequired"
+        );
+        let proof = json!({"attachment":attached["attachment"],"boot":boot});
+        assert!(result(call(&mut desktop, 5, "desktop.command", proof.clone())).is_null());
+        assert_eq!(
+            result(call(&mut cli, 6, "command.execute", mutation.clone()))["pending"],
+            true
+        );
+        assert_eq!(
+            result(call(&mut desktop, 7, "desktop.command", proof))["operation"],
+            mutation["operation"]
+        );
+    });
+}
+
+#[test]
+fn common_api_runtime_reads_recheck_the_window_after_routing_without_replacing_receipts() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut cli = connect(socket);
+        let boot = common_hello(&mut cli)["endpoint"]["boot"].clone();
+        let origin = json!({"boot":boot});
+        let epoch = result(call(&mut cli, 2, "command.epoch", json!({"origin":origin})));
+        let queries = ["status", "agent_list"]
+            .map(|name| json!({"origin":origin,"command":{"command":name}}));
+        let expected = queries
+            .clone()
+            .map(|q| result(call(&mut cli, 3, "command.runtime", q)));
+        let mut desktop = connect(socket);
+        common_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let proof = json!({"attachment":attached["attachment"],"boot":boot});
+        assert!(result(call(&mut desktop, 4, "desktop.command", proof.clone())).is_null());
+        let requests = || {
+            queries.clone().map(|mut q| {
+                q["operation"] = operation(&epoch);
+                q
+            })
+        };
+        let admitted = requests();
+        for request in &admitted {
+            assert_eq!(
+                result(call(&mut cli, 5, "command.execute", request.clone()))["pending"],
+                true
+            );
+            let deed = result(call(&mut desktop, 6, "desktop.command", proof.clone()));
+            assert_eq!(deed["operation"], request["operation"]);
+            assert_eq!(deed["command"], request["command"]);
+        }
+        let answer = json!({"answer":"status","projects":[]});
+        let mut settle = proof;
+        settle["operation"] = admitted[0]["operation"].clone();
+        settle["answer"] = answer.clone();
+        assert_eq!(
+            result(call(&mut desktop, 7, "desktop.settle", settle)),
+            true
+        );
+        for query in &queries {
+            assert!(result(call(&mut cli, 8, "command.runtime", query.clone())).is_null());
+        }
+        result(call(&mut desktop, 9, "desktop.detach", json!({})));
+        let execute =
+            |cli: &mut BufReader<UnixStream>, request| call(cli, 10, "command.execute", request);
+        assert_eq!(result(execute(&mut cli, admitted[0].clone())), answer);
+        assert_eq!(
+            result(execute(&mut cli, admitted[1].clone())),
+            json!({"pending":true})
+        );
+        let mut conflict = admitted[1].clone();
+        conflict["command"] = queries[0]["command"].clone();
+        assert_eq!(execute(&mut cli, conflict)["error"]["code"], -32007);
+        let fresh = requests();
+        assert_eq!(
+            call(&mut cli, 11, "command.receipt", fresh[0].clone())["error"]["code"],
+            -32006
+        );
+        let detached = fresh.map(|q| execute(&mut cli, q));
+        assert_eq!(detached.map(result), expected);
+
+        drop(writer);
+        let replacement = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        common_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, replacement.generation());
+        assert_eq!(
+            execute(&mut cli, admitted[1].clone())["error"]["code"],
+            -32006
+        );
+        assert_eq!(requests().map(|q| result(execute(&mut cli, q))), expected);
+        let proof = json!({"attachment":attached["attachment"],"boot":boot});
+        assert!(result(call(&mut desktop, 12, "desktop.command", proof)).is_null());
+    });
+}
+
+#[test]
 fn common_api_only_the_original_parent_can_supply_the_review_observer_route() {
     with_server(|state, socket, _| {
         let writer = state.writer().unwrap();

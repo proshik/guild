@@ -241,6 +241,9 @@ fn serve_owned(
                     Incoming::LiveChecked(live, inspected) => {
                         owner.finish_live(peer, *live, inspected, call.expires)
                     }
+                    Incoming::TaskChecked(task, reader) => {
+                        owner.finish_task(peer, *task, reader, call.expires)
+                    }
                     _ if owner.stopping.is_some() => Decision::Hook(503),
                     Incoming::Hook(hook) => hook_reply(owner.terminals.admit_hook(hook, peer.pid)),
                     Incoming::CodexStart(witness) => {
@@ -470,9 +473,9 @@ struct LiveInput {
 }
 
 impl LiveInput {
-    fn intent(&self) -> Vec<u8> {
+    fn intent(&self, verb: &str) -> Vec<u8> {
         let fingerprint = guild_session::resume_handoff::fingerprint(&self.prompt).unwrap();
-        serde_json::to_vec(&("agent.submit", &self.target, self.epoch, fingerprint)).unwrap()
+        serde_json::to_vec(&(verb, &self.target, self.epoch, fingerprint)).unwrap()
     }
 }
 
@@ -482,9 +485,31 @@ pub(crate) struct Live {
     owner: managed_input::LiveOwner,
 }
 
-impl Live {
-    pub(crate) fn inspect(&self, until: Instant) -> Result<StartupBoundary, Failure> {
-        self.owner.inspect(until)
+use guild_terminal::terminal::continuation::ForegroundReader;
+
+pub(crate) struct WrappedTask {
+    id: rpc::RequestId,
+    input: LiveInput,
+    owner: (u32, i32),
+}
+
+pub(crate) enum InputPreparation {
+    Continuation(Box<Live>),
+    Wrapped(Box<WrappedTask>),
+}
+
+impl InputPreparation {
+    pub(crate) fn inspect(self, until: Instant) -> Incoming {
+        match self {
+            Self::Continuation(live) => {
+                let proof = live.owner.inspect(until);
+                Incoming::LiveChecked(live, proof)
+            }
+            Self::Wrapped(task) => {
+                let proof = ForegroundReader::inspect(task.owner, task.input.target.harness, until);
+                Incoming::TaskChecked(task, proof)
+            }
+        }
     }
 }
 
@@ -979,18 +1004,54 @@ impl Owner<'_> {
             {
                 return Err(managed_input::NOT_READY);
             }
-            let intent = serde_json::to_vec(&(
-                "agent.send",
-                &input.target,
-                input.epoch,
-                guild_session::resume_handoff::fingerprint(&input.prompt).unwrap(),
-            ))
-            .unwrap();
+            let intent = input.intent("agent.send");
             let receipt =
                 self.receipts
                     .lookup(attachment.writer, input.operation, &intent, Instant::now());
             if lookup || !matches!(receipt, Ok(Admission::New)) {
                 return Ok(Decision::Reply(recorded(id.clone(), receipt), false));
+            }
+            if self.overlays.covers(input.target.terminal.session) {
+                return Err(overlays::COVERED);
+            }
+            if let Ok(entry) = self.terminals.get(input.target.terminal)
+                && let Some(owner) = entry.wrapped_reader(&input.target, input.epoch)
+            {
+                return Ok(Decision::PrepareInput(InputPreparation::Wrapped(Box::new(
+                    WrappedTask {
+                        id: id.clone(),
+                        input,
+                        owner,
+                    },
+                ))));
+            }
+            Ok(self.admit_task(peer, id.clone(), input, None, expires))
+        })();
+        prepare.unwrap_or_else(|error| Decision::Reply(answer(id, Err(error)), false))
+    }
+
+    fn finish_task(
+        &mut self,
+        peer: &Peer,
+        task: WrappedTask,
+        reader: Option<ForegroundReader>,
+        expires: Instant,
+    ) -> Decision {
+        self.admit_task(peer, task.id, task.input, reader, expires)
+    }
+
+    fn admit_task(
+        &mut self,
+        peer: &Peer,
+        id: rpc::RequestId,
+        input: LiveInput,
+        reader: Option<ForegroundReader>,
+        expires: Instant,
+    ) -> Decision {
+        let admit = (|| {
+            let attachment = self.qualified(peer, input.attachment)?;
+            if self.stopping.is_some() {
+                return Err(managed_input::NOT_READY);
             }
             if self.overlays.covers(input.target.terminal.session) {
                 return Err(overlays::COVERED);
@@ -1006,7 +1067,7 @@ impl Owner<'_> {
                 Pool::Input,
                 attachment.writer,
                 input.operation,
-                &intent,
+                &input.intent("agent.send"),
                 1024,
                 Instant::now(),
             );
@@ -1015,7 +1076,13 @@ impl Owner<'_> {
             }
             let terminal = input.target.terminal;
             match self.terminals.get(terminal).and_then(|entry| {
-                entry.write_task(&input.target, &input.prompt, input.epoch, grant.clone())
+                entry.write_task(
+                    &input.target,
+                    &input.prompt,
+                    input.epoch,
+                    grant.clone(),
+                    reader,
+                )
             }) {
                 Ok((delivery, starts)) => {
                     let (reply, wait) = mpsc::sync_channel(1);
@@ -1039,7 +1106,7 @@ impl Owner<'_> {
                 )),
             }
         })();
-        prepare.unwrap_or_else(|error| Decision::Reply(answer(id, Err(error)), false))
+        admit.unwrap_or_else(|error| Decision::Reply(answer(id, Err(error)), false))
     }
 
     fn live(
@@ -1067,7 +1134,7 @@ impl Owner<'_> {
         let receipt = self.receipts.inspect(
             attachment.writer,
             input.operation,
-            &input.intent(),
+            &input.intent("agent.submit"),
             Instant::now(),
         );
         if receipt_only || !matches!(receipt, Err(ReceiptError::UnknownOutcome)) {
@@ -1081,7 +1148,11 @@ impl Owner<'_> {
             Ok(_) if self.overlays.covers(input.target.terminal.session) => {
                 reply(id, Err(overlays::COVERED))
             }
-            Ok(owner) => Decision::PrepareLive(Box::new(Live { id, input, owner })),
+            Ok(owner) => Decision::PrepareInput(InputPreparation::Continuation(Box::new(Live {
+                id,
+                input,
+                owner,
+            }))),
             Err(error) => reply(id, Err(error)),
         }
     }
@@ -1127,7 +1198,7 @@ impl Owner<'_> {
             Pool::Input,
             attachment.writer,
             input.operation,
-            &input.intent(),
+            &input.intent("agent.submit"),
             1024,
             Instant::now(),
         );

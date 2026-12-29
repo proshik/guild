@@ -518,6 +518,15 @@ fn common_api_resolves_the_original_writer_before_requiring_a_window() {
 
 #[test]
 fn common_api_task_prompt_and_observed_send_are_each_delivered_once() {
+    task_prompt_and_send(false);
+}
+
+#[test]
+fn wrapped_task_prompt_and_observed_send_are_each_delivered_once() {
+    task_prompt_and_send(true);
+}
+
+fn task_prompt_and_send(wrapped: bool) {
     with_server(|state, socket, _| {
         let writer = state.writer().unwrap();
         let mut desktop = connect(socket);
@@ -525,15 +534,33 @@ fn common_api_task_prompt_and_observed_send_are_each_delivered_once() {
             &mut desktop,
             1,
             "hello",
-            json!({"build":"fixture","generations":[1],"capabilities":["agent.runtime.v1","command.v1"]}),
+            json!({"build":"fixture","generations":[1],"capabilities":["agent.runtime.v1","command.v1","agent.launch-policy.v1"]}),
         ));
         let attached = desktop_attachment(&mut desktop, writer.generation());
         let session = Uuid::new_v4();
         let workspace = Uuid::new_v4();
-        let start = json!({"attachment":attached["attachment"],"operation":operation(&attached),
-            "command":{"name":"Claude","session":session,"program":"/bin/sh","cwd":state.path(),"geometry":[40,10],"args":["-c",r#"stty -echo; printf '%s' "$1" >> launched; printf '%s' "$GUILD_RUNTIME" > tmp; mv tmp runtime; printf '\033[?2004h\033]7501;state=working\007\033]7501;state=done\007'; while IFS= read -r line; do printf '%s' "$line" >> sent; printf '\033]7501;state=working\007\033]7501;state=blocked:kind=permission\007'; done"#]},
+        let script = r#"stty -echo; printf '%s' "$1" >> launched; printf '%s' "$GUILD_RUNTIME" > tmp; mv tmp runtime; printf '\033[?2004h\033]7501;state=working\007\033]7501;state=done\007'; while IFS= read -r line; do printf '%s' "$line" >> sent; printf '\033]7501;state=working\007\033]7501;state=blocked:kind=permission\007'; done"#;
+        let mut start = json!({"attachment":attached["attachment"],"operation":operation(&attached),
+            "command":{"name":"Claude","session":session,"program":"/bin/sh","cwd":state.path(),"geometry":[40,10],"args":["-c",script]},
             "agent":{"harness":"claude","conversation":session,"workspace":workspace,"resume":false},
             "record":{"workspace":workspace,"project":Uuid::new_v4(),"task":true,"had_turn":false},"prompt":"--literal λ $HOME"});
+        if wrapped {
+            use std::os::unix::fs::PermissionsExt as _;
+            let fixture = state.path().join("claude");
+            let script = script.replace(
+                "do printf",
+                r#"do if [ "$line" = finish ]; then exec /bin/sh -c 'printf "\033]7501;state=done\007wrapper ready\n"; while IFS= read -r line; do printf "%s" "$line" >> wrapper-input; done'; fi; printf"#,
+            );
+            std::fs::write(
+                &fixture,
+                format!("#!/bin/sh\n[ \"$1\" = -- ] && shift\n{script}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+            start["command"]["program"] = json!(fixture);
+            start["command"]["args"] = json!([]);
+            start["options"] = json!({"prefix":"/usr/bin/env"});
+        }
         let opened = result(call(&mut desktop, 3, "agent.startup", start.clone()));
         assert_eq!(
             opened,
@@ -566,13 +593,48 @@ fn common_api_task_prompt_and_observed_send_are_each_delivered_once() {
                 "written"
             );
         }
+        assert_eq!(
+            result(call(&mut desktop, 7, "agent.sent", send.clone()))["delivery"],
+            "written"
+        );
         send["operation"] = operation(&attached);
         send["epoch"] = json!(1);
-        assert!(call(&mut desktop, 7, "agent.send", send)["error"].is_object());
+        assert!(call(&mut desktop, 8, "agent.send", send.clone())["error"].is_object());
         assert_eq!(
             std::fs::read_to_string(state.path().join("sent")).unwrap(),
             "\x1b[200~next λ\x1b[201~"
         );
+        if wrapped {
+            let target = json!({"attachment":attached["attachment"],"terminal":opened["terminal"]});
+            wait_for_screen(&mut desktop, &target, "");
+            let mut manual = target.clone();
+            manual["operation"] = operation(&attached);
+            manual["bytes"] = json!("ZmluaXNoCg==");
+            assert_eq!(
+                result(call(&mut desktop, 9, "terminal.input", manual))["accepted"],
+                true
+            );
+            wait_for_screen(&mut desktop, &target, "wrapper ready");
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let status = result(call(&mut desktop, 10, "agent.status", json!({})));
+                if status["agents"][0]["status"] == "done"
+                    && status["agents"][0]["input"]["epoch"] == 2
+                {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "{status}");
+            }
+            send["operation"] = operation(&attached);
+            send["epoch"] = json!(2);
+            let response = call(&mut desktop, 11, "agent.send", send);
+            assert_eq!(
+                response["error"]["code"],
+                guild_session::server::rpc::ADMISSION_REFUSED,
+                "{response}"
+            );
+            assert!(!state.path().join("wrapper-input").exists());
+        }
     });
 }
 

@@ -452,6 +452,7 @@ struct ManagedSurface {
     shell: Arc<Mutex<super::shell_state::ShellState>>,
     leader: u32,
     foreground: i32,
+    reader: Option<super::continuation::ForegroundReader>,
 }
 
 impl ManagedSurface {
@@ -484,6 +485,7 @@ impl ManagedSurface {
             && unsafe { info.si_pid() } == 0
             && unsafe { libc::tcgetpgrp(fd) } == self.foreground
             && unsafe { libc::getsid(self.foreground) } == self.leader as i32
+            && self.reader.as_ref().is_none_or(|reader| reader.current())
             && self.ready()
     }
 }
@@ -1928,6 +1930,7 @@ impl Emulator {
         clock: &InputClock,
         expected_epoch: u64,
         owner: (u32, i32),
+        reader: Option<super::continuation::ForegroundReader>,
     ) -> Option<std::sync::mpsc::Receiver<InputDelivery>> {
         let (leader, foreground) = owner;
         let surface = ManagedSurface {
@@ -1935,6 +1938,7 @@ impl Emulator {
             shell: self.shell_state.clone(),
             leader,
             foreground,
+            reader,
         };
         if !surface.ready() || self.input_delivery_failed() {
             return None;

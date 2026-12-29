@@ -242,23 +242,19 @@ impl Terminal {
         })
     }
 
-    pub(super) fn write_task(
-        &mut self,
+    pub(super) fn wrapped_reader(&self, target: &AgentReconnect, epoch: u64) -> Option<(u32, i32)> {
+        let agent = self.agent.as_ref().filter(|agent| agent.wrapped)?;
+        self.task_reader(agent, target, epoch).ok()
+    }
+
+    fn task_reader(
+        &self,
+        agent: &Agent,
         target: &AgentReconnect,
-        prompt: &str,
         epoch: u64,
-        grant: Arc<WriteGrant>,
-    ) -> Result<(Receiver<InputDelivery>, u64), Failure> {
-        let agent = self
-            .agent
-            .as_mut()
-            .filter(|a| a.bound && matches_agent(&a.identity, target) && a.pi.is_none())
-            .ok_or(NOT_READY)?;
-        if agent.wrapped {
-            return Err((
-                rpc::ADMISSION_REFUSED,
-                "automatic send cannot verify the foreground reader of this wrapped runtime; type in its tab",
-            ));
+    ) -> Result<(u32, i32), Failure> {
+        if !(agent.bound && matches_agent(&agent.identity, target) && agent.pi.is_none()) {
+            return Err(NOT_READY);
         }
         let record = self.record.filter(|r| r.task).ok_or(NOT_READY)?;
         let status = self.emulator.status_root().and_then(|r| r.reported());
@@ -279,15 +275,28 @@ impl Terminal {
             .foreground_process()
             .filter(|pid| *pid > 0)
             .ok_or(NOT_READY)?;
+        Ok((leader, foreground))
+    }
+
+    pub(super) fn write_task(
+        &mut self,
+        target: &AgentReconnect,
+        prompt: &str,
+        epoch: u64,
+        grant: Arc<WriteGrant>,
+        reader: Option<guild_terminal::terminal::continuation::ForegroundReader>,
+    ) -> Result<(Receiver<InputDelivery>, u64), Failure> {
+        let agent = self.agent.as_ref().ok_or(NOT_READY)?;
+        let owner = self.task_reader(agent, target, epoch)?;
+        if agent.wrapped && reader.as_ref().is_none_or(|reader| reader.owner() != owner) {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "automatic send cannot verify the foreground reader of this wrapped runtime; type in its tab",
+            ));
+        }
         let rx = self
             .emulator
-            .send_managed_prompt(
-                prompt,
-                grant.clone(),
-                &agent.input,
-                epoch,
-                (leader, foreground),
-            )
+            .send_managed_prompt(prompt, grant.clone(), &agent.input, epoch, owner, reader)
             .ok_or(NOT_READY)?;
         self.managed_write = Some(grant);
         Ok((rx, agent.starts))
@@ -317,6 +326,7 @@ impl Terminal {
                 &agent.input,
                 epoch,
                 (owner.leader, owner.foreground),
+                None,
             )
             .ok_or(NOT_READY)?;
         runtime.submitted(epoch + 1, boundary);

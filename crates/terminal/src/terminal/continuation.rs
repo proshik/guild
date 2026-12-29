@@ -56,6 +56,68 @@ pub fn inspect_pinned_until(
     )
 }
 
+#[derive(PartialEq, Eq)]
+struct ReaderProcess {
+    birth: (u64, u64),
+    image: [u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize],
+}
+
+impl ReaderProcess {
+    fn capture(pid: i32) -> Option<Self> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as i32;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if read != size || info.pbi_status == libc::SZOMB || info.pbi_pgid != pid as u32 {
+            return None;
+        }
+        let mut image = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let read =
+            unsafe { libc::proc_pidpath(pid, image.as_mut_ptr().cast(), image.len() as u32) };
+        (read > 0).then_some(Self {
+            birth: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            image,
+        })
+    }
+}
+
+/// Keep the qualified foreground process, not only its reusable PID or group.
+pub struct ForegroundReader {
+    owner: (u32, i32),
+    process: Box<ReaderProcess>,
+}
+
+impl ForegroundReader {
+    pub fn inspect(
+        owner: (u32, i32),
+        kind: guild_session::HarnessKind,
+        until: std::time::Instant,
+    ) -> Option<Self> {
+        let process = ReaderProcess::capture(owner.1)?;
+        inspect_foreground_until(owner.0, owner.1, kind, until).ok()?;
+        let reader = Self {
+            owner,
+            process: Box::new(process),
+        };
+        reader.current().then_some(reader)
+    }
+
+    pub fn owner(&self) -> (u32, i32) {
+        self.owner
+    }
+
+    pub(super) fn current(&self) -> bool {
+        ReaderProcess::capture(self.owner.1).as_ref() == Some(self.process.as_ref())
+    }
+}
+
 /// Positively identify the program in the retained PTY's foreground group.
 pub fn inspect_foreground_until(
     leader: u32,

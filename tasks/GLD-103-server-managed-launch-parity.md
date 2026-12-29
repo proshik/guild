@@ -143,13 +143,23 @@ budget and the prohibition on paid checks still apply.
   executable removed the old server inventory row before returning an error.
   The revised server retains that exact exited row, then accepts a qualified
   replacement once. The neighboring stopped Claude/Codex startup cases passed.
-- One spec review completed with six findings. Automatic ordinary send for a
-  wrapped Server agent remains refused until its foreground program can be
-  proved. Stopped recovery refuses a wrapped predecessor or requested wrapper
-  rather than silently starting bare or discarding saved output when the shell
-  fails qualification. Configured OpenCode still needs its policy applied to
-  the history check. The pre-existing refusal of an explicit Direct proxy
-  route has not changed. These are gaps, not accepted parity.
+- One spec review completed with six findings. Stopped recovery refuses a
+  wrapped predecessor or requested wrapper rather than silently starting bare
+  or discarding saved output when the shell fails qualification. Configured
+  OpenCode still needs its policy applied to the history check. The
+  pre-existing refusal of an explicit Direct proxy route has not changed.
+  These are gaps, not accepted parity.
+- `wrapped_task_prompt_and_observed_send_are_each_delivered_once`: before the
+  fix the configured PTY was admitted but ordinary send refused the wrapper.
+  The server now inspects the actual foreground off its control loop and
+  rechecks the current attachment, generation, binding, epoch and foreground
+  before queueing. The writer also checks the foreground process birth and
+  executable image before its first write. The real PTY fixture observes one
+  startup prompt and one later input, including a duplicate call and receipt
+  lookup. After a manual key sequence changes the foreground to a shell, an
+  automatic send refuses even though the retained PTY still reports Done.
+  The wrapped and unwrapped fixtures passed with zsh and sh; targeted Clippy
+  passed for `guild-server` and `guild-terminal`. Pi native send is still open.
 - `session-server-preview` (`native-policy-probe`): Clippy and build passed.
   In two isolated native windows, Standalone and Experimental Server each
   started exactly one Claude stand-in with the selected model/effort and the

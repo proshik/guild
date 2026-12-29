@@ -40,6 +40,7 @@ pub(crate) enum Incoming {
         Box<crate::Live>,
         Result<crate::StartupBoundary, crate::Failure>,
     ),
+    TaskChecked(Box<crate::WrappedTask>, Option<crate::ForegroundReader>),
     Hook(crate::hooks::Hook),
     CodexStart(crate::hooks::CodexWitness),
     CodexEvent(
@@ -53,7 +54,7 @@ pub(crate) enum Incoming {
 pub(crate) enum Decision {
     Reply(Reply, bool),
     PrepareLaunch(Box<crate::PendingLaunch>),
-    PrepareLive(Box<crate::Live>),
+    PrepareInput(crate::InputPreparation),
     WaitReceipt(mpsc::Receiver<Reply>),
     Screen(RequestId, ScreenWork),
     Hook(u16),
@@ -181,12 +182,12 @@ impl Peer {
                                         };
                                         (serde_json::to_vec(&reply)?, close)
                                     }
-                                    Decision::PrepareLive(live) => {
-                                        let inspected = live.inspect(expires - Duration::from_millis(100));
+                                    Decision::PrepareInput(work) => {
+                                        let checked = work.inspect(expires - Duration::from_millis(100));
                                         if worker_stop.load(Ordering::Acquire) || Instant::now() >= expires {
                                             break;
                                         }
-                                        match dispatch(&queue, id, Incoming::LiveChecked(live, inspected), expires) {
+                                        match dispatch(&queue, id, checked, expires) {
                                             Some(Decision::Reply(reply, close)) => (serde_json::to_vec(&reply)?, close),
                                             Some(Decision::WaitReceipt(wait)) => {
                                                 let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };

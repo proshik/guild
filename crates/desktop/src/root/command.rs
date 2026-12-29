@@ -341,16 +341,25 @@ impl Root {
         if super::server::embedded(cx) {
             return Ok(());
         }
-        if !super::server::can_launch(cx, prompt.is_some())
-            || !self.settings.launch_prefixes.get(harness).trim().is_empty()
+        let configured = !self.settings.launch_prefixes.get(harness).trim().is_empty()
             || !self
                 .settings
                 .launch_arguments
                 .get(harness)
                 .trim()
-                .is_empty()
-        {
+                .is_empty();
+        if !super::server::can_launch(cx, prompt.is_some(), configured) {
             return Err(super::server::UNAVAILABLE.into());
+        }
+        if harness == guild_session::HarnessKind::Pi {
+            super::pi_managed::LaunchOptions::configured(&self.settings)?;
+        } else {
+            guild_terminal::terminal::launch_prefix::managed_program(
+                self.settings.launch_prefixes.get(harness),
+            )?;
+            let arguments = super::body::launch_arguments(&self.settings, harness);
+            shell_words::split(&arguments)
+                .map_err(|err| format!("Invalid launch arguments: {err}"))?;
         }
         if let Some(prompt) = prompt {
             guild_session::resume_handoff::validate("startup", prompt)?;

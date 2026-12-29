@@ -26,6 +26,7 @@ const HISTORY: Failure = (
 pub(crate) struct Stopped {
     pub cwd: PathBuf,
     pub leader: Option<u32>,
+    pub wrapped: bool,
 }
 
 impl Stopped {

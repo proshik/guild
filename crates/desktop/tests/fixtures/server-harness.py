@@ -112,7 +112,13 @@ if "GUILD_SERVER_ROUTE" in os.environ:
     if os.environ.get("GUILD_MANAGED_SERVER_FIXTURE"):
         (cwd / f".route-{session}").write_text(os.environ["GUILD_SERVER_ROUTE"])
 with marker.open("x") as output:
-    json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt), output)
+    witness = dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt)
+    if os.environ.get("GLD103_CAPTURE_OPTIONS") == "1":
+        witness.update(args=args, wrapper=os.environ.get("GLD103_WRAPPED"))
+        if kind == "opencode":
+            config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
+            witness.update(model=config.get("model"), share=config.get("share"))
+    json.dump(witness, output)
 print(f"GLD-012 {kind}: pid={os.getpid()} conversation={conversation}", flush=True)
 if kind == "codex" and prompt is not None:
     until = time.monotonic() + 10

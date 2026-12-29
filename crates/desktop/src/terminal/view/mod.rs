@@ -2262,7 +2262,7 @@ pub(crate) fn server_agent_args(
     record: &guild_session::SessionRecord,
     conversation: &Conversation,
     settings: &guild_session::Settings,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Option<String>), String> {
     let mut command = harness_command(
         harness,
         &record.id.to_string(),
@@ -2274,29 +2274,44 @@ pub(crate) fn server_agent_args(
         None,
         None,
     );
-    let extra = crate::root::body::launch_arguments(settings, harness);
-    let extra = shell_words::split(&extra).map_err(|err| err.to_string())?;
+    let extra = if harness == HarnessKind::Pi {
+        crate::root::pi_managed::LaunchOptions::configured(settings)?
+            .arguments_for(record.launch_selection.as_ref())
+    } else {
+        let extra = crate::root::body::launch_arguments(settings, harness);
+        shell_words::split(&extra).map_err(|err| format!("Invalid launch arguments: {err}"))?
+    };
     command
         .get_argv_mut()
         .splice(1..1, extra.into_iter().map(std::ffi::OsString::from));
     if let Some(selection) = &record.launch_selection {
-        apply_selection(&mut command, harness, selection, None)?;
-        if command.get_env("OPENCODE_CONFIG_CONTENT").is_some() {
-            return Err(
-                "Experimental server cannot preserve the OpenCode launch selection.".into(),
-            );
-        }
+        let inherited = std::env::var_os("OPENCODE_CONFIG_CONTENT");
+        apply_selection(&mut command, harness, selection, inherited.as_deref())?;
     }
-    command
+    let args = command
         .get_argv()
         .iter()
         .skip(1)
         .map(|arg| {
             arg.to_str()
                 .map(str::to_owned)
-                .ok_or_else(|| "Managed launch argument is not UTF-8.".into())
+                .ok_or_else(|| "Managed launch argument is not UTF-8.".to_owned())
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let inline = if harness == HarnessKind::OpenCode
+        && record
+            .launch_selection
+            .as_ref()
+            .is_some_and(|selection| selection.model.is_some() || selection.effort.is_some())
+    {
+        command
+            .get_env("OPENCODE_CONFIG_CONTENT")
+            .and_then(|value| value.to_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    Ok((args, inline))
 }
 
 pub(crate) fn open_server_agent(

@@ -389,6 +389,7 @@ struct Open {
     record: Option<guild_session::server::commands::Record>,
     previous: Option<AgentReconnect>,
     prompt: Option<String>,
+    options: Option<guild_session::server::client::ManagedOptions>,
 }
 
 impl Open {
@@ -430,8 +431,27 @@ impl PendingLaunch {
         let Some(stopped) = &self.stopped else {
             return Ok(None);
         };
+        let target = self.open.previous.as_ref().expect("qualified source");
+        if stopped.wrapped
+            || self
+                .open
+                .options
+                .as_ref()
+                .is_some_and(|options| !options.prefix.is_empty())
+        {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "stopped launch cannot verify the required wrapper before replacing the saved screen",
+            ));
+        }
+        if target.harness == guild_session::HarnessKind::OpenCode && self.open.options.is_some() {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "OpenCode stopped history cannot be verified with this launch policy",
+            ));
+        }
         stopped.inspect(
-            self.open.previous.as_ref().expect("qualified source"),
+            target,
             &self.open.command,
             self.open.prompt.is_some(),
             until,
@@ -610,7 +630,7 @@ impl Owner<'_> {
                 Capability::TerminalProxyV1,
             ];
             if self.hook_socket.is_some() {
-                capabilities.push(Capability::AgentRuntimeV1);
+                capabilities.extend([Capability::AgentRuntimeV1, Capability::AgentLaunchPolicyV1]);
             }
             let welcome = if request.method == "hello" {
                 match serde_json::from_value::<Hello>(request.params) {
@@ -711,6 +731,9 @@ impl Owner<'_> {
                             welcome.capabilities.contains(&Capability::TerminalProxyV1);
                         peer.agent_runtime =
                             welcome.capabilities.contains(&Capability::AgentRuntimeV1);
+                        peer.agent_launch_policy = welcome
+                            .capabilities
+                            .contains(&Capability::AgentLaunchPolicyV1);
                         json!(welcome)
                     })
                     .map_err(|_| (rpc::HANDSHAKE_REFUSED, "incompatible session server hello")),
@@ -1713,6 +1736,15 @@ impl Owner<'_> {
         if managed != open.agent.is_some() || !managed && open.command.path.is_some() {
             return reply(id, Err((-32602, "invalid managed launch parameters")));
         }
+        if open.options.is_some() && !(managed && peer.agent_launch_policy) {
+            return reply(
+                id,
+                Err((
+                    rpc::ADMISSION_REFUSED,
+                    "managed launch policy was not negotiated",
+                )),
+            );
+        }
         if let Some(agent) = &open.agent {
             if !peer.agent_runtime {
                 return reply(
@@ -1788,6 +1820,7 @@ impl Owner<'_> {
                 &open.agent,
                 &open.previous,
                 open.record,
+                &open.options,
                 fingerprint,
             ))
             .unwrap()
@@ -1798,6 +1831,7 @@ impl Owner<'_> {
                 &open.agent,
                 &open.previous,
                 open.record,
+                &open.options,
             ))
             .unwrap()
         };
@@ -1942,6 +1976,7 @@ impl Owner<'_> {
                 hook_socket: self.hook_socket.as_deref(),
                 state: self.state.path(),
                 ide_port,
+                options: open.options.as_ref(),
             },
             open.previous.as_ref().zip(stopped),
         )?;

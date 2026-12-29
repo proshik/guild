@@ -189,12 +189,13 @@ pub(crate) fn require_embedded(cx: &App) -> Result<(), crate::terminal::emulator
     }
 }
 
-pub(super) fn can_launch(cx: &App, prompted: bool) -> bool {
+pub(super) fn can_launch(cx: &App, prompted: bool, configured: bool) -> bool {
     embedded(cx)
         || cx.try_global::<Backend>().is_some_and(|b| {
             !b.draining
                 && b.worker.as_ref().is_some_and(|w| {
                     w.launches[usize::from(prompted)].load(Ordering::Acquire)
+                        && (!configured || w.launches[2].load(Ordering::Acquire))
                         && matches!(*w.status.borrow(), Connection::Running { .. })
                 })
         })
@@ -343,8 +344,22 @@ pub(crate) struct ManagedLaunch {
 }
 
 impl ManagedLaunch {
-    fn command(&self, state: &Path) -> Result<(Command, ManagedAgent), String> {
-        use guild_session::{Conversation, network::Scope, server::client::TerminalProxy};
+    fn command(
+        &self,
+        state: &Path,
+    ) -> Result<
+        (
+            Command,
+            ManagedAgent,
+            Option<guild_session::server::client::ManagedOptions>,
+        ),
+        String,
+    > {
+        use guild_session::{
+            Conversation,
+            network::Scope,
+            server::client::{ManagedOptions, TerminalProxy},
+        };
         use std::os::unix::fs::PermissionsExt as _;
 
         let harness = self
@@ -353,15 +368,9 @@ impl ManagedLaunch {
             .harness()
             .expect("managed launch has a harness");
         let resume = matches!(self.conversation, Conversation::Resume(_));
-        if !self.settings.launch_prefixes.get(harness).trim().is_empty()
-            || !self
-                .settings
-                .launch_arguments
-                .get(harness)
-                .trim()
-                .is_empty()
-        {
-            return Err("Experimental server cannot verify this custom harness launch.".into());
+        let prefix = self.settings.launch_prefixes.get(harness).trim();
+        if harness != HarnessKind::Pi {
+            guild_terminal::terminal::launch_prefix::managed_program(prefix)?;
         }
         let path = guild_session::login_path::path_or_inherited();
         let program = std::env::split_paths(&path)
@@ -395,7 +404,7 @@ impl ManagedLaunch {
             conversation: (resume || harness == HarnessKind::Claude)
                 .then(|| self.conversation.id().to_owned()),
         };
-        let mut args = crate::terminal::view::server_agent_args(
+        let (mut args, opencode_inline) = crate::terminal::view::server_agent_args(
             harness,
             &self.record,
             &self.conversation,
@@ -426,6 +435,18 @@ impl ManagedLaunch {
                 proxy,
             },
             identity,
+            (!prefix.is_empty()
+                || opencode_inline.is_some()
+                || !self
+                    .settings
+                    .launch_arguments
+                    .get(harness)
+                    .trim()
+                    .is_empty())
+            .then(|| ManagedOptions {
+                prefix: prefix.into(),
+                opencode_inline,
+            }),
         ))
     }
 }
@@ -848,7 +869,7 @@ pub(super) fn activate(window: &mut gpui::Window, cx: &mut gpui::Context<crate::
 
 struct Worker {
     commands: mpsc::Receiver<commands::Delivery>,
-    launches: Arc<[AtomicBool; 2]>,
+    launches: Arc<[AtomicBool; 3]>,
     activation: ActivationSlot,
     lifetime: EffectiveLifetime,
     notifications: NotificationGate,
@@ -891,7 +912,7 @@ impl Worker {
         let lifetime = EffectiveLifetime::default();
         let activation = ActivationSlot::default();
         let (commands, deliveries) = mpsc::sync_channel(16);
-        let launches = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let launches = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
         let worker = Actor {
             launches: launches.clone(),
             commands,
@@ -1805,7 +1826,7 @@ impl Attachment {
 
 struct Actor {
     commands: mpsc::SyncSender<commands::Delivery>,
-    launches: Arc<[AtomicBool; 2]>,
+    launches: Arc<[AtomicBool; 3]>,
     pending_commands: Vec<commands::Pending>,
     activation: ActivationSlot,
     pinned: Option<Uuid>,
@@ -1872,6 +1893,10 @@ impl Actor {
                                         Ordering::Release,
                                     );
                                 }
+                                self.launches[2].store(
+                                    connected.supports_agent_launch_policy(),
+                                    Ordering::Release,
+                                );
                                 client = Some(connected);
                                 self.heartbeat = Instant::now();
                                 diagnostic = None;
@@ -2600,7 +2625,7 @@ impl Actor {
                             );
                             return Ok(());
                         };
-                        let (command, identity) = match plan.command(self.state.path()) {
+                        let (command, identity, options) = match plan.command(self.state.path()) {
                             Ok(launch) => launch,
                             Err(reason) => {
                                 attachment.finish_startup(StartupOutcome::Refused(reason.clone()));
@@ -2616,8 +2641,14 @@ impl Actor {
                             task: plan.record.task,
                             had_turn: plan.record.had_turn,
                         };
-                        let outcome =
-                            client.launch_record(command, identity, record, plan.previous, prompt);
+                        let outcome = client.launch_record(
+                            command,
+                            identity,
+                            record,
+                            plan.previous,
+                            prompt,
+                            options,
+                        );
                         match outcome {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {
@@ -3534,28 +3565,33 @@ mod tests {
 
     #[test]
     fn isolated_managed_server_tabs_reattach_all_four_harnesses() {
-        run_managed_tabs_fixture(false, false);
+        run_managed_tabs_fixture(false, false, false);
     }
 
     #[test]
     #[ignore = "requires an isolated host with no external OpenCode holder"]
     fn isolated_server_resumes_stopped_opencode_without_other_holders() {
-        run_managed_tabs_fixture(true, false);
+        run_managed_tabs_fixture(true, false, false);
     }
 
     #[test]
     fn isolated_common_api_launch_and_guarded_send() {
-        run_managed_tabs_fixture(false, true);
+        run_managed_tabs_fixture(false, true, false);
     }
 
-    fn run_managed_tabs_fixture(resume_opencode: bool, common: bool) {
+    #[test]
+    fn isolated_managed_launch_preserves_configured_options() {
+        run_managed_tabs_fixture(false, false, true);
+    }
+
+    fn run_managed_tabs_fixture(resume_opencode: bool, common: bool, configured: bool) {
         let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
         let fixture = tempfile::Builder::new()
             .prefix("gld-ms-")
             .tempdir_in("/tmp")
             .unwrap();
         let dir = fixture.path();
-        for child in ["bin", "scripts", "home", "state", "project"] {
+        for child in ["bin", "scripts", "home", "state", "project", "zdot"] {
             std::fs::create_dir(dir.join(child)).unwrap();
         }
         std::fs::write(dir.join("project/.owned-gld-012-fixture"), []).unwrap();
@@ -3590,7 +3626,7 @@ mod tests {
                 ),
             )
             .env("SHELL", "/bin/sh")
-            .env("ZDOTDIR", dir.join("home"))
+            .env("ZDOTDIR", dir.join("zdot"))
             .env("CODEX_HOME", dir.join("home/.codex"))
             .env("CLAUDE_CONFIG_DIR", dir.join("home/.claude"))
             .env("GUILD_STATE_DIR", dir.join("state"))
@@ -3600,6 +3636,12 @@ mod tests {
             .env_remove("GUILD_HOOK_SOCKET")
             .env("GUILD_MANAGED_SERVER_FIXTURE", dir)
             .env("GUILD_COMMON_FIXTURE", if common { "1" } else { "0" })
+            .env(
+                "GLD103_CAPTURE_OPTIONS",
+                if common || configured { "1" } else { "0" },
+            )
+            .env("GLD103_EXPECT_OPTIONS", if configured { "1" } else { "0" })
+            .env("OPENCODE_CONFIG_CONTENT", r#"{"share":"disabled"}"#)
             .env(
                 "GUILD_TEST_STOPPED_OPENCODE",
                 if resume_opencode { "1" } else { "0" },
@@ -3737,9 +3779,42 @@ mod tests {
             Runs::OpenCode(SessionMode::Terminal),
             Runs::Pi(SessionMode::Terminal),
         ];
+        let configured = std::env::var("GLD103_EXPECT_OPTIONS").as_deref() == Ok("1");
         let mut starting = first.update(cx, |root, cx| {
             for runs in runs {
-                root.open_tab(project, runs, cx);
+                if configured {
+                    let harness = runs.harness().unwrap();
+                    root.settings
+                        .launch_prefixes
+                        .set(harness, "env GLD103_WRAPPED='literal λ $HOME'".into());
+                    let arguments = match harness {
+                        HarnessKind::Claude => "--model default --effort low",
+                        HarnessKind::Codex => "--model default --sandbox read-only -a never",
+                        HarnessKind::OpenCode => "",
+                        HarnessKind::Pi => "--provider fallback --model default --thinking low",
+                    };
+                    root.settings
+                        .launch_arguments
+                        .set(harness, arguments.into());
+                    root.settings.codex_sandbox = true;
+                    root.settings.codex_command_approvals = true;
+                    root.open_tab_with_selection(
+                        project,
+                        runs,
+                        None,
+                        true,
+                        Some(guild_session::harness::LaunchSelection {
+                            model: Some("fixture/selected".into()),
+                            effort: Some("high".into()),
+                        }),
+                        cx,
+                    )
+                    .unwrap();
+                    root.settings.launch_prefixes.set(harness, String::new());
+                    root.settings.launch_arguments.set(harness, String::new());
+                } else {
+                    root.open_tab(project, runs, cx);
+                }
             }
             if std::env::var("GUILD_COMMON_FIXTURE").as_deref() == Ok("1") {
                 let from = root.desk.active_workspace();
@@ -3791,6 +3866,52 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = markers(&saved);
+        if configured {
+            for (target, witness) in saved.iter().zip(&before) {
+                assert_eq!(
+                    witness["wrapper"], "literal λ $HOME",
+                    "{:?}",
+                    target.harness
+                );
+                let args: Vec<String> = serde_json::from_value(witness["args"].clone()).unwrap();
+                let option = |name| {
+                    args.windows(2)
+                        .rev()
+                        .find(|pair| pair[0] == name)
+                        .map(|pair| pair[1].as_str())
+                };
+                match target.harness {
+                    HarnessKind::Claude => {
+                        assert_eq!(option("--model"), Some("fixture/selected"));
+                        assert_eq!(option("--effort"), Some("high"));
+                    }
+                    HarnessKind::Codex => {
+                        assert_eq!(option("--model"), Some("fixture/selected"));
+                        assert_eq!(option("--sandbox"), Some("workspace-write"));
+                        assert_eq!(option("--ask-for-approval"), Some("on-request"));
+                        assert!(!args.iter().any(|arg| arg == "read-only" || arg == "never"));
+                        assert!(
+                            args.windows(2)
+                                .any(|pair| pair == ["-c", "model_reasoning_effort=\"high\""])
+                        );
+                    }
+                    HarnessKind::OpenCode => {
+                        assert_eq!(witness["model"], "fixture/selected#high");
+                        assert_eq!(witness["share"], "disabled");
+                    }
+                    HarnessKind::Pi => {
+                        assert_eq!(option("--model"), Some("fixture/selected"));
+                        assert_eq!(option("--thinking"), Some("high"));
+                        assert!(
+                            !args.iter().any(|arg| matches!(
+                                arg.as_str(),
+                                "--provider" | "default" | "low"
+                            ))
+                        );
+                    }
+                }
+            }
+        }
         if std::env::var("GUILD_COMMON_FIXTURE").as_deref() == Ok("1") {
             let caller = saved
                 .iter()
@@ -3858,6 +3979,10 @@ mod tests {
                 first.read_with(cx, |root, _| root.desk.workspaces().len()),
                 2
             );
+            first.update(cx, |root, _| {
+                root.settings.launch_arguments.claude =
+                    "--model 'cli fixture' --effort high".into();
+            });
             let started = run(
                 cx,
                 caller,
@@ -3884,6 +4009,18 @@ mod tests {
                 },
                 "task did not finish its first turn",
             );
+            let witness: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(checkout.join(".gld012-claude-startup.json")).unwrap(),
+            )
+            .unwrap();
+            let argv: Vec<String> = serde_json::from_value(witness["args"].clone()).unwrap();
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--model", "cli fixture"])
+            );
+            assert!(argv.windows(2).any(|pair| pair == ["--effort", "high"]));
+            assert_eq!(witness["prompt"], "--literal λ $HOME");
+            first.update(cx, |root, _| root.settings.launch_arguments.claude.clear());
             assert_eq!(
                 run(cx, id, &["session", "new", "--prompt", "another"], 1)["answer"],
                 "refused"
@@ -4404,6 +4541,59 @@ mod tests {
         assert_eq!(reporting_status(&mut client).notified, 4);
         let inventory = client.inventory().unwrap();
         assert_eq!(inventory.sessions.len(), 4);
+        if configured {
+            let previous = saved
+                .iter()
+                .find(|target| target.harness == HarnessKind::Claude)
+                .unwrap();
+            client.close(previous.terminal).unwrap();
+            until(
+                || {
+                    client
+                        .inventory()
+                        .unwrap()
+                        .sessions
+                        .iter()
+                        .all(|row| row.terminal != previous.terminal)
+                        .then_some(())
+                },
+                "wrapped fixture did not retire",
+            );
+            let attempted = client
+                .resume_agent(
+                    Command {
+                        name: "claude".into(),
+                        session: Some(previous.terminal.session),
+                        program: dir.join("bin/claude"),
+                        path: None,
+                        args: vec!["--resume".into(), previous.conversation.clone()],
+                        cwd: checkout.clone(),
+                        geometry: [40, 10],
+                        display: Display::default(),
+                        proxy: None,
+                    },
+                    ManagedAgent {
+                        harness: previous.harness,
+                        workspace: previous.workspace,
+                        conversation: Some(previous.conversation.clone()),
+                        resume: true,
+                    },
+                    previous.clone(),
+                )
+                .unwrap();
+            assert!(
+                attempted
+                    .outcome
+                    .is_err_and(|error| error.to_string().contains("required wrapper"))
+            );
+            assert!(!checkout.join(".gld012-claude-resumed.json").exists());
+            let inventory = client.work().unwrap();
+            client
+                .guarded_stop(inventory.boot, inventory.inventory_revision)
+                .unwrap();
+            assert!(until(|| server.0.try_wait().unwrap(), "server did not stop").success());
+            return;
+        }
         let stopped: Vec<_> = saved
             .iter()
             .filter(|target| target.harness != HarnessKind::Pi)

@@ -576,6 +576,33 @@ fn common_api_task_prompt_and_observed_send_are_each_delivered_once() {
     });
 }
 
+#[test]
+fn managed_launch_cannot_drop_unnegotiated_policy() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        managed_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let session = Uuid::new_v4();
+        let params = json!({
+            "attachment": attached["attachment"], "operation": operation(&attached),
+            "command": {"name": "Claude", "session": session, "program": "/bin/sh",
+                "cwd": state.path(), "geometry": [40, 10], "args": ["-c", "touch bypassed; read line"]},
+            "agent": {"harness": "claude", "conversation": session, "workspace": Uuid::new_v4(), "resume": false},
+            "options": {"prefix": "a-required-wrapper"}
+        });
+        let response = call(&mut desktop, 3, "agent.open", params);
+        assert_eq!(
+            response["error"]["code"],
+            guild_session::server::rpc::ADMISSION_REFUSED,
+            "{response}"
+        );
+        let list = result(call(&mut desktop, 4, "session.list", json!({})));
+        assert_eq!(list["sessions"], json!([]));
+        assert!(!state.path().join("bypassed").exists());
+    });
+}
+
 fn managed_hello(client: &mut BufReader<UnixStream>) {
     let welcome = result(call(
         client,
@@ -1057,6 +1084,19 @@ while IFS= read -r line; do printf '%s\n' "$line" >> submitted; done
         );
     }
     assert!(!cwd.join("restarts").exists());
+
+    if !startup {
+        let mut missing = request();
+        missing["command"]["program"] = json!(cwd.join("missing-executable"));
+        let failed = call(&mut desktop, 8, method, missing);
+        assert_eq!(
+            failed["error"]["message"], "terminal could not start",
+            "{failed}"
+        );
+        let retained = result(call(&mut desktop, 8, "session.list", json!({})));
+        assert_eq!(retained["sessions"][0]["terminal"], original, "{retained}");
+        assert_eq!(retained["sessions"][0]["running"], false);
+    }
 
     let mut params = request();
     write_frame(

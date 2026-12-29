@@ -136,6 +136,7 @@ pub(crate) struct Terminal {
     pub agent: Option<Agent>,
     job_cleanup: Option<CleanupReceipt>,
     pub exited: bool,
+    released_quiescent: bool,
     pub view: Option<crate::viewing::View>,
     pub display: Display,
     managed_write: Option<Arc<WriteGrant>>,
@@ -147,6 +148,7 @@ pub(crate) struct Agent {
     pub identity: ManagedAgent,
     pub bound: bool,
     pub(super) hook_nonce: Uuid,
+    wrapped: bool,
     cwd: PathBuf,
     codex: Option<CodexRuntime>,
     pub codex_startup: Option<StartupBoundary>,
@@ -252,6 +254,12 @@ impl Terminal {
             .as_mut()
             .filter(|a| a.bound && matches_agent(&a.identity, target) && a.pi.is_none())
             .ok_or(NOT_READY)?;
+        if agent.wrapped {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "automatic send cannot verify the foreground reader of this wrapped runtime; type in its tab",
+            ));
+        }
         let record = self.record.filter(|r| r.task).ok_or(NOT_READY)?;
         let status = self.emulator.status_root().and_then(|r| r.reported());
         let progress = agent.input.progress();
@@ -377,6 +385,7 @@ struct Retired {
     terminal: TerminalId,
     identity: ManagedAgent,
     cwd: PathBuf,
+    wrapped: bool,
 }
 
 fn matches_agent(identity: &ManagedAgent, target: &AgentReconnect) -> bool {
@@ -392,6 +401,7 @@ pub(crate) struct LaunchEnvironment<'a> {
     pub hook_socket: Option<&'a Path>,
     pub state: &'a Path,
     pub ide_port: Option<u16>,
+    pub options: Option<&'a guild_session::server::client::ManagedOptions>,
 }
 
 impl Terminals {
@@ -478,10 +488,15 @@ impl Terminals {
             if !entry.exited || entry.is_closing() || entry.emulator.exit_status().is_none() {
                 return Err(recovery::UNPROVEN);
             }
-            let leader = entry.emulator.recovery_leader().ok_or(recovery::UNPROVEN)?;
+            let leader = if entry.released_quiescent {
+                None
+            } else {
+                Some(entry.emulator.recovery_leader().ok_or(recovery::UNPROVEN)?)
+            };
             return Ok(Stopped {
                 cwd: agent.cwd.clone(),
-                leader: Some(leader),
+                leader,
+                wrapped: agent.wrapped,
             });
         }
         if self
@@ -499,6 +514,7 @@ impl Terminals {
             .map(|record| Stopped {
                 cwd: record.cwd.clone(),
                 leader: None,
+                wrapped: record.wrapped,
             })
             .ok_or(recovery::UNPROVEN)
     }
@@ -517,12 +533,68 @@ impl Terminals {
             hook_socket,
             state,
             ide_port,
+            options,
         } = environment;
         self.check_live_capacity()?;
         let session = command.session.unwrap_or_default();
         let pi = agent
             .as_ref()
             .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Pi);
+        let prefix = options.map_or("", |options| options.prefix.as_str());
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".into());
+        let options_refused = (
+            rpc::ADMISSION_REFUSED,
+            "configured managed launch policy could not be verified",
+        );
+        if let Some(options) = options {
+            use std::os::unix::fs::PermissionsExt as _;
+            let kind = agent.as_ref().ok_or(options_refused)?.harness;
+            if prefix.len() > 8192
+                || prefix.contains('\0')
+                || command
+                    .program
+                    .file_name()
+                    .is_none_or(|name| name != kind.program())
+                || !command
+                    .program
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                || options.opencode_inline.as_deref().is_some_and(|inline| {
+                    kind != guild_session::HarnessKind::OpenCode
+                        || inline.len() > 64 * 1024
+                        || inline.contains('\0')
+                        || !serde_json::from_str::<serde_json::Value>(inline)
+                            .is_ok_and(|value| value.is_object())
+                })
+            {
+                return Err(options_refused);
+            }
+        }
+        let pi_environment = if pi {
+            use guild_terminal::terminal::pi_options;
+            if options.is_some() {
+                pi_options::validate_arguments(&command.args).map_err(|_| {
+                    (
+                        rpc::ADMISSION_REFUSED,
+                        "invalid configured Pi launch arguments",
+                    )
+                })?;
+            }
+            pi_options::environment(prefix).map_err(|_| {
+                (
+                    rpc::ADMISSION_REFUSED,
+                    "invalid configured Pi launch environment",
+                )
+            })?
+        } else {
+            use guild_terminal::terminal::launch_prefix;
+            launch_prefix::managed_program(prefix)
+                .map_err(|reason| (rpc::ADMISSION_REFUSED, reason))?;
+            Vec::new()
+        };
         let predecessor = resume.map(|(target, _)| target.terminal);
         if let Some((target, checked)) = resume
             && self.stopped(target)? != *checked
@@ -573,6 +645,12 @@ impl Terminals {
             .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Claude);
         let codex = command.program.file_name().is_some_and(|n| n == "codex");
         let mut builder = CommandBuilder::new(command.program);
+        if let Some(inline) = options.and_then(|options| options.opencode_inline.as_deref()) {
+            builder.env("OPENCODE_CONFIG_CONTENT", inline);
+        }
+        for (key, value) in pi_environment {
+            builder.env(key, value);
+        }
         if claude {
             builder.env_remove("CLAUDE_CODE_SSE_PORT");
         }
@@ -710,16 +788,18 @@ impl Terminals {
                 builder.get_argv_mut().splice(1..1, flags);
             }
         }
-        if let Some(proxy) = command.proxy {
-            for (key, value) in proxy
-                .environment()
-                .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid terminal proxy policy"))?
-            {
-                if let Some(value) = value {
-                    builder.env(key, value);
-                } else {
-                    builder.env_remove(key);
-                }
+        let network = command
+            .proxy
+            .as_ref()
+            .map(|proxy| proxy.environment())
+            .transpose()
+            .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid terminal proxy policy"))?
+            .unwrap_or_default();
+        for (key, value) in &network {
+            if let Some(value) = value {
+                builder.env(key, value);
+            } else {
+                builder.env_remove(key);
             }
         }
         let material =
@@ -741,16 +821,11 @@ impl Terminals {
                 .emulator
                 .release_quiescent(leader)
                 .map_err(|_| recovery::UNPROVEN)?;
-            self.entries.remove(index);
-            self.board.forget(session);
-            self.revision += 1;
-            self.agent_revision += 1;
+            self.entries[index].released_quiescent = true;
         }
-        self.retired
-            .retain(|entry| entry.terminal.session != session);
         let cleanup = CleanupReceipt::default();
         self.failed_starts.push(cleanup.clone());
-        let mut emulator = Emulator::spawn_server(
+        let mut emulator = Emulator::spawn_harness_with(
             builder,
             &command.cwd,
             GridSize::new(command.geometry[0].into(), command.geometry[1].into()),
@@ -758,6 +833,16 @@ impl Terminals {
                 hostname: endpoint.machine_label.clone(),
                 cleanup: Some(cleanup),
                 ..Default::default()
+            },
+            |builder| {
+                guild_terminal::terminal::launch_prefix::wrap_managed(
+                    builder,
+                    if pi.is_some() { "" } else { prefix },
+                    &command.cwd,
+                    &shell,
+                    &network,
+                )
+                .map_err(guild_terminal::terminal::emulator::TerminalError::Pty)
             },
         )
         .map_err(|_| (rpc::ADMISSION_REFUSED, "terminal could not start"))?;
@@ -767,6 +852,13 @@ impl Terminals {
                 PiRuntime::start(&emulator, managed, launch, tracker, session)
             })
             .transpose()?;
+        // Reaping a proven predecessor preserves its screen until replacement succeeds.
+        if let Some(predecessor) = predecessor {
+            self.entries.retain(|entry| entry.id != predecessor);
+            self.board.forget(session);
+        }
+        self.retired
+            .retain(|entry| entry.terminal.session != session);
         // A successful open now owes its cleanup through the inventory entry.
         self.failed_starts.pop();
         emulator.hold_shell_material(material);
@@ -776,6 +868,7 @@ impl Terminals {
                 identity,
                 bound: false,
                 hook_nonce,
+                wrapped: pi.is_none() && !prefix.trim().is_empty(),
                 cwd: managed_cwd.expect("managed launch has a checkout"),
                 codex: None,
                 codex_startup: None,
@@ -800,6 +893,7 @@ impl Terminals {
             agent,
             job_cleanup: None,
             exited: false,
+            released_quiescent: false,
             view: None,
             display: command.display,
             managed_write: None,
@@ -863,6 +957,7 @@ impl Terminals {
             agent: None,
             job_cleanup: Some(cleanup),
             exited: false,
+            released_quiescent: false,
             view: None,
             display: Display::default(),
             managed_write: None,
@@ -1281,6 +1376,7 @@ impl Terminals {
                                     terminal: terminal.id,
                                     identity: agent.identity.clone(),
                                     cwd: agent.cwd.clone(),
+                                    wrapped: agent.wrapped,
                                 });
                             }
                             self.board.forget(terminal.id.session);
@@ -1463,6 +1559,7 @@ mod tests {
                     hook_socket: None,
                     state: cwd.path(),
                     ide_port: None,
+                    options: None,
                 },
                 None,
             )
@@ -1482,6 +1579,7 @@ mod tests {
                     hook_socket: None,
                     state: cwd.path(),
                     ide_port: None,
+                    options: None,
                 },
                 None,
             )

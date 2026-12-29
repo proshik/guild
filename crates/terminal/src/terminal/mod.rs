@@ -6,8 +6,10 @@
 pub mod continuation;
 pub mod emulator;
 pub mod failure;
+pub mod launch_prefix;
 pub mod ownership;
 pub mod pi_managed;
+pub mod pi_options;
 pub mod pi_runtime;
 pub mod pi_status;
 pub mod program_status;

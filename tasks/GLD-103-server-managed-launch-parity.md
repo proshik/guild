@@ -46,19 +46,125 @@ as in Standalone, with the same launch policy and input guards.
 
 ## Design
 
-Proposal: qualify launch settings through the trusted Desktop/server launch
-path, not caller-supplied executable authority. Re-evaluate the wrapper at
-retry or stopped continuation; a saved command or resume hint cannot
-authorize bypassing the current sandbox. Keep the low-level refusals until
-the supported higher-level path can prove the same guards.
+### Baseline at `df622c4`
+
+| Scenario | Standalone | Server |
+| --- | --- | --- |
+| Fresh GUI and Desktop command launches | `root/tabs.rs:530` leads to `root/body.rs:292` and `terminal/view/mod.rs:1899`. Codex policy flags are filtered before composing the command, explicit model/effort is applied to the launch copy, and the wrapper receives literal argv. Managed Pi accepts only its validated literal `env` prefix and native options, then uses its gate and sealed journal. | `root/server.rs:346` and `root/command.rs:335` refuse configured prefixes or arguments before the PTY. `terminal/view/mod.rs:2260` transports argv but refuses OpenCode's inline selection. `server/src/terminals.rs:613` retains the Pi gate but doesn't receive Pi's configured options. |
+| Retry after failure | `root/harness_retry.rs:180` pins the old view, record and conversation, keeps captured launch settings, refreshes the Codex permission flags and replaces the body only if launch succeeds. It explicitly refuses Pi Retry. | Retry requires the embedded backend. `view/body.rs:140` uses exit facts for the existing Retry control; server inventory projects exit separately. A retained final screen alone is not a retry permit. |
+| Manual and requested input | Terminal keyboard/IME and paste use `terminal/view/{input,platform_input}.rs`. CLI and workflow callers converge at `root/agent_submit.rs:138`; ordinary task send and strict continuation are distinct. Pi uses its native bound delivery transport, not a speculative paste. | Manual input has a server-owned screen grant. Ordinary non-Pi task send uses `server/src/terminals.rs:243`, which requires the exact bound target, eligible status and an unchanged input epoch; Pi branches to the local-only delivery helper before the remote path. Strict live continuation still uses the stronger Codex rollout/foreground proof. |
+| Reattach and final screen | The original live PTY remains in the view while its Desktop lives. | `root/server.rs:1736` attaches only an exact admitted or bound generation, including an exited final screen. Disconnect is not exit, and neither kind of reattachment authorizes a new process or replay. GLD-012 has positive all-four and stale/input/resize refusal fixtures; retain these rather than relying on screenshots alone. |
+| Explicit stopped recovery | Simple reopen and checked continuation are separate; checked continuation rechecks exact history and process ownership, and Pi restores the sealed conversation before guarded delivery. | Simple reopen keeps the exact prior server identity; it is not a history-only fallback. The checked startup path in `root/resume_handoff.rs:731` only admits closed Claude/Codex. `server/src/recovery.rs:133` probes OpenCode without a selectable wrapped launch policy and conservatively refuses other holders. No change to the server-boot authority is implied by restoring a Desktop window. |
+
+### Proposed implementation boundaries
+
+Reuse the qualified local Desktop writer and the server's launch receipt, not
+an executable or shell string supplied by a CLI caller. Share policy composition
+where the modes agree (literal arguments, selection precedence, Codex permission
+filter, Pi restrictions), while preserving server-owned hooks, the Claude IDE
+adapter, the Pi gate and launch-local CLI provenance. Finalize the wrapper only
+after argv and the owner environment have been assembled. Explicitly negotiate
+any new launch data so a peer cannot silently discard policy. Do not use an
+unwrapped harness invocation as proof of recovery for a wrapped launch.
+The configured prefix may name a function in the selected shell's startup
+files. The user approved running a Guild-owned qualification shell (2026-12-29):
+check the prefix in the initialized shell before invoking the wrapper or harness;
+a failed qualification never selects the bare harness as a fallback.
+
+The single architecture review (`codex-only`, `architecture`, one reported
+source, verification disabled) identified that an unbound failed generation
+needs its own retry proof; a transcript is not required for a qualified fresh
+retry. Keep the old screen available even if child creation fails after its
+leader is released. Compare Retry policy with the server's generation-owned
+snapshot after Desktop reattachment. For automatic send, check that the
+foreground still belongs to the bound harness, not merely to its wrapper.
+Test the configured command entry independently of menu launch.
+
+For Retry, the previous generation must stay identifiable through admission;
+keep its final screen until the replacement is proven. Pending or ambiguous
+outcomes only inspect the original receipt. A refusal leaves unrelated owners
+and the old body in place; no first prompt, draft or past submit enters a
+replacement command. Keep manual input, ordinary task send and durable
+continuation separate; a read-only attachment never gains send authority.
+
+**Retry policy (agreed 2026-12-29):** If Settings now names a different
+prefix, Server Retry refuses and retains the final screen. It does not choose
+between the captured and current prefixes. With an unchanged prefix, recheck
+executable and wrapper qualification and apply current sandbox policy before
+launch. This is a deliberate Server refusal, not an implicit unwrapped retry.
 
 ## Plan
 
-- [ ] Start with failing parity cases for options, retry, submit and each
-      kind of recovery. Inventory both gesture and programmatic callers.
-- [ ] Close the guarded launch and input gaps; verify both modes in an
-      isolated Desktop with real PTYs and harness stand-ins.
-- [ ] Record lasting rules in decisions, or state that none arose.
+Each implementation step starts with a confirmed regression, runs the affected
+neighbors and ends with a local commit. Run one architecture review before
+implementation and the configured code review after; the configured review
+budget and the prohibition on paid checks still apply.
+
+- [ ] **Launch.** Exercise the menu/selected launch and programmatic task launch
+      with real stand-ins on both backends. Assert literal argv, effective
+      Codex permission flags, inherited OpenCode inline fields, Pi model and
+      effort precedence, and one wrapper/child. Pin missing executable, malformed
+      settings, unprovable wrapper and unsupported protocol refusals before
+      spawn. Then share launch preparation and keep server ownership at spawn.
+- [ ] **Retry and recovery.** Pin failed and stale Retry in the exact original
+      pane, unchanged/changed wrapper policy, no startup prompt replay, and
+      positive and negative live reattach, read-only final screen and stopped
+      continuation cases. Retain the existing identity/quiescence/Pi seal and
+      receipt checks; only publish a replacement after qualification. Use the
+      existing visual controls; get Penpot approval first if presentation changes.
+- [ ] **Input.** Exercise native entry and paste separately from the Desktop
+      command. Pin one observed start, busy/blocked/closed/stale refusal, and an
+      interrupted send with no second input. For a wrapped runtime, inspect the
+      actual foreground program off the control loop; the same terminal ID,
+      launch, input epoch and qualified foreground must still own the first byte.
+      A shell waiting after its harness exits is not a prompt reader. Keep the
+      ordinary send path and durable continuation independent; exercise Pi's
+      exact native binding. Manual keyboard/paste is intentional input to its
+      current view, including permission answers; automated task readiness
+      gates must not disable that manual path.
+- [ ] **Verification and lasting rules.** Run the isolated Desktop scenarios and
+      `just check`, record pass/fail/unverified evidence, and add an Unreleased
+      line for restored behavior. Record any enduring changes in decision 61,
+      or state why its existing rules suffice.
+
+## Evidence
+
+- `isolated_managed_launch_preserves_configured_options`: the original code
+  refused the configured launch before starting a PTY. The revised launch
+  reached four owned stand-ins with their selected model/effort, literal
+  prefix setting and native identity. The Codex witness retained the UI's
+  sandbox and approval flags; OpenCode retained the unrelated inline field;
+  Pi filtered overridden defaults and bound through the same gate.
+- `managed_launch_cannot_drop_unnegotiated_policy`: the original server
+  started a PTY without reading the policy field. The revised server
+  refused before admission and retained an empty inventory.
+- `stopped_managed_claude_requires_the_exact_owner_and_history_without_replaying`:
+  after a verified predecessor exited, a replacement with a missing
+  executable removed the old server inventory row before returning an error.
+  The revised server retains that exact exited row, then accepts a qualified
+  replacement once. The neighboring stopped Claude/Codex startup cases passed.
+- One spec review completed with six findings. Automatic ordinary send for a
+  wrapped Server agent remains refused until its foreground program can be
+  proved. Stopped recovery refuses a wrapped predecessor or requested wrapper
+  rather than silently starting bare or discarding saved output when the shell
+  fails qualification. Configured OpenCode still needs its policy applied to
+  the history check. The pre-existing refusal of an explicit Direct proxy
+  route has not changed. These are gaps, not accepted parity.
+- `session-server-preview` (`native-policy-probe`): Clippy and build passed.
+  In two isolated native windows, Standalone and Experimental Server each
+  started exactly one Claude stand-in with the selected model/effort and the
+  same literal wrapper value. This trial did not drive Retry or keyboard input.
+- `just check`: fmt, Clippy, boundaries, Desktop library (1174 passed, 369
+  ignored) and Desktop integration (1566 passed, nine ignored) passed. The run
+  stopped at server control (62 passed, two failed, two ignored):
+  `a_hidden_job_survives_reattach_and_recovers_its_original_receipt` and
+  `stop_rechecks_a_new_job_and_saves_its_final_receipt` observed empty fixture
+  files after the files appeared. Both passed when run separately without an
+  intervening code change. The full workspace check is not green.
+- The Penpot proposal `GLD-103 — Experimental Server — failed agent Retry`
+  reuses the existing banner above the retained output. It was exported and
+  checked visually; approval is pending. No Retry presentation changes have
+  been made, and the remaining acceptance boxes stay open.
 
 ## Checks
 

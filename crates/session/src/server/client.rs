@@ -183,6 +183,16 @@ pub struct AgentReceipt {
     agent: ManagedAgent,
     previous: Option<AgentReconnect>,
     prompt: Option<String>,
+    options: Option<ManagedOptions>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedOptions {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_inline: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -384,6 +394,8 @@ pub enum Error {
     PasteUnsupported,
     #[error("this session server does not support the configured terminal proxy")]
     ProxyUnsupported,
+    #[error("this session server does not support the configured managed launch policy")]
+    AgentLaunchPolicyUnsupported,
     #[error("this session server does not support managed runtime admission")]
     AgentOpenUnsupported,
     #[error("this session server does not support managed runtime reconnection")]
@@ -406,6 +418,7 @@ impl Error {
                 | Self::PasteUnsupported
                 | Self::ProxyUnsupported
                 | Self::AgentOpenUnsupported
+                | Self::AgentLaunchPolicyUnsupported
                 | Self::AgentReconnectUnsupported
                 | Self::JobsUnsupported
                 | Self::OverlaysUnsupported
@@ -438,6 +451,7 @@ pub struct Client {
     lifecycle: bool,
     commands: bool,
     agent_open: bool,
+    agent_launch_policy: bool,
     agent_startup: bool,
     overlays: bool,
     jobs: bool,
@@ -509,6 +523,7 @@ impl Client {
                     Capability::TerminalPastePartsV1,
                     Capability::TerminalProxyV1,
                     Capability::AgentRuntimeV1,
+                    Capability::AgentLaunchPolicyV1,
                     Capability::CommandV1,
                     Capability::LifecycleV1,
                 ],
@@ -571,6 +586,9 @@ impl Client {
                 && ["desktop.command", "desktop.settle"]
                     .iter()
                     .all(|method| welcome.methods.iter().any(|m| m == method)),
+            agent_launch_policy: welcome
+                .capabilities
+                .contains(&Capability::AgentLaunchPolicyV1),
             agent_open: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && ["agent.open", "agent.receipt"]
                     .iter()
@@ -869,6 +887,9 @@ impl Client {
         Ok(list)
     }
 
+    pub fn supports_agent_launch_policy(&self) -> bool {
+        self.agent_launch_policy
+    }
     pub fn launch_commands(&self, prompted: bool) -> bool {
         self.commands && self.agent_open && (!prompted || self.agent_startup)
     }
@@ -1073,6 +1094,7 @@ impl Client {
         record: Record,
         previous: Option<AgentReconnect>,
         prompt: Option<String>,
+        options: Option<ManagedOptions>,
     ) -> Result<AgentOpen, Error> {
         if previous
             .as_ref()
@@ -1086,6 +1108,7 @@ impl Client {
             previous,
             prompt,
             self.commands.then_some(record),
+            options,
         )
     }
 
@@ -1094,7 +1117,7 @@ impl Client {
         command: Command,
         agent: ManagedAgent,
     ) -> Result<AgentOpen, Error> {
-        self.open_managed_agent(command, agent, None, None, None)
+        self.open_managed_agent(command, agent, None, None, None, None)
     }
 
     pub fn resume_agent(
@@ -1106,7 +1129,7 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous), None, None)
+        self.open_managed_agent(command, agent, Some(previous), None, None, None)
     }
 
     pub fn resume_agent_with_prompt(
@@ -1119,7 +1142,7 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous), Some(prompt), None)
+        self.open_managed_agent(command, agent, Some(previous), Some(prompt), None, None)
     }
 
     fn open_managed_agent(
@@ -1129,7 +1152,11 @@ impl Client {
         previous: Option<AgentReconnect>,
         prompt: Option<String>,
         record: Option<Record>,
+        options: Option<ManagedOptions>,
     ) -> Result<AgentOpen, Error> {
+        if options.is_some() && !self.agent_launch_policy {
+            return Err(Error::AgentLaunchPolicyUnsupported);
+        }
         if !self.agent_open || prompt.is_some() && !self.agent_startup {
             return Err(Error::AgentOpenUnsupported);
         }
@@ -1144,6 +1171,7 @@ impl Client {
             agent,
             previous,
             prompt,
+            options,
         };
         let method = if receipt.prompt.is_some() {
             "agent.startup"
@@ -1177,7 +1205,7 @@ impl Client {
             method,
             json!({"attachment": self.attached.attachment, "operation": receipt.operation,
                 "command": receipt.command, "record":receipt.record,"agent": receipt.agent, "previous": receipt.previous,
-                "prompt": receipt.prompt}),
+                "prompt": receipt.prompt, "options": receipt.options}),
             None,
         )?;
         if receipt.command.session != Some(opened.terminal.session)
@@ -1646,6 +1674,7 @@ mod tests {
             lifecycle: false,
             commands: false,
             agent_open: false,
+            agent_launch_policy: false,
             agent_startup: false,
             overlays: false,
             jobs: false,

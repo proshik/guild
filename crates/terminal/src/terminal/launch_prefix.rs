@@ -11,12 +11,58 @@ fn wrap(
 ) -> anyhow::Result<CommandBuilder> {
     wrap_policy(command, prefix, cwd, shell, &Vec::new())
 }
-pub(super) fn wrap_policy(
+pub fn wrap_policy(
+    command: CommandBuilder,
+    prefix: &str,
+    cwd: &Path,
+    shell: &str,
+    network: &guild_session::network::Environment,
+) -> anyhow::Result<CommandBuilder> {
+    wrap_command(command, prefix, cwd, shell, network, None)
+}
+
+pub fn managed_program(prefix: &str) -> Result<Option<String>, &'static str> {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    let invalid = "Launch prefix must begin with a verifiable command.";
+    let words = shell_words::split(prefix).map_err(|_| invalid)?;
+    let program = words.first().ok_or(invalid)?;
+    if program.starts_with('-')
+        || !prefix.starts_with(program)
+        || !program
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
+        || prefix[program.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_ascii_whitespace())
+        || matches!(program.as_str(), "exec" | "eval" | "command" | "builtin")
+    {
+        return Err(invalid);
+    }
+    Ok(Some(program.clone()))
+}
+
+pub fn wrap_managed(
+    command: CommandBuilder,
+    prefix: &str,
+    cwd: &Path,
+    shell: &str,
+    network: &guild_session::network::Environment,
+) -> anyhow::Result<CommandBuilder> {
+    let program = managed_program(prefix).map_err(anyhow::Error::msg)?;
+    wrap_command(command, prefix, cwd, shell, network, program.as_deref())
+}
+
+fn wrap_command(
     mut command: CommandBuilder,
     prefix: &str,
     cwd: &Path,
     shell: &str,
     network: &guild_session::network::Environment,
+    managed_program: Option<&str>,
 ) -> anyhow::Result<CommandBuilder> {
     if prefix.trim().is_empty() {
         return Ok(command);
@@ -81,8 +127,11 @@ pub(super) fn wrap_policy(
     } else {
         r#"case "$1" in */*) ;; *) unset -f "$1";; esac;"#
     };
+    let qualify = managed_program.map_or_else(String::new, |program| {
+        format!("if ! command -v '{program}' >/dev/null 2>&1; then printf '%s\\n' 'Guild: launch prefix executable or function is unavailable' >&2; exit 127; fi;")
+    });
     let script = format!(
-        "{restore}\n{resolve}\n{remove_function}\n{prefix} \"$@\"\nguild_prefix_status=$?; if [ \"$guild_prefix_status\" -ne 0 ]; then printf 'Guild: wrapped command exited with status %s\\n' \"$guild_prefix_status\" >&2; fi; exit \"$guild_prefix_status\""
+        "{restore}\n{resolve}\n{remove_function}\n{qualify}\n{prefix} \"$@\"\nguild_prefix_status=$?; if [ \"$guild_prefix_status\" -ne 0 ]; then printf 'Guild: wrapped command exited with status %s\\n' \"$guild_prefix_status\" >&2; fi; exit \"$guild_prefix_status\""
     );
     let original = command.get_argv().clone();
     let mut argv = vec![
@@ -523,7 +572,7 @@ mod tests {
 
     #[test]
     fn wrapped_child_is_owned_and_close_stops_it_without_touching_foreign_process() {
-        use crate::terminal::{emulator::GridSize, launch::DesktopLaunch};
+        use crate::terminal::emulator::{Emulator, GridSize, Launch, TerminalError};
         let fixture = tempfile::tempdir().unwrap();
         let dir = fixture.path();
         let pid_file = dir.join("pid");
@@ -534,9 +583,16 @@ mod tests {
         command.env("ZDOTDIR", dir);
         command.env("SHELL", "/bin/zsh");
         command.env("PID_FILE", &pid_file);
-        let mut emulator = DesktopLaunch::new()
-            .harness(command, dir, GridSize::new(80, 24), "dp", &Vec::new())
-            .unwrap();
+        let mut emulator = Emulator::spawn_harness_with(
+            command,
+            dir,
+            GridSize::new(80, 24),
+            Launch::default(),
+            |command| {
+                wrap_policy(command, "dp", dir, "/bin/zsh", &Vec::new()).map_err(TerminalError::Pty)
+            },
+        )
+        .unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !pid_file.exists() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -600,7 +656,12 @@ mod network_tests {
                     for key in PROXY_KEYS {
                         command.env(key, "old");
                     }
-                    crate::network::apply_pty_environment(&mut command, &environment);
+                    for (key, value) in &environment {
+                        match value {
+                            Some(value) => command.env(key, value),
+                            None => command.env_remove(key),
+                        }
+                    }
                     let wrapped =
                         wrap_policy(command, prefix, dir.path(), "/bin/zsh", &environment).unwrap();
                     let mut child = std::process::Command::new(&wrapped.get_argv()[0]);

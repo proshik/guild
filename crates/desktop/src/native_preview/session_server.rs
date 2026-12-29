@@ -46,6 +46,14 @@ pub fn run(from_menu: bool) -> anyhow::Result<()> {
             "API trial requires a private directory and all four stand-ins"
         );
     }
+    let launch_settings = if commands {
+        Some(
+            guild_session::Store::<guild_session::Settings>::new(state.join("settings.json"))
+                .load()?,
+        )
+    } else {
+        None
+    };
     let survey = state.join("survey").is_file();
     if !commands && !survey && !from_menu {
         let writer = StateDirectory::open(&state)?.writer()?;
@@ -108,7 +116,9 @@ pub fn run(from_menu: bool) -> anyhow::Result<()> {
                     crate::menu::install(crate::i18n::Ui(root.settings.language), &[], cx);
                 }
                 root.settings.copy_on_select = false;
-                if commands {
+                if let Some(settings) = launch_settings.as_ref() {
+                    root.settings.launch_prefixes = settings.launch_prefixes.clone();
+                    root.settings.launch_arguments = settings.launch_arguments.clone();
                     root.settings.development_workflows = true;
                     root.attach_test_hooks(&state.join("trial-hooks"));
                     root.resolve_project_identity(project, false, cx);

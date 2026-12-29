@@ -77,8 +77,10 @@ impl DesktopLaunch {
         CoreEmulator::spawn_harness_with(command, cwd, size, self.options(), |command| {
             let shell =
                 super::shell::program(command.get_env("SHELL").and_then(OsStr::to_str)).to_owned();
-            super::launch_prefix::wrap_policy(command, prefix, cwd, &shell, network)
-                .map_err(TerminalError::Pty)
+            guild_terminal::terminal::launch_prefix::wrap_policy(
+                command, prefix, cwd, &shell, network,
+            )
+            .map_err(TerminalError::Pty)
         })
         .map(Emulator)
     }

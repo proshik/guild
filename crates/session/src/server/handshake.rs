@@ -35,6 +35,9 @@ pub enum Capability {
     /// Server-owned managed harness launch and identity.
     #[serde(rename = "agent.runtime.v1")]
     AgentRuntimeV1,
+    /// Managed launch accepts the qualified Desktop's configured policy.
+    #[serde(rename = "agent.launch-policy.v1")]
+    AgentLaunchPolicyV1,
     /// Resumable runtime inventory and agent changes.
     #[serde(rename = "session.lifecycle.v1")]
     LifecycleV1,

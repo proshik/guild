@@ -916,6 +916,12 @@ here; the comment beside the citation carries the rule it names.
       changed intent conflicts. If the writer is lost without proof, the boot
       changes or the receipt expires, report unknown, never redispatch. Keep
       the existing durable job, continuation and workflow keys and rules.
+    - A configured managed launch comes from the qualified Desktop writer.
+      Negotiate launch policy before sending it; an older owner cannot run a
+      reduced command by ignoring the policy. The server assembles its own
+      hook, input and process ownership before invoking a configured wrapper.
+      Reaping a positively stopped leader does not retire its final screen;
+      remove that generation only after replacement admission succeeds.
     - A lifecycle subscription starts with inventory and agent state at one
       boot and sequence. Resume in order from the last complete cursor, or
       replace it with a fresh snapshot on a gap or boot change. Retain bounded

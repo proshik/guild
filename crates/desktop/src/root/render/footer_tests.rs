@@ -832,6 +832,16 @@ fn fixed_workspace_creation_dispatch(cx: &mut TestAppContext) {
 fn workspace_controls_fixture(cx: &mut TestAppContext, scenario: &str) {
     assert_eq!(std::env::var("GUILD_FOOTER_TEST").as_deref(), Ok("1"));
     let project_dir = tempfile::tempdir().unwrap();
+    // Root can reread HEAD between frames, even with isolated rendering.
+    let project_branch = match scenario {
+        "glyph" => Some("fixture"),
+        // git::branch displays only the last path component. Keep the whole long label.
+        "single-row" => Some("feature-long-current-branch-for-minimum"),
+        _ => None,
+    };
+    if let Some(branch) = project_branch {
+        crate::git::run(project_dir.path(), &["init", "-q", "-b", branch]).expect("git init");
+    }
     let mut root = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         crate::editor::init(cx);
@@ -867,8 +877,10 @@ fn workspace_controls_fixture(cx: &mut TestAppContext, scenario: &str) {
             let mut r = Root::from_state(restored, desk, cx);
             r.isolated_render = true;
             r.active_project = Some(project);
-            r.branch = Some("fixture".into());
-            r.branch_read = Some(std::time::Instant::now());
+            if project_branch.is_none() {
+                r.branch = Some("fixture".into());
+                r.branch_read = Some(std::time::Instant::now());
+            }
             r.column_peeking = scenario == "peek";
             if scenario == "glyph" {
                 // One agent, so the footer has its sessions control: with
@@ -914,6 +926,10 @@ fn workspace_controls_fixture(cx: &mut TestAppContext, scenario: &str) {
         .map(|id| &*Box::leak(format!("workspace-switch-{id}").into_boxed_str()))
         .collect();
     let inset = cx.update(|_, cx| root.read(cx).rem_px(crate::theme::space::WORK_INSET));
+    let required = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{scenario}: missing {selector}"))
+    };
     match scenario {
         "measurements" => {
             for right in [true, false] {
@@ -1094,24 +1110,23 @@ fn workspace_controls_fixture(cx: &mut TestAppContext, scenario: &str) {
                         root.update(cx, |r, cx| {
                             r.settings.ui_font_size = font;
                             r.settings.column_width = crate::column::narrowest(font);
-                            r.branch = Some("feature/long-current-branch-for-minimum".into());
                             cx.notify();
                         })
                     });
                     let least = crate::frame::minimum(font, 0., 0.);
                     cx.simulate_resize(gpui::size(least.width + px(extra), least.height));
                     cx.run_until_parked();
-                    let update = cx.debug_bounds("update-branch").unwrap();
+                    let update = required(cx, "update-branch");
                     cx.simulate_mouse_move(
                         update.center(),
                         gpui::MouseButton::Left,
                         Default::default(),
                     );
                     cx.run_until_parked();
-                    let footer = cx.debug_bounds("window-footer-bar").unwrap();
-                    let tools = cx.debug_bounds("footer-centered-tools").unwrap();
-                    let branch = cx.debug_bounds("branch-button").unwrap();
-                    let explorer = cx.debug_bounds("footer-tool-Explorer").unwrap();
+                    let footer = required(cx, "window-footer-bar");
+                    let tools = required(cx, "footer-centered-tools");
+                    let branch = required(cx, "branch-button");
+                    let explorer = required(cx, "footer-tool-Explorer");
                     assert!(
                         branch.bottom() < footer.top() && tools.top() >= footer.top(),
                         "branch is in the header, tools retain one footer row"
@@ -1131,7 +1146,7 @@ fn workspace_controls_fixture(cx: &mut TestAppContext, scenario: &str) {
                     {
                         let selector: &'static str =
                             Box::leak(format!("footer-tool-{tool:?}").into_boxed_str());
-                        let bounds = cx.debug_bounds(selector).unwrap();
+                        let bounds = required(cx, selector);
                         if let Some(right) = previous {
                             assert!(bounds.left() >= right, "footer icons never overlap");
                         }
@@ -1196,11 +1211,11 @@ fn workspace_controls_fixture(cx: &mut TestAppContext, scenario: &str) {
                                 })
                             });
                             cx.run_until_parked();
-                            let toggle = cx.debug_bounds("column-button").unwrap();
-                            let back = cx.debug_bounds("go-back").unwrap();
-                            let forward = cx.debug_bounds("go-forward").unwrap();
-                            let branch = cx.debug_bounds("branch-button").unwrap();
-                            let update = cx.debug_bounds("update-branch").unwrap();
+                            let toggle = required(cx, "column-button");
+                            let back = required(cx, "go-back");
+                            let forward = required(cx, "go-forward");
+                            let branch = required(cx, "branch-button");
+                            let update = required(cx, "update-branch");
                             assert!(
                                 toggle.right() <= back.left() && back.right() <= forward.left()
                             );
@@ -1247,16 +1262,14 @@ fn workspace_controls_fixture(cx: &mut TestAppContext, scenario: &str) {
                                     })
                                 });
                                 cx.run_until_parked();
-                                let mode = cx
-                                    .debug_bounds("column-mode")
-                                    .expect("shown while it peeks");
+                                let mode = required(cx, "column-mode");
                                 let edge = crate::column::width(saved, font);
                                 assert!(
                                     (f32::from(mode.right()) - (edge - between)).abs() < 0.6,
                                     "UI{font} peeking column {edge}: the mode button {mode:?} in its corner"
                                 );
                                 assert!(forward.right() <= mode.left());
-                                let over = cx.debug_bounds("branch-button").unwrap();
+                                let over = required(cx, "branch-button");
                                 assert!(
                                     over.left() >= mode.right(),
                                     "the branch clears the overlay's button"
@@ -1285,10 +1298,7 @@ fn workspace_controls_fixture(cx: &mut TestAppContext, scenario: &str) {
                                 );
                             }
                             assert!(branch.right() <= update.left());
-                            assert!(
-                                update.right()
-                                    <= cx.debug_bounds("titlebar-open-in").unwrap().left()
-                            );
+                            assert!(update.right() <= required(cx, "titlebar-open-in").left());
                         }
                     }
                 }

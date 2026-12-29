@@ -3,6 +3,70 @@ use super::*;
 use gpui::{AppContext, Entity, TestAppContext};
 use guild_session::{Desk, Runs, Seat, SessionMode, SessionRecord};
 
+#[test]
+fn column_names_and_metadata_read_on_the_actual_row_fill() {
+    use guild_session::settings::{Customization, Tint};
+    let palettes = theme::Theme::all().into_iter().flat_map(|base| {
+        std::iter::once(base).chain(theme::PRESETS.iter().map(move |&(_, color)| {
+            let tint = Some(Tint {
+                color,
+                intensity: 100,
+            });
+            theme::Theme::customized(
+                base.kind,
+                &Customization {
+                    background: tint,
+                    accent: tint,
+                    ..Default::default()
+                },
+            )
+        }))
+    });
+    for palette in palettes {
+        let t = palette.text;
+        let ground = if palette.kind.is_light() {
+            palette.surface.backdrop
+        } else {
+            palette.surface.panel
+        };
+        let panel = rgb(ground);
+        let chosen = theme::column_selected(palette);
+        assert_eq!(
+            chosen,
+            panel.blend(rgb(palette.accent.patina).opacity(0.05))
+        );
+        let lit = theme::column_hover(palette);
+        assert_eq!(lit, theme::control_hover(palette, ground));
+        let selected_meta = t.secondary;
+        let hover = if palette.kind.is_light() {
+            t.secondary
+        } else {
+            t.primary
+        };
+        for (selected, hovered, fill, name, meta) in [
+            (false, false, panel, t.secondary, t.tertiary),
+            (true, false, chosen, t.primary, selected_meta),
+            (true, true, chosen, t.primary, selected_meta),
+            (false, true, lit, hover, hover),
+        ] {
+            let ink = row_ink(palette, selected, hovered);
+            let ground = [fill.r, fill.g, fill.b]
+                .into_iter()
+                .fold(0, |acc, channel| {
+                    (acc << 8) | (channel * 255.).round() as u32
+                });
+            for color in [ink.name, ink.secondary, ink.meta] {
+                let ratio = theme::contrast(color, ground);
+                assert!(
+                    ratio >= theme::LEGIBLE,
+                    "{color:06x} on {ground:06x}: {ratio}"
+                );
+            }
+            assert_eq!((ink.name, ink.meta), (name, meta));
+        }
+    }
+}
+
 struct ActivityRow {
     root: Entity<Root>,
     row: Row,

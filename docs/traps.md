@@ -1368,6 +1368,8 @@ failure after successful folder removal must remain an explicit partial failure.
 
 - **A cursor tooltip can miss the only move that reveals its control.** Worktree actions are hidden until their row's group-hover frame. GPUI's ordinary `.tooltip` schedules only from MouseMove, so one move directly onto a hidden action followed by a stationary pointer shows no hint. Extra jiggle masked it in prior fixture checks. Worktree controls use Kit's public TooltipOverlay with prepaint-measured bounds and on-hover entry, preserving the upstream timer/positioner. Test one first move, advance the clock without another move, then switch adjacent controls and leave; test through the cached column.
 
+- **Moving a hovered row between lists can skip its leave event.** Pinning and unpinning move a worktree between scroll containers. The same row key in the new parent does not clear the old hover: actions can replace the diff counts even after the pointer leaves the column. Release the row hover and tooltip owner on the pin gesture; test a move straight out of the column, not over another row.
+
 - **Group-hover paint refinements do not reserve layout width.** Worktree actions that changed width/display through `group_hover` still shared the branch label's allocation; toggling display also hit GPUI's prepaint/paint ordering assertion. Row composition now records transient row hover in Root and notifies the cached column, rebuilding actual flex siblings and replacing diff counts. Assert label/action/count bounds through real pointer entry at the narrowest sidebar width; visible glyphs alone do not establish reflow.
 ### Terminal margins must affect the grid, not just the first painted row
 

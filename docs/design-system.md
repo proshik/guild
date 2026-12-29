@@ -352,7 +352,7 @@ ends before the footer, and follows the same boundary in the folded peek.
 
 Since M12.6, in every palette, **the work is a card on the window's colour**, a layout measured on 2026-09-16.
 
-- **The window's colour.** The title strip, the column, the status bar and the ground between the cards are `surface.panel`.
+- **The window's colour.** The title strip, status bar and ground between cards are `surface.panel`. Navigation uses `surface.panel` in Dark and `surface.backdrop` in Light. Only in Light, the left edge and left arcs of each card touching pinned navigation use `text.gutter` instead of `surface.divider`. The 1-point stroke and 14-point radius stay the same. The focused area of a split keeps its focus outline.
 - **The top card, one per area — M12.8, 2026-09-29.** The same card, once for each of a seat's areas, the areas 6 apart on `surface.panel` — the gap is the border between them, and its grip over it draws nothing, at rest or under the hand: the resize cursor is the only sign, and a double click puts the split back at a half (6.36). **The side docks are no longer inside it**: each is a card of its own in the bottom dock's shape, 6 from the nearest area, so a window with no split at all is one area card with a dock card at either side — a change a person sees without dividing anything. ~~The top card holds the side docks, the tab strip and what a tab shows.~~ It holds the tab strip and what a tab shows (2026-09-29; before M12.8 it held the side docks too). The rest of this bullet describes the card as it was measured.
 - **The top card, as measured.** It holds the tab strip and what a tab shows. It is `surface.app` with a 1 border in `divider` and a radius of 14, and it touches the column on its left. It is inset 6 from the window's right. It ends 6 above the status bar, and 6 above the bottom dock's card — **every gap between the window's black areas is one width**, across as down (2026-09-18; it was 10 between the cards until the person asked for them all alike and the thinner).
 - **A card draws its corners and its border over what it holds — M8.13.** GPUI clips a child to the card's *rectangle*, not to its rounded shape, so a child that grounds itself to the edge — a file, a terminal's cells, a diff's rows — painted the corner square, three times in one day. The card's border and a band of the window's colour outside the arc are drawn last, over everything, by `view::panels::card_corners`; the card keeps a point of padding where its border was. Checked on all eight corners of both cards.
@@ -362,7 +362,7 @@ Since M12.6, in every palette, **the work is a card on the window's colour**, a 
 - **The status bar runs under both cards**, 28 high: its buttons (22) sit on its foot, 6 above the window's edge and 6 below the card above, and 6 in from the side — so the corner's button is as far from the bottom as from the side and centred between the card and the edge.
 - **The column's two gestures live on its head**, before the button that hides it: *Open…* and *New Worktree…*, 20 square at radius 6, 2 apart. In the column's foot they floated above the bottom dock's card, and in the status bar they were far from the list they act on — the person moved them twice.
 - **Thin gaps, by the person's word** (2026-09-16). The layout it was measured from stands its card 14 from the right and leaves 46 under it; the person found the strips between the areas ate the work, so every gap here is 6.
-- **No hairline.** Nothing between the title strip, the column and the cards is a hairline: the step from `surface.panel` to `surface.app` is the separation. A dock's grip draws nothing at rest and **nothing under the hand either** — the resize cursor is the only sign, on every handle that sizes something (2026-09-18; it lit `accent.patina` until the person asked for the cursor alone). This retires rule 2's hairline between the window's areas (M12.4); inside a card, a side dock still meets the work at a hairline.
+- **No extra hairline.** The adjacent card owns the boundary with pinned navigation; no second stroke belongs to the column or its grip. A dock's grip draws nothing at rest and **nothing under the hand either** — the resize cursor is the only sign, on every handle that sizes something (2026-09-18; it lit `accent.patina` until the person asked for the cursor alone). This retires rule 2's hairline between the window's areas (M12.4); inside a card, a side dock still meets the work at a hairline.
 
 | Measure | Value |
 |---|---|
@@ -1043,26 +1043,53 @@ Changes panel already use for a git that will not run.
 
 **M12.** Down the left of the window, from under the title bar to the status bar — beside the docks and the bottom one, because it is where a person changes *what* they are working on rather than *how* they are looking at it. It replaces the row of projects M5.1 put under the title bar: a row was right while a project was a directory and there were three of them, and a project is a repository with several worktrees now.
 
-**232 wide by default**, `surface.panel` — what every panel of the window is drawn on. **Its right border is dragged**, between 180 and 420: nine taken and nothing drawn — the resize cursor says it — and a double click puts the 232 back — the panels' own grip since section 6.11, and the width is the window's setting rather than a project's. Below 180 a worktree's row is its own name cut short, which is what the column is for; above 420 it is taking room from the work it exists to reach. **`surface.inset` was written here first and fails in the window**: it is `#0b0b0d` against the canvas's `#0d0d0f`, two parts in each channel, which is no separation at all — seen on the screen rather than reasoned about. **Hidden, it takes nothing at all** — and the pointer within 6 points of the window's left edge brings it back, drawn **over** the work with a 1-point `surface.divider` down its right side, until the pointer leaves its width. The head retains workspace identity; it has no hide/pin button. The title-bar toggle pins a peeking column and folds a pinned one. **A folded rail of 48 was written here first and was taken out in M12's task 10**: it kept each project's initial on a tile with a dot per worktree, and the person's answer was that a column folded to a strip is still a side panel. Who is waiting survives it — section 6.5's dot is in the status bar and on the Dock icon since M5.10, which is where a person who has hidden the column is already looking.
+**232 wide by default**, `surface.backdrop` in Light and `surface.panel` in Dark. **Its right border is dragged**, from the title-bar minimum (at least 180, 202 at UI13) to 420: nine taken and nothing drawn — the resize cursor says it — and a double click puts the 232 back — the panels' own grip since section 6.11, and the width is the window's setting rather than a project's. Below 180 a worktree's row is its own name cut short, which is what the column is for; above 420 it is taking room from the work it exists to reach. **`surface.inset` was written here first and fails in the window**: it is `#0b0b0d` against the canvas's `#0d0d0f`, two parts in each channel, which is no separation at all — seen on the screen rather than reasoned about. **Hidden, it takes nothing at all** — and the pointer within 6 points of the window's left edge brings it back, drawn **over** the work with a 1-point right edge (`text.gutter` in Light, `surface.divider` in Dark), until the pointer leaves its width. The head retains workspace identity; it has no hide/pin button. The title-bar toggle pins a peeking column and folds a pinned one. **A folded rail of 48 was written here first and was taken out in M12's task 10**: it kept each project's initial on a tile with a dot per worktree, and the person's answer was that a column folded to a strip is still a side panel. Who is waiting survives it — section 6.5's dot is in the status bar and on the Dock icon since M5.10, which is where a person who has hidden the column is already looking.
 
 **Drawn this way since M12.4** — the person chose it, and the numbers are the approved mockup's. The column is called **Workspaces** in the interface; inside the code it is still `column`.
 
-**The head** retains the 30-high workspace identity and the 24-high *Projects*
-line, with no Open, Get from Version Control or hide/pin buttons. **The list** is
-inset 6 from the column's edges, with 12 points between projects and no line.
+**The head** is one 30-point row in Projects, Projects & Groups and Sessions.
+The workspace dot or icon occupies an 18-point slot centered at x=19; the name
+starts at x=36 in `body` 13 semibold and truncates before the action. Double-click
+it to rename. Sort or filter sits over the project `+` (x=207 at width 232).
+An active filter uses primary ink. In Light these buttons hover on the same
+neutral fill as the list. Dropping a project or group on the head inserts it
+before the first ordinary item; the insertion line stays below any pins.
 
-**A project's row** is 28 high, padded 10: a **tile** 18 square at radius 5 holding the repository's first letter in capitals at 10, bold, in `surface.app`, on one of `accent.brass`, `accent.patina`, `accent.violet`, `accent.rust` and `accent.green` — the repository's own, chosen by FNV-1a of its name so it is the same every time; 8 after it the name at `body` 13 in `text.primary`; at the right the `⋯` and the `+`. **The group's own dot is gone**: every row under it wears its own.
+**The list** is inset 6 from the column's edges, with 12 points between projects.
+Top-level tiles and group icons align with the workspace mark, names with the
+workspace name. Group members indent 12 and ordinary worktrees another 8 from
+their project's left edge. Only a nonempty Pinned section adds a label, then
+the pinned rows, 4 points of space and a 1-point divider before the list.
+
+**Sessions.** Each 24-point fold heading, including *Settled*, sets its name and
+count at `ui` 12.5 semibold (600) in `text.secondary`; *Waiting for you* uses
+`text.primary`. A session has three 20-point lines at the base scale. The
+project is `meta` 11.5 in `text.secondary`, the task `body` 13 in
+`text.secondary` (`text.primary` when selected). Time and branch use `meta`
+11.5 regular (400). Settled rows use the quieter metadata colour for all three
+lines, without shrinking the task.
+
+**Text on row fills.** Session metadata and worktree ages and MR numbers use
+`text.tertiary` on the navigation ground. On the selected fill (5% `accent.patina`
+over that ground) they use `text.secondary` in both themes. Selection wins over
+hover. On the neutral hover (16% `text.primary` over the navigation ground),
+neutral row text and fold headings use `text.secondary` in
+Light and `text.primary` in Dark; *Waiting for you* stays primary. These ranks
+keep at least 4.5:1 contrast in both built-in themes. Activity marks, coloured
+counts, icons and controls retain their own colours.
+
+**A project's row** is 28 high, padded 4 on the left and 10 on the right: a **tile** 18 square at radius 5 holding the repository's first letter in capitals at 10, bold, in `surface.app`, on one of `accent.brass`, `accent.patina`, `accent.violet`, `accent.rust` and `accent.green` — the repository's own, chosen by FNV-1a of its name so it is the same every time; 8 after it the name at `body` 13 in `text.primary`; at the right the `⋯` and the `+`. **The group's own dot is gone**: every row under it wears its own.
 
 **A project's row is a button that folds it** (M12.5 task 12):
-- **The pointer.** The row shows the hand and takes `surface.raised` at radius 8 under the pointer.
+- **The pointer.** The row shows the hand and takes the column's neutral hover at radius 8. A speed-search candidate and the current workspace use `surface.panel` in Light and `surface.raised` in Dark; Light's `surface.raised` would disappear against its navigation ground.
 - **The chevron.** It sits after the name: `chevron-down` at 11 in `text.muted`, drawn only under the pointer. When the project is folded, it is `chevron-right` and always drawn.
 - **Folded.** The worktree rows are not drawn, and the row wears its scoped primary activity, using the same ring/question/error/dot as its worktrees.
 - **Where the fold is kept.** By the repository in the desk, one answer for every worktree and every workspace.
 - **Unfolding.** Whatever brings a root forward unfolds its project, except a restart.
 
-**A worktree's row** is two lines, padded 4 above and below, at radius 4 (`radius::WORKTREE_ROW`). The row in front wears the column's selection — `accent.patina` at `alpha::COLUMN_SELECTED` (5%) over the panel, the fill its tab in front wears too — with its 1-point `text.gutter` outline carrying the selection; the hover is the column's louder neutral hover. In a fixed 14×18 leading slot, its scoped activity: a thin 14-point neutral-gray rotating ring (`text.secondary`) for working, a centered 16-point vector rust question for waiting, a 16-point rust exclamation for observed failure, an 8-point green dot for an unread finished answer, or an empty idle slot; 2 after it git's `⎇` at `meta` 11 in `text.faint`; 6 after that the name at `body` 13, `text.primary` on the row in front and `text.secondary` otherwise, the main worktree's star after it, and **at the right the lines its branch added and removed** — `+36` in `accent.green`, `−298` in `accent.rust`, in the code face at `meta` 11, a half that is zero not drawn. Under the name, its age at `meta` 11 in `text.faint` and compact independent secondary counts. Counts above nine use `9+`; Git facts above 999 use `999+`. Both content lines have 20-point line boxes scaled by the interface size; neither wraps. Exact activity counts remain in the tooltip and disclosure. **The branch line is gone**: a row is called after its branch since M12.2.
+**A worktree's row** is two lines, padded 4 above and below, at radius 4 (`radius::WORKTREE_ROW`). The row in front wears the column's selection — `accent.patina` at `alpha::COLUMN_SELECTED` (5%) over the navigation ground, the fill its tab in front wears too — with its 1-point `text.gutter` outline carrying the selection; the hover is the column's louder neutral hover. In a fixed 14×18 leading slot, its scoped activity: a thin 14-point neutral-gray rotating ring (`text.secondary`) for working, a centered 16-point vector rust question for waiting, a 16-point rust exclamation for observed failure, an 8-point green dot for an unread finished answer, or an empty idle slot; 2 after it git's `⎇` at `meta` 11.5 in `text.faint`; 6 after that the name at `body` 13, `text.primary` on the row in front and `text.secondary` at rest, the main worktree's star after it, and **at the right the lines its branch added and removed** — `+36` in `accent.green`, `−298` in `accent.rust`, in the code face at `meta` 11.5, a half that is zero not drawn. Under the name, the age and optional MR number at `meta` 11.5 regular in the metadata colour above, and compact independent secondary counts. Counts above nine use `9+`; Git facts above 999 use `999+`. Both content lines have 20-point line boxes scaled by the interface size; neither wraps. Exact activity counts remain in the tooltip and disclosure. **The branch line is gone**: a row is called after its branch since M12.2.
 
-**The row in front** is `surface.raised` with a one-point outline in `text.gutter`, and **it is the only row with a background** — every project's row in front used to be lit, which is half of why the projects ran together. Another row takes `surface.raised` under the pointer. An unopened worktree retains full row opacity and enabled action contrast; opening it is its first click.
+**The row in front** is the only worktree row with a persistent background and outline. Other rows take the neutral hover fill under the pointer. An unopened worktree retains full row opacity and enabled action contrast; opening it is its first click.
 
 **Linked worktrees can be reordered by dragging their rows within one project and workspace.** The primary checkout stays first and cannot be dragged. The upper and lower halves of a row mean before and after; a valid insertion paints a one-point hairline in `accent.patina` along that edge, including below the last row. Invalid and no-op targets draw nothing. The drag preview reuses the project's raised card and branch name. Dragging preserves the current project, tab and input focus; an unopened checkout remains unopened. The workspace retains path order across refresh and restart, ignores missing saved paths and appends newly discovered linked checkouts. Reordering waits for the repository's initial Git list. An order containing an unsupported non-UTF8 path is refused with a warning, retaining the prior order. Escape cancels the gesture before panel/editor bindings run, preserving open panels, editor cursors and focus.
 
@@ -1077,12 +1104,12 @@ Pinned and peeking columns share these two rows.
 
 **M12.5 introduced the workspace switcher; workspaces-sidebar-controls restores
 it to the bottom row inside the column card, above the window footer line.** Its buttons
-use STATUS_BUTTON (22 square at the default scale), STATUS_BUTTON_GAP (4) and
+use STATUS_BUTTON (24 square at the default scale), STATUS_BUTTON_GAP (2) and
 STATUS_BUTTON radius (6), with WORK_INSET around the row. The column toggle is
 in the title bar immediately after the native traffic lights. Folding hides the
 marks; peeking shows the same single copy. A workspace with
 no icon is an 8-point dot; otherwise its 16-point Lucide mark is used. The
-selected button is `surface.raised`. The default identity is one centered mark:
+selected button uses `surface.panel` in Light and `surface.raised` in Dark. The default identity is one centered mark:
 rust dot for waiting/observed failure, rotating thin 14-point gray ring (`text.secondary`) for working,
 green dot for unread answers and muted dot for idle. It has no corner badge.
 Custom icon settings remain intact. Names and independent exact counts are in
@@ -1743,8 +1770,8 @@ the last tab leaves an empty panel with the plus available. Restarting Guild
 does not restore shell processes. See TerminalWorkspace and TerminalPanel
 artboards.
 
-The 30-point workspace identity row retains identity and rename, with Projects
-on the following 24-point line. Open and Clone live on the column-owned footer
+The 30-point workspace row combines rename with project sort or the session
+filter (§6.29). Open and Clone live on the column-owned footer
 baseline. There is no head Hide/Pin button; the title-bar toggle pins a peek.
 
 When titlebar controls do not fit beside the work-surface anchor, only the

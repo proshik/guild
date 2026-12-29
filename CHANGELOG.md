@@ -10,6 +10,10 @@ would notice adds its line under `Unreleased` in its own branch.
 ### Added
 - In Experimental server mode, run `guild` from agents and shells even after reopening Guild. Check running agents and your terminal jobs while the window is closed; reopen it for tasks, worktrees and workflows.
 
+### Changed
+- The workspace name and project sort or session filter now share one row, leaving more room for the list. In Light, a darker sidebar and a clearer edge separate navigation from your work.
+- The Sessions sidebar highlights “Waiting for you” with bolder section headings. Times, branches and merge request numbers are easier to read in both sidebar modes, including on selected and hovered rows.
+
 ### Fixed
 - Closing an agent tab or quitting Guild on macOS no longer waits for a terminal process that has already exited and left no jobs running.
 - Terminal apps that follow the system colour scheme can switch between Guild's light and dark themes without restarting, even in background tabs.

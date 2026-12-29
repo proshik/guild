@@ -262,8 +262,11 @@ here; the comment beside the citation carries the rule it names.
       to a send requires observing the turn begin, not just queuing bytes.
 
 36. **The work is a card on the window's colour, in every palette.** The title
-    strip, the column and the status bar lie on `surface.panel`; docks and tabs
-    sit in rounded cards of `surface.app`; the step in tone is the separation.
+    strip and status bar lie on `surface.panel`; docks and tabs sit in rounded
+    cards of `surface.app`. Navigation uses `surface.panel` in Dark and
+    `surface.backdrop` in Light. In Light the adjacent card's existing left edge
+    uses `text.gutter`, never a second rule on the column or its grip. Focus
+    takes precedence. A peeking column owns its edge instead.
     The measures are section 4.1 of the design system.
 
 37. **Guild has windows beside its own.** A satellite — Push Commits, the diff

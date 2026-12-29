@@ -453,12 +453,10 @@ pub mod column {
     use gpui::{Pixels, px};
 
     pub const LIST_INSET: Pixels = px(6.0);
-    pub const HEADER_PADDING: Pixels = px(10.0);
+    pub const HEADER_PADDING_LEFT: Pixels = px(4.0);
+    pub const HEADER_PADDING_RIGHT: Pixels = px(10.0);
     pub const ACTION_TARGET: Pixels = px(18.0);
-    /// How far right of the *Projects* heading the list's top-level items
-    /// stand — groups and ungrouped projects — so the heading reads as the
-    /// root of a tree.
-    pub const TOP_INDENT: Pixels = px(8.0);
+    pub const WORKTREE_INDENT: Pixels = px(8.0);
     /// How far right of its header a group's projects stand.
     pub const GROUP_INDENT: Pixels = px(12.0);
 }
@@ -882,7 +880,7 @@ pub mod alpha {
     pub const WORKTREE_HOVER: f32 = 0.16;
     /// The column's selection — the selected worktree's card and the tab
     /// in front under it, one fill for both:
-    /// `accent.patina` over the panel, barely there. The card's outline
+    /// `accent.patina` over navigation, barely there. The card's outline
     /// carries its selection; the hover, louder, stays apart from it.
     pub const COLUMN_SELECTED: f32 = 0.05;
     /// Worktree Delete hover: rust over the row, balanced with neutral controls.
@@ -927,11 +925,40 @@ pub fn close_hover(theme: Theme, selected: bool) -> Rgba {
     }
 }
 
-/// The column's selection fill: the selected worktree's card and the tab
-/// in front under it — [`alpha::COLUMN_SELECTED`] of `accent.patina` over
-/// the panel.
+/// Navigation has a distinct ground in Light; the rest of the frame stays on panel.
+pub fn column_ground(theme: Theme) -> u32 {
+    if theme.kind.is_light() {
+        theme.surface.backdrop
+    } else {
+        theme.surface.panel
+    }
+}
+
+/// Light's raised surface is identical to the navigation ground.
+pub(crate) fn column_raised(theme: Theme) -> u32 {
+    if theme.kind.is_light() {
+        theme.surface.panel
+    } else {
+        theme.surface.raised
+    }
+}
+
+pub(crate) fn column_hint(theme: Theme) -> u32 {
+    if theme.kind.is_light() {
+        theme.text.tertiary
+    } else {
+        theme.text.faint
+    }
+}
+
+/// Neutral hover over the navigation ground, not the window frame.
+pub fn column_hover(theme: Theme) -> Rgba {
+    control_hover(theme, column_ground(theme))
+}
+
+/// Worktrees, tabs and sessions share one selection fill.
 pub fn column_selected(theme: Theme) -> Rgba {
-    gpui::rgb(theme.surface.panel)
+    gpui::rgb(column_ground(theme))
         .blend(gpui::rgb(theme.accent.patina).opacity(alpha::COLUMN_SELECTED))
 }
 

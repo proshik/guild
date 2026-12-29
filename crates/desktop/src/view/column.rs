@@ -72,6 +72,33 @@ pub(super) fn drop_line(
 /// The side of a project head's tile, in points.
 const TILE: f32 = 18.0;
 
+struct RowInk {
+    name: u32,
+    secondary: u32,
+    meta: u32,
+}
+
+fn row_ink(theme: theme::Theme, selected: bool, hovered: bool) -> RowInk {
+    let text = theme.text;
+    let lit = hovered && !selected;
+    // Both selections need secondary metadata; Dark's stronger hover
+    // needs primary ink even for secondary text.
+    let secondary = if lit && !theme.kind.is_light() {
+        text.primary
+    } else {
+        text.secondary
+    };
+    RowInk {
+        name: if selected { text.primary } else { secondary },
+        secondary,
+        meta: if lit || selected {
+            secondary
+        } else {
+            text.tertiary
+        },
+    }
+}
+
 /// The square a project's head starts with: its letter, or an icon, on
 /// `fill`, `side` points across — the head's [`TILE`], or smaller where a
 /// list row has an icon's room. Its corner and letter keep the head's
@@ -160,7 +187,7 @@ impl Render for ProjectDragPreview {
                     .flex()
                     .items_center()
                     .rounded(px(8.0))
-                    .bg(rgb(self.theme.surface.raised))
+                    .bg(rgb(theme::column_raised(self.theme)))
                     .text_color(rgb(self.theme.text.primary))
                     .child(self.name.clone()),
             )
@@ -296,7 +323,7 @@ impl Root {
             // between two flex children: a column that is sometimes drawn
             // over the work has no sibling to sit beside.
             .relative()
-            .bg(rgb(theme.surface.panel))
+            .bg(rgb(theme::column_ground(theme)))
             // **The peeking panel takes the mouse.** Every hitbox under
             // the pointer is hovered, not only the front one, so without
             // this a click on a row would also reach whatever it is drawn
@@ -305,7 +332,11 @@ impl Root {
                 column
                     .occlude()
                     .border_r_1()
-                    .border_color(rgb(theme.surface.divider))
+                    .border_color(rgb(if theme.kind.is_light() {
+                        theme.text.gutter
+                    } else {
+                        theme.surface.divider
+                    }))
             })
             .child(self.project_drag.measure(project_drag::Surface::Column))
             .child(self.render_workspace_pages(peeking, cx))
@@ -492,30 +523,20 @@ impl Root {
             .flex()
             .flex_col()
             .size_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(px(30.0))
-                    .pl(px(16.0))
-                    .pr(theme::space::CARD_PADDING)
-                    .gap(theme::space::CARD_GAP)
-                    .child(self.render_workspace_identity(workspace, cx)),
-            )
+            .child(self.render_workspace_heading(workspace, cx))
             .when(!pinned.is_empty() && !self.sessions_mode(), |page| {
                 page.child(
                     div()
                         .flex()
                         .flex_col()
-                        .px(px(6.))
+                        .px(theme::column::LIST_INSET)
                         .flex_none()
                         .max_h(gpui::relative(0.4))
                         .overflow_hidden()
                         .child(
                             div()
                                 .text_size(theme::size::META)
-                                .text_color(rgb(self.theme.text.faint))
+                                .text_color(rgb(theme::column_hint(self.theme)))
                                 .pl(px(10.))
                                 .child(self.ui().text(Text::SidebarPinned)),
                         )
@@ -537,81 +558,16 @@ impl Root {
                                     let element = self.render_row(row_page, row, cx);
                                     self.with_worktree_tabs(row_page, row, element, cx)
                                 })),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .mt(px(4.))
+                                .border_t_1()
+                                .border_color(rgb(self.theme.surface.divider)),
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex_none()
-                    .relative()
-                    .h(px(24.0))
-                    .pl(px(16.0))
-                    .pr(theme::column::LIST_INSET + theme::column::HEADER_PADDING)
-                    .flex()
-                    .items_center()
-                    // A drag a little above the first row is aimed at the
-                    // place before it: the heading takes it there.
-                    .child(
-                        self.project_drag
-                            .measure(project_drag::Surface::Heading(workspace)),
-                    )
-                    .on_drag_move(cx.listener(
-                        move |root, event: &gpui::DragMoveEvent<DragProject>, _, cx| {
-                            if event.drag(cx).workspace == workspace {
-                                root.hover_heading_drop(
-                                    workspace,
-                                    event.bounds,
-                                    event.event.position,
-                                    cx,
-                                );
-                            }
-                        },
-                    ))
-                    .on_drag_move(cx.listener(
-                        move |root, event: &gpui::DragMoveEvent<DragGroup>, _, cx| {
-                            if event.drag(cx).workspace == workspace {
-                                root.hover_heading_drop(
-                                    workspace,
-                                    event.bounds,
-                                    event.event.position,
-                                    cx,
-                                );
-                            }
-                        },
-                    ))
-                    .on_drop(cx.listener(move |root, dragged: &DragProject, _, cx| {
-                        if dragged.workspace == workspace && root.active_workspace == workspace {
-                            root.drop_project_by_hint(
-                                workspace,
-                                &dragged.key,
-                                &dragged.projects,
-                                cx,
-                            );
-                        }
-                    }))
-                    .on_drop(cx.listener(move |root, dragged: &DragGroup, _, cx| {
-                        if dragged.workspace == workspace && root.active_workspace == workspace {
-                            root.drop_group_by_hint(workspace, dragged.id, cx);
-                        }
-                    }))
-                    // The section's heading, the root of the list's tree:
-                    // heavier and lighter than the faint labels around it.
-                    .text_size(theme::size::META)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(self.theme.text.secondary))
-                    .child(
-                        div()
-                            .debug_selector(|| "column-projects-heading".into())
-                            .flex_1()
-                            .child(self.ui().text(self.column_heading(workspace)).to_owned()),
-                    )
-                    .when(!self.sessions_mode(), |heading| {
-                        heading.child(self.project_sort_button(workspace, cx))
-                    })
-                    .when(self.sessions_mode(), |heading| {
-                        heading.child(self.session_filter_button(workspace, cx))
-                    }),
-            )
             .when(workspace == self.active_workspace, |page| {
                 page.child(if self.sessions_mode() {
                     self.session_speed_field(cx)
@@ -680,11 +636,7 @@ impl Root {
                                             })
                                             .into_any_element();
                                     }
-                                    // A tree under the heading: groups and the
-                                    // ungrouped projects a step right of it, a
-                                    // group's projects a step further under its
-                                    // header — each with its head, worktrees,
-                                    // tabs and every target on them.
+                                    // Only a group's members take the extra indent.
                                     let first = index == 0;
                                     match item {
                                         // A bound group's folder hangs under its
@@ -695,9 +647,7 @@ impl Root {
                                                 workspace, head, first, cx,
                                             );
                                             match self.render_group_folder(row_page, head, cx) {
-                                                None => head_row
-                                                    .ml(theme::column::TOP_INDENT)
-                                                    .into_any_element(),
+                                                None => head_row.into_any_element(),
                                                 // Never squeezed by a list
                                                 // taller than its box, as the
                                                 // header alone is not.
@@ -706,7 +656,6 @@ impl Root {
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(6.0))
-                                                    .ml(theme::column::TOP_INDENT)
                                                     .child(head_row)
                                                     .child(folder)
                                                     .into_any_element(),
@@ -721,11 +670,8 @@ impl Root {
                                                 first,
                                                 cx,
                                             )
-                                            .pl(if section.is_some() {
-                                                theme::column::TOP_INDENT
-                                                    + theme::column::GROUP_INDENT
-                                            } else {
-                                                theme::column::TOP_INDENT
+                                            .when(section.is_some(), |repo| {
+                                                repo.pl(theme::column::GROUP_INDENT)
                                             })
                                             .into_any_element(),
                                     }
@@ -790,6 +736,56 @@ impl Root {
             })
     }
 
+    fn render_workspace_heading(
+        &self,
+        workspace: guild_session::WorkspaceId,
+        cx: &mut Context<Root>,
+    ) -> gpui::Div {
+        let head = div()
+            .debug_selector(|| "column-workspace-heading".into())
+            .flex()
+            .flex_none()
+            .relative()
+            .items_center()
+            .h(px(30.))
+            .pl(theme::column::LIST_INSET + theme::column::HEADER_PADDING_LEFT)
+            .pr(theme::column::LIST_INSET + theme::column::HEADER_PADDING_RIGHT)
+            .gap(theme::space::CARD_GAP)
+            .child(self.render_workspace_identity(workspace, cx));
+        if self.sessions_mode() {
+            return head.child(self.session_filter_button(workspace, cx));
+        }
+        head.child(self.project_sort_button(workspace, cx))
+            .child(
+                self.project_drag
+                    .measure(project_drag::Surface::Heading(workspace)),
+            )
+            .on_drag_move(cx.listener(
+                move |root, event: &gpui::DragMoveEvent<DragProject>, _, cx| {
+                    if event.drag(cx).workspace == workspace {
+                        root.hover_heading_drop(workspace, event.bounds, event.event.position, cx);
+                    }
+                },
+            ))
+            .on_drag_move(cx.listener(
+                move |root, event: &gpui::DragMoveEvent<DragGroup>, _, cx| {
+                    if event.drag(cx).workspace == workspace {
+                        root.hover_heading_drop(workspace, event.bounds, event.event.position, cx);
+                    }
+                },
+            ))
+            .on_drop(cx.listener(move |root, dragged: &DragProject, _, cx| {
+                if dragged.workspace == workspace && root.active_workspace == workspace {
+                    root.drop_project_by_hint(workspace, &dragged.key, &dragged.projects, cx);
+                }
+            }))
+            .on_drop(cx.listener(move |root, dragged: &DragGroup, _, cx| {
+                if dragged.workspace == workspace && root.active_workspace == workspace {
+                    root.drop_group_by_hint(workspace, dragged.id, cx);
+                }
+            }))
+    }
+
     fn render_workspace_identity(
         &self,
         shown: guild_session::WorkspaceId,
@@ -819,23 +815,30 @@ impl Root {
                     }
                 }),
             )
-            .when_some(icon, |head, icon| {
-                head.child(crate::icons::toolbar(icon).text_color(rgb(theme.text.secondary)))
-            })
-            .when(icon.is_none(), |head| {
-                head.child(
-                    div()
-                        .size(px(6.0))
-                        .flex_none()
-                        .rounded(px(3.0))
-                        .bg(rgb(theme.text.muted)),
-                )
-            })
             .child(
                 div()
+                    .debug_selector(|| "workspace-mark".into())
+                    .flex()
+                    .flex_none()
+                    .size(px(TILE))
+                    .items_center()
+                    .justify_center()
+                    .when_some(icon, |slot, icon| {
+                        slot.child(
+                            crate::icons::toolbar(icon).text_color(rgb(theme.text.secondary)),
+                        )
+                    })
+                    .when(icon.is_none(), |slot| {
+                        slot.child(div().size(px(6.)).rounded(px(3.)).bg(rgb(theme.text.muted)))
+                    }),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "workspace-name".into())
                     .min_w_0()
                     .truncate()
                     .text_size(theme::size::BODY)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.text.primary))
                     .child(name),
             )
@@ -884,11 +887,11 @@ impl Root {
                     .when(!legacy, |button| button.flex_shrink(1.).min_w_0())
                     .rounded(theme::radius::STATUS_BUTTON)
                     .cursor_pointer()
-                    .when(selected, |button| button.bg(rgb(theme.surface.raised)))
+                    .when(selected, |button| {
+                        button.bg(rgb(theme::column_raised(theme)))
+                    })
                     .when(!selected, |button| {
-                        button.hover(|button| {
-                            button.bg(crate::theme::control_hover(theme, theme.surface.panel))
-                        })
+                        button.hover(|button| button.bg(theme::column_hover(theme)))
                     })
                     .hint_delay()
                     .tooltip(move |_window, app| {
@@ -939,9 +942,7 @@ impl Root {
                         .rounded(theme::radius::STATUS_BUTTON)
                         .cursor_pointer()
                         .text_color(rgb(theme.text.muted))
-                        .hover(|button| {
-                            button.bg(crate::theme::control_hover(theme, theme.surface.panel))
-                        })
+                        .hover(|button| button.bg(theme::column_hover(theme)))
                         .hint_delay()
                         .tooltip({
                             let label = self.ui().text(Text::WorkspaceNew).to_owned();
@@ -1280,9 +1281,9 @@ impl Root {
             // other at the top level's.
             .children(hint.and_then(|zone| {
                 let left = if crate::column::inside_group(kind, zone) {
-                    theme::column::TOP_INDENT + theme::column::GROUP_INDENT
+                    theme::column::GROUP_INDENT
                 } else {
-                    theme::column::TOP_INDENT
+                    px(0.)
                 };
                 drop_line(theme, zone, left, first)
             }))
@@ -1301,7 +1302,7 @@ impl Root {
                             window.prevent_default();
                         }
                     })
-                    .when(candidate, |head| head.bg(rgb(theme.surface.raised)))
+                    .when(candidate, |head| head.bg(rgb(theme::column_raised(theme))))
                     .group(head_group.clone())
                     .flex()
                     .items_center()
@@ -1311,7 +1312,7 @@ impl Root {
                     // **The head is a button, as the rows are**: the hand,
                     // and the rows' own raised tint under the pointer.
                     .cursor_pointer()
-                    .hover(|head| head.bg(crate::theme::control_hover(theme, theme.surface.panel)))
+                    .hover(|head| head.bg(theme::column_hover(theme)))
                     // The middle of a drag's target: this repository's place.
                     .when(hint == Some(crate::column::Zone::Middle), |head| {
                         head.bg(rgb(theme.accent.brass_bg))
@@ -1348,7 +1349,8 @@ impl Root {
                             root.note_menu_target(target.clone());
                         }),
                     )
-                    .px(theme::column::HEADER_PADDING)
+                    .pl(theme::column::HEADER_PADDING_LEFT)
+                    .pr(theme::column::HEADER_PADDING_RIGHT)
                     .text_size(theme::size::BODY)
                     .text_color(rgb(theme.text.primary))
                     .child(tile)
@@ -1480,7 +1482,7 @@ impl Root {
                             .hover(|button| {
                                 button.bg(crate::theme::control_hover_over(
                                     theme,
-                                    crate::theme::control_hover(theme, theme.surface.panel),
+                                    theme::column_hover(theme),
                                 ))
                             })
                             .on_click(cx.listener(
@@ -1510,7 +1512,7 @@ impl Root {
                                 .hover(|button| {
                                     button.bg(crate::theme::control_hover_over(
                                         theme,
-                                        crate::theme::control_hover(theme, theme.surface.panel),
+                                        theme::column_hover(theme),
                                     ))
                                 })
                                 .on_click(cx.listener(move |root, _event, window, cx| {
@@ -1528,6 +1530,7 @@ impl Root {
                 group_div.children(self.column_rows_shown(workspace, group).map(|row| {
                     let element = self.render_ordered_row(page, group, row, cx);
                     self.with_worktree_tabs(page, row, element, cx)
+                        .ml(theme::column::WORKTREE_INDENT)
                 }))
             })
     }
@@ -1855,7 +1858,7 @@ impl Root {
         let element = self.render_row_as(page, &row, Some(look), cx);
         Some(
             div()
-                .pl(theme::column::GROUP_INDENT)
+                .pl(theme::column::GROUP_INDENT + theme::column::WORKTREE_INDENT)
                 .debug_selector(|| "group-folder-row".into())
                 .child(self.with_worktree_tabs(page, &row, element, cx)),
         )
@@ -2017,13 +2020,14 @@ impl Root {
         // cannot allocate a sibling's width; notify the cached column instead.
         let hover_target = (workspace, folder.clone());
         let actions_visible = self.hovered_worktree.as_ref() == Some(&hover_target);
+        let ink = row_ink(theme, selected, actions_visible && folder_look.is_none());
         // What the row's controls are drawn on while the pointer is in the
         // row — they show only then, or light only then — so that their
         // own hover lights over it rather than repainting the row's fill.
         let row_ground = if selected {
             crate::theme::column_selected(theme)
         } else {
-            crate::theme::control_hover(theme, theme.surface.panel)
+            theme::column_hover(theme)
         };
         // The branch's merge request and its unpushed commits — GLD-063.
         // A group's folder row is not a worktree and gets neither.
@@ -2047,7 +2051,7 @@ impl Root {
         let ring = if selected || actions_visible {
             row_ground
         } else {
-            gpui::rgb(theme.surface.panel)
+            gpui::rgb(theme::column_ground(theme))
         };
         // The person's own MR wears a person after its number — the
         // approved Penpot board *MR author — worktree row* — so the line
@@ -2134,6 +2138,10 @@ impl Root {
                                     },
                                     cx.listener(move |root, _, _, cx| {
                                         cx.stop_propagation();
+                                        // Changing sections destroys the old hover target
+                                        // before GPUI can send its leave event.
+                                        root.hovered_worktree = None;
+                                        root.worktree_tooltip_owner.replace(None);
                                         root.toggle_worktree_pin(workspace, &pin_path, cx);
                                     }),
                                 ),
@@ -2235,7 +2243,7 @@ impl Root {
                     .border_color(rgb(theme.text.gutter))
             })
             .when(!selected, |row| {
-                row.hover(|row| row.bg(crate::theme::control_hover(theme, theme.surface.panel)))
+                row.hover(|row| row.bg(theme::column_hover(theme)))
             })
             .on_click(cx.listener(move |root, _event, _window, cx| {
                 if workspace != root.active_workspace {
@@ -2336,11 +2344,7 @@ impl Root {
                                             .min_w_0()
                                             .truncate()
                                             .text_size(theme::size::BODY)
-                                            .text_color(rgb(if selected {
-                                                theme.text.primary
-                                            } else {
-                                                theme.text.secondary
-                                            }))
+                                            .text_color(rgb(ink.name))
                                             .debug_selector(|| "activity-branch".into())
                                             .child(name.clone()),
                                     ),
@@ -2400,7 +2404,7 @@ impl Root {
                                             .min_w_0()
                                             .when(!mine, |age| age.truncate())
                                             .when(mine, |number| number.flex_none())
-                                            .text_color(rgb(theme.text.faint))
+                                            .text_color(rgb(ink.meta))
                                             .debug_selector(|| "activity-age".into())
                                             .child(age.unwrap_or_default()),
                                     )
@@ -2431,7 +2435,7 @@ impl Root {
                                             div()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_color(rgb(theme.text.faint))
+                                                .text_color(rgb(ink.meta))
                                                 .child(rest),
                                         )
                                     })
@@ -2439,7 +2443,7 @@ impl Root {
                                         line.child(
                                             div()
                                                 .flex_none()
-                                                .text_color(rgb(theme.text.secondary))
+                                                .text_color(rgb(ink.secondary))
                                                 .debug_selector(|| "worktree-ahead".into())
                                                 .child(format!("· ↑{n}")),
                                         )
@@ -2585,7 +2589,7 @@ impl Root {
             .size(theme::space::STATUS_BUTTON)
             .rounded(theme::radius::STATUS_BUTTON)
             .cursor_pointer()
-            .hover(|button| button.bg(crate::theme::control_hover(theme, theme.surface.panel)))
+            .hover(|button| button.bg(theme::control_hover(theme, theme.surface.panel)))
             .child(crate::icons::toolbar(icon).text_color(rgb(theme.text.secondary)))
             .hint_delay()
             .tooltip(move |_window, app| {
@@ -2619,6 +2623,28 @@ mod perf_bench;
 mod spacer_tests;
 
 impl Root {
+    fn column_action_style(
+        &self,
+        filtered: bool,
+        cx: &gpui::App,
+    ) -> gpui_component::button::ButtonCustomVariant {
+        let theme = self.theme;
+        let style = crate::view::controls::ghost(theme, filtered, cx).foreground(
+            rgb(if filtered {
+                theme.text.primary
+            } else {
+                theme.text.faint
+            })
+            .into(),
+        );
+        if theme.kind.is_light() {
+            let hover = theme::column_hover(theme).into();
+            style.hover(hover).active(hover)
+        } else {
+            style
+        }
+    }
+
     fn project_sort_button(
         &self,
         workspace: guild_session::WorkspaceId,
@@ -2639,10 +2665,7 @@ impl Root {
                     .path("ui/project-sort.svg")
                     .size(theme::size::META),
             )
-            .custom(
-                crate::view::controls::ghost(self.theme, false, cx)
-                    .foreground(rgb(self.theme.text.faint).into()),
-            )
+            .custom(self.column_action_style(false, cx))
             .debug_selector(|| "project-sort".into())
             .tooltip(self.ui().text(Text::ProjectSort).to_owned())
             .relative()

@@ -89,7 +89,12 @@ impl Root {
     /// Until the room has been measured once — the first frame — or while
     /// the seat has no areas yet, the focused area is drawn alone, filling
     /// the room (decision 17).
-    pub(crate) fn render_areas(&self, window: &Window, cx: &mut Context<Root>) -> gpui::AnyElement {
+    pub(crate) fn render_areas(
+        &self,
+        beside_column: bool,
+        window: &Window,
+        cx: &mut Context<Root>,
+    ) -> gpui::AnyElement {
         let work_at = self.work_at.clone();
         let focused = self.focused_area();
         let frames = self.area_frames();
@@ -126,7 +131,7 @@ impl Root {
         let (Some(room), false) = (room, frames.is_empty()) else {
             return place
                 .child(
-                    self.render_area(focused, true, false, window, cx)
+                    self.render_area(focused, true, false, beside_column, window, cx)
                         .size_full(),
                 )
                 .into_any_element();
@@ -145,6 +150,7 @@ impl Root {
                         Some(*area),
                         Some(*area) == focused,
                         frames.len() > 1,
+                        beside_column && inset.left == 0.,
                         window,
                         cx,
                     )
@@ -184,6 +190,7 @@ impl Root {
         area: Option<AreaId>,
         focused: bool,
         divided: bool,
+        beside_column: bool,
         window: &Window,
         cx: &mut Context<Root>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -248,7 +255,7 @@ impl Root {
             .child(self.render_area_body(area, window, cx))
             // The card closes its own corners over what it holds —
             // `card_corners` says why.
-            .children(card_corners_edged(&theme, edge))
+            .children(card_corners_edged(&theme, edge, !lit && beside_column))
     }
 
     /// An area's body — and, when the area is empty, the place a dragged

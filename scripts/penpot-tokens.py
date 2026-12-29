@@ -124,10 +124,12 @@ for kind, fn in kinds:
     out["color.state.destructive_hover"] = tohex(
         blend(c["color.surface.raised"], c["color.accent.rust"], alpha["worktree_destructive_hover"])
     )
-    # theme/mod.rs column_selected(): the selected worktree's card and the tab
-    # in front under it, accent.patina over the panel.
+    column = c["color.surface.backdrop" if kind == "Light" else "color.surface.panel"]
     out["color.state.column_selected"] = tohex(
-        blend(c["color.surface.panel"], c["color.accent.patina"], alpha["column_selected"])
+        blend(column, c["color.accent.patina"], alpha["column_selected"])
+    )
+    out["color.state.column_hover"] = tohex(
+        blend(column, c["color.text.primary"], alpha["worktree_hover"])
     )
     # theme/mod.rs Theme::file_row_hover() and file_row(Selected::Unfocused):
     # a file list's row under the pointer and its selection while the keys
@@ -287,8 +289,7 @@ for name, value in re.findall(r'\("(\w+)", 0x([0-9a-f]{6})\)', presets):
 # theme/ — named after the file that holds them so a re-sync can find them.
 VIEW = [
     ("sizing", "view.column.workspace_head", 30, "view/column.rs workspace page head .h(px(30))"),
-    ("spacing", "view.column.head_inset", 16, "view/column.rs .pl(px(16)) of the workspace head and Projects"),
-    ("sizing", "view.column.heading", 24, "view/column.rs Projects heading .h(px(24))"),
+    ("spacing", "view.column.pinned_gap", 4, "view/column.rs gap before the pinned rule"),
     ("spacing", "view.column.group_gap", 12, "view/column.rs project list .gap(px(12))"),
     ("spacing", "view.column.list_top", 4, "view/column.rs project list .pt(px(4))"),
     ("sizing", "view.column.workspace_dot", 6, "view/column.rs workspace identity dot"),
@@ -578,7 +579,8 @@ DERIVED = [
     ("sizing", "view.titlebar.open_in", "{space.status_button} * 2", "view/titlebar.rs Open In .w(STATUS_BUTTON * 2)"),
     ("spacing", "view.titlebar.traffic_inset", "{space.traffic_lights}", "view/titlebar.rs .pl(traffic) as a padding"),
     ("spacing", "view.status.bottom_inset", "{space.status_bottom}", "view/status.rs, column.rs .pb(STATUS_BOTTOM) as a padding"),
-    ("spacing", "view.column.heading_right", "{column.list_inset} + {column.header_padding}", "view/column.rs Projects heading .pr"),
+    ("spacing", "view.column.head_inset", "{column.list_inset} + {column.header_padding_left}", "view/column.rs workspace head and project tile"),
+    ("spacing", "view.column.heading_right", "{column.list_inset} + {column.header_padding_right}", "view/column.rs workspace heading right"),
     ("spacing", "view.column.row_left_framed", "{view.column.row_left} + {border.hairline}", "worktree row padding plus its border_1"),
     ("spacing", "view.column.row_right_framed", "{view.column.row_right} + {border.hairline}", "worktree row padding plus its border_1"),
     ("spacing", "view.column.row_top_framed", "{view.column.row_top} + {border.hairline}", "worktree row padding plus its border_1"),

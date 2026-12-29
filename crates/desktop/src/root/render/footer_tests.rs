@@ -3205,22 +3205,24 @@ fn fixed_column_mode_button(cx: &mut TestAppContext) {
         "in the row of the history arrows"
     );
     assert!(cx.debug_bounds("column-mode-on").is_none());
-    cx.update(|_, cx| {
-        assert_eq!(mode(root.read(cx)), ColumnMode::Projects);
-        assert_eq!(
-            root.read(cx).column_heading(root.read(cx).active_workspace),
-            crate::i18n::Text::SidebarProjects
-        );
-    });
+    cx.update(|_, cx| assert_eq!(mode(root.read(cx)), ColumnMode::Projects));
+    let top = cx.debug_bounds("work-surface").unwrap().top();
+    let sort = cx.debug_bounds("project-sort").unwrap();
+    assert_eq!(cx.debug_bounds("column-list").unwrap().top() - top, px(30.));
+    assert!((sort.center().y - top - px(15.)).abs() < px(0.6));
+    assert!(cx.debug_bounds("session-filter").is_none());
     cx.simulate_click(button.center(), Default::default());
     cx.run_until_parked();
-    cx.update(|_, cx| {
-        assert_eq!(mode(root.read(cx)), ColumnMode::Sessions);
-        assert_eq!(
-            root.read(cx).column_heading(root.read(cx).active_workspace),
-            crate::i18n::Text::SidebarSessions
-        );
-    });
+    cx.update(|_, cx| assert_eq!(mode(root.read(cx)), ColumnMode::Sessions));
+    assert_eq!(
+        cx.debug_bounds("column-sessions").unwrap().top() - top,
+        px(30.)
+    );
+    assert_eq!(
+        cx.debug_bounds("session-filter").unwrap().center(),
+        sort.center()
+    );
+    assert!(cx.debug_bounds("project-sort").is_none());
     assert!(
         cx.debug_bounds("column-mode-on").is_some(),
         "pressed in Sessions"

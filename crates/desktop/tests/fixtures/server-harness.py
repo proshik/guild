@@ -107,6 +107,10 @@ else:
 prompt = option("--") if "--" in args else None
 suffix = "-startup" if prompt is not None else "-resumed" if resuming else ""
 marker = cwd / f".gld012-{kind}{suffix}.json"
+if "GUILD_SERVER_ROUTE" in os.environ:
+    assert "GUILD_SOCKET" not in os.environ
+    if os.environ.get("GUILD_MANAGED_SERVER_FIXTURE"):
+        (cwd / f".route-{session}").write_text(os.environ["GUILD_SERVER_ROUTE"])
 with marker.open("x") as output:
     json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt), output)
 print(f"GLD-012 {kind}: pid={os.getpid()} conversation={conversation}", flush=True)
@@ -133,7 +137,16 @@ if kind == "claude" and resuming and os.environ.get("GUILD_MANAGED_SERVER_FIXTUR
         time.sleep(.01)
     print("\033]7501;state=working\007\033]7501;state=done\007claude-final-output", flush=True)
     sys.exit(7)
+if kind == "claude" and prompt is not None:
+    print("\033[?2004h\033]7501;state=working\007\033]7501;state=done\007", end="", flush=True)
 for line in sys.stdin:
+    if kind == "claude" and prompt is not None:
+        with (cwd / ".sent").open("a") as out:
+            out.write(line)
+        print("\033]7501;state=working\007", end="", flush=True)
+        while not (cwd / ".ask-question").exists():
+            time.sleep(.01)
+        print("\033]7501;state=blocked:kind=question\007", end="", flush=True)
     if kind == "pi" and line.strip() == "exit":
         print("pi-final-output", flush=True)
         sys.exit(7)

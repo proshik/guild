@@ -868,7 +868,7 @@ pub const TERMINAL_IS_THE_DEFAULT: &str = "the window's default tab is the Termi
 /// Claude and Codex receive additive SessionStart context; OpenCode receives
 /// additive context through a per-launch plugin. This is separate from user
 /// tasks and built-in/user/project instructions, and selects no workflow.
-pub const SESSION_PROMPT: &str = "Guild exposes public commands through `guild` on PATH. GUILD_SOCKET names the owning window and GUILD_SESSION identifies this Guild session. Read `guild instructions` and `guild help` for public APIs; supported commands offer --json output.";
+pub const SESSION_PROMPT: &str = "Guild exposes public commands through `guild` on PATH. GUILD_SESSION identifies this Guild session. Preserve its launch environment: GUILD_SOCKET in Standalone, GUILD_SERVER_ROUTE in server mode. Never copy a route from another session. Read `guild instructions` and `guild help` for public APIs; supported commands offer --json output.";
 
 /// Why a message may not be sent to a session, or `None` — M13 task 9.
 ///

@@ -1,5 +1,6 @@
 //! Local session-server admission and lifetime, independent of Desktop and GPUI.
 
+mod commands;
 mod hooks;
 mod ide_adapter;
 mod jobs;
@@ -101,11 +102,13 @@ fn serve_owned(
         receipts: Receipts::new(endpoint.boot, 5120, 4 * 1024 * 1024, RECEIPT_RETRY)
             .with_reserve(Pool::Control, 64, 128 * 1024)
             .with_reserve(Pool::Input, 4096, 2 * 1024 * 1024),
-        endpoint,
+        endpoint: endpoint.clone(),
         clock: lifetime::Clock::new(state, grace, listener.published_at()),
         interactive: None,
         opening: None,
         menu_revision: None,
+        commands: commands::Commands::new(endpoint.boot),
+        lifecycle: commands::Lifecycle::default(),
         terminals: terminals::Terminals::default(),
         ide_enabled: ide_binary.is_some(),
         ide,
@@ -128,7 +131,11 @@ fn serve_owned(
             owner.paste = None;
         }
         owner.overlays.expire();
+        owner.reconcile_commands();
         owner.observe_work();
+        owner
+            .lifecycle
+            .capture(&owner.terminals, owner.endpoint.boot);
         #[cfg(target_os = "macos")]
         power.reconcile(owner.stopping.is_none() && owner.terminals.working());
         owner.settle_live();
@@ -311,6 +318,8 @@ struct Owner<'a> {
     opening: Option<menu::Opening>,
     menu_revision: Option<u64>,
     receipts: Receipts,
+    lifecycle: commands::Lifecycle,
+    commands: commands::Commands,
     terminals: terminals::Terminals,
     ide_enabled: bool,
     ide: Option<ide_adapter::Adapter>,
@@ -377,6 +386,7 @@ struct Open {
     operation: OperationId,
     command: Command,
     agent: Option<ManagedAgent>,
+    record: Option<guild_session::server::commands::Record>,
     previous: Option<AgentReconnect>,
     prompt: Option<String>,
 }
@@ -464,6 +474,8 @@ struct PendingDelivery {
     terminal: TerminalId,
     grant: std::sync::Arc<guild_session::transport::WriteGrant>,
     expires: Instant,
+    task: Option<(u64, u64)>,
+    written: bool,
     delivery: mpsc::Receiver<guild_terminal::terminal::emulator::InputDelivery>,
     reply: mpsc::SyncSender<Reply>,
 }
@@ -590,6 +602,8 @@ impl Owner<'_> {
         }
         if !peer.greeted {
             let mut capabilities = vec![
+                Capability::CommandV1,
+                Capability::LifecycleV1,
                 Capability::TerminalScreenV1,
                 Capability::TerminalDeltaPartsV1,
                 Capability::TerminalPastePartsV1,
@@ -600,15 +614,38 @@ impl Owner<'_> {
             }
             let welcome = if request.method == "hello" {
                 match serde_json::from_value::<Hello>(request.params) {
+                    Ok(hello)
+                        if !hello
+                            .generations
+                            .contains(&guild_session::server::handshake::GENERATION) =>
+                    {
+                        return Decision::Reply(
+                            Reply::error(
+                                Some(request.id),
+                                rpc::HANDSHAKE_REFUSED,
+                                format!("update Guild on machine {}", self.endpoint.machine_label),
+                            ),
+                            true,
+                        );
+                    }
                     Ok(hello) => negotiate(
                         &hello,
                         &self.endpoint,
                         &capabilities,
                         &[
                             "session.list",
+                            "session.subscribe",
+                            "command.runtime",
+                            "command.epoch",
+                            "command.execute",
+                            "command.receipt",
+                            "desktop.command",
+                            "desktop.settle",
                             "agent.open",
                             "agent.startup",
                             "agent.submit",
+                            "agent.send",
+                            "agent.sent",
                             "agent.delivery",
                             "agent.receipt",
                             "agent.reconnect",
@@ -662,6 +699,8 @@ impl Owner<'_> {
                         ],
                     )
                     .map(|welcome| {
+                        peer.commands = welcome.capabilities.contains(&Capability::CommandV1);
+                        peer.lifecycle = welcome.capabilities.contains(&Capability::LifecycleV1);
                         peer.delta_parts = welcome
                             .capabilities
                             .contains(&Capability::TerminalDeltaPartsV1);
@@ -745,6 +784,9 @@ impl Owner<'_> {
                     false,
                 );
             }
+            "agent.send" | "agent.sent" if peer.commands && peer.agent_runtime => {
+                return self.send_task(peer, id, params, method == "agent.sent", expires);
+            }
             "agent.submit" | "agent.delivery" if peer.agent_runtime => {
                 return self.live(peer, id, params, method == "agent.delivery");
             }
@@ -821,17 +863,15 @@ impl Owner<'_> {
                 self.interactive.as_mut().unwrap().work_revision = Some(cut.inventory_revision);
                 Ok(json!(cut))
             })(),
-            "session.list" => Ok(json!({
-                "boot": self.endpoint.boot,
-                "inventory_revision": self.terminals.revision,
-                "sessions": self.terminals.entries.iter().map(|entry| json!({
-                    "terminal": entry.id, "name": entry.name, "running": !entry.exited,
-                    "closing": entry.is_closing(),
-                    "cleanup_unverified": entry.cleanup_unverified(),
-                    "agent": entry.agent.as_ref().map(|agent| &agent.identity),
-                    "agent_bound": entry.agent.as_ref().is_some_and(|agent| agent.bound),
-                })).collect::<Vec<_>>()
-            })),
+            "session.list" => Ok(self.terminals.inventory(self.endpoint.boot)),
+            "session.subscribe" if peer.lifecycle => self.lifecycle.next(params),
+            "command.runtime" if peer.commands => self.runtime_command(params),
+            "command.epoch" | "command.execute" | "command.receipt" if peer.commands => {
+                self.command(method, params)
+            }
+            "desktop.command" | "desktop.settle" if peer.commands => {
+                self.desktop_command(peer, method, params)
+            }
             "desktop.activation" => (|| {
                 #[derive(Deserialize)]
                 struct Poll {
@@ -898,6 +938,85 @@ impl Owner<'_> {
             }
             _ => unreachable!(),
         }
+    }
+
+    fn send_task(
+        &mut self,
+        peer: &Peer,
+        id: rpc::RequestId,
+        params: Value,
+        lookup: bool,
+        expires: Instant,
+    ) -> Decision {
+        let prepare = (|| {
+            let input: LiveInput = parse(params)?;
+            let attachment = self.qualified(peer, input.attachment)?;
+            if input.target.boot != self.endpoint.boot
+                || guild_session::resume_handoff::validate("send", &input.prompt).is_err()
+            {
+                return Err(managed_input::NOT_READY);
+            }
+            let intent = serde_json::to_vec(&(
+                "agent.send",
+                &input.target,
+                input.epoch,
+                guild_session::resume_handoff::fingerprint(&input.prompt).unwrap(),
+            ))
+            .unwrap();
+            let receipt =
+                self.receipts
+                    .lookup(attachment.writer, input.operation, &intent, Instant::now());
+            if lookup || !matches!(receipt, Ok(Admission::New)) {
+                return Ok(Decision::Reply(recorded(id.clone(), receipt), false));
+            }
+            if self.overlays.covers(input.target.terminal.session) {
+                return Err(overlays::COVERED);
+            }
+            let grant = std::sync::Arc::new(
+                guild_session::transport::WriteGrant::new()
+                    .map_err(|_| managed_input::NOT_READY)?,
+            );
+            if !peer.register_grant(&grant) {
+                return Err(managed_input::NOT_READY);
+            }
+            let admission = self.receipts.admit_from(
+                Pool::Input,
+                attachment.writer,
+                input.operation,
+                &intent,
+                1024,
+                Instant::now(),
+            );
+            if !matches!(admission, Ok(Admission::New)) {
+                return Ok(Decision::Reply(recorded(id.clone(), admission), false));
+            }
+            let terminal = input.target.terminal;
+            match self.terminals.get(terminal).and_then(|entry| {
+                entry.write_task(&input.target, &input.prompt, input.epoch, grant.clone())
+            }) {
+                Ok((delivery, starts)) => {
+                    let (reply, wait) = mpsc::sync_channel(1);
+                    self.terminals.revision += 1;
+                    self.managed.push(PendingDelivery {
+                        id: id.clone(),
+                        operation: input.operation,
+                        terminal,
+                        grant,
+                        expires,
+                        delivery,
+                        reply,
+                        task: Some((starts, input.epoch)),
+                        written: false,
+                    });
+                    Ok(Decision::WaitReceipt(wait))
+                }
+                Err(error) => Ok(Decision::Reply(
+                    self.finish_mutation(id.clone(), input.operation, Err(error)),
+                    false,
+                )),
+            }
+        })();
+        prepare.unwrap_or_else(|error| Decision::Reply(answer(id, Err(error)), false))
     }
 
     fn live(
@@ -1000,6 +1119,8 @@ impl Owner<'_> {
                 let (reply, wait) = mpsc::sync_channel(1);
                 self.terminals.revision += 1;
                 self.managed.push(PendingDelivery {
+                    task: None,
+                    written: false,
                     id,
                     operation: input.operation,
                     terminal: input.target.terminal,
@@ -1020,21 +1141,39 @@ impl Owner<'_> {
         use guild_terminal::terminal::emulator::InputDelivery;
         let mut index = 0;
         while index < self.managed.len() {
-            let pending = &self.managed[index];
-            let outcome = match pending.delivery.try_recv() {
-                Ok(outcome) => outcome,
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.expires => {
+            let pending = &mut self.managed[index];
+            let mut outcome = if pending.written {
+                InputDelivery::Written
+            } else {
+                match pending.delivery.try_recv() {
+                    Ok(outcome) => outcome,
+                    Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.expires => {
+                        index += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        pending.grant.revoke();
+                        pending
+                            .delivery
+                            .try_recv()
+                            .unwrap_or(InputDelivery::Uncertain)
+                    }
+                }
+            };
+            if outcome == InputDelivery::Written
+                && let Some((starts, epoch)) = pending.task
+                && !self
+                    .terminals
+                    .get(pending.terminal)
+                    .is_ok_and(|t| t.task_began(starts, epoch))
+            {
+                if Instant::now() < pending.expires {
+                    pending.written = true;
                     index += 1;
                     continue;
                 }
-                Err(_) => {
-                    pending.grant.revoke();
-                    pending
-                        .delivery
-                        .try_recv()
-                        .unwrap_or(InputDelivery::Uncertain)
-                }
-            };
+                outcome = InputDelivery::Uncertain;
+            }
             let pending = self.managed.swap_remove(index);
             self.terminals.revision += 1;
             if let Ok(terminal) = self.terminals.get(pending.terminal) {
@@ -1595,14 +1734,27 @@ impl Owner<'_> {
                 return reply(id, Err((-32602, "invalid managed launch identity")));
             }
         }
+        if open.record.is_some_and(|record| {
+            !peer.commands
+                || record.workspace.is_nil()
+                || open
+                    .agent
+                    .as_ref()
+                    .is_none_or(|a| a.workspace != record.workspace)
+        }) {
+            return reply(id, Err((-32602, "invalid launch record")));
+        }
         let startup =
             method == "agent.startup" || method == "agent.receipt" && open.prompt.is_some();
         if startup != open.prompt.is_some()
             || open.prompt.as_deref().is_some_and(|prompt| {
                 use guild_session::HarnessKind;
                 !open.agent.as_ref().is_some_and(|agent| {
-                    agent.resume
-                        && matches!(agent.harness, HarnessKind::Claude | HarnessKind::Codex)
+                    if agent.resume {
+                        matches!(agent.harness, HarnessKind::Claude | HarnessKind::Codex)
+                    } else {
+                        open.record.is_some_and(|r| r.task) && peer.commands
+                    }
                 }) || open.command.args.len() > 62
                     || guild_session::resume_handoff::validate("startup", prompt).is_err()
             })
@@ -1635,11 +1787,19 @@ impl Owner<'_> {
                 &open.command,
                 &open.agent,
                 &open.previous,
+                open.record,
                 fingerprint,
             ))
             .unwrap()
         } else {
-            serde_json::to_vec(&(verb, &open.command, &open.agent, &open.previous)).unwrap()
+            serde_json::to_vec(&(
+                verb,
+                &open.command,
+                &open.agent,
+                &open.previous,
+                open.record,
+            ))
+            .unwrap()
         };
         if method == "agent.receipt" {
             return Decision::Reply(
@@ -1750,8 +1910,16 @@ impl Owner<'_> {
         stopped: Option<&recovery::Stopped>,
         boundary: Option<StartupBoundary>,
     ) -> Result<Value, Failure> {
-        if let Some(prompt) = open.prompt.take() {
-            open.command.args.extend(["--".into(), prompt]);
+        if let Some(agent) = &open.agent
+            && agent.harness != guild_session::HarnessKind::Pi
+            && let Some(prompt) = open.prompt.take()
+        {
+            let flag = if agent.harness == guild_session::HarnessKind::OpenCode {
+                "--prompt"
+            } else {
+                "--"
+            };
+            open.command.args.extend([flag.into(), prompt]);
         }
         let ide_port = if self.ide_enabled && open.uses_ide() {
             Some(
@@ -1768,7 +1936,9 @@ impl Owner<'_> {
             open.command,
             open.agent,
             terminals::LaunchEnvironment {
-                hostname: &self.endpoint.machine_label,
+                endpoint: &self.endpoint,
+                record: open.record,
+                pi_prompt: open.prompt.as_deref(),
                 hook_socket: self.hook_socket.as_deref(),
                 state: self.state.path(),
                 ide_port,

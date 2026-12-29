@@ -1240,7 +1240,9 @@ pub(in crate::root::workflow) fn prelaunch_refusal_fixture(path: &Path, round: R
         ledger,
         host: RevustHost {
             session: origin.session,
-            socket: path.join("never-created.socket"),
+            route: guild_session::workflow::RevustRoute::Standalone(
+                path.join("never-created.socket"),
+            ),
             cli: path.join("never-created-cli"),
         },
         native: None,

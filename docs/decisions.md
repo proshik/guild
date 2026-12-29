@@ -242,16 +242,24 @@ here; the comment beside the citation carries the rule it names.
     took it; `worktree unlock` loses nothing, so it is offered where there is a
     lock, after the lock's reason is shown whole. `-f` stays barred.
 
-35. **The window has a command line, and an agent drives the window through
-    it.** `guild` has no GPUI and starts in milliseconds; it finds the window by
-    `GUILD_SOCKET`, given only to what Guild starts, and refuses without one.
-    Every command is a door to a deed the window already has, so 21's and 33's
-    guards hold for an agent unchanged. An answer is sent when it can be read
-    back. **Provenance is checked by the window, not the command**: a session
-    started with a task may not start another task, a task may not remove a
-    worktree, and `agent send` types only into a session reading a prompt —
-    never into a permission or a question. Every agent the window starts is told
-    `guild` is on its path.
+35. **The command line is a door to existing actions.** `guild` has no GPUI.
+    Standalone gives its children the window's `GUILD_SOCKET`. In server mode
+    each shell and agent gets its own `GUILD_SERVER_ROUTE`, independent of the
+    window's lifetime. Verify the state directory, endpoint, peer PID and boot
+    before sending a command. Never fall back to another endpoint, the hook
+    socket or a different backend. Every agent is told `guild` is on its path.
+    - **The owner checks provenance, not the CLI.** The private socket is the
+      outer gate. In Standalone the window looks up `GUILD_SESSION`. In server
+      mode the server checks the live terminal generation and launch proof,
+      including the managed runtime and conversation where applicable. A named
+      caller cannot become an external operator on a failed lookup. A shell
+      does not inherit an agent's authority. Desktop checks the current desk
+      binding again before performing a window action (decision 61).
+    - Commands use the same actions and guards as gestures (21 and 33).
+      Report success only when the result can be read back. A task cannot
+      start or steer another task or remove a worktree. `agent send`
+      targets a prompt, never a permission or a question. A successful answer
+      to a send requires observing the turn begin, not just queuing bytes.
 
 36. **The work is a card on the window's colour, in every palette.** The title
     strip, the column and the status bar lie on `surface.panel`; docks and tabs
@@ -896,8 +904,22 @@ here; the comment beside the citation carries the rule it names.
       holds the idle-sleep assertion, while any live managed agent works.
     - A separate lease gives one Desktop process per state directory the
       ordered state writer and workflow queue (decision 17). The server
-      never owns either. Window deeds retain their admission and result
-      across a link loss, or report an unknown outcome without replay.
+      never owns either. Without a window it can answer runtime status,
+      agent list/wait and the caller's own job status, not saved desk state.
+    - [GLD-014](../tasks/GLD-014-common-api-gui-and-cli.md#design) binds a
+      window action to one writer generation. Check the exact caller, operation
+      ID and intent **before** checking for a window. Only a new request can
+      get `WindowRequired`, before reservation or effect. Reserve bounded
+      space before dispatch. The original writer receives the action once,
+      retains its answer across a broken link and retries settlement only.
+      Within the advertised retry interval return pending or the same result;
+      changed intent conflicts. If the writer is lost without proof, the boot
+      changes or the receipt expires, report unknown, never redispatch. Keep
+      the existing durable job, continuation and workflow keys and rules.
+    - A lifecycle subscription starts with inventory and agent state at one
+      boot and sequence. Resume in order from the last complete cursor, or
+      replace it with a fresh snapshot on a gap or boot change. Retain bounded
+      history. The subscription grants neither input rights nor a Desktop lease.
     - The server parses terminal output once. Attached clients draw a
       revisioned render snapshot and changes, not a replayed VT parser.
       Only the owner writes replies and checks input at the writer. A

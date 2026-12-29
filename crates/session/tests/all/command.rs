@@ -523,6 +523,7 @@ fn failed_live_agent_settles_and_keeps_send_provenance() {
 fn startup_discovery_is_public_api_guidance() {
     assert!(SESSION_PROMPT.contains("guild help"));
     assert!(SESSION_PROMPT.contains("GUILD_SOCKET"));
+    assert!(SESSION_PROMPT.contains("GUILD_SERVER_ROUTE"));
     assert!(SESSION_PROMPT.contains("GUILD_SESSION"));
     for policy in [
         "Delegate",

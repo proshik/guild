@@ -1,6 +1,7 @@
 //! Shared protocol for the local session server and its Desktop client.
 
 pub mod client;
+pub mod commands;
 pub mod handshake;
 pub mod ide;
 pub mod lifetime;

@@ -103,6 +103,11 @@ impl StateDirectory {
     /// Create if absent and resolve aliases before obtaining either lease.
     pub fn open(path: &Path) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        Self::existing(path)
+    }
+
+    /// Qualify without creating a missing directory on a client lookup.
+    pub fn existing(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
         let meta = fs::symlink_metadata(&path)?;
         if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o022 != 0 {

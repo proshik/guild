@@ -544,6 +544,17 @@ impl Root {
         {
             return Err("a workspace move is already in progress".into());
         }
+        // A running server agent's workspace is part of its immutable launch proof.
+        if !super::server::embedded(cx)
+            && self.desk.sessions().any(|record| {
+                record.workspace == from
+                    && projects.contains(&record.project)
+                    && record.open
+                    && record.runs.is_agent()
+            })
+        {
+            return Err("Close the server agent tabs in this repository before moving it to another workspace".into());
+        }
         let paths: Vec<_> = projects
             .iter()
             .filter_map(|id| self.desk.project(*id).map(|p| p.path.clone()))

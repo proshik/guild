@@ -7,6 +7,9 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Added
+- In Experimental server mode, run `guild` from agents and shells even after reopening Guild. Check running agents and your terminal jobs while the window is closed; reopen it for tasks, worktrees and workflows.
+
 ## [nightly-2026-12-28-90ce412] - 2026-12-28
 
 ### Changed

@@ -78,6 +78,8 @@ pub(crate) fn program(shell: Option<&str>) -> &str {
 /// threads).
 fn build(shell: Option<&str>) -> CommandBuilder {
     let mut command = CommandBuilder::new(program(shell));
+    command.env_remove(guild_session::server::commands::ROUTE);
+    command.env_remove("GUILD_RUNTIME");
     // A login shell: on macOS the `PATH` is assembled at login —
     // `/etc/paths`, `path_helper`, the user's profile. Without `-l` the
     // tab gets a stripped-down `PATH` and cannot find what the person

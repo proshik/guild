@@ -2,7 +2,10 @@
 
 #![allow(missing_docs)] // Private client and wire vocabulary shared by crates.
 
+pub mod command;
+
 use super::{
+    commands::{Cursor, Record},
     handshake::{
         Capability, Endpoint, GENERATION, HELLO_BYTES, Hello, Identity, Limits, MAX_PASTE_BYTES,
         PASTE_PART_BYTES, PASTE_TIMEOUT, Welcome,
@@ -145,6 +148,7 @@ pub enum AgentDelivery {
 }
 
 pub struct AgentSubmission {
+    ordinary: bool,
     target: AgentReconnect,
     operation: OperationId,
     epoch: u64,
@@ -155,6 +159,7 @@ pub struct AgentSubmission {
 pub struct AgentSnapshot {
     pub boot: Uuid,
     pub revision: u64,
+    #[serde(deserialize_with = "agent_rows")]
     pub agents: Vec<AgentStatus>,
 }
 
@@ -174,6 +179,7 @@ pub struct AgentReceipt {
     boot: Uuid,
     operation: OperationId,
     command: Command,
+    record: Option<Record>,
     agent: ManagedAgent,
     previous: Option<AgentReconnect>,
     prompt: Option<String>,
@@ -282,10 +288,63 @@ impl WorkSnapshot {
     }
 }
 
+fn inventory_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Entry>, D::Error> {
+    projection_rows(d, "agent", |_| true)
+}
+
+fn agent_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AgentStatus>, D::Error> {
+    projection_rows(d, "identity", |row| {
+        row.get("status").is_none_or(|status| {
+            serde_json::from_value::<crate::status::Status>(status.clone()).is_ok()
+        })
+    })
+}
+
+// An unknown agent is not a shell. Skip its row without relaxing the
+// ManagedAgent decoder shared with strict launch requests.
+fn projection_rows<'de, D, T>(
+    d: D,
+    key: &str,
+    supported: impl Fn(&Value) -> bool,
+) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let rows = Vec::<Value>::deserialize(d)?;
+    let mut known = Vec::with_capacity(rows.len());
+    for mut row in rows.into_iter().filter(supported) {
+        if let Some(identity) = row.get_mut(key).and_then(Value::as_object_mut) {
+            identity.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "harness" | "workspace" | "conversation" | "resume"
+                )
+            });
+            if identity.get("harness").is_some_and(|kind| {
+                serde_json::from_value::<crate::HarnessKind>(kind.clone()).is_err()
+            }) {
+                continue;
+            }
+        }
+        known.push(serde_json::from_value(row).map_err(serde::de::Error::custom)?);
+    }
+    Ok(known)
+}
+
+#[derive(Deserialize)]
+pub struct Change {
+    pub cursor: Cursor,
+    pub base: Option<Cursor>,
+    pub inventory: Inventory,
+    pub agents: AgentSnapshot,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Inventory {
     pub boot: Uuid,
     pub inventory_revision: u64,
+    #[serde(deserialize_with = "inventory_rows")]
     pub sessions: Vec<Entry>,
 }
 
@@ -309,6 +368,8 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error("update Guild on machine {0}")]
+    Generation(String),
     #[error("session server returned an unexpected reply")]
     Protocol,
     #[error("session server: {}", .0.message)]
@@ -374,11 +435,14 @@ pub struct Client {
     delta_parts: bool,
     paste_parts: bool,
     terminal_proxy: bool,
+    lifecycle: bool,
+    commands: bool,
     agent_open: bool,
     agent_startup: bool,
     overlays: bool,
     jobs: bool,
     agent_live: bool,
+    agent_send: bool,
     agent_reconnect: bool,
     activation: bool,
     lifetime: bool,
@@ -445,13 +509,17 @@ impl Client {
                     Capability::TerminalPastePartsV1,
                     Capability::TerminalProxyV1,
                     Capability::AgentRuntimeV1,
+                    Capability::CommandV1,
+                    Capability::LifecycleV1,
                 ],
                 expected: Some(expected.clone()),
             }),
             None,
         )?;
-        if welcome.generation != GENERATION
-            || welcome.endpoint.identity != *expected
+        if welcome.generation != GENERATION {
+            return Err(Error::Generation(welcome.endpoint.machine_label));
+        }
+        if welcome.endpoint.identity != *expected
             || welcome.endpoint.boot.is_nil()
             || boot.is_some_and(|id| id != welcome.endpoint.boot)
             || ticket.is_some()
@@ -497,6 +565,12 @@ impl Client {
                 .methods
                 .iter()
                 .any(|method| method == "agent.startup"),
+            lifecycle: welcome.capabilities.contains(&Capability::LifecycleV1)
+                && welcome.methods.iter().any(|m| m == "session.subscribe"),
+            commands: welcome.capabilities.contains(&Capability::CommandV1)
+                && ["desktop.command", "desktop.settle"]
+                    .iter()
+                    .all(|method| welcome.methods.iter().any(|m| m == method)),
             agent_open: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && ["agent.open", "agent.receipt"]
                     .iter()
@@ -514,6 +588,10 @@ impl Client {
             ]
             .iter()
             .all(|method| welcome.methods.iter().any(|m| m == method)),
+            agent_send: welcome.capabilities.contains(&Capability::CommandV1)
+                && ["agent.send", "agent.sent"]
+                    .iter()
+                    .all(|name| welcome.methods.iter().any(|m| m == name)),
             agent_live: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && [
                     "agent.submit",
@@ -791,6 +869,63 @@ impl Client {
         Ok(list)
     }
 
+    pub fn launch_commands(&self, prompted: bool) -> bool {
+        self.commands && self.agent_open && (!prompted || self.agent_startup)
+    }
+    pub fn commands(&self) -> bool {
+        self.commands
+    }
+
+    pub fn pull_command(&mut self) -> Result<Option<super::commands::Deed>, Error> {
+        self.wire.call(
+            "desktop.command",
+            json!({"attachment":self.attached.attachment,"boot":self.endpoint.boot}),
+            None,
+        )
+    }
+
+    pub fn settle_command(
+        &mut self,
+        operation: OperationId,
+        answer: Option<&crate::command::Answer>,
+    ) -> Result<(), Error> {
+        let mut params = json!({
+            "attachment": self.attached.attachment, "boot": self.endpoint.boot,
+            "operation": operation, "answer": answer,
+        });
+        if serde_json::to_vec(&params["answer"])?.len() > super::commands::RESULT_BYTES {
+            params["answer"] = Value::Null;
+        }
+        let _: bool = self.wire.call("desktop.settle", params, None)?;
+        Ok(())
+    }
+
+    pub fn lifecycle(&self) -> bool {
+        self.lifecycle
+    }
+
+    pub fn next_change(&mut self, cursor: Option<Cursor>) -> Result<Option<Change>, Error> {
+        let cut: Option<Change> =
+            self.wire
+                .call("session.subscribe", json!({"cursor":cursor}), None)?;
+        if let Some(cut) = &cut {
+            if cut.cursor.boot != self.endpoint.boot
+                || cut.inventory.boot != cut.cursor.boot
+                || cut.agents.boot != cut.cursor.boot
+                || cut.base.is_some_and(|base| {
+                    Some(base) != cursor
+                        || base.boot != cut.cursor.boot
+                        || base.sequence.checked_add(1) != Some(cut.cursor.sequence)
+                })
+            {
+                return Err(Error::Protocol);
+            }
+        } else if cursor.is_none_or(|cursor| cursor.boot != self.endpoint.boot) {
+            return Err(Error::Protocol);
+        }
+        Ok(cut)
+    }
+
     pub fn inventory(&mut self) -> Result<Inventory, Error> {
         let inventory: Inventory = self.wire.call("session.list", json!({}), None)?;
         if inventory.boot != self.endpoint.boot {
@@ -931,12 +1066,35 @@ impl Client {
         Ok(opened.terminal)
     }
 
+    pub fn launch_record(
+        &mut self,
+        command: Command,
+        agent: ManagedAgent,
+        record: Record,
+        previous: Option<AgentReconnect>,
+        prompt: Option<String>,
+    ) -> Result<AgentOpen, Error> {
+        if previous
+            .as_ref()
+            .is_some_and(|p| p.boot != self.endpoint.boot)
+        {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.open_managed_agent(
+            command,
+            agent,
+            previous,
+            prompt,
+            self.commands.then_some(record),
+        )
+    }
+
     pub fn open_agent(
         &mut self,
         command: Command,
         agent: ManagedAgent,
     ) -> Result<AgentOpen, Error> {
-        self.open_managed_agent(command, agent, None, None)
+        self.open_managed_agent(command, agent, None, None, None)
     }
 
     pub fn resume_agent(
@@ -948,7 +1106,7 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous), None)
+        self.open_managed_agent(command, agent, Some(previous), None, None)
     }
 
     pub fn resume_agent_with_prompt(
@@ -961,7 +1119,7 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous), Some(prompt))
+        self.open_managed_agent(command, agent, Some(previous), Some(prompt), None)
     }
 
     fn open_managed_agent(
@@ -970,6 +1128,7 @@ impl Client {
         agent: ManagedAgent,
         previous: Option<AgentReconnect>,
         prompt: Option<String>,
+        record: Option<Record>,
     ) -> Result<AgentOpen, Error> {
         if !self.agent_open || prompt.is_some() && !self.agent_startup {
             return Err(Error::AgentOpenUnsupported);
@@ -981,6 +1140,7 @@ impl Client {
             boot: self.endpoint.boot,
             operation: self.operation()?,
             command,
+            record,
             agent,
             previous,
             prompt,
@@ -1016,7 +1176,7 @@ impl Client {
         let opened: Opened = self.wire.call(
             method,
             json!({"attachment": self.attached.attachment, "operation": receipt.operation,
-                "command": receipt.command, "agent": receipt.agent, "previous": receipt.previous,
+                "command": receipt.command, "record":receipt.record,"agent": receipt.agent, "previous": receipt.previous,
                 "prompt": receipt.prompt}),
             None,
         )?;
@@ -1041,6 +1201,28 @@ impl Client {
             return Err(Error::AgentRuntimeChanged);
         }
         Ok(AgentSubmission {
+            ordinary: false,
+            target,
+            operation: self.operation()?,
+            epoch,
+            prompt,
+        })
+    }
+
+    pub fn prepare_task_send(
+        &mut self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+    ) -> Result<AgentSubmission, Error> {
+        if !self.agent_send {
+            return Err(Error::AgentOpenUnsupported);
+        }
+        if target.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        Ok(AgentSubmission {
+            ordinary: true,
             target,
             operation: self.operation()?,
             epoch,
@@ -1049,14 +1231,28 @@ impl Client {
     }
 
     pub fn submit_agent(&mut self, submission: &AgentSubmission) -> Result<AgentDelivery, Error> {
-        self.agent_delivery("agent.submit", submission)
+        self.agent_delivery(
+            if submission.ordinary {
+                "agent.send"
+            } else {
+                "agent.submit"
+            },
+            submission,
+        )
     }
 
     pub fn agent_delivery_receipt(
         &mut self,
         submission: &AgentSubmission,
     ) -> Result<AgentDelivery, Error> {
-        self.agent_delivery("agent.delivery", submission)
+        self.agent_delivery(
+            if submission.ordinary {
+                "agent.sent"
+            } else {
+                "agent.delivery"
+            },
+            submission,
+        )
     }
 
     fn agent_delivery(
@@ -1378,7 +1574,23 @@ impl Wire {
         }
         let id = RequestId::Number(self.last + 1);
         let request = serde_json::to_vec(&Request::new(id.clone(), method, params))?;
-        if request.len() > self.request_bytes {
+        let command = matches!(
+            method,
+            "command.execute"
+                | "command.receipt"
+                | "desktop.settle"
+                | "desktop.command"
+                | "command.runtime"
+                | "session.subscribe"
+                | "session.list"
+        );
+        if request.len()
+            > if command {
+                Limits::V1.body_bytes
+            } else {
+                self.request_bytes
+            }
+        {
             return Err(Error::RequestTooLarge);
         }
         self.last += 1;
@@ -1387,7 +1599,7 @@ impl Wire {
         *self.read_by.lock().unwrap() = Some(deadline(Instant::now()));
         let length = read_length(&mut self.input)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        if length > Limits::V1.terminal_frame_bytes {
+        if !command && length > Limits::V1.terminal_frame_bytes {
             return Err(Error::Protocol);
         }
         let mut body = vec![0; length];
@@ -1408,6 +1620,77 @@ impl Wire {
 mod tests {
     use super::*;
 
+    fn fixture_client() -> (Client, UnixStream) {
+        let (desktop, peer) = UnixStream::pair().unwrap();
+        let boot = Uuid::new_v4();
+        let client = Client {
+            wire: Wire::new(desktop, Stop::new().unwrap()).unwrap(),
+            endpoint: Endpoint {
+                boot,
+                identity: Identity {
+                    machine: "test".into(),
+                    state: "test".into(),
+                },
+                build: "test".into(),
+                machine_label: "test".into(),
+            },
+            attached: serde_json::from_value(json!({
+                "attachment": Uuid::new_v4(),
+                "epoch": {"boot": boot, "serial": Uuid::new_v4()}
+            }))
+            .unwrap(),
+            peer_pid: std::process::id(),
+            delta_parts: false,
+            paste_parts: false,
+            terminal_proxy: false,
+            lifecycle: false,
+            commands: false,
+            agent_open: false,
+            agent_startup: false,
+            overlays: false,
+            jobs: false,
+            agent_live: false,
+            agent_send: false,
+            agent_reconnect: false,
+            activation: false,
+            lifetime: false,
+            agent_projection: false,
+            agent_notification_receipts: false,
+            ide: false,
+            refresh_at: Instant::now() + REFRESH_EPOCH,
+            accept_until: None,
+        };
+        (client, peer)
+    }
+
+    #[test]
+    fn an_oversized_settlement_reports_uncertainty_without_wedging_the_writer() {
+        let (mut client, mut peer) = fixture_client();
+        let id = OperationId::new(client.attached.issued.epoch);
+        write_frame(&mut peer, br#"{"jsonrpc":"2.0","id":1,"result":true}"#).unwrap();
+        let answer = crate::command::Answer::Refused {
+            because: "a".repeat(Limits::V1.body_bytes),
+        };
+        client.settle_command(id, Some(&answer)).unwrap();
+        let mut peer = BufReader::new(peer);
+        let call: Value =
+            serde_json::from_slice(&super::super::wire::read_frame(&mut peer).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(call["params"]["operation"], json!(id));
+        assert_eq!(call["params"]["answer"], Value::Null);
+    }
+
+    #[test]
+    fn unprompted_launch_does_not_need_startup_or_reconnect() {
+        let (mut client, _peer) = fixture_client();
+        client.commands = true;
+        client.agent_open = true;
+        assert!(client.launch_commands(false));
+        assert!(!client.launch_commands(true));
+        client.agent_startup = true;
+        assert!(client.launch_commands(true));
+    }
+
     #[test]
     fn guarded_stop_requires_positive_acknowledgment() {
         for (result, expected) in [
@@ -1416,42 +1699,8 @@ mod tests {
             (json!({"stopping": "true"}), false),
             (json!({"stopping": true}), true),
         ] {
-            let (desktop, mut peer) = UnixStream::pair().unwrap();
-            let boot = Uuid::new_v4();
-            let mut client = Client {
-                wire: Wire::new(desktop, Stop::new().unwrap()).unwrap(),
-                endpoint: Endpoint {
-                    boot,
-                    identity: Identity {
-                        machine: "test".into(),
-                        state: "test".into(),
-                    },
-                    build: "test".into(),
-                    machine_label: "test".into(),
-                },
-                attached: serde_json::from_value(json!({
-                    "attachment": Uuid::new_v4(),
-                    "epoch": {"boot": boot, "serial": Uuid::new_v4()}
-                }))
-                .unwrap(),
-                peer_pid: std::process::id(),
-                delta_parts: false,
-                paste_parts: false,
-                terminal_proxy: false,
-                agent_open: false,
-                agent_startup: false,
-                overlays: false,
-                jobs: false,
-                agent_live: false,
-                agent_reconnect: false,
-                activation: false,
-                lifetime: false,
-                agent_projection: false,
-                agent_notification_receipts: false,
-                ide: false,
-                refresh_at: Instant::now() + REFRESH_EPOCH,
-                accept_until: None,
-            };
+            let (mut client, mut peer) = fixture_client();
+            let boot = client.endpoint.boot;
             let reply = json!({"jsonrpc": "2.0", "id": 1, "result": result});
             write_frame(&mut peer, &serde_json::to_vec(&reply).unwrap()).unwrap();
             assert_eq!(client.guarded_stop(boot, 1).is_ok(), expected, "{reply}");

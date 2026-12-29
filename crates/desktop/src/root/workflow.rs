@@ -1028,7 +1028,7 @@ impl Root {
         answer: mpsc::Sender<Answer>,
         cx: &mut Context<Self>,
     ) {
-        self.command_workflow_with_navigation(request, caller, answer, false, cx);
+        self.command_workflow_with_navigation(request, caller, answer, false, None, cx);
     }
     /// Only an actual native gesture reaches this entry. No wire field can grant it.
     pub(super) fn navigate_workflow_recovery(
@@ -1049,15 +1049,17 @@ impl Root {
             Some(&session.to_string()),
             answer,
             true,
+            None,
             cx,
         );
     }
-    fn command_workflow_with_navigation(
+    pub(super) fn command_workflow_with_navigation(
         &mut self,
         request: &WorkflowCommand,
         caller: Option<&str>,
         answer: mpsc::Sender<Answer>,
         trusted_navigation: bool,
+        review_route: Option<guild_session::server::commands::Route>,
         cx: &mut Context<Self>,
     ) {
         let result = (|| {
@@ -1160,14 +1162,29 @@ impl Root {
                 if !live {
                     return Err("workflow.review: original parent must own a live native runtime; no managed-child review".into());
                 }
-                let socket = self
-                    .hook_launch()
-                    .ok_or("workflow.review: owning native socket unavailable")?
-                    .socket;
+                use guild_session::workflow::RevustRoute;
+                let route = if super::server::embedded(cx) {
+                    RevustRoute::Standalone(
+                        self.hook_launch()
+                            .ok_or("workflow.review: owning native socket unavailable")?
+                            .socket,
+                    )
+                } else {
+                    let route = review_route
+                        .filter(|route| {
+                            route.origin.terminal.is_some_and(|t| {
+                                t.session == session
+                                    && self.live_server_caller(session, cx)
+                                        == Some((route.origin.boot, t))
+                            })
+                        })
+                        .ok_or("workflow.review: original server launch unavailable")?;
+                    RevustRoute::Server(Box::new(route))
+                };
                 let cli=workflow_cli_program().ok_or("workflow.review: this build's public Guild CLI is unavailable beside the desktop")?;
                 Some(RevustHost {
                     session,
-                    socket,
+                    route,
                     cli,
                 })
             } else {
@@ -1311,6 +1328,12 @@ impl Root {
             .as_ref()
             .and_then(|q| q.completed.try_recv().ok());
         if let Some(mut completion) = completion {
+            if !super::server::embedded(cx)
+                && let WorkflowReply::Capabilities { operations, .. } = &mut completion.reply
+            {
+                // Recovery requires a locally owned process, not a projected terminal.
+                operations.retain(|op| op != "recover");
+            }
             self.observe_process_reply(&completion.reply, completion.presentation, cx);
             if let WorkflowReply::Snapshot { run, snapshot, .. }
             | WorkflowReply::Receipt { run, snapshot, .. } = &completion.reply

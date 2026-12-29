@@ -225,7 +225,7 @@ mod round;
 pub use round::{RevustRound, RevustSubject};
 
 mod launcher;
-pub use launcher::{RevustHost, RevustLauncher, RevustLauncherExit};
+pub use launcher::{RevustHost, RevustLauncher, RevustLauncherExit, RevustRoute};
 
 mod environment;
 pub use environment::{EnvironmentReference, RevustEnvironmentLease};

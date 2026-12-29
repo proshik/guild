@@ -16,10 +16,18 @@ use std::{
 pub struct RevustHost {
     /// Original initiating session, never an assigned builder identity.
     pub session: SessionId,
-    /// Actual owning window's private control socket.
-    pub socket: PathBuf,
+    /// Transport of the initiating parent, not a route from the review payload.
+    pub route: RevustRoute,
     /// Qualified public Guild CLI; its directory alone is prepended to child PATH.
     pub cli: PathBuf,
+}
+/// Live observer authority; never serialized into an archive or journal.
+#[derive(Clone)]
+pub enum RevustRoute {
+    /// The owning window's private control socket.
+    Standalone(PathBuf),
+    /// The original managed launch, qualified again by the CLI and server.
+    Server(Box<crate::server::commands::Route>),
 }
 /// Durable observer facts. Its exit never implies native job cancellation or a
 /// clean review; the coordinator separately reconciles job/archive/actual calls.
@@ -56,13 +64,40 @@ impl RevustLauncher {
             environment.verify()?;
         }
 
-        if !host.socket.is_absolute()
-            || !std::fs::metadata(&host.socket)
-                .map_err(|e| format!("revust.host socket: {e}"))?
-                .file_type()
-                .is_socket()
-        {
-            return Err("revust.host: actual owning socket is unavailable".into());
+        let mut command = Command::new(round.package.launcher());
+        command
+            .env_remove(crate::server::commands::ROUTE)
+            .env_remove("GUILD_RUNTIME")
+            .env_remove(crate::SOCKET_VAR);
+        match &host.route {
+            RevustRoute::Standalone(socket) => {
+                if !socket.is_absolute()
+                    || !std::fs::metadata(socket)
+                        .map_err(|e| format!("revust.host socket: {e}"))?
+                        .file_type()
+                        .is_socket()
+                {
+                    return Err("revust.host: actual owning socket is unavailable".into());
+                }
+                command.env(crate::SOCKET_VAR, socket);
+            }
+            RevustRoute::Server(route) => {
+                let Some(runtime) = route.origin.runtime.filter(|_| {
+                    route
+                        .origin
+                        .terminal
+                        .is_some_and(|t| t.session == host.session)
+                }) else {
+                    return Err("revust.host: original managed parent required".into());
+                };
+                command
+                    .env(
+                        crate::server::commands::ROUTE,
+                        serde_json::to_string(route).map_err(|e| e.to_string())?,
+                    )
+                    .env("GUILD_STATE_DIR", &route.state)
+                    .env("GUILD_RUNTIME", runtime.to_string());
+            }
         }
         if !host.cli.is_absolute()
             || host.cli.file_name() != Some(std::ffi::OsStr::new("guild"))
@@ -109,14 +144,12 @@ impl RevustLauncher {
             .chain(std::env::split_paths(&inherited)),
         )
         .map_err(|e| e.to_string())?;
-        let mut command = Command::new(round.package.launcher());
         command
             .args(&round.args)
             .current_dir(&round.configuration.directory)
             .env("REVUST_BIN", round.package.program())
             .env("REVUST_HOST", "guild")
             .env("GUILD_SESSION", host.session.to_string())
-            .env("GUILD_SOCKET", &host.socket)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PATH", path)
             .stdin(Stdio::null())

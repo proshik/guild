@@ -71,6 +71,8 @@ pub(crate) struct Peer {
     pub paste_parts: bool,
     pub terminal_proxy: bool,
     pub agent_runtime: bool,
+    pub commands: bool,
+    pub lifecycle: bool,
     pub stop: Arc<Stop>,
     attached: Arc<AtomicBool>,
     grants: Arc<Grants>,
@@ -117,6 +119,7 @@ impl Peer {
             .name("guild-server-peer".into())
             .spawn(move || {
                 let mut greeted = false;
+                let mut commands = false;
                 let _ = (|| -> io::Result<()> {
                     loop {
                         let handshake_by = (!worker_attached.load(Ordering::Acquire))
@@ -143,13 +146,22 @@ impl Peer {
                         } else {
                             HELLO_BYTES
                         };
-                        if length > limit && !(greeted && local_ide) {
+                        if length > limit && !(greeted && (local_ide || commands)) {
                             break;
                         }
                         let mut body = vec![0; length];
                         input.read_exact(&mut body)?;
                         let (body, close) = match serde_json::from_slice::<Request>(&body) {
                             Ok(request) if sane_request(&request) => {
+                                if length > limit && !local_ide && !matches!(
+                                    request.method.as_str(), "command.execute" | "command.receipt" | "desktop.settle"
+                                ) {
+                                    break;
+                                }
+                                if !greeted {
+                                    commands = request.params["capabilities"].as_array()
+                                        .is_some_and(|caps| caps.iter().any(|cap| cap == "command.v1"));
+                                }
                                 let Some(decision) = dispatch(&queue, id, Incoming::Rpc(request), expires) else {
                                     break;
                                 };
@@ -234,6 +246,8 @@ impl Peer {
             paste_parts: false,
             terminal_proxy: false,
             agent_runtime: false,
+            commands: false,
+            lifecycle: false,
             stop,
             attached,
             grants,

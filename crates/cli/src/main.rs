@@ -289,7 +289,7 @@ fn main() -> ExitCode {
                 Ok(seconds) => std::time::Duration::from_secs(seconds),
                 Err(_) => return refuse_locally("--timeout needs a number of seconds"),
             };
-            let Some(socket) = std::env::var_os(SOCKET).map(PathBuf::from) else {
+            let Some(socket) = destination() else {
                 return no_window();
             };
             return wait_agent(&socket, session, limit, json);
@@ -498,7 +498,7 @@ fn main() -> ExitCode {
 }
 
 fn send_command(command: &Command, json: bool) -> ExitCode {
-    let Some(socket) = std::env::var_os(SOCKET).map(PathBuf::from) else {
+    let Some(socket) = destination() else {
         return no_window();
     };
     match ask(&socket, command) {
@@ -677,10 +677,10 @@ fn no_window() -> ExitCode {
 
 /// Print what an agent last said, from its own transcript.
 fn read_agent(session: &str, count: usize, json: bool) -> ExitCode {
-    let Some(socket) = std::env::var_os(SOCKET) else {
+    let Some(socket) = destination() else {
         return no_window();
     };
-    let agents = match ask(std::path::Path::new(&socket), &Command::AgentList) {
+    let agents = match ask(&socket, &Command::AgentList) {
         Ok(Answer::Agents { agents }) => agents,
         Ok(Answer::Refused { because }) => return refuse_locally(&because),
         Ok(_) => return refuse_locally("the window answered something other than its agents"),
@@ -780,7 +780,7 @@ fn read_agent(session: &str, count: usize, json: bool) -> ExitCode {
 /// started reads `idle` before its first turn's hook arrives, and a wait
 /// that returned then would return before the agent had done anything.
 fn wait_agent(
-    socket: &std::path::Path,
+    socket: &Destination,
     session: &str,
     limit: std::time::Duration,
     json: bool,
@@ -867,16 +867,51 @@ fn refuse_locally(because: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Ask the window, and read what it says.
-fn ask(socket: &std::path::Path, command: &Command) -> Result<Answer, String> {
+enum Destination {
+    Standalone(PathBuf),
+    Server(std::ffi::OsString),
+}
+
+fn destination() -> Option<Destination> {
+    use guild_session::server::commands::ROUTE;
+    std::env::var_os(ROUTE)
+        .map(Destination::Server)
+        .or_else(|| std::env::var_os(SOCKET).map(|path| Destination::Standalone(path.into())))
+}
+
+/// Ask the selected owner without trying a second route on failure.
+fn ask(socket: &Destination, command: &Command) -> Result<Answer, String> {
     ask_with_timeout(socket, command, None)
 }
 
 fn ask_with_timeout(
-    socket: &std::path::Path,
+    socket: &Destination,
     command: &Command,
     timeout: Option<std::time::Duration>,
 ) -> Result<Answer, String> {
+    let socket = match socket {
+        Destination::Standalone(path) => path,
+        Destination::Server(raw) => {
+            use guild_session::server::{client, commands::Route};
+            let route: Route = serde_json::from_slice(raw.as_encoded_bytes())
+                .map_err(|_| "invalid session server route")?;
+            let session = route
+                .origin
+                .terminal
+                .map(|t| std::ffi::OsString::from(t.session.to_string()));
+            let runtime = route
+                .origin
+                .runtime
+                .map(|id| std::ffi::OsString::from(id.to_string()));
+            if std::env::var_os(guild_session::SESSION_VAR) != session
+                || std::env::var_os("GUILD_RUNTIME") != runtime
+                || std::env::var_os("GUILD_STATE_DIR").as_deref() != Some(route.state.as_os_str())
+            {
+                return Err("session server launch identity changed".into());
+            }
+            return client::command::ask(&route, command, timeout);
+        }
+    };
     let body = serde_json::to_vec(command).map_err(|err| err.to_string())?;
     let mut stream = UnixStream::connect(socket)
         .map_err(|err| format!("could not reach the window at {}: {err}", socket.display()))?;
@@ -1474,6 +1509,6 @@ Usage:
 
 --from-file - reads the text from standard input.
 
-Every command speaks to the window named by GUILD_SOCKET, which is set
-for every session Guild starts.
+Guild supplies the command route at launch. Standalone uses GUILD_SOCKET;
+server sessions keep their own server route across window restarts.
 ";

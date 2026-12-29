@@ -1,5 +1,6 @@
 //! Local server startup and the ordered Desktop connection worker.
 
+mod commands;
 use crate::terminal::view::TerminalTab;
 use gpui::{App, Entity, Global, WeakEntity};
 use guild_session::{
@@ -188,6 +189,17 @@ pub(crate) fn require_embedded(cx: &App) -> Result<(), crate::terminal::emulator
     }
 }
 
+pub(super) fn can_launch(cx: &App, prompted: bool) -> bool {
+    embedded(cx)
+        || cx.try_global::<Backend>().is_some_and(|b| {
+            !b.draining
+                && b.worker.as_ref().is_some_and(|w| {
+                    w.launches[usize::from(prompted)].load(Ordering::Acquire)
+                        && matches!(*w.status.borrow(), Connection::Running { .. })
+                })
+        })
+}
+
 pub(crate) fn track_launch(cx: &mut App) -> Option<CleanupReceipt> {
     if !cx.has_global::<Backend>() {
         return None;
@@ -311,7 +323,7 @@ pub(crate) const UNAVAILABLE: &str =
 
 pub(super) struct Startup {
     pub prompt: String,
-    pub answer: oneshot::Sender<StartupOutcome>,
+    pub answer: Option<oneshot::Sender<StartupOutcome>>,
 }
 
 pub(super) enum StartupOutcome {
@@ -835,6 +847,8 @@ pub(super) fn activate(window: &mut gpui::Window, cx: &mut gpui::Context<crate::
 }
 
 struct Worker {
+    commands: mpsc::Receiver<commands::Delivery>,
+    launches: Arc<[AtomicBool; 2]>,
     activation: ActivationSlot,
     lifetime: EffectiveLifetime,
     notifications: NotificationGate,
@@ -876,7 +890,12 @@ impl Worker {
         let notifications = Arc::new(Mutex::new(Some(permit)));
         let lifetime = EffectiveLifetime::default();
         let activation = ActivationSlot::default();
+        let (commands, deliveries) = mpsc::sync_channel(16);
+        let launches = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
         let worker = Actor {
+            launches: launches.clone(),
+            commands,
+            pending_commands: Vec::new(),
             activation: activation.clone(),
             pinned: connected.as_ref().map(|(c, _)| c.endpoint().boot),
             connected,
@@ -895,9 +914,12 @@ impl Worker {
             child: None,
             views: Vec::new(),
             live_lookups: Vec::new(),
+            heartbeat: Instant::now(),
             ide: ide.clone(),
         };
         let handle = Self {
+            commands: deliveries,
+            launches,
             activation,
             lifetime,
             notifications,
@@ -1129,7 +1151,7 @@ impl IdeLink {
     }
 }
 
-pub(super) enum LiveOutcome {
+pub(crate) enum LiveOutcome {
     Written,
     Refused(String),
     Unknown,
@@ -1138,6 +1160,7 @@ pub(super) enum LiveOutcome {
 pub(super) const LIVE_NOT_READY: &str = "managed live input is not qualified; no input sent";
 
 struct LiveRequest {
+    ordinary: bool,
     slot: Weak<Slot>,
     target: AgentReconnect,
     epoch: u64,
@@ -1362,12 +1385,23 @@ impl Remote {
         prompt: String,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
+        self.queue_submission(target, epoch, prompt, deadline, false)
+    }
+    pub(super) fn queue_submission(
+        &self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+        deadline: Instant,
+        ordinary: bool,
+    ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
         if self.slot.live_input_busy.swap(true, Ordering::AcqRel) {
             return Err(LIVE_NOT_READY.into());
         }
         let (answer, result) = oneshot::channel();
         self.requests
             .try_send(Request::Live(LiveRequest {
+                ordinary,
                 slot: Arc::downgrade(&self.slot),
                 target,
                 epoch,
@@ -1770,6 +1804,9 @@ impl Attachment {
 }
 
 struct Actor {
+    commands: mpsc::SyncSender<commands::Delivery>,
+    launches: Arc<[AtomicBool; 2]>,
+    pending_commands: Vec<commands::Pending>,
     activation: ActivationSlot,
     pinned: Option<Uuid>,
     connected: Option<InitialConnection>,
@@ -1788,6 +1825,7 @@ struct Actor {
     child: Option<Child>,
     views: Vec<Attachment>,
     live_lookups: Vec<LiveLookup>,
+    heartbeat: Instant,
     ide: Arc<Mutex<IdeMailbox>>,
 }
 
@@ -1799,8 +1837,8 @@ impl Actor {
         let mut next_connect = Instant::now();
         let mut launch = self.pinned.is_none();
         let mut launch_until = Instant::now() + BUNDLE_REPLACEMENT_WAIT;
-        let mut heartbeat = Instant::now();
         let mut next_ide_poll = Instant::now();
+        let mut latest: Option<guild_session::server::client::Change> = None;
         let mut diagnostic = None;
         while !self.stopping.load(Ordering::Acquire) {
             if self
@@ -1828,8 +1866,14 @@ impl Actor {
                         match self.connect(socket, expected, attempted_launch) {
                             Ok(connected) => {
                                 tracing::info!(boot = %connected.endpoint().boot, build = %connected.endpoint().build, "Desktop attached to the local session server");
+                                for prompted in [false, true] {
+                                    self.launches[usize::from(prompted)].store(
+                                        connected.launch_commands(prompted),
+                                        Ordering::Release,
+                                    );
+                                }
                                 client = Some(connected);
-                                heartbeat = Instant::now();
+                                self.heartbeat = Instant::now();
                                 diagnostic = None;
                             }
                             Err(Error::Io(error))
@@ -1889,7 +1933,7 @@ impl Actor {
                     for view in &mut self.views {
                         if view.lookup.is_some() {
                             // A reconnect can be read-only. Check exit before the first fit or input.
-                            heartbeat = Instant::now();
+                            self.heartbeat = Instant::now();
                             view.resolve_agent(client)?;
                         }
                     }
@@ -1926,7 +1970,7 @@ impl Actor {
                             .observe(Some((connected.endpoint().boot, saved)));
                         self.report.send_modify(|_| {});
                     }
-                    if Instant::now() >= heartbeat {
+                    if Instant::now() >= self.heartbeat {
                         let ack = self
                             .activation
                             .lock()
@@ -1946,23 +1990,41 @@ impl Actor {
                             });
                         }
                         drop(slot);
-                        let inventory = connected.inventory()?;
                         self.refresh_overlays(connected)?;
                         self.refresh_jobs(connected)?;
-                        for view in &self.views {
-                            view.record_binding(&inventory);
-                        }
-                        if self.views.iter().any(|view| view.agent.is_some())
-                            && let Some(snapshot) = connected.agent_snapshot()?
-                        {
+                        if connected.lifecycle() {
+                            for _ in 0..32 {
+                                let cursor = latest.as_ref().map(|change| change.cursor);
+                                let Some(change) = connected.next_change(cursor)? else {
+                                    break;
+                                };
+                                latest = Some(change);
+                            }
+                            // A new view or a reattached link still needs an unchanged cut.
+                            if let Some(change) = &latest {
+                                for view in &self.views {
+                                    view.record_binding(&change.inventory);
+                                    view.project_agent(&change.agents);
+                                }
+                            }
+                        } else {
+                            let inventory = connected.inventory()?;
                             for view in &self.views {
-                                view.project_agent(&snapshot);
+                                view.record_binding(&inventory);
+                            }
+                            if self.views.iter().any(|view| view.agent.is_some())
+                                && let Some(snapshot) = connected.agent_snapshot()?
+                            {
+                                for view in &self.views {
+                                    view.project_agent(&snapshot);
+                                }
                             }
                         }
-                        heartbeat = Instant::now() + Duration::from_millis(500);
+                        self.heartbeat = Instant::now() + Duration::from_millis(500);
                     }
                     self.refresh(connected)?;
                     if Instant::now() >= next_ide_poll {
+                        self.exchange_commands(connected)?;
                         self.poll_ide(connected)?;
                         next_ide_poll = Instant::now() + Duration::from_millis(64);
                     }
@@ -2124,6 +2186,7 @@ impl Actor {
                 index += 1;
                 continue;
             };
+            self.heartbeat = Instant::now();
             let lookup = self.live_lookups.swap_remove(index);
             let _ = lookup.answer.send(outcome);
         }
@@ -2136,6 +2199,7 @@ impl Actor {
         request: LiveRequest,
     ) -> Result<(), Error> {
         let LiveRequest {
+            ordinary,
             slot,
             target,
             epoch,
@@ -2159,7 +2223,12 @@ impl Actor {
             let _ = answer.send(LiveOutcome::Refused(LIVE_NOT_READY.into()));
             return Ok(());
         }
-        let submission = match client.prepare_agent_submission(target, epoch, prompt) {
+        let input = if ordinary {
+            client.prepare_task_send(target, epoch, prompt)
+        } else {
+            client.prepare_agent_submission(target, epoch, prompt)
+        };
+        let submission = match input {
             Ok(submission) => submission,
             Err(error) => {
                 let _ = answer.send(LiveOutcome::Refused(error.to_string()));
@@ -2174,6 +2243,9 @@ impl Actor {
             let _ = answer.send(LiveOutcome::Refused(LIVE_NOT_READY.into()));
             return Ok(());
         }
+        // Refresh before exchanging command replies: the next wait must not
+        // observe the previous turn's completion after a successful send.
+        self.heartbeat = Instant::now();
         match live_outcome(client.submit_agent(&submission)) {
             Ok(outcome) => {
                 let _ = answer.send(outcome);
@@ -2515,7 +2587,7 @@ impl Actor {
                     }
                     ManagedOpen::Launch(mut plan) => {
                         let prompt = plan.startup.take().map(|startup| {
-                            attachment.startup = Some(startup.answer);
+                            attachment.startup = startup.answer;
                             startup.prompt
                         });
                         let Some(client) = client.as_mut() else {
@@ -2538,16 +2610,14 @@ impl Actor {
                                 return Ok(());
                             }
                         };
-                        let outcome = match (plan.previous, prompt) {
-                            (Some(previous), Some(prompt)) => {
-                                client.resume_agent_with_prompt(command, identity, previous, prompt)
-                            }
-                            (Some(previous), None) => {
-                                client.resume_agent(command, identity, previous)
-                            }
-                            (None, None) => client.open_agent(command, identity),
-                            (None, Some(_)) => Err(Error::AgentRuntimeChanged),
+                        let record = guild_session::server::commands::Record {
+                            project: plan.record.project,
+                            workspace: plan.record.workspace,
+                            task: plan.record.task,
+                            had_turn: plan.record.had_turn,
                         };
+                        let outcome =
+                            client.launch_record(command, identity, record, plan.previous, prompt);
                         match outcome {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {
@@ -3464,16 +3534,21 @@ mod tests {
 
     #[test]
     fn isolated_managed_server_tabs_reattach_all_four_harnesses() {
-        run_managed_tabs_fixture(false);
+        run_managed_tabs_fixture(false, false);
     }
 
     #[test]
     #[ignore = "requires an isolated host with no external OpenCode holder"]
     fn isolated_server_resumes_stopped_opencode_without_other_holders() {
-        run_managed_tabs_fixture(true);
+        run_managed_tabs_fixture(true, false);
     }
 
-    fn run_managed_tabs_fixture(resume_opencode: bool) {
+    #[test]
+    fn isolated_common_api_launch_and_guarded_send() {
+        run_managed_tabs_fixture(false, true);
+    }
+
+    fn run_managed_tabs_fixture(resume_opencode: bool, common: bool) {
         let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
         let fixture = tempfile::Builder::new()
             .prefix("gld-ms-")
@@ -3524,6 +3599,7 @@ mod tests {
             .env_remove("GUILD_SESSION")
             .env_remove("GUILD_HOOK_SOCKET")
             .env("GUILD_MANAGED_SERVER_FIXTURE", dir)
+            .env("GUILD_COMMON_FIXTURE", if common { "1" } else { "0" })
             .env(
                 "GUILD_TEST_STOPPED_OPENCODE",
                 if resume_opencode { "1" } else { "0" },
@@ -3591,7 +3667,7 @@ mod tests {
             "build guild-server before running the Desktop fixture"
         );
         let mut server = Server(
-            std::process::Command::new(binary)
+            std::process::Command::new(&binary)
                 .arg("--state-dir")
                 .arg(state.path())
                 .spawn()
@@ -3644,6 +3720,16 @@ mod tests {
         .1;
         drop(write);
         assert_eq!(state.lifetime().unwrap(), saved);
+        until(
+            || {
+                std::fs::read_dir(dir.join("home/.claude/ide"))
+                    .ok()?
+                    .flatten()
+                    .any(|entry| entry.path().extension().is_some_and(|ext| ext == "lock"))
+                    .then_some(())
+            },
+            "the isolated IDE adapter never announced its port",
+        );
         let first = cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx));
         let runs = [
             Runs::Claude(SessionMode::Terminal),
@@ -3654,6 +3740,15 @@ mod tests {
         let mut starting = first.update(cx, |root, cx| {
             for runs in runs {
                 root.open_tab(project, runs, cx);
+            }
+            if std::env::var("GUILD_COMMON_FIXTURE").as_deref() == Ok("1") {
+                let from = root.desk.active_workspace();
+                let to = root.desk.add_workspace("Elsewhere", None).unwrap();
+                assert!(
+                    root.start_workspace_move(from, to, vec![project], None, None, cx)
+                        .is_err_and(|reason| reason.contains("server agent")),
+                    "a move must not orphan a launching agent"
+                );
             }
             root.desk.clone()
         });
@@ -3696,6 +3791,245 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = markers(&saved);
+        if std::env::var("GUILD_COMMON_FIXTURE").as_deref() == Ok("1") {
+            let caller = saved
+                .iter()
+                .find(|t| t.harness == HarnessKind::Claude)
+                .unwrap()
+                .terminal
+                .session;
+            let run =
+                |cx: &mut gpui::TestAppContext, caller: SessionId, args: &[&str], code: i32| {
+                    let route =
+                        std::fs::read_to_string(checkout.join(format!(".route-{caller}"))).unwrap();
+                    let origin: serde_json::Value = serde_json::from_str(&route).unwrap();
+                    let mut child = std::process::Command::new(
+                        std::env::current_exe()
+                            .unwrap()
+                            .parent()
+                            .unwrap()
+                            .parent()
+                            .unwrap()
+                            .join("guild"),
+                    )
+                    .current_dir(&checkout)
+                    .args(args)
+                    .arg("--json")
+                    .env("GUILD_SESSION", caller.to_string())
+                    .env("GUILD_RUNTIME", origin["runtime"].as_str().unwrap())
+                    .env("GUILD_STATE_DIR", state.path())
+                    .env("GUILD_SERVER_ROUTE", route)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                    until(
+                        || {
+                            first.update(cx, |root, cx| {
+                                root.poll_status(cx);
+                                root.poll_workflows(cx);
+                            });
+                            child.try_wait().unwrap()
+                        },
+                        &format!("CLI did not settle: {args:?}"),
+                    );
+                    let out = child.wait_with_output().unwrap();
+                    assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+                    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+                };
+            let legacy = dir.join("legacy");
+            first.update(cx, |root, _| root.attach_test_hooks(&legacy));
+            let mut child = std::process::Command::new(binary.with_file_name("guild"))
+                .args(["workspace", "create", "Unauthorized", "--json"])
+                .env("GUILD_SOCKET", legacy.join("h.sock"))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            until(
+                || {
+                    first.update(cx, |root, cx| root.poll_status(cx));
+                    child.try_wait().unwrap()
+                },
+                "legacy command did not settle",
+            );
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(
+                first.read_with(cx, |root, _| root.desk.workspaces().len()),
+                2
+            );
+            let started = run(
+                cx,
+                caller,
+                &[
+                    "session",
+                    "new",
+                    "--harness",
+                    "claude",
+                    "--prompt",
+                    "--literal λ $HOME",
+                ],
+                0,
+            );
+            let target = started["session"].as_str().unwrap();
+            let id = target.parse().unwrap();
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        (root.desk.session(id)?.server_runtime.is_some()
+                            && root.status_of(id) == Status::Done)
+                            .then_some(())
+                    })
+                },
+                "task did not finish its first turn",
+            );
+            assert_eq!(
+                run(cx, id, &["session", "new", "--prompt", "another"], 1)["answer"],
+                "refused"
+            );
+            assert_eq!(
+                run(
+                    cx,
+                    caller,
+                    &["agent", "send", target, "--prompt", "next λ"],
+                    0
+                )["answer"],
+                "sent"
+            );
+            let agents = run(cx, caller, &["agent", "list"], 0);
+            let row = agents["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["session"] == target)
+                .unwrap();
+            assert_eq!(
+                row["status"], "working",
+                "agent wait must not see the previous completion"
+            );
+            std::fs::write(checkout.join(".ask-question"), []).unwrap();
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        matches!(root.status_of(id), Status::Waiting(_)).then_some(())
+                    })
+                },
+                "task did not ask its question",
+            );
+            assert_eq!(
+                run(
+                    cx,
+                    caller,
+                    &["agent", "send", target, "--prompt", "not an answer"],
+                    1
+                )["answer"],
+                "refused"
+            );
+            assert_eq!(
+                std::fs::read_to_string(checkout.join(".sent")).unwrap(),
+                "\x1b[200~next λ\x1b[201~\n"
+            );
+            let workflow = run(cx, caller, &["workflow", "capabilities"], 0);
+            assert!(
+                !workflow["reply"]["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|op| op == "recover")
+            );
+            assert_eq!(workflow["answer"], "workflow");
+            assert_eq!(
+                run(cx, caller, &["agent", "stop", target], 0)["answer"],
+                "done"
+            );
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        (!root.desk.session(id)?.open
+                            && root.tabs.iter().all(|t| !t.sessions().any(|s| s == id)))
+                        .then_some(())
+                    })
+                },
+                "task did not close",
+            );
+            let resumed = run(cx, caller, &["session", "resume", target], 0);
+            assert_eq!(resumed["answer"], "resumed");
+            assert_eq!(resumed["session"], target);
+            let marker = checkout.join(".gld012-claude-resumed.json");
+            let witness: serde_json::Value = until(
+                || serde_json::from_slice(&std::fs::read(&marker).ok()?).ok(),
+                "resume did not reach the original transcript",
+            );
+            assert_eq!(witness["conversation"], target);
+            first.update(cx, |root, cx| root.stop_every_process(cx));
+            drop(first);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+            return;
+        }
+        {
+            use guild_session::server::wire::{read_frame, write_frame};
+            use serde_json::{Value, json};
+            let mut observer =
+                std::io::BufReader::new(socket.connect(Duration::from_secs(2)).unwrap());
+            observer
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut rpc = |method: &str, params: Value| {
+                let message = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+                write_frame(observer.get_mut(), &serde_json::to_vec(&message).unwrap()).unwrap();
+                let reply: Value =
+                    serde_json::from_slice(&read_frame(&mut observer).unwrap().unwrap()).unwrap();
+                assert!(reply.get("error").is_none(), "{reply}");
+                reply["result"].clone()
+            };
+            rpc(
+                "hello",
+                json!({"build":"fixture","generations":[1],"capabilities":["command.v1"]}),
+            );
+            let epoch = rpc("command.epoch", json!({"origin":{"boot":boot}}));
+            let params = json!({"origin":{"boot":boot},"operation":{"epoch":epoch["epoch"],"nonce":Uuid::new_v4()},"command":{"command":"workspace_create","name":"After reconnect","select":false}});
+            assert_eq!(
+                rpc("command.execute", params.clone()),
+                json!({"pending":true})
+            );
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        if root.desk.workspaces().len() != 2 {
+                            return None;
+                        }
+                        let worker = cx.global::<Backend>().worker.as_ref().unwrap();
+                        worker
+                            .connection
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .store(true, Ordering::Release);
+                        Some(())
+                    })
+                },
+                "window did not create the workspace",
+            );
+            let answer = until(
+                || {
+                    let answer = rpc("command.receipt", params.clone());
+                    (answer["pending"] != true).then_some(answer)
+                },
+                "same writer did not reconcile",
+            );
+            assert_eq!(answer["answer"], "workspace_created");
+            assert_eq!(rpc("command.execute", params), answer);
+            assert_eq!(
+                first.read_with(cx, |root, _| root.desk.workspaces().len()),
+                2
+            );
+        }
         let reporting = saved
             .iter()
             .find(|target| target.harness == HarnessKind::Claude)
@@ -4256,9 +4590,22 @@ mod tests {
                     .unwrap()
                     .join("guild")
             });
+        let operator = serde_json::to_string(&guild_session::server::commands::Route {
+            state: state.path().into(),
+            identity: guild_session::server::handshake::Endpoint::local(&state, "fixture")
+                .unwrap()
+                .identity,
+            pid: server.0.id(),
+            origin: guild_session::server::commands::Origin {
+                boot,
+                terminal: None,
+                proof: None,
+                runtime: None,
+            },
+        })
+        .unwrap();
         let agent_cli = |desktop: &gpui::Entity<crate::Root>,
                          cx: &mut gpui::TestAppContext,
-                         socket: &Path,
                          session: SessionId,
                          wait: Option<i32>| {
             let mut command = std::process::Command::new(&cli);
@@ -4270,7 +4617,8 @@ mod tests {
             }
             let mut child = command
                 .arg("--json")
-                .env("GUILD_SOCKET", socket.join("h.sock"))
+                .env("GUILD_SERVER_ROUTE", &operator)
+                .env("GUILD_STATE_DIR", state.path())
                 .env_remove("GUILD_SESSION")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -4313,7 +4661,8 @@ mod tests {
                 ])
                 .arg(&prompt_file)
                 .arg("--json")
-                .env("GUILD_SOCKET", hook_dir.join("h.sock"))
+                .env("GUILD_SERVER_ROUTE", &operator)
+                .env("GUILD_STATE_DIR", state.path())
                 .env_remove("GUILD_SESSION")
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -4407,12 +4756,16 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(written).unwrap(), expected);
         let caller = codex.terminal.session.to_string();
+        let route = std::fs::read_to_string(checkout.join(format!(".route-{caller}"))).unwrap();
+        let origin: serde_json::Value = serde_json::from_str(&route).unwrap();
         let mut command = |kind: &str, args: &[&str]| -> serde_json::Value {
             let mut child = std::process::Command::new(&cli)
                 .arg(kind)
                 .args(args)
                 .arg("--json")
-                .env("GUILD_SOCKET", hook_dir.join("h.sock"))
+                .env("GUILD_SERVER_ROUTE", &route)
+                .env("GUILD_STATE_DIR", state.path())
+                .env("GUILD_RUNTIME", origin["runtime"].as_str().unwrap())
                 .env("GUILD_SESSION", &caller)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -4544,7 +4897,7 @@ mod tests {
             );
             until(
                 || {
-                    let row = agent_cli(&root, cx, &hook_dir, pi_id, None);
+                    let row = agent_cli(&root, cx, pi_id, None);
                     (row["status"] == expected).then_some(row)
                 },
                 "agent list did not project Pi status",
@@ -4559,10 +4912,7 @@ mod tests {
             let row = drive_pi(command.as_bytes(), status, cx);
             assert_eq!(row["conversation"], pi.conversation);
             assert_eq!(row["turned"], true);
-            assert_eq!(
-                agent_cli(&root, cx, &hook_dir, pi_id, Some(code))["status"],
-                status
-            );
+            assert_eq!(agent_cli(&root, cx, pi_id, Some(code))["status"], status);
         }
         root.update(cx, |root, cx| root.stop_every_process(cx));
         drop(root);
@@ -4599,7 +4949,7 @@ mod tests {
         );
         assert_eq!((pi_done.turns, pi_done.completion, pi_done.seen), (3, 1, 0));
         assert_eq!(
-            agent_cli(&replacement, cx, &replacement_hooks, pi_id, Some(0))["status"],
+            agent_cli(&replacement, cx, pi_id, Some(0))["status"],
             "done"
         );
         let group = (pi.workspace, checkout.clone());
@@ -4634,13 +4984,10 @@ mod tests {
             },
             "open tab did not retain the final output and confirmed Pi exit",
         );
-        let ended = agent_cli(&replacement, cx, &replacement_hooks, pi_id, None);
+        let ended = agent_cli(&replacement, cx, pi_id, None);
         assert_eq!(ended["open"], true);
         assert_eq!(ended["exited"], true);
-        assert_eq!(
-            agent_cli(&replacement, cx, &replacement_hooks, pi_id, Some(6))["exited"],
-            true
-        );
+        assert_eq!(agent_cli(&replacement, cx, pi_id, Some(6))["exited"], true);
         assert!(replacement.read_with(cx, |root, _| root.active_groups.since(&group).is_none()));
         drop(pi_view);
         replacement.update(cx, |root, cx| {
@@ -4832,7 +5179,7 @@ mod tests {
                     },
                     "lost final screen or completion on Desktop restore",
                 );
-                let row = agent_cli(&restored, cx, &hooks, id, Some(6));
+                let row = agent_cli(&restored, cx, id, Some(6));
                 assert_eq!(row["exited"], true);
                 assert_eq!(row["status"], "done");
             }

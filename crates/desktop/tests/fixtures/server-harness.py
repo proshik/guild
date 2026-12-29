@@ -114,6 +114,27 @@ if "GUILD_SERVER_ROUTE" in os.environ:
 with marker.open("x") as output:
     json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt), output)
 print(f"GLD-012 {kind}: pid={os.getpid()} conversation={conversation}", flush=True)
+if (kind == "opencode" and not resuming and prompt is None
+        and os.environ.get("GUILD_MANAGED_SERVER_FIXTURE")
+        and os.environ.get("GUILD_COMMON_FIXTURE") == "0"):
+    import termios
+    import tty
+
+    saved = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        os.write(1, b"\x1b[?2031h\x1b]11;?\x07")
+        with (cwd / ".fixture-colours").open("xb", buffering=0) as answers:
+            for sample in (b"\x1b]11;rgb:ffff/ffff/ffff\x07", b"\x1b[?997;1n", b"\x1b[?997;2n"):
+                remaining = len(sample)
+                while remaining:
+                    chunk = os.read(0, remaining)
+                    assert chunk
+                    answers.write(chunk)
+                    remaining -= len(chunk)
+        os.write(1, b"\x1b[?2031l")
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, saved)
 if kind == "codex" and prompt is not None:
     until = time.monotonic() + 10
     while not (cwd / ".fixture-startup-turn").exists():

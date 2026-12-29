@@ -1,8 +1,9 @@
 //! Coalesced wakeups and ordered terminal events. Only the PTY producer waits
 //! for capacity, between parser chunks and outside the parser/grid locks.
-use super::TerminalEvent;
 #[cfg(feature = "adaptive-terminal-refresh")]
 use super::demand::Demand;
+use super::{Reply, TerminalEvent};
+use crate::terminal::semantic::Scheme;
 use guild_session::{server::screen::Effect, transport::WriteGrant};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -50,6 +51,10 @@ struct State {
     bytes: usize,
     wakeup: bool,
     closed: bool,
+    scheme_foreground: Option<i32>,
+    // A buffered subscription belongs to the frame's original group, not
+    // the shell that may have reclaimed the PTY when VTE replays it.
+    scheme_frame: Option<Option<i32>>,
     batching: bool,
     #[cfg(feature = "adaptive-terminal-refresh")]
     sync_deadline: Option<std::time::Instant>,
@@ -178,10 +183,53 @@ impl Sender {
     pub(super) fn signal(&self) -> Arc<Notify> {
         self.0.signal.clone()
     }
-    pub(super) fn send(&self, mut event: TerminalEvent) -> Result<(), ()> {
+    pub(super) fn subscribed(&self, foreground: i32) -> bool {
+        let state = self.0.state.lock().unwrap();
+        !state.closed && state.scheme_foreground == Some(foreground)
+    }
+    pub(super) fn scheme(&self, request: Scheme, foreground: Option<i32>) {
+        let _ = self.enqueue(|state| {
+            let reply = match request {
+                Scheme::Frame(active) => {
+                    if active {
+                        state.scheme_frame.get_or_insert(foreground);
+                    } else {
+                        state.scheme_frame = None;
+                    }
+                    return None;
+                }
+                Scheme::Subscribe(enabled) => {
+                    if !enabled || state.scheme_frame.is_none_or(|owner| owner == foreground) {
+                        state.scheme_foreground = if enabled { foreground } else { None };
+                    }
+                    return None;
+                }
+                Scheme::ReportMode => {
+                    let status = if foreground.is_some() && state.scheme_foreground == foreground {
+                        1
+                    } else {
+                        2
+                    };
+                    Reply::Text(format!("\x1b[?2031;{status}$y"))
+                }
+                Scheme::Query => Reply::Scheme,
+            };
+            Some(TerminalEvent::Reply(reply))
+        });
+    }
+    pub(super) fn send(&self, event: TerminalEvent) -> Result<(), ()> {
+        self.enqueue(|_| Some(event))
+    }
+    fn enqueue(&self, make: impl FnOnce(&mut State) -> Option<TerminalEvent>) -> Result<(), ()> {
         let mut state = self.0.state.lock().unwrap();
         if state.closed {
             return Err(());
+        }
+        let Some(mut event) = make(&mut state) else {
+            return Ok(());
+        };
+        if matches!(event, TerminalEvent::Exited) {
+            state.scheme_foreground = None;
         }
         if let TerminalEvent::Title(title) = &mut event {
             if title.len() > MAX_TITLE_BYTES {
@@ -249,6 +297,15 @@ impl Sender {
     }
 }
 impl Receiver {
+    pub(super) fn scheme_changed(&self, light: bool) {
+        // A concurrent reset or unsubscribe must be ordered with the notification.
+        let _ = Sender(self.0.clone()).enqueue(|state| {
+            state
+                .scheme_foreground
+                .map(|foreground| TerminalEvent::SchemeChanged { foreground, light })
+        });
+    }
+
     pub(super) fn scope_effects(&self, grant: Arc<WriteGrant>) {
         self.0.state.lock().unwrap().live = Some(Live {
             grant,
@@ -385,6 +442,30 @@ impl Drop for Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheme_changes_only_reach_a_live_subscriber() {
+        let (sender, receiver) = channel();
+        receiver.scheme_changed(false);
+        sender.scheme(Scheme::Subscribe(true), Some(42));
+        assert_eq!(receiver.next(), None);
+        receiver.scheme_changed(true);
+        assert_eq!(
+            receiver.next(),
+            Some(TerminalEvent::SchemeChanged {
+                foreground: 42,
+                light: true
+            })
+        );
+        sender.scheme(Scheme::Subscribe(false), Some(42));
+        receiver.scheme_changed(false);
+        assert_eq!(receiver.next(), None);
+        sender.scheme(Scheme::Subscribe(true), Some(42));
+        sender.send(TerminalEvent::Exited).unwrap();
+        receiver.scheme_changed(false);
+        assert_eq!(receiver.next(), Some(TerminalEvent::Exited));
+        assert_eq!(receiver.next(), None);
+    }
+
     #[tokio::test]
     async fn notification_before_registration_is_retained() {
         let (sender, receiver) = channel();

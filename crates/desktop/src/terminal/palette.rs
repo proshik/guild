@@ -105,6 +105,24 @@ impl Palette {
         }
     }
 
+    pub(crate) fn display(
+        &self,
+        cell: Option<(u16, u16)>,
+    ) -> guild_session::server::client::Display {
+        let defaults = Colors::default();
+        guild_session::server::client::Display {
+            cell_pixels: cell
+                .filter(|&(w, h)| (1..=120).contains(&w) && (1..=120).contains(&h))
+                .map(|(w, h)| [w, h]),
+            colours: (0..259)
+                .map(|index| {
+                    let color = self.answer_colour(index, &defaults);
+                    [color.r, color.g, color.b]
+                })
+                .collect(),
+        }
+    }
+
     /// The terminal's background colour.
     pub fn background(&self) -> Hsla {
         self.background

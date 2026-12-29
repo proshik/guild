@@ -327,6 +327,9 @@ impl TerminalTab {
             screen_cache: None,
             restoring: None,
         };
+        if let Some(remote) = tab.emulator.remote() {
+            remote.set_display(tab.palette.display(None));
+        }
         tab.watch(cx);
         tab
     }
@@ -1007,6 +1010,11 @@ impl TerminalTab {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                             }
                             TerminalEvent::Reply(reply) => tab.reply(reply, cx),
+                            TerminalEvent::SchemeChanged { foreground, light } => {
+                                if let Some(terminal) = tab.emulator.embedded() {
+                                    terminal.send_scheme_change(foreground, light);
+                                }
+                            }
                         }
                         if batch_started.elapsed() >= Duration::from_millis(2) {
                             break;
@@ -1216,7 +1224,7 @@ impl TerminalTab {
                 .term()
                 .and_then(|term| term.lock().ok())
                 .map(|term| *term.colors()),
-            Reply::Text(_) | Reply::Size(_) => None,
+            Reply::Text(_) | Reply::Size(_) | Reply::Scheme => None,
         };
         let overrides = overrides.unwrap_or_default();
         let area = self
@@ -1239,14 +1247,21 @@ impl TerminalTab {
         }
     }
 
-    /// Set the font size.
-    ///
-    /// The grid is recomputed on the next paint: the cell size is derived
-    /// from the font rather than given as a number.
-    /// Repaint with another palette.
     pub fn set_theme(&mut self, theme: crate::theme::Theme, cx: &mut Context<Self>) {
+        let changed = self.theme.kind != theme.kind;
         self.theme = theme;
         self.palette = Palette::new(theme);
+        if !self.exited() {
+            match &self.emulator {
+                source::Source::Embedded(terminal) if changed => {
+                    terminal.colour_scheme_changed(theme.kind.is_light())
+                }
+                source::Source::Server(remote, _) => {
+                    remote.set_display(self.palette.display(self.cell_px))
+                }
+                _ => {}
+            }
+        }
         self.prepared_rows.clear();
         cx.notify();
     }
@@ -1425,24 +1440,9 @@ impl TerminalTab {
             }
         }
         if let source::Source::Server(remote, _) = &mut self.emulator {
-            let colors = alacritty_terminal::term::color::Colors::default();
-            let display = guild_session::server::client::Display {
-                cell_pixels: self
-                    .cell_px
-                    .filter(|&(width, height)| {
-                        (1..=120).contains(&width) && (1..=120).contains(&height)
-                    })
-                    .map(|(width, height)| [width, height]),
-                colours: (0..259)
-                    .map(|index| {
-                        let color = self.palette.answer_colour(index, &colors);
-                        [color.r, color.g, color.b]
-                    })
-                    .collect(),
-            };
             remote.fit(
                 [cols.clamp(2, 512) as u16, rows.clamp(1, 256) as u16],
-                display,
+                self.palette.display(self.cell_px),
             );
             return;
         }
@@ -2369,7 +2369,7 @@ pub(crate) fn open_server_shell(
                 size.cols.clamp(2, 512) as u16,
                 size.rows.clamp(1, 256) as u16,
             ],
-            display: Default::default(),
+            display: Palette::new(look.theme).display(None),
             proxy: proxy
                 .as_ref()
                 .map(guild_session::server::client::TerminalProxy::new),

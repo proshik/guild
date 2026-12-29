@@ -7,6 +7,9 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Changed
+- The Sessions sidebar highlights “Waiting for you” with bolder section headings. Times, branches and merge request numbers are easier to read in both sidebar modes, including on selected and hovered rows.
+
 ## [nightly-2026-12-28-90ce412] - 2026-12-28
 
 ### Changed

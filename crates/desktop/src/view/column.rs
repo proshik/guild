@@ -72,6 +72,34 @@ pub(super) fn drop_line(
 /// The side of a project head's tile, in points.
 const TILE: f32 = 18.0;
 
+struct RowInk {
+    name: u32,
+    secondary: u32,
+    meta: u32,
+}
+
+fn row_ink(theme: theme::Theme, selected: bool, hovered: bool) -> RowInk {
+    let text = theme.text;
+    let lit = hovered && !selected;
+    let dark = !theme.kind.is_light();
+    // Dark's tertiary narrowly misses 4.5:1 on the selection (4.499),
+    // and even secondary falls short on the stronger hover fill.
+    let secondary = if lit && dark {
+        text.primary
+    } else {
+        text.secondary
+    };
+    RowInk {
+        name: if selected { text.primary } else { secondary },
+        secondary,
+        meta: if lit || (selected && dark) {
+            secondary
+        } else {
+            text.tertiary
+        },
+    }
+}
+
 /// The square a project's head starts with: its letter, or an icon, on
 /// `fill`, `side` points across — the head's [`TILE`], or smaller where a
 /// list row has an icon's room. Its corner and letter keep the head's
@@ -2017,6 +2045,7 @@ impl Root {
         // cannot allocate a sibling's width; notify the cached column instead.
         let hover_target = (workspace, folder.clone());
         let actions_visible = self.hovered_worktree.as_ref() == Some(&hover_target);
+        let ink = row_ink(theme, selected, actions_visible && folder_look.is_none());
         // What the row's controls are drawn on while the pointer is in the
         // row — they show only then, or light only then — so that their
         // own hover lights over it rather than repainting the row's fill.
@@ -2336,11 +2365,7 @@ impl Root {
                                             .min_w_0()
                                             .truncate()
                                             .text_size(theme::size::BODY)
-                                            .text_color(rgb(if selected {
-                                                theme.text.primary
-                                            } else {
-                                                theme.text.secondary
-                                            }))
+                                            .text_color(rgb(ink.name))
                                             .debug_selector(|| "activity-branch".into())
                                             .child(name.clone()),
                                     ),
@@ -2400,7 +2425,7 @@ impl Root {
                                             .min_w_0()
                                             .when(!mine, |age| age.truncate())
                                             .when(mine, |number| number.flex_none())
-                                            .text_color(rgb(theme.text.faint))
+                                            .text_color(rgb(ink.meta))
                                             .debug_selector(|| "activity-age".into())
                                             .child(age.unwrap_or_default()),
                                     )
@@ -2431,7 +2456,7 @@ impl Root {
                                             div()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_color(rgb(theme.text.faint))
+                                                .text_color(rgb(ink.meta))
                                                 .child(rest),
                                         )
                                     })
@@ -2439,7 +2464,7 @@ impl Root {
                                         line.child(
                                             div()
                                                 .flex_none()
-                                                .text_color(rgb(theme.text.secondary))
+                                                .text_color(rgb(ink.secondary))
                                                 .debug_selector(|| "worktree-ahead".into())
                                                 .child(format!("· ↑{n}")),
                                         )

@@ -1048,8 +1048,26 @@ Changes panel already use for a git that will not run.
 **Drawn this way since M12.4** — the person chose it, and the numbers are the approved mockup's. The column is called **Workspaces** in the interface; inside the code it is still `column`.
 
 **The head** retains the 30-high workspace identity and the 24-high *Projects*
-line, with no Open, Get from Version Control or hide/pin buttons. **The list** is
-inset 6 from the column's edges, with 12 points between projects and no line.
+or *Sessions* line, with no Open, Get from Version Control or hide/pin buttons.
+**The list** is inset 6 from the column's edges, with 12 points between projects
+and no line.
+
+**Sessions.** Each 24-point fold heading, including *Settled*, sets its name and
+count at `ui` 12.5 semibold (600) in `text.secondary`; *Waiting for you* uses
+`text.primary`. A session has three 20-point lines at the base scale. The
+project is `meta` 11.5 in `text.secondary`, the task `body` 13 in
+`text.secondary` (`text.primary` when selected). Time and branch use `meta`
+11.5 regular (400). Settled rows use the quieter metadata colour for all three
+lines, without shrinking the task.
+
+**Text on row fills.** Session metadata and worktree ages and MR numbers use
+`text.tertiary` on `surface.panel`. On the selected fill (5% `accent.patina`
+over the panel) they keep `text.tertiary` in Light and use `text.secondary`
+in Dark. Selection wins over hover. On the neutral hover (16% `text.primary`
+over the panel), neutral row text and fold headings use `text.secondary` in
+Light and `text.primary` in Dark; *Waiting for you* stays primary. These ranks
+keep at least 4.5:1 contrast in both built-in themes. Activity marks, coloured
+counts, icons and controls retain their own colours.
 
 **A project's row** is 28 high, padded 10: a **tile** 18 square at radius 5 holding the repository's first letter in capitals at 10, bold, in `surface.app`, on one of `accent.brass`, `accent.patina`, `accent.violet`, `accent.rust` and `accent.green` — the repository's own, chosen by FNV-1a of its name so it is the same every time; 8 after it the name at `body` 13 in `text.primary`; at the right the `⋯` and the `+`. **The group's own dot is gone**: every row under it wears its own.
 
@@ -1060,9 +1078,9 @@ inset 6 from the column's edges, with 12 points between projects and no line.
 - **Where the fold is kept.** By the repository in the desk, one answer for every worktree and every workspace.
 - **Unfolding.** Whatever brings a root forward unfolds its project, except a restart.
 
-**A worktree's row** is two lines, padded 4 above and below, at radius 4 (`radius::WORKTREE_ROW`). The row in front wears the column's selection — `accent.patina` at `alpha::COLUMN_SELECTED` (5%) over the panel, the fill its tab in front wears too — with its 1-point `text.gutter` outline carrying the selection; the hover is the column's louder neutral hover. In a fixed 14×18 leading slot, its scoped activity: a thin 14-point neutral-gray rotating ring (`text.secondary`) for working, a centered 16-point vector rust question for waiting, a 16-point rust exclamation for observed failure, an 8-point green dot for an unread finished answer, or an empty idle slot; 2 after it git's `⎇` at `meta` 11 in `text.faint`; 6 after that the name at `body` 13, `text.primary` on the row in front and `text.secondary` otherwise, the main worktree's star after it, and **at the right the lines its branch added and removed** — `+36` in `accent.green`, `−298` in `accent.rust`, in the code face at `meta` 11, a half that is zero not drawn. Under the name, its age at `meta` 11 in `text.faint` and compact independent secondary counts. Counts above nine use `9+`; Git facts above 999 use `999+`. Both content lines have 20-point line boxes scaled by the interface size; neither wraps. Exact activity counts remain in the tooltip and disclosure. **The branch line is gone**: a row is called after its branch since M12.2.
+**A worktree's row** is two lines, padded 4 above and below, at radius 4 (`radius::WORKTREE_ROW`). The row in front wears the column's selection — `accent.patina` at `alpha::COLUMN_SELECTED` (5%) over the panel, the fill its tab in front wears too — with its 1-point `text.gutter` outline carrying the selection; the hover is the column's louder neutral hover. In a fixed 14×18 leading slot, its scoped activity: a thin 14-point neutral-gray rotating ring (`text.secondary`) for working, a centered 16-point vector rust question for waiting, a 16-point rust exclamation for observed failure, an 8-point green dot for an unread finished answer, or an empty idle slot; 2 after it git's `⎇` at `meta` 11.5 in `text.faint`; 6 after that the name at `body` 13, `text.primary` on the row in front and `text.secondary` at rest, the main worktree's star after it, and **at the right the lines its branch added and removed** — `+36` in `accent.green`, `−298` in `accent.rust`, in the code face at `meta` 11.5, a half that is zero not drawn. Under the name, the age and optional MR number at `meta` 11.5 regular in the metadata colour above, and compact independent secondary counts. Counts above nine use `9+`; Git facts above 999 use `999+`. Both content lines have 20-point line boxes scaled by the interface size; neither wraps. Exact activity counts remain in the tooltip and disclosure. **The branch line is gone**: a row is called after its branch since M12.2.
 
-**The row in front** is `surface.raised` with a one-point outline in `text.gutter`, and **it is the only row with a background** — every project's row in front used to be lit, which is half of why the projects ran together. Another row takes `surface.raised` under the pointer. An unopened worktree retains full row opacity and enabled action contrast; opening it is its first click.
+**The row in front** is the only worktree row with a persistent background and outline. Other rows take the neutral hover fill under the pointer. An unopened worktree retains full row opacity and enabled action contrast; opening it is its first click.
 
 **Linked worktrees can be reordered by dragging their rows within one project and workspace.** The primary checkout stays first and cannot be dragged. The upper and lower halves of a row mean before and after; a valid insertion paints a one-point hairline in `accent.patina` along that edge, including below the last row. Invalid and no-op targets draw nothing. The drag preview reuses the project's raised card and branch name. Dragging preserves the current project, tab and input focus; an unopened checkout remains unopened. The workspace retains path order across refresh and restart, ignores missing saved paths and appends newly discovered linked checkouts. Reordering waits for the repository's initial Git list. An order containing an unsupported non-UTF8 path is refused with a warning, retaining the prior order. Escape cancels the gesture before panel/editor bindings run, preserving open panels, editor cursors and focus.
 

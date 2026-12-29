@@ -35,6 +35,29 @@ fn row_name(key: &Key) -> String {
     }
 }
 
+/// Hover must be known when the text is laid out, not at group-hover paint.
+/// Let GPUI discard it with the row when a fold or a filter hides it.
+#[derive(IntoElement)]
+struct SessionRow<F: FnOnce(bool) -> gpui::Stateful<gpui::Div> + 'static> {
+    id: SharedString,
+    selected: bool,
+    draw: F,
+}
+
+impl<F: FnOnce(bool) -> gpui::Stateful<gpui::Div> + 'static> RenderOnce for SessionRow<F> {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let hovered = window.use_keyed_state(self.id, cx, |_, _| false);
+        (self.draw)(*hovered.read(cx)).on_hover(move |over, _, cx| {
+            hovered.update(cx, |state, cx| {
+                *state = *over;
+                if !self.selected {
+                    cx.notify();
+                }
+            });
+        })
+    }
+}
+
 impl Root {
     /// `workspace`'s Sessions page, in place of its projects: the list of
     /// expanded sections takes all the room above the foot; the foot holds
@@ -194,10 +217,8 @@ impl Root {
         .into_any_element()
     }
 
-    /// The one heading every fold of the page draws: a chevron, a name, a
-    /// count, as faint as the column's *Pinned* label. Its element is the
-    /// workspace's own: a swipe draws two pages, and two headings of one id
-    /// would share one press.
+    /// Each workspace owns its fold headings: a swipe draws two pages,
+    /// and two headings of one id would share one press.
     fn fold_head(
         &self,
         workspace: guild_session::WorkspaceId,
@@ -207,6 +228,13 @@ impl Root {
         count: usize,
     ) -> gpui::Stateful<gpui::Div> {
         let palette = self.theme;
+        let ink = |hovered| {
+            if matches!(name, Text::SessionsWaitingForYou) {
+                palette.text.primary
+            } else {
+                super::row_ink(palette, false, hovered).secondary
+            }
+        };
         div()
             .id(SharedString::from(format!("{selector}-{workspace}")))
             .debug_selector(move || selector.clone())
@@ -218,9 +246,13 @@ impl Root {
             .pl(px(6.0))
             .rounded(theme::radius::ROW)
             .cursor_pointer()
-            .text_size(theme::size::META)
-            .text_color(rgb(palette.text.faint))
-            .hover(|head| head.bg(crate::theme::control_hover(palette, palette.surface.panel)))
+            .text_size(theme::size::UI)
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(ink(false)))
+            .hover(|head| {
+                head.bg(theme::control_hover(palette, palette.surface.panel))
+                    .text_color(rgb(ink(true)))
+            })
             .child(
                 crate::icons::glyph(
                     if open {
@@ -349,9 +381,9 @@ impl Root {
         let clicked = key.clone();
         let menu_key = key.clone();
         let selector = row_name(key);
-        let closed = status.is_none();
-        div()
-            .id(SharedString::from(selector.clone()))
+        let id = SharedString::from(selector.clone());
+        let row = div()
+            .id(id.clone())
             .debug_selector(move || selector.clone())
             .flex()
             .flex_col()
@@ -370,8 +402,31 @@ impl Root {
                 row.bg(crate::theme::column_selected(palette))
                     .border_color(rgb(palette.text.gutter))
             })
-            .when(!selected, |row| {
-                row.hover(|row| row.bg(crate::theme::control_hover(palette, palette.surface.panel)))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |root, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    root.open_menu(
+                        crate::view::menu::Target::SessionRow {
+                            key: menu_key.clone(),
+                        },
+                        crate::view::menu::Anchor::Pointer(event.position),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |root, _, window, cx| {
+                cx.stop_propagation();
+                if workspace != root.active_workspace {
+                    root.select_workspace(workspace, cx);
+                }
+                root.activate_session(clicked.clone(), window, cx);
+            }));
+        let draw = move |hovered: bool| {
+            let ink = super::row_ink(palette, selected, hovered);
+            row.when(hovered && !selected, |row| {
+                row.bg(theme::control_hover(palette, palette.surface.panel))
             })
             .child(
                 div()
@@ -388,18 +443,14 @@ impl Root {
                             .min_w_0()
                             .truncate()
                             .text_size(theme::size::META)
-                            .text_color(rgb(if settled {
-                                palette.text.tertiary
-                            } else {
-                                palette.text.secondary
-                            }))
-                            .child(place.project.clone()),
+                            .text_color(rgb(if settled { ink.meta } else { ink.secondary }))
+                            .child(place.project),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_size(theme::size::META)
-                            .text_color(rgb(palette.text.faint))
+                            .text_color(rgb(ink.meta))
                             .child(age),
                     ),
             )
@@ -410,13 +461,7 @@ impl Root {
                     .min_w_0()
                     .truncate()
                     .text_size(theme::size::BODY)
-                    .text_color(rgb(if closed || settled {
-                        palette.text.tertiary
-                    } else if selected {
-                        palette.text.primary
-                    } else {
-                        palette.text.secondary
-                    }))
+                    .text_color(rgb(if settled { ink.meta } else { ink.name }))
                     .child(name),
             )
             .child(
@@ -437,12 +482,8 @@ impl Root {
                             .min_w_0()
                             .truncate()
                             .text_size(theme::size::META)
-                            .text_color(rgb(if settled {
-                                palette.text.faint
-                            } else {
-                                palette.text.tertiary
-                            }))
-                            .child(place.branch.clone().unwrap_or_else(|| "—".into())),
+                            .text_color(rgb(ink.meta))
+                            .child(place.branch.unwrap_or_else(|| "—".into())),
                     )
                     .when(place.primary, |line| {
                         line.child(
@@ -464,28 +505,8 @@ impl Root {
                         },
                     )),
             )
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |root, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    root.open_menu(
-                        crate::view::menu::Target::SessionRow {
-                            key: menu_key.clone(),
-                        },
-                        crate::view::menu::Anchor::Pointer(event.position),
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .on_click(cx.listener(move |root, _, window, cx| {
-                cx.stop_propagation();
-                if workspace != root.active_workspace {
-                    root.select_workspace(workspace, cx);
-                }
-                root.activate_session(clicked.clone(), window, cx);
-            }))
-            .into_any_element()
+        };
+        SessionRow { id, selected, draw }.into_any_element()
     }
 
     /// The heading's filter in Sessions mode: the sort button's look,
@@ -557,4 +578,28 @@ impl Root {
             .justify_center()
             .child(button)
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn fold_head_emphasizes_waiting_without_losing_the_other_sections(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+    let dir = tempfile::tempdir().unwrap();
+    let root = cx.new(|cx| Root::diagnostic(Default::default(), dir.path().into(), cx));
+    root.update(cx, |root, _| {
+        for palette in theme::Theme::all() {
+            root.theme = palette;
+            for (name, ink) in [
+                (Text::SessionsWaitingForYou, palette.text.primary),
+                (Text::SessionsWorking, palette.text.secondary),
+                (Text::SessionsSettled, palette.text.secondary),
+            ] {
+                let mut head = root.fold_head(root.active_workspace, "fold".into(), true, name, 2);
+                let style = head.text_style();
+                assert_eq!(style.color, Some(rgb(ink).into()));
+                assert_eq!(style.font_size, Some(theme::size::UI.into()));
+                assert_eq!(style.font_weight, Some(gpui::FontWeight::SEMIBOLD));
+            }
+        }
+    });
 }

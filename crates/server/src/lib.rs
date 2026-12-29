@@ -744,6 +744,7 @@ impl Owner<'_> {
                             "agent.delivery",
                             "agent.receipt",
                             "agent.reconnect",
+                            "agent.retry-options",
                             "agent.status",
                             "agent.seen",
                             "agent.notified",
@@ -940,6 +941,19 @@ impl Owner<'_> {
             "terminal.paste.part" if peer.paste_parts => self.paste_part(peer, params),
             "terminal.ack" => self.acknowledge(peer, params),
             "terminal.effects" => self.effects(peer, params),
+            "agent.retry-options" if peer.agent_launch_policy => (|| {
+                #[derive(Deserialize)]
+                struct Request {
+                    attachment: Uuid,
+                    target: guild_session::server::client::RetryTarget,
+                }
+                let Request { attachment, target } = parse(params)?;
+                self.qualified(peer, attachment)?;
+                if self.endpoint.boot != target.boot {
+                    return Err(recovery::UNPROVEN);
+                }
+                Ok(json!(self.terminals.retry_options(target.terminal)?))
+            })(),
             "agent.reconnect" if peer.agent_runtime => (|| {
                 let ReconnectAgent { attachment, target } = parse(params)?;
                 self.qualified(peer, attachment)?;
@@ -2020,10 +2034,10 @@ impl Owner<'_> {
             {
                 return Err(recovery::UNPROVEN);
             }
-            let prefix = open.wrapper_prefix().unwrap_or_default();
+            let options = open.options.as_ref().expect("retry has managed options");
             return self
                 .terminals
-                .failed_retry(retry.terminal, agent, prefix)
+                .failed_retry(retry.terminal, agent, options)
                 .map(Some);
         }
         let Some(agent) = open

@@ -52,6 +52,21 @@ def hook(**fields):
     assert b" 204 " in response, response
 
 
+retry = os.getenv("GLD103_RETRY")
+if retry:
+    attempts = cwd / "attempts.jsonl"
+    first = not attempts.exists()
+    captured = [a for a in args if not a.startswith('shell_environment_policy.set.')]
+    with attempts.open("a") as out:
+        print(json.dumps(dict(args=captured, session=session, runtime=runtime,
+                              wrapper=os.getenv("GLD103_WRAPPED"))), file=out)
+    if (first and retry == "fresh") or (
+        not first and retry == "bound" and not (cwd / "resume-failed").exists()
+    ):
+        (cwd / "resume-failed").touch()
+        print("retry-final-output", flush=True)
+        sys.exit(127)
+
 if kind == "claude":
     assert args.count("--ide") == 1 and int(os.environ["CLAUDE_CODE_SSE_PORT"]) > 0
     resuming = "--resume" in args
@@ -103,6 +118,17 @@ elif kind == "pi":
     hook(pi_event=dict(report, event="bind"))
 else:
     raise AssertionError(kind)
+
+if retry:
+    if first:
+        print("retry-final-output", flush=True)
+        sys.exit(127)
+    (cwd / "replacement-ready").touch()
+    for line in sys.stdin:
+        with (cwd / "replacement-input").open("a") as out:
+            out.write(line)
+        print(line, flush=True)
+    sys.exit(0)
 
 prompt = option("--") if "--" in args else None
 suffix = "-startup" if prompt is not None else "-resumed" if resuming else ""

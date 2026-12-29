@@ -2262,6 +2262,7 @@ pub(crate) fn server_agent_args(
     record: &guild_session::SessionRecord,
     conversation: &Conversation,
     settings: &guild_session::Settings,
+    retry_inline: Option<&str>,
 ) -> Result<(Vec<String>, Option<String>), String> {
     let mut command = harness_command(
         harness,
@@ -2284,7 +2285,9 @@ pub(crate) fn server_agent_args(
     command
         .get_argv_mut()
         .splice(1..1, extra.into_iter().map(std::ffi::OsString::from));
-    if let Some(selection) = &record.launch_selection {
+    if let Some(inline) = retry_inline {
+        command.env("OPENCODE_CONFIG_CONTENT", inline);
+    } else if let Some(selection) = &record.launch_selection {
         let inherited = std::env::var_os("OPENCODE_CONFIG_CONTENT");
         apply_selection(&mut command, harness, selection, inherited.as_deref())?;
     }
@@ -2325,7 +2328,7 @@ pub(crate) fn open_server_agent(
     Ok(server_view(remote, cwd, look, start, cx))
 }
 
-fn server_view(
+pub(crate) fn server_view(
     remote: crate::root::server::Remote,
     cwd: &Path,
     look: Look,

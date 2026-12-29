@@ -298,13 +298,12 @@ impl Root {
                 else {
                     continue;
                 };
-                if !facts.exited()
-                    && view
-                        .read(cx)
-                        .server_view()
-                        .is_some_and(|remote| remote.exited())
+                if view
+                    .read(cx)
+                    .server_view()
+                    .is_some_and(|remote| remote.project_exit(facts))
                 {
-                    changed |= facts.set_exited();
+                    changed = true;
                     gpui::App::notify(cx, view.entity_id());
                 }
                 let Some(remote) = view.read(cx).server_view() else {

@@ -156,9 +156,26 @@ budget and the prohibition on paid checks still apply.
   a running or stale generation and a changed launch prefix. A fresh Retry
   of an unbound, non-task Codex fixture retains its exact server session and
   wrapper, starts a new PTY generation without an original prompt, and can
-  recover the same launch receipt. Desktop Retry is not connected to this
-  admission yet; this fixture does not exercise the unbound Claude history
-  check or a bound Retry.
+  recover the same launch receipt.
+- `failed_managed_retry_replaces_only_the_admitted_pane_after_reattach`:
+  after shutting down the first Desktop and restoring the failed screen, the
+  original behavior lost the failure code (no banner for Claude exit 127).
+  Fresh Claude, Codex and OpenCode and bound Claude and Codex now exercise
+  a changed prefix refusal and a double press on the unchanged prefix.
+  The replacement is in the original pane, with the original custom arguments,
+  current Codex permissions and no repeated task prompt. A second regression
+  reproduced a failed resume before the binding hook: this still needs the
+  exact previously admitted conversation and verified history, not fresh input.
+  Both interrupted resumes now keep their original conversation arguments with
+  distinct runtime identities. The new Claude PTY receives exactly `manual λ`
+  and a newline from GPUI's test clipboard and Enter after replacement.
+- Two isolated native `session-server-preview` windows, each with its own
+  Claude stand-in: the Retry banner above exit 127 matched between modes
+  (no different pixels in the 760 by 36 banner). An accessibility press in
+  each window removed the banner and started one distinct child in the same
+  session with the original literal wrapper value, model and effort. The
+  production Standalone button is lighter than the proposal and says
+  "Claude Code" in its message; the same control is used in both modes.
 - One spec review completed with six findings. Ordinary stopped recovery refuses a
   wrapped predecessor or requested wrapper rather than silently starting bare
   or discarding saved output when the shell fails qualification. Configured
@@ -191,10 +208,20 @@ budget and the prohibition on paid checks still apply.
   control: 67 passed, two ignored. The latter includes the Retry fixture's
   exact exit code 23 and both Terminal Jobs tests from the earlier attempt.
   Ignored scenarios are not included in the verification claim.
+- Desktop Retry `just check`: fmt, Clippy, boundaries and both Desktop suites
+  (1175 and 1566 passed) passed. Server control had two failures:
+  `managed_launch_refuses_a_missing_wrapper_before_admitting_its_pty` timed
+  out waiting for the scripts' marker, and
+  `stopped_managed_codex_startup_uses_the_same_exact_admission` read an empty
+  file. Both passed on the same binary when run separately; a repeat of the
+  control suite passed 67 tests. Running the remaining suites separately,
+  `an_abort_ends_the_child_in_flight`, `open_plain_terminal_background_holder_is_not_closing_ownership`
+  and `orphaned_holder_retains_only_active_cleanup_ownership` failed, then
+  passed in isolation. This was not one green workspace run.
 - The Penpot proposal `GLD-103 — Experimental Server — failed agent Retry`
-  reuses the existing banner above the retained output. It was exported and
-  checked visually; approval is pending. No Retry presentation changes have
-  been made, and the remaining acceptance boxes stay open.
+  (board `fb05f654-0be3-804f-8009-2c092f6140f7`) was exported, checked
+  visually and approved by the user on 2026-12-29: reuse the Standalone
+  Retry banner above the retained output in the same pane.
 
 ## Checks
 
@@ -213,6 +240,6 @@ identity. No weakened sandbox or new cross-mode PTY handoff.
 ## Context
 
 [Server launch guard](../crates/desktop/src/root/server.rs#L290),
-[retry](../crates/desktop/src/root/harness_retry.rs#L180),
+[retry](../crates/desktop/src/root/harness_retry.rs#L310),
 [submit](../crates/desktop/src/root/agent_submit.rs#L151), and
 [programmatic Desktop callers](../crates/desktop/src/root/command.rs).

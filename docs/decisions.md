@@ -922,6 +922,10 @@ here; the comment beside the citation carries the rule it names.
       hook, input and process ownership before invoking a configured wrapper.
       Reaping a positively stopped leader does not retire its final screen;
       remove that generation only after replacement admission succeeds.
+      Retry names an exact failed generation. Its launch arguments stay
+      private to the owner and qualified Desktop writer, not the inventory.
+      Compare the current prefix to the captured prefix and recheck the
+      executable, wrapper and current sandbox policy. Never replay a prompt.
     - A lifecycle subscription starts with inventory and agent state at one
       boot and sequence. Resume in order from the last complete cursor, or
       replace it with a fresh snapshot on a gap or boot change. Retain bounded

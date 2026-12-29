@@ -11,6 +11,7 @@ would notice adds its line under `Unreleased` in its own branch.
 - In Experimental server mode, run `guild` from agents and shells even after reopening Guild. Check running agents and your terminal jobs while the window is closed; reopen it for tasks, worktrees and workflows.
 
 ### Fixed
+- In Experimental server mode, retry a failed agent in its original tab without resending the first prompt. If Guild cannot verify the launch, the previous output stays visible.
 - Experimental server mode uses configured agent launch arguments, model choices and supported launch prefixes. A failed attempt to continue a stopped conversation no longer discards its saved terminal screen.
 - Closing an agent tab or quitting Guild on macOS no longer waits for a terminal process that has already exited and left no jobs running.
 

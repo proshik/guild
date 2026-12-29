@@ -149,7 +149,8 @@ pub(crate) struct Agent {
     pub identity: ManagedAgent,
     pub bound: bool,
     pub(super) hook_nonce: Uuid,
-    prefix: String,
+    pub(super) network_failure: bool,
+    options: guild_session::server::client::ManagedOptions,
     cwd: PathBuf,
     codex: Option<CodexRuntime>,
     pub codex_startup: Option<StartupBoundary>,
@@ -222,7 +223,7 @@ impl Terminal {
         Ok(Stopped {
             cwd: agent.cwd.clone(),
             leader,
-            prefix: agent.prefix.clone(),
+            prefix: agent.options.prefix.clone(),
         })
     }
 
@@ -274,7 +275,7 @@ impl Terminal {
         let agent = self
             .agent
             .as_ref()
-            .filter(|agent| agent.pi.is_none() && !agent.prefix.is_empty())?;
+            .filter(|agent| agent.pi.is_none() && !agent.options.prefix.is_empty())?;
         self.task_reader(agent, target, epoch).ok()
     }
 
@@ -319,7 +320,8 @@ impl Terminal {
     ) -> Result<(Receiver<InputDelivery>, u64), Failure> {
         let agent = self.agent.as_ref().ok_or(NOT_READY)?;
         let owner = self.task_reader(agent, target, epoch)?;
-        if !agent.prefix.is_empty() && reader.as_ref().is_none_or(|reader| reader.owner() != owner)
+        if !agent.options.prefix.is_empty()
+            && reader.as_ref().is_none_or(|reader| reader.owner() != owner)
         {
             return Err((
                 rpc::ADMISSION_REFUSED,
@@ -573,18 +575,30 @@ impl Terminals {
             .ok_or(recovery::UNPROVEN)
     }
 
+    pub(super) fn retry_options(
+        &mut self,
+        terminal: TerminalId,
+    ) -> Result<&guild_session::server::client::ManagedOptions, Failure> {
+        let entry = self.get(terminal)?;
+        entry.stopped_generation(true)?;
+        let agent = entry.agent.as_ref().ok_or(recovery::UNPROVEN)?;
+        Ok(&agent.options)
+    }
+
     pub(super) fn failed_retry(
         &mut self,
         terminal: TerminalId,
         requested: &ManagedAgent,
-        prefix: &str,
+        options: &guild_session::server::client::ManagedOptions,
     ) -> Result<Stopped, Failure> {
         let entry = self.get(terminal).map_err(|_| recovery::UNPROVEN)?;
         let agent = entry.agent.as_ref().ok_or(recovery::UNPROVEN)?;
         if agent.identity.workspace != requested.workspace
             || agent.identity.harness != requested.harness
             || agent.identity.conversation != requested.conversation
-            || agent.bound != requested.resume
+            // An admitted resume can fail before its first binding hook. Only a
+            // verified continuation of that exact history may replace it.
+            || (agent.bound || agent.identity.resume) != requested.resume
             || agent.pi.is_some()
             || !agent.bound
                 && agent.identity.conversation.is_none()
@@ -592,7 +606,15 @@ impl Terminals {
         {
             return Err(recovery::UNPROVEN);
         }
-        if agent.prefix != prefix.trim() {
+        if agent.options.arguments != options.arguments
+            || agent.options.opencode_inline != options.opencode_inline
+        {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "retry launch settings do not match the failed generation",
+            ));
+        }
+        if agent.options.prefix != options.prefix.trim() {
             return Err((
                 rpc::ADMISSION_REFUSED,
                 "launch prefix changed since this agent failed",
@@ -632,6 +654,8 @@ impl Terminals {
             use std::os::unix::fs::PermissionsExt as _;
             let kind = agent.as_ref().ok_or(options_refused)?.harness;
             if prefix.len() > 8192
+                || options.arguments.len() > 64 * 1024
+                || options.arguments.contains('\0')
                 || prefix.contains('\0')
                 || command
                     .program
@@ -937,7 +961,12 @@ impl Terminals {
                 identity,
                 bound: false,
                 hook_nonce,
-                prefix: prefix.trim().into(),
+                options: guild_session::server::client::ManagedOptions {
+                    prefix: prefix.trim().into(),
+                    retry: None,
+                    ..options.cloned().unwrap_or_default()
+                },
+                network_failure: false,
                 cwd: managed_cwd.expect("managed launch has a checkout"),
                 codex: None,
                 codex_startup: None,
@@ -1447,7 +1476,7 @@ impl Terminals {
                                     terminal: terminal.id,
                                     identity: agent.identity.clone(),
                                     cwd: agent.cwd.clone(),
-                                    prefix: agent.prefix.clone(),
+                                    prefix: agent.options.prefix.clone(),
                                 });
                             }
                             self.board.forget(terminal.id.session);
@@ -1497,6 +1526,16 @@ impl Terminals {
                 && terminal.agent_exit.is_none()
                 && let Some(exit) = terminal.emulator.exit_status()
             {
+                if exit.exit_code() != 0
+                    && let Some(agent) = &mut terminal.agent
+                {
+                    agent.network_failure = guild_terminal::terminal::failure::Failure::derive(
+                        Some(agent.identity.harness),
+                        Some(exit.exit_code()),
+                        &terminal.emulator.failure_tail(),
+                    )
+                    .is_some_and(|failure| failure.network);
+                }
                 terminal.agent_exit = Some(exit);
                 self.revision += 1;
             }

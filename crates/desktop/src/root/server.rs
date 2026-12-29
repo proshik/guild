@@ -9,7 +9,7 @@ use guild_session::{
         client::{
             AgentDelivery, AgentNotification, AgentReceipt, AgentReconnect, AgentSnapshot,
             AgentStatus, AgentSubmission, Client, Command, Display, Error, Inventory, JobArchive,
-            JobScope, JobStart, JobView, ManagedAgent, TerminalId, WorkSnapshot,
+            JobScope, JobStart, JobView, ManagedAgent, RetryTarget, TerminalId, WorkSnapshot,
         },
         handshake::Endpoint,
         ide::Event,
@@ -339,14 +339,17 @@ pub(crate) struct ManagedLaunch {
     pub conversation: guild_session::Conversation,
     previous: Option<AgentReconnect>,
     startup: Option<Startup>,
+    retry: Option<(RetryTarget, oneshot::Sender<StartupOutcome>)>,
     pub geometry: [u16; 2],
     pub network: guild_session::network::Network,
 }
 
 impl ManagedLaunch {
     fn command(
-        &self,
+        &mut self,
         state: &Path,
+        client: &mut Client,
+        retry: Option<RetryTarget>,
     ) -> Result<
         (
             Command,
@@ -404,11 +407,24 @@ impl ManagedLaunch {
             conversation: (resume || harness == HarnessKind::Claude)
                 .then(|| self.conversation.id().to_owned()),
         };
+        let retry_inline = if let Some(target) = retry {
+            let saved = client
+                .retry_options(target)
+                .map_err(|error| error.to_string())?;
+            if saved.prefix != prefix {
+                return Err("Launch prefix changed since this agent failed.".into());
+            }
+            self.settings.launch_arguments.set(harness, saved.arguments);
+            saved.opencode_inline
+        } else {
+            None
+        };
         let (mut args, opencode_inline) = crate::terminal::view::server_agent_args(
             harness,
             &self.record,
             &self.conversation,
             &self.settings,
+            retry_inline.as_deref(),
         )?;
         if harness == HarnessKind::Claude {
             let installed = crate::hooks::install(&state.join("server-agent-hooks"))
@@ -435,7 +451,8 @@ impl ManagedLaunch {
                 proxy,
             },
             identity,
-            (!prefix.is_empty()
+            (retry.is_some()
+                || !prefix.is_empty()
                 || opencode_inline.is_some()
                 || !self
                     .settings
@@ -445,8 +462,9 @@ impl ManagedLaunch {
                     .is_empty())
             .then(|| ManagedOptions {
                 prefix: prefix.into(),
+                arguments: self.settings.launch_arguments.get(harness).into(),
                 opencode_inline,
-                retry: None,
+                retry,
             }),
         ))
     }
@@ -468,6 +486,44 @@ pub(crate) fn agent(cx: &App, managed: ManagedOpen) -> Result<Remote, String> {
 }
 
 impl crate::Root {
+    fn managed_launch(
+        &self,
+        record: &SessionRecord,
+        conversation: guild_session::Conversation,
+    ) -> ManagedLaunch {
+        let size = self.start_size.get();
+        ManagedLaunch {
+            record: record.clone(),
+            settings: self.session_launch_settings(record.id),
+            conversation,
+            previous: None,
+            startup: None,
+            retry: None,
+            geometry: [
+                size.cols.clamp(2, 512) as u16,
+                size.rows.clamp(1, 256) as u16,
+            ],
+            network: crate::network::snapshot(),
+        }
+    }
+
+    pub(super) fn retry_server_agent(
+        &self,
+        record: &SessionRecord,
+        conversation: guild_session::Conversation,
+        target: RetryTarget,
+        cx: &App,
+    ) -> Result<(Remote, oneshot::Receiver<StartupOutcome>), String> {
+        if !can_launch(cx, false, true) {
+            return Err(UNAVAILABLE.into());
+        }
+        let mut launch = self.managed_launch(record, conversation);
+        let (send, receive) = oneshot::channel();
+        launch.retry = Some((target, send));
+        let remote = agent(cx, ManagedOpen::Launch(Box::new(launch)))?;
+        Ok((remote, receive))
+    }
+
     pub(super) fn open_managed_server_agent(
         &self,
         id: SessionId,
@@ -514,19 +570,10 @@ impl crate::Root {
                     }
                     _ => None,
                 };
-                let size = self.start_size.get();
-                Some(ManagedOpen::Launch(Box::new(ManagedLaunch {
-                    record: record.clone(),
-                    settings: self.session_launch_settings(id),
-                    conversation,
-                    previous,
-                    startup,
-                    geometry: [
-                        size.cols.clamp(2, 512) as u16,
-                        size.rows.clamp(1, 256) as u16,
-                    ],
-                    network: crate::network::snapshot(),
-                })))
+                let mut launch = self.managed_launch(record, conversation);
+                launch.previous = previous;
+                launch.startup = startup;
+                Some(ManagedOpen::Launch(Box::new(launch)))
             }
         });
         let Some(open) = open else {
@@ -1263,6 +1310,7 @@ pub(crate) struct Snapshot {
     pub screen: Option<Arc<Screen>>,
     pub live: bool,
     pub exited: bool,
+    failure: Option<crate::terminal::failure::Failure>,
     pub problem: Option<String>,
     pub previous_server: bool,
     generation: u64,
@@ -1352,8 +1400,13 @@ impl Remote {
         })
     }
 
-    pub(super) fn exited(&self) -> bool {
-        self.slot.view.lock().unwrap().exited
+    pub(super) fn project_exit(&self, facts: &crate::terminal::facts::Facts) -> bool {
+        let view = self.slot.view.lock().unwrap();
+        if !view.exited {
+            return false;
+        }
+        let exited = facts.set_exited();
+        facts.set_failure(view.failure) || exited
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1731,6 +1784,19 @@ impl Attachment {
         };
         if !entry.running {
             let mut view = self.slot.view.lock().unwrap();
+            if let Some((harness, workspace)) = self.agent
+                && entry
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.harness == harness && agent.workspace == workspace)
+                && let Some(code) = entry.agent_exit_code.filter(|code| *code != 0)
+            {
+                view.failure = Some(crate::terminal::failure::Failure {
+                    harness,
+                    code,
+                    network: entry.agent_network_failure,
+                });
+            }
             if !view.exited {
                 view.exited = true;
                 view.changed = true;
@@ -2616,6 +2682,10 @@ impl Actor {
                             attachment.startup = startup.answer;
                             startup.prompt
                         });
+                        let retry = plan.retry.take().map(|(target, answer)| {
+                            attachment.startup = Some(answer);
+                            target
+                        });
                         let Some(client) = client.as_mut() else {
                             attachment.finish_startup(StartupOutcome::Refused(UNAVAILABLE.into()));
                             attachment.slot.publish(
@@ -2626,16 +2696,18 @@ impl Actor {
                             );
                             return Ok(());
                         };
-                        let (command, identity, options) = match plan.command(self.state.path()) {
-                            Ok(launch) => launch,
-                            Err(reason) => {
-                                attachment.finish_startup(StartupOutcome::Refused(reason.clone()));
-                                attachment
-                                    .slot
-                                    .publish(None, false, Some(reason), Vec::new());
-                                return Ok(());
-                            }
-                        };
+                        let (command, identity, options) =
+                            match plan.command(self.state.path(), client, retry) {
+                                Ok(launch) => launch,
+                                Err(reason) => {
+                                    attachment
+                                        .finish_startup(StartupOutcome::Refused(reason.clone()));
+                                    attachment
+                                        .slot
+                                        .publish(None, false, Some(reason), Vec::new());
+                                    return Ok(());
+                                }
+                            };
                         let record = guild_session::server::commands::Record {
                             project: plan.record.project,
                             workspace: plan.record.workspace,
@@ -3493,6 +3565,7 @@ mod tests {
                 agent: None,
                 agent_bound: false,
                 agent_exit_code: None,
+                agent_network_failure: false,
                 terminal: id,
                 name: "Shell".into(),
                 running: true,
@@ -3586,7 +3659,27 @@ mod tests {
         run_managed_tabs_fixture(false, false, true);
     }
 
+    #[test]
+    fn failed_managed_retry_replaces_only_the_admitted_pane_after_reattach() {
+        for kind in ["claude", "codex", "opencode"] {
+            isolated_tabs(false, false, false, kind, "fresh");
+            if kind != "opencode" {
+                isolated_tabs(false, false, false, kind, "bound");
+            }
+        }
+    }
+
     fn run_managed_tabs_fixture(resume_opencode: bool, common: bool, configured: bool) {
+        isolated_tabs(resume_opencode, common, configured, "", "");
+    }
+
+    fn isolated_tabs(
+        resume_opencode: bool,
+        common: bool,
+        configured: bool,
+        kind: &str,
+        retry: &str,
+    ) {
         let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fixture-launch.sh");
         let fixture = tempfile::Builder::new()
             .prefix("gld-ms-")
@@ -3637,6 +3730,8 @@ mod tests {
             .env_remove("GUILD_SESSION")
             .env_remove("GUILD_HOOK_SOCKET")
             .env("GUILD_MANAGED_SERVER_FIXTURE", dir)
+            .env("GLD103_RETRY", retry)
+            .env("GLD103_KIND", kind)
             .env("GUILD_COMMON_FIXTURE", if common { "1" } else { "0" })
             .env(
                 "GLD103_CAPTURE_OPTIONS",
@@ -3781,6 +3876,312 @@ mod tests {
             Runs::OpenCode(SessionMode::Terminal),
             Runs::Pi(SessionMode::Terminal),
         ];
+        let retry = std::env::var("GLD103_RETRY").unwrap();
+        if !retry.is_empty() {
+            cx.executor().allow_parking();
+            let run = runs
+                .into_iter()
+                .find(|run| {
+                    run.harness().unwrap().program() == std::env::var("GLD103_KIND").unwrap()
+                })
+                .unwrap();
+            let kind = run.harness().unwrap();
+            let bound = retry == "bound";
+            let prompt = (kind == HarnessKind::Claude).then(|| "original task".to_owned());
+            let prefix = "env GLD103_WRAPPED='same wrapper'";
+            let id = first.update(cx, |root, cx| {
+                root.settings.launch_prefixes.set(kind, prefix.into());
+                root.settings
+                    .launch_arguments
+                    .set(kind, "--fixture 'saved arguments'".into());
+                root.settings.codex_sandbox = false;
+                root.settings.codex_command_approvals = false;
+                root.open_tab_with_selection(project, run, prompt, true, None, cx)
+                    .unwrap()
+            });
+            let desk = until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let record = root.desk.session(id)?;
+                        (if bound {
+                            record.server_runtime.is_some()
+                        } else {
+                            record.server_admission.is_some()
+                        })
+                        .then(|| root.desk.clone())
+                    })
+                },
+                "no server identity",
+            );
+            first.update(cx, |root, cx| root.stop_every_process(cx));
+            drop(first);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+            let second = cx.update(|cx| {
+                DesktopStartup::qualify(state.path()).unwrap().install(cx);
+                cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
+            });
+            second.update(cx, |root, cx| root.restore_tab(id, cx));
+            let (tab, pane, old, facts) = until(
+                || {
+                    second.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let tab = root.tabs.iter().find(|t| t.session() == Some(id))?;
+                        let crate::Body::Terminal { view, facts, .. } = tab.body()? else {
+                            panic!("not a terminal")
+                        };
+                        let remote = view.read(cx).server_view()?;
+                        let snapshot = remote.snapshot();
+                        if !facts.exited()
+                            || !snapshot.live
+                            || !snapshot
+                                .screen?
+                                .rows
+                                .iter()
+                                .any(|row| row.plain_text().contains("retry-final-output"))
+                        {
+                            return None;
+                        }
+                        assert!(!remote.send(b"ignored\n"));
+                        assert_eq!(
+                            facts.failure().map(|f| (f.harness, f.code)),
+                            Some((kind, 127)),
+                            "lost failed generation after reattach"
+                        );
+                        Some((tab.id, tab.panes.focused(), view.entity_id(), facts.clone()))
+                    })
+                },
+                "no retained output",
+            );
+            let window = cx.add_window(|_, _| gpui::Empty);
+            if !bound && kind == HarnessKind::Codex {
+                window
+                    .update(cx, |_, window, cx| {
+                        second.update(cx, |root, cx| {
+                            root.settings.launch_prefixes.set(kind, prefix.into());
+                            root.retry_harness(tab, pane, window, cx);
+                            assert!(facts.retrying());
+                            root.desk.rename_session(id, "changed before confirmation");
+                        })
+                    })
+                    .unwrap();
+                let ui = second.read_with(cx, |root, _| root.ui());
+                cx.simulate_prompt_answer(ui.text(crate::i18n::Text::HarnessRetry));
+                cx.run_until_parked();
+                assert!(!facts.retrying());
+                assert_eq!(
+                    std::fs::read_to_string(checkout.join("attempts.jsonl"))
+                        .unwrap()
+                        .lines()
+                        .count(),
+                    1
+                );
+            }
+            for changed in [true, false] {
+                window
+                    .update(cx, |_, window, cx| {
+                        second.update(cx, |root, cx| {
+                            root.settings
+                                .launch_prefixes
+                                .set(kind, if changed { "env NEW=1" } else { prefix }.into());
+                            root.settings.launch_arguments.set(kind, "--changed".into());
+                            root.settings.codex_sandbox = true;
+                            root.settings.codex_command_approvals = true;
+                            root.retry_harness(tab, pane, window, cx);
+                            root.retry_harness(tab, pane, window, cx);
+                        })
+                    })
+                    .unwrap();
+                until(
+                    || {
+                        cx.executor().advance_clock(Duration::from_millis(20));
+                        cx.run_until_parked();
+                        if cx.has_pending_prompt() {
+                            assert!(!bound && kind != HarnessKind::Claude);
+                            let ui = second.read_with(cx, |root, _| root.ui());
+                            cx.simulate_prompt_answer(ui.text(crate::i18n::Text::HarnessRetry));
+                        }
+                        (!facts.retrying()).then_some(())
+                    },
+                    "retry never settled",
+                );
+                second.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    let body = root
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab)
+                        .unwrap()
+                        .panes
+                        .body_of(pane)
+                        .unwrap();
+                    let crate::Body::Terminal { session, view, .. } = body else {
+                        panic!("lost original pane")
+                    };
+                    assert_eq!(*session, id);
+                    assert_eq!(
+                        view.entity_id() == old,
+                        changed,
+                        "{kind:?} {retry}, changed={changed}"
+                    );
+                    if changed {
+                        assert!(
+                            view.read(cx)
+                                .server_view()
+                                .unwrap()
+                                .snapshot()
+                                .screen
+                                .unwrap()
+                                .rows
+                                .iter()
+                                .any(|row| row.plain_text().contains("retry-final-output"))
+                        );
+                        assert_eq!(
+                            std::fs::read_to_string(checkout.join("attempts.jsonl"))
+                                .unwrap()
+                                .lines()
+                                .count(),
+                            1
+                        );
+                    }
+                });
+            }
+            if bound {
+                until(
+                    || {
+                        cx.executor().advance_clock(Duration::from_millis(20));
+                        cx.run_until_parked();
+                        second.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            let crate::Body::Terminal { facts, .. } = root
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab)?
+                                .panes
+                                .body_of(pane)?
+                            else {
+                                return None;
+                            };
+                            (facts.failure().is_some()
+                                && root.desk.session(id)?.server_admission.is_some())
+                            .then_some(())
+                        })
+                    },
+                    "interrupted resume did not retain its own failed screen",
+                );
+                window
+                    .update(cx, |_, window, cx| {
+                        second.update(cx, |root, cx| root.retry_harness(tab, pane, window, cx))
+                    })
+                    .unwrap();
+            }
+            until(
+                || {
+                    cx.executor().advance_clock(Duration::from_millis(20));
+                    cx.run_until_parked();
+                    checkout.join("replacement-ready").is_file().then_some(())
+                },
+                "no qualified replacement",
+            );
+            let attempts = std::fs::read_to_string(checkout.join("attempts.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(attempts.len(), if bound { 3 } else { 2 }, "{attempts:?}");
+            if bound {
+                assert_eq!(attempts[2]["args"], attempts[1]["args"]);
+                assert_ne!(attempts[2]["runtime"], attempts[1]["runtime"]);
+            }
+            assert_eq!(attempts[1]["session"], id.to_string());
+            assert_eq!(attempts[1]["wrapper"], "same wrapper");
+            assert_ne!(attempts[0]["runtime"], attempts[1]["runtime"]);
+            let args: Vec<String> = serde_json::from_value(attempts[1]["args"].clone()).unwrap();
+            assert!(args.iter().any(|arg| arg == "saved arguments"), "{args:?}");
+            assert!(!args.iter().any(|arg| matches!(
+                arg.as_str(),
+                "original task" | "--changed" | "danger-full-access" | "never"
+            )));
+            if kind == HarnessKind::Codex {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--sandbox", "workspace-write"])
+                );
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--ask-for-approval", "on-request"])
+                );
+            }
+            assert_eq!(args.iter().any(|a| a == "resume" || a == "--resume"), bound);
+            if kind == HarnessKind::Claude && !bound {
+                let replacement = until(
+                    || {
+                        second.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            let crate::Body::Terminal { view, .. } = root
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab)?
+                                .panes
+                                .body_of(pane)?
+                            else {
+                                return None;
+                            };
+                            let remote = view.read(cx).server_view()?;
+                            let runtime = root.desk.session(id)?.server_runtime.as_ref()?;
+                            (remote.snapshot().live
+                                && remote.active() == Some((boot, runtime.terminal)))
+                            .then(|| view.clone())
+                        })
+                    },
+                    "replacement never attached",
+                );
+                replacement.update(cx, |view, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string("manual λ".into()));
+                    view.paste(cx);
+                    view.on_key(
+                        &gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        cx,
+                    );
+                });
+                let input = until(
+                    || {
+                        std::fs::read_to_string(checkout.join("replacement-input"))
+                            .ok()
+                            .filter(|text| text.ends_with('\n'))
+                    },
+                    "no manual input to replacement",
+                );
+                assert_eq!(input, "manual λ\n");
+            }
+            second.update(cx, |root, cx| root.stop_every_process(cx));
+            drop(second);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+            let writer = state.writer().unwrap();
+            let expected = Endpoint::local(&state, "fixture").unwrap();
+            let mut client = until(
+                || {
+                    Client::connect(
+                        &socket,
+                        &expected.identity,
+                        writer.generation(),
+                        Stop::new().unwrap(),
+                    )
+                    .ok()
+                },
+                "no control client",
+            );
+            let inventory = client.work().unwrap();
+            client
+                .guarded_stop(inventory.boot, inventory.inventory_revision)
+                .unwrap();
+            assert!(until(|| server.0.try_wait().unwrap(), "server did not stop").success());
+            return;
+        }
         let configured = std::env::var("GLD103_EXPECT_OPTIONS").as_deref() == Ok("1");
         let mut starting = first.update(cx, |root, cx| {
             for runs in runs {

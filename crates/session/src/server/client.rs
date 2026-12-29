@@ -186,9 +186,11 @@ pub struct AgentReceipt {
     options: Option<ManagedOptions>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedOptions {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arguments: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,6 +377,8 @@ pub struct Entry {
     pub agent_bound: bool,
     #[serde(default)]
     pub agent_exit_code: Option<u32>,
+    #[serde(default)]
+    pub agent_network_failure: bool,
     pub terminal: TerminalId,
     pub name: String,
     pub running: bool,
@@ -1096,6 +1100,21 @@ impl Client {
         let operation = self.operation()?;
         let opened: Opened = self.wire.call("terminal.open", json!({"attachment": self.attached.attachment, "operation": operation, "command": command}), None)?;
         Ok(opened.terminal)
+    }
+
+    /// Launch arguments belong to the qualified writer, never the public inventory.
+    pub fn retry_options(&mut self, target: RetryTarget) -> Result<ManagedOptions, Error> {
+        if !self.agent_launch_policy {
+            return Err(Error::AgentLaunchPolicyUnsupported);
+        }
+        if target.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.wire.call(
+            "agent.retry-options",
+            json!({"attachment":self.attached.attachment, "target":target}),
+            None,
+        )
     }
 
     pub fn launch_record(

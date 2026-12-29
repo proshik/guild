@@ -26,8 +26,10 @@ fn isolated_real_harness_failure_and_retry() {
         &holder_source,
         r#"#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--warm") == 0) return 0;
     const char *path = getenv("HOLDER_ROLLOUT");
     FILE *held = path ? fopen(path, "r") : NULL;
     if (path && !held) return 3;
@@ -52,6 +54,14 @@ int main(void) {
             .success()
     );
     std::fs::copy(bin.join("opencode"), bin.join("rollout-holder")).unwrap();
+    // macOS can spend the entire exit or readiness deadline assessing a fresh executable.
+    for program in [fake, bin.join("opencode"), bin.join("rollout-holder")] {
+        let status = std::process::Command::new(&program)
+            .arg("--warm")
+            .status()
+            .unwrap();
+        assert!(status.success(), "warming {}: {status}", program.display());
+    }
     std::fs::write(dir.join(".zshrc"), "").unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([

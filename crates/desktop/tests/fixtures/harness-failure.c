@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--warm") == 0) return 0;
     const char *dir = getenv("GUILD_FAILURE_FIXTURE");
     const char *session = getenv("GUILD_SESSION");
     if (!dir || !session) return 2;

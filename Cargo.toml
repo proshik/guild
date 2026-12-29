@@ -197,8 +197,8 @@ tempfile = "3.27"
 # These measurements predate the server split and consolidation of desktop
 # integration tests into tests/all/main.rs. They explain this profile, not the
 # current test count. The consolidated binary avoids linking GPUI per topic.
-# Both `just quick` and `just check` now test the entire workspace; quick omits
-# the dependency boundary guard. Use test-crate for a focused feedback loop.
+# `just quick` runs selected tests across the workspace. Use `just test-crate`
+# for one crate and `just check` for the full suite and dependency boundaries.
 #
 # `strip = "debuginfo"` rather than `true`: the symbol table stays, so a
 # panic still names the function it happened in. What is lost is stepping

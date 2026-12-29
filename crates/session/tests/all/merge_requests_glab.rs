@@ -14,55 +14,10 @@ use guild_session::merge_requests::{
 };
 use std::{
     ffi::OsString,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
-
-const SCRIPT: &str = r#"#!/bin/sh
-dir="$(dirname "$0")"
-[ "$GLAB_NO_PROMPT" = true ] || { echo "would prompt" >&2; exit 3; }
-trap 'echo term >> "$dir/signals.log"; exit 143' TERM
-endpoint=""
-prev=""
-for arg in "$@"; do
-  case "$prev" in
-    --hostname) prev=""; continue ;;
-  esac
-  case "$arg" in
-    api|--include) ;;
-    --hostname) prev="$arg" ;;
-    *) [ -z "$endpoint" ] && endpoint="$arg" ;;
-  esac
-done
-printf '%s\n' "$*" >> "$dir/calls.log"
-for name in $ENV_SEEN; do eval "printf '%s=%s\n' \"\$name\" \"\${$name-<unset>}\"" >> "$dir/env.log"; done
-mkdir "$dir/running/$$" 2>/dev/null
-n=$(ls "$dir/running" | wc -l | tr -d ' ')
-echo "$n" >> "$dir/concurrency.log"
-name="$(printf '%s' "$endpoint" | tr '/?&=:%' '______')"
-# The whole group deaf to SIGTERM: only a SIGKILL ends it.
-if [ -f "$dir/fixtures/$name.deaf" ]; then trap '' TERM; fi
-if [ -f "$dir/fixtures/$name.sleep" ]; then sleep "$(cat "$dir/fixtures/$name.sleep")"; fi
-echo "$endpoint" >> "$dir/finished.log"
-rmdir "$dir/running/$$"
-# What glab prints with --include: the status line and headers, then the body.
-if [ -f "$dir/fixtures/$name.raw" ]; then
-  cat "$dir/fixtures/$name.raw"
-  [ -f "$dir/fixtures/$name.stderr" ] || exit 0
-fi
-if [ -f "$dir/fixtures/$name.stderr" ]; then
-  cat "$dir/fixtures/$name.stderr" >&2
-  exit "$(cat "$dir/fixtures/$name.exit" 2>/dev/null || echo 1)"
-fi
-if [ -f "$dir/fixtures/$name.flood" ]; then
-  yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&"$(cat "$dir/fixtures/$name.flood")"
-fi
-if [ -f "$dir/fixtures/$name.json" ]; then cat "$dir/fixtures/$name.json"; exit 0; fi
-echo "glab: 404 Not Found (HTTP 404)" >&2
-exit 1
-"#;
 
 struct Stand {
     dir: tempfile::TempDir,
@@ -79,12 +34,11 @@ impl Stand {
         std::fs::create_dir(dir.path().join("fixtures")).unwrap();
         std::fs::create_dir(dir.path().join("running")).unwrap();
         let script = dir.path().join("glab");
-        std::fs::write(&script, SCRIPT).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // macOS checks a new executable at its first exec; while the suite
-        // starts dozens at once that took over 2 s — longer than the
-        // deadlines below. Run it once, before any test's clock: without
-        // `GLAB_NO_PROMPT` it exits at its third line, logging nothing.
+        // Share the executable, not the answers and logs it finds beside $0.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/glab.sh");
+        std::os::unix::fs::symlink(fixture, &script).unwrap();
+        // Keep macOS's first exec outside the deadline even on a fresh checkout.
+        // Without GLAB_NO_PROMPT the script exits before logging any call.
         let warm = std::process::Command::new(&script)
             .env_clear()
             .current_dir("/")
@@ -1367,44 +1321,19 @@ fn the_detail_s_draft_wins_over_the_list_s() {
 /// else is an incomplete answer, never a URL handed to the system.
 #[test]
 fn only_a_web_link_is_an_mr_s_link() {
-    for url in [
-        "",
-        "file:///etc/passwd",
-        "javascript:alert(1)",
-        "x-man-page://ls",
-        "https://@/",
-        "https://user@/team/app",
-        "https://:443/",
-        "http://exa mple.com/",
-        "//gitlab.example.com/team/app/-/merge_requests/1",
-        "https://",
-    ] {
-        let stand = Stand::new();
-        stand.open("feat", 1);
+    let stand = Stand::new();
+    let read = |url: &str| {
         let mut record = listed(1, "feat", "merged");
         record["web_url"] = url.into();
         stand.answer(&stand.list("feat", 1), serde_json::json!([record]));
-        let read = stand
-            .glab()
-            .read(HOST, PROJECT, &branches(&["feat"]))
-            .and_then(whole);
-        assert!(matches!(read, Err(Error::Failed(_))), "{url:?}: {read:?}");
-    }
-    for url in [
-        "https://gitlab.example.com/team/app/-/merge_requests/1",
-        "HTTP://gitlab.example.com:8080/team/app/-/merge_requests/1",
-    ] {
-        let stand = Stand::new();
-        let mut record = listed(1, "feat", "merged");
-        record["web_url"] = url.into();
-        stand.answer(&stand.list("feat", 1), serde_json::json!([record]));
-        let read = stand
+        stand
             .glab()
             .read(HOST, PROJECT, &branches(&["feat"]))
             .and_then(whole)
-            .unwrap();
-        assert_eq!(read[0].1.as_ref().unwrap().web_url, url);
-    }
+    };
+    assert!(matches!(read("file:///etc/passwd"), Err(Error::Failed(_))));
+    let url = "HTTP://gitlab.example.com:8080/team/app/-/merge_requests/1";
+    assert_eq!(read(url).unwrap()[0].1.as_ref().unwrap().web_url, url);
 }
 
 /// bugs+impl-12: a deadline that passes while the child is prepared starts

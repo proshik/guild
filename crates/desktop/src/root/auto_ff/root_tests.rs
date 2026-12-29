@@ -23,6 +23,9 @@ fn isolated_auto_ff_root_regressions() {
         .env("GUILD_STATE_DIR", state.path())
         .env("GUILD_AUTO_FF_ROOT_TEST", "1")
         .env("GUILD_NO_GLOBAL_HOOKS", "1")
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_SSH_VARIANT")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -178,23 +181,11 @@ fn with_the_setting_off_nothing_is_fetched(cx: &mut TestAppContext) {
 #[gpui::test]
 #[ignore = "runs in isolated_auto_ff_root_regressions' child"]
 fn a_manual_update_clicked_during_a_run_waits_for_it(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let (folder, _upstream, local, _newer) = fixture();
-    // A remote that answers nothing for two seconds keeps the run in flight.
-    let script = folder.path().join("ssh");
-    std::fs::write(&script, "#!/bin/sh\nsleep 2\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    git(
-        &local,
-        &["config", "core.sshCommand", script.to_str().unwrap()],
-    );
-    git(
-        &local,
-        &["remote", "set-url", "origin", "ssh://example.invalid/repo"],
-    );
+    let fetch = hold_fetch(folder.path(), &local, None);
     let (root, project) = mount(cx, &local, true);
     let started = poll_until(cx, &root, Duration::from_secs(20), |root| {
-        root.auto_ff.in_flight() == 1 && root.update_snapshot().is_some()
+        fetch.started.exists() && root.auto_ff.in_flight() == 1 && root.update_snapshot().is_some()
     });
     assert!(started, "the run did not start");
     root.update(cx, |root, cx| root.update_current_branch(cx));
@@ -205,6 +196,7 @@ fn a_manual_update_clicked_during_a_run_waits_for_it(cx: &mut TestAppContext) {
         );
         assert!(root.held_updates.contains_key(&project), "held");
     });
+    fetch.release();
     let finished = poll_until(cx, &root, Duration::from_secs(30), |root| {
         !root.updating_branches.contains_key(&project) && console(root, project).len() >= 2
     });
@@ -279,28 +271,55 @@ fn a_dirty_checkout_is_skipped_and_the_reason_is_shown_where_update_branch_expla
     });
 }
 
-/// A remote that answers after two seconds, through git's own upload-pack:
-/// a run stays in flight long enough to act during its fetch, and then
-/// succeeds.
-fn slow_remote(folder: &Path, local: &Path, upstream: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let script = folder.join("slow-ssh");
-    std::fs::write(&script, "#!/bin/sh\nsleep 2\nexec sh -c \"$2\"\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    git(
-        local,
-        &["config", "core.sshCommand", script.to_str().unwrap()],
-    );
+struct HeldFetch {
+    started: PathBuf,
+    gate: tempfile::TempPath,
+}
+
+impl HeldFetch {
+    fn release(self) {
+        self.gate.close().unwrap();
+    }
+}
+
+fn hold_fetch(folder: &Path, local: &Path, upstream: Option<&Path>) -> HeldFetch {
+    // TempPath also releases the child on unwind. Git never evaluates the
+    // remote command: the fixture serves only its own upstream, or refuses.
+    let gate = tempfile::NamedTempFile::new_in(folder)
+        .unwrap()
+        .into_temp_path();
+    let script = folder.join("ssh");
+    std::fs::write(
+        &script,
+        r#"set -eu
+: > "${0%/*}/fetch-started"
+i=0
+while [ -f "$1" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 1500 ] || exit 124
+    /bin/sleep 0.02
+done
+[ -n "$2" ] || exit 1
+exec git upload-pack "$2"
+"#,
+    )
+    .unwrap();
+    let command = shell_words::join([
+        "/bin/sh",
+        script.to_str().unwrap(),
+        gate.to_str().unwrap(),
+        upstream.map_or("", |path| path.to_str().unwrap()),
+    ]);
+    git(local, &["config", "core.sshCommand", &command]);
     git(local, &["config", "ssh.variant", "simple"]);
     git(
         local,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &format!("ssh://example.invalid{}", upstream.display()),
-        ],
+        &["remote", "set-url", "origin", "ssh://example.invalid/repo"],
     );
+    HeldFetch {
+        started: folder.join("fetch-started"),
+        gate,
+    }
 }
 
 fn open(
@@ -327,12 +346,13 @@ fn a_checkout_opened_during_the_fetch_is_written_by_its_own_root(cx: &mut TestAp
         &["worktree", "add", "-q", linked.to_str().unwrap(), "main"],
     );
     let linked = linked.canonicalize().unwrap();
-    slow_remote(folder.path(), &local, &upstream);
+    let fetch = hold_fetch(folder.path(), &local, Some(&upstream));
     let (root, primary) = mount(cx, &local, true);
     assert!(poll_until(cx, &root, Duration::from_secs(20), |root| {
-        root.auto_ff.in_flight() == 1
+        fetch.started.exists() && root.auto_ff.in_flight() == 1
     }));
     let opened = open(cx, &root, &linked);
+    fetch.release();
     assert!(
         poll_until(cx, &root, Duration::from_secs(30), |root| {
             root.auto_ff.in_flight() == 0 && git(&linked, &["rev-parse", "HEAD"]) == newer
@@ -402,15 +422,16 @@ fn closing_the_checkout_after_the_handoff_frees_the_run(cx: &mut TestAppContext)
 fn a_click_on_main_during_a_successful_run_updates_from_the_new_head(cx: &mut TestAppContext) {
     let (folder, upstream, local, newer) = fixture();
     git(&local, &["switch", "-q", "main"]);
-    slow_remote(folder.path(), &local, &upstream);
+    let fetch = hold_fetch(folder.path(), &local, Some(&upstream));
     let (root, project) = mount(cx, &local, true);
     assert!(poll_until(cx, &root, Duration::from_secs(20), |root| {
-        root.auto_ff.in_flight() == 1 && root.update_snapshot().is_some()
+        fetch.started.exists() && root.auto_ff.in_flight() == 1 && root.update_snapshot().is_some()
     }));
     root.update(cx, |root, cx| root.update_current_branch(cx));
     root.update(cx, |root, _| {
         assert!(root.held_updates.contains_key(&project), "held");
     });
+    fetch.release();
     assert!(
         poll_until(cx, &root, Duration::from_secs(40), |root| {
             !root.updating_branches.contains_key(&project)
@@ -515,7 +536,6 @@ fn a_nested_checkout_is_not_taken_for_the_default_checkout(cx: &mut TestAppConte
 #[gpui::test]
 #[ignore = "runs in isolated_auto_ff_root_regressions' child"]
 fn a_manual_update_outliving_its_root_still_holds_the_run(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let (folder, upstream, local, newer) = fixture();
     let (root, project) = mount(cx, &local, true);
     assert!(poll_until(cx, &root, Duration::from_secs(30), |root| {
@@ -532,61 +552,48 @@ fn a_manual_update_outliving_its_root_still_holds_the_run(cx: &mut TestAppContex
                 .any(|source| source.reference == "refs/remotes/origin/main" && source.oid == newer)
         })
     }));
-    // From now on every fetch answers after four seconds, and says when it
-    // has started.
-    let started_fetch = folder.path().join("fetch-started");
-    let script = folder.path().join("slower-ssh");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\ntouch '{}'\nsleep 4\nexec sh -c \"$2\"\n",
-            started_fetch.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    git(
-        &local,
-        &["config", "core.sshCommand", script.to_str().unwrap()],
-    );
-    git(&local, &["config", "ssh.variant", "simple"]);
-    git(
-        &local,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &format!("ssh://example.invalid{}", upstream.display()),
-        ],
-    );
+    let fetch = hold_fetch(folder.path(), &local, Some(&upstream));
     root.update(cx, |root, cx| {
         root.update_current_branch(cx);
         assert!(root.updating_branches.contains_key(&project));
     });
     // Closed only once the manual fetch is really under way: an ask its
     // thread drops unrun runs nothing, and holds nothing.
-    let until = Instant::now() + Duration::from_secs(10);
-    while !started_fetch.exists() {
-        assert!(Instant::now() < until, "the manual fetch never started");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        poll_until(cx, &root, Duration::from_secs(10), |_| {
+            fetch.started.exists()
+        }),
+        "the manual fetch never started"
+    );
     root.update(cx, |root, cx| root.close_worktree_now(project, cx));
     let reopened = open(cx, &root, &local);
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(2500) {
-        root.update(cx, |root, cx| {
-            root.poll_git(cx);
+    assert!(
+        poll_until(cx, &root, Duration::from_secs(10), |root| {
             assert_eq!(
                 root.auto_ff.in_flight(),
                 0,
                 "an automatic run started beside the manual update"
             );
-        });
-        std::thread::sleep(Duration::from_millis(20));
-    }
+            root.repository_of(reopened).is_some() && !root.worktree_reads.discovering(reopened)
+        }),
+        "the reopened repository was not discovered"
+    );
+    root.update(cx, |root, cx| {
+        let common = root.repository_of(reopened).unwrap();
+        root.poll_git(cx);
+        assert!(
+            root.auto_ff.manual_running(&common),
+            "the manual fetch is still held"
+        );
+        assert_eq!(root.auto_ff.in_flight(), 0, "the automatic run must wait");
+    });
+    fetch.release();
     assert!(
         poll_until(cx, &root, Duration::from_secs(30), |root| {
-            !console(root, reopened).is_empty() && root.auto_ff.in_flight() == 0
+            root.auto_ff.in_flight() == 0
+                && console(root, reopened)
+                    .iter()
+                    .any(|argv| argv.iter().any(|arg| arg == "fetch.showForcedUpdates=true"))
         }),
         "the automatic run never followed"
     );
@@ -677,12 +684,12 @@ fn an_unsaved_tab_in_a_checkout_opened_during_the_fetch_stops_the_write(cx: &mut
     // Ignored, so the disk is clean while the buffer is not.
     std::fs::write(local.join(".git/info/exclude"), "notes.txt\n").unwrap();
     std::fs::write(linked.join("notes.txt"), "on disk\n").unwrap();
-    slow_remote(folder.path(), &local, &upstream);
+    let fetch = hold_fetch(folder.path(), &local, Some(&upstream));
     cx.update(crate::editor::init);
     let (root, primary) = mount(cx, &local, true);
     root.update(cx, |root, _| root.settings.autosave = false);
     assert!(poll_until(cx, &root, Duration::from_secs(20), |root| {
-        root.auto_ff.in_flight() == 1
+        fetch.started.exists() && root.auto_ff.in_flight() == 1
     }));
     let opened = open(cx, &root, &linked);
     root.update(cx, |root, _| root.active_project = Some(opened));
@@ -715,6 +722,7 @@ fn an_unsaved_tab_in_a_checkout_opened_during_the_fetch_stops_the_write(cx: &mut
     });
     visual.run_until_parked();
     assert!(visual.update(|_, cx| file.read(cx).is_dirty()), "unsaved");
+    fetch.release();
     assert!(
         poll_until(cx, &root, Duration::from_secs(30), |root| {
             root.auto_ff.in_flight() == 0

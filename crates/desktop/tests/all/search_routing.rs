@@ -902,16 +902,20 @@ fn missing_then_restored_file_gets_a_new_search_source(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn single_local_replace_does_not_validate_hypothetical_all_output(cx: &mut TestAppContext) {
-    let (_dir, file, cx) = scoped_file(cx, &"cat".repeat(30_000), None);
-    configure_local(&file, &"a".repeat(1024), cx);
+    let count = 2048;
+    let replacement = "a".repeat(12 * 1024);
+    // Exceed the limit with replacement bytes, not thousands more editor highlights.
+    assert!((count - 1) * replacement.len() > guild_desktop::file_tab::OPEN_LIMIT as usize);
+    let (_dir, file, cx) = scoped_file(cx, &"cat".repeat(count), None);
+    configure_local(&file, &replacement, cx);
     cx.update(|_, cx| {
         assert_eq!(
             file.read(cx).local_search().unwrap().read(cx).found.len(),
-            30_000
+            count
         )
     });
     replace_local(&file, false, cx);
-    let expected = "a".repeat(1024) + &"cat".repeat(29_999);
+    let expected = replacement + &"cat".repeat(count - 1);
     assert_source(&file, &expected, cx);
     replace_local(&file, true, cx);
     assert_source(&file, &expected, cx);

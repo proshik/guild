@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use guild_desktop::column::{
     Dragged, DropOn, DropRow, Item, Landing, Opened, Section, Zone, arrange, drop_zone, groups,
-    items, landing, sort_groups,
+    items, items_found, landing, sort_groups,
 };
 use guild_session::ProjectId;
 use guild_session::project_group::{ProjectGroup, ProjectGroupId};
@@ -207,6 +207,31 @@ fn a_collapsed_group_draws_its_header_and_hides_its_repositories() {
         item,
         Item::Repository { group, section: None } if group.key == Path::new("/c")
     )));
+}
+
+#[test]
+fn finding_a_project_temporarily_opens_only_its_own_group() {
+    let found = groups(
+        &roots(&[
+            ("/revust", ProjectId::new()),
+            ("/atlas", ProjectId::new()),
+            ("/skills", ProjectId::new()),
+        ]),
+        &HashMap::new(),
+    );
+    let saved = [
+        group("Review", &["/revust"], true),
+        group("Acme", &["/atlas", "/skills"], true),
+    ];
+    let sections = arrange(found, &saved);
+    let closed = items(&sections);
+    assert_eq!(items_found(&sections, "Acme"), closed);
+    let drawn = items_found(&sections, "SKILLS");
+    assert!(matches!(drawn.as_slice(), [
+        Item::Head(review), Item::Head(acme),
+        Item::Repository { group: first, .. }, Item::Repository { group: second, .. }
+    ] if review.collapsed && !acme.collapsed && first.name == "atlas" && second.name == "skills"));
+    assert_eq!(items_found(&sections, ""), closed);
 }
 
 #[test]

@@ -127,8 +127,16 @@ fn runtime_fixture(cx: &mut gpui::TestAppContext) {
     ]
     .into_iter()
     .flat_map(|(kind, mode)| {
-        [(true, false), (true, true), (false, true), (false, false)]
-            .map(move |(sandbox, approvals)| (kind, mode, sandbox, approvals))
+        // Only Codex receives policy flags. Other harnesses still exercise
+        // both presentation paths (settings changed during admission or not).
+        let policies: &[_] = if kind == HarnessKind::Codex {
+            &[(true, false), (true, true), (false, true), (false, false)]
+        } else {
+            &[(true, false), (true, true)]
+        };
+        policies
+            .iter()
+            .map(move |&(sandbox, approvals)| (kind, mode, sandbox, approvals))
     }) {
         if std::env::var_os("GUILD_RETRY_ONLY_HOLDERS").is_some() && !mode.ends_with("holder") {
             continue;

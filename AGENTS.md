@@ -500,8 +500,9 @@ just toolchain             # what actually builds this
 
 Recipes are deliberately thin: `just` composes multi-step commands rather than renaming one-liners. If you need bare `cargo`, it is exactly what the recipe says.
 
-**`just quick` is the loop between tasks**, `just check` before a commit —
-the two differ by the boundaries guard.
+**`just quick` is for the loop between edits.** It formats, lints all targets
+and runs a short selection of tests in isolation. **Run `just check` before a
+commit** for the dependency boundaries and the full workspace test suite.
 
 **`just build-all` and `just build-desktop`** draw a status row per crate
 while cargo works. One cargo, not one per crate: cargo locks the target

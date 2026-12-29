@@ -981,25 +981,29 @@ fn cached_column_long_project_headers_keep_controls_inside(cx: &mut TestAppConte
                 assert_eq!(menu.right(), new.left() - px(8.));
                 assert_eq!(menu.size, gpui::size(px(18.), px(18.)));
                 assert_eq!(new.size, gpui::size(px(18.), px(18.)));
-                cx.simulate_click(menu.center(), Default::default());
-                cx.run_until_parked();
-                root.read_with(cx, |r, _| {
-                    assert!(matches!(r.context_menu.as_ref().map(|m| &m.target), Some(crate::view::menu::Target::Repository {key, ..}) if key == &common));
-                    assert_eq!(r.desk.is_folded(&common), folded);
-                });
-                cx.simulate_keystrokes("escape");
-                cx.run_until_parked();
-                cx.simulate_click(new.center(), Default::default());
-                cx.run_until_parked();
-                root.read_with(cx, |r, _| {
-                    assert_eq!(
-                        r.new_worktree.as_ref().unwrap().project,
-                        r.active_project.unwrap()
-                    );
-                    assert_eq!(r.desk.is_folded(&common), folded);
-                });
-                cx.simulate_keystrokes("escape");
-                cx.run_until_parked();
+                // Check all layouts, but exercise the controls where space is tightest.
+                let exercise_controls = width == 180.;
+                if exercise_controls {
+                    cx.simulate_click(menu.center(), Default::default());
+                    cx.run_until_parked();
+                    root.read_with(cx, |r, _| {
+                        assert!(matches!(r.context_menu.as_ref().map(|m| &m.target), Some(crate::view::menu::Target::Repository {key, ..}) if key == &common));
+                        assert_eq!(r.desk.is_folded(&common), folded);
+                    });
+                    cx.simulate_keystrokes("escape");
+                    cx.run_until_parked();
+                    cx.simulate_click(new.center(), Default::default());
+                    cx.run_until_parked();
+                    root.read_with(cx, |r, _| {
+                        assert_eq!(
+                            r.new_worktree.as_ref().unwrap().project,
+                            r.active_project.unwrap()
+                        );
+                        assert_eq!(r.desk.is_folded(&common), folded);
+                    });
+                    cx.simulate_keystrokes("escape");
+                    cx.run_until_parked();
+                }
                 cx.update(|window, cx| {
                     root.update(cx, |r, cx| {
                         r.start_renaming_project(common.clone(), name.into(), window, cx)
@@ -1031,14 +1035,19 @@ fn cached_column_long_project_headers_keep_controls_inside(cx: &mut TestAppConte
                     "rename uses all remaining width at {width}, folded={folded}"
                 );
                 assert!(cx.debug_bounds("project-header-new").unwrap().right() <= head.right());
-                cx.simulate_keystrokes("cmd-a");
-                cx.simulate_input("cancelled-name");
+                if exercise_controls {
+                    cx.simulate_keystrokes("cmd-a");
+                    cx.simulate_input("cancelled-name");
+                }
                 cx.simulate_keystrokes("escape");
                 cx.run_until_parked();
                 root.read_with(cx, |r, _| {
                     assert!(r.renaming_project().is_none());
                     assert_eq!(r.column_groups_for(workspace)[0].name, name);
                 });
+                if !exercise_controls {
+                    continue;
+                }
                 cx.update(|window, cx| {
                     root.update(cx, |r, cx| {
                         r.desk.rename_repository(&common, "previous");
@@ -1082,7 +1091,7 @@ fn cached_column_project_drag_stationary_edges_and_drop(cx: &mut TestAppContext)
     let fixture = mount(cx);
     let root = fixture.root.clone();
     let cx = &mut *fixture.cx;
-    let paths: Vec<_> = (0..24)
+    let paths: Vec<_> = (0..12)
         .map(|i| fixture.dir.path().join(format!("project-{i:02}")))
         .collect();
     for path in &paths {
@@ -1105,6 +1114,12 @@ fn cached_column_project_drag_stationary_edges_and_drop(cx: &mut TestAppContext)
             .map(|g| g.key.clone())
             .collect::<Vec<_>>()
     });
+    let scroll = root.read_with(cx, |r, _| r.project_drag.scroll(r.active_workspace));
+    let viewport = scroll.bounds();
+    assert_eq!(before.last(), paths.last());
+    let last_block = scroll.bounds_for_item(before.len() - 1).unwrap();
+    assert!(last_block.top() + scroll.offset().y >= viewport.bottom());
+    assert!(scroll.max_offset().y > viewport.size.height);
     let key = Box::leak(format!("project-header-{}", paths[0].display()).into_boxed_str());
     let source = cx.debug_bounds(key).unwrap();
     let controls = cx.debug_bounds("workspace-column-controls").unwrap();
@@ -1126,7 +1141,7 @@ fn cached_column_project_drag_stationary_edges_and_drop(cx: &mut TestAppContext)
         "stationary project drag must scroll the cached production column: {initial:?} -> {scrolled:?}"
     );
     // Keep this single gesture down to the last project, then drop on a newly revealed header.
-    project_ticks(cx, 100);
+    hold_to_edge(cx, &scroll, Edge::Bottom);
     let last_key =
         Box::leak(format!("project-header-{}", paths.last().unwrap().display()).into_boxed_str());
     let last = cx.debug_bounds(last_key).unwrap();
@@ -1180,7 +1195,7 @@ fn cached_column_project_drag_stationary_edges_and_drop(cx: &mut TestAppContext)
         cx.debug_bounds(key).unwrap().top() > initial + px(40.),
         "stationary top hold scrolls upward"
     );
-    project_ticks(cx, 100);
+    hold_to_edge(cx, &scroll, Edge::Top);
     let target_key =
         Box::leak(format!("project-header-{}", fixture.common.display()).into_boxed_str());
     // The line before the first project: the top edge of its head.
@@ -1214,19 +1229,45 @@ fn cached_column_project_drag_stationary_edges_and_drop(cx: &mut TestAppContext)
     );
 }
 
+fn project_frame(cx: &mut gpui::VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(16));
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+}
+
 fn project_ticks(cx: &mut gpui::VisualTestContext, count: usize) {
-    // Preserve each existing 80 ms observation interval while allowing the
-    // cached view to render at realistic frame granularity.
-    for _ in 0..count {
-        for _ in 0..5 {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(16));
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-            });
-            cx.run_until_parked();
+    // Five frames per 80 ms observation interval.
+    for _ in 0..count * 5 {
+        project_frame(cx);
+    }
+}
+
+#[derive(Debug)]
+enum Edge {
+    Top,
+    Bottom,
+}
+
+fn hold_to_edge(cx: &mut gpui::VisualTestContext, scroll: &gpui::ScrollHandle, edge: Edge) {
+    for _ in 0..500 {
+        project_frame(cx);
+        let max = scroll.max_offset().y;
+        let target = match edge {
+            Edge::Top => px(0.),
+            Edge::Bottom => -max,
+        };
+        if max > px(0.) && scroll.offset().y == target {
+            project_ticks(cx, 1);
+            assert_eq!(scroll.offset().y, target, "held drag moved off {edge:?}");
+            return;
         }
     }
+    panic!(
+        "held drag never reached {edge:?}: {:?} of {:?}",
+        scroll.offset(),
+        scroll.max_offset()
+    );
 }
 
 #[gpui::test]
@@ -1278,7 +1319,7 @@ fn cached_column_project_drag_pauses_resumes_and_terminates(cx: &mut TestAppCont
         scroll.offset().y < paused.y,
         "return resumes the same held drag"
     );
-    project_ticks(cx, 100);
+    hold_to_edge(cx, &scroll, Edge::Bottom);
     let limit = scroll.offset();
     project_ticks(cx, 4);
     assert_eq!(scroll.offset(), limit, "bottom limit is bounded");

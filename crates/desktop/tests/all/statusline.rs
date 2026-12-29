@@ -59,6 +59,24 @@ fn run(script: &Path, socket: Option<&Path>, user: Option<&str>, input: &str) ->
     }
 }
 
+fn install_for_post(dir: &Path) -> hooks::Installed {
+    let installed = hooks::install(&dir.join("hooks")).unwrap();
+    // macOS may spend seconds assessing the adapter's first exec. Run it
+    // before the receiver exists, without spending the tap's throttle stamp.
+    let warm = Command::new(installed.statusline.with_file_name("guild-usage-post.sh"))
+        .env_clear()
+        .env("HOME", dir)
+        .arg(dir.join("absent.sock"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        warm.status.code(),
+        Some(7),
+        "curl should fail to connect: {warm:?}"
+    );
+    installed
+}
+
 /// What the receiver has heard at its usage door within `patience`.
 fn heard(receiver: &Receiver, patience: Duration) -> Vec<serde_json::Value> {
     let end = Instant::now() + patience;
@@ -193,7 +211,7 @@ fn a_launch_takes_the_taps_settings_only_with_a_status_line_to_chain() {
 #[test]
 fn the_tap_posts_the_payload_and_runs_the_persons_status_line() {
     let dir = scratch("tap");
-    let installed = hooks::install(&dir.join("hooks")).unwrap();
+    let installed = install_for_post(&dir);
     let socket = dir.join("s.sock");
     let receiver = Receiver::start(&socket).unwrap();
     let seen = dir.join("seen.json");
@@ -224,7 +242,7 @@ fn the_tap_posts_the_payload_and_runs_the_persons_status_line() {
 #[test]
 fn the_tap_posts_once_per_fifteen_seconds_and_only_what_has_limits() {
     let dir = scratch("throttle");
-    let installed = hooks::install(&dir.join("hooks")).unwrap();
+    let installed = install_for_post(&dir);
     let socket = dir.join("s.sock");
     let receiver = Receiver::start(&socket).unwrap();
 

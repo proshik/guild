@@ -2935,7 +2935,10 @@ fn review_drag_release_without_mouse_up_removes_native_preview(cx: &mut TestAppC
 fn review_large_renamed_buffer_stays_without_syntax_parser(cx: &mut TestAppContext) {
     use std::path::Path;
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("large.txt"), "x\n".repeat(1024 * 1024 + 1)).unwrap();
+    let line = "x".repeat(127) + "\n";
+    let text = line.repeat(crate::file_tab::HIGHLIGHT_LIMIT as usize / line.len() + 1);
+    assert!(text.len() as u64 > crate::file_tab::HIGHLIGHT_LIMIT);
+    std::fs::write(dir.path().join("large.txt"), text).unwrap();
     let (root, cx) = explorer_fixture(cx, dir.path());
     cx.update(|window, cx| {
         root.update(cx, |r, cx| r.open_file(Path::new("large.txt"), window, cx))
@@ -3531,6 +3534,7 @@ fn sidebar_finds_groups_and_projects_inside_collapsed_groups(cx: &mut TestAppCon
         std::fs::create_dir(dir.path().join(name)).unwrap();
     }
     let (root, cx) = explorer_fixture(cx, &dir.path().join("revust"));
+    cx.simulate_resize(gpui::size(px(1200.), px(440.)));
     let path = |name: &str| dir.path().join(name);
     let (review, acme, skills) = cx.update(|_, cx| {
         root.update(cx, |r, cx| {
@@ -3538,8 +3542,7 @@ fn sidebar_finds_groups_and_projects_inside_collapsed_groups(cx: &mut TestAppCon
             r.desk.open_in(workspace, &path("agent-tools"));
             // The search starts from the project in front.
             r.active_project = Some(r.desk.open_in(workspace, &path("atlas")));
-            // Enough projects that the collapsed group is far below.
-            for i in 0..20 {
+            for i in 0..6 {
                 let filler = dir.path().join(format!("filler-{i:02}"));
                 std::fs::create_dir(&filler).unwrap();
                 r.desk.open_in(workspace, &filler);
@@ -3588,9 +3591,9 @@ fn sidebar_finds_groups_and_projects_inside_collapsed_groups(cx: &mut TestAppCon
         })
     });
 
-    // "agent", from atlas: round to the group's name, then the ungrouped
+    // "ag", from atlas: round to the group's name, then the ungrouped
     // project after it.
-    cx.simulate_keystrokes("a g e n t");
+    cx.simulate_keystrokes("a g");
     cx.run_until_parked();
     assert_eq!(current(cx), Some(group(review)));
     let head: &'static str = Box::leak(format!("project-group-{review}").into_boxed_str());
@@ -3602,7 +3605,21 @@ fn sidebar_finds_groups_and_projects_inside_collapsed_groups(cx: &mut TestAppCon
 
     // A project inside the collapsed group is drawn while it is found.
     assert!(cx.debug_bounds(skills_header).is_none(), "collapsed");
-    cx.simulate_keystrokes("cmd-a s k i l l s");
+    let before = root.read_with(cx, |r, _| {
+        let scroll = r.project_drag.scroll(r.active_workspace);
+        let row = r
+            .sidebar_speed_rows()
+            .into_iter()
+            .find(|row| row.key == group(acme))
+            .unwrap();
+        let top = scroll.bounds_for_item(row.row).unwrap().top() + scroll.offset().y;
+        assert!(
+            top >= scroll.bounds().bottom(),
+            "the collapsed group starts below the viewport"
+        );
+        scroll.offset().y
+    });
+    cx.simulate_keystrokes("cmd-a s k");
     cx.run_until_parked();
     assert_eq!(current(cx), Some(repository("skills")));
     let header = cx
@@ -3620,6 +3637,10 @@ fn sidebar_finds_groups_and_projects_inside_collapsed_groups(cx: &mut TestAppCon
             .matched(&r.sidebar_speed_rows())
             .unwrap()
             .row;
+        assert!(
+            scroll.offset().y < before,
+            "finding the hidden project scrolled the list"
+        );
         let mut item = scroll.bounds_for_item(row).unwrap();
         item.origin += scroll.offset();
         assert!(
@@ -3644,7 +3665,7 @@ fn sidebar_finds_groups_and_projects_inside_collapsed_groups(cx: &mut TestAppCon
             cx.notify();
         })
     });
-    cx.simulate_keystrokes("a c m e enter");
+    cx.simulate_keystrokes("a c enter");
     cx.run_until_parked();
     assert!(!collapsed(cx, acme), "Enter on a group expands it");
     cx.update(|_, cx| assert_ne!(root.read(cx).active_project, Some(skills)));
@@ -3655,7 +3676,7 @@ fn sidebar_finds_groups_and_projects_inside_collapsed_groups(cx: &mut TestAppCon
             cx.notify();
         })
     });
-    cx.simulate_keystrokes("s k i l l s enter");
+    cx.simulate_keystrokes("s k enter");
     cx.run_until_parked();
     cx.update(|_, cx| assert_eq!(root.read(cx).active_project, Some(skills)));
     assert!(!collapsed(cx, acme), "the project in front is never hidden");

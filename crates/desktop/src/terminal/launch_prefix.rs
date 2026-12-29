@@ -144,6 +144,10 @@ mod tests {
 
     #[test]
     fn supported_shells_bypass_functions_and_preserve_literal_argv_and_failure() {
+        let shared = tempfile::tempdir().unwrap();
+        let script = shared.path().join("harness");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\0' \"$0\" \"$@\" >> \"$OBSERVED\"\nprintf 'fixture-child-stderr\\n' >&2\nprintf '%s' \"$FIXTURE_RC\"\nexit 23\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
             for program in ["claude", "codex", "opencode"] {
                 for function_present in [false, true] {
@@ -152,9 +156,7 @@ mod tests {
                     let observed = dir.join("argv");
                     let prefix_observed = dir.join("prefix-argv");
                     let fake = dir.join(program);
-                    std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\0' \"$0\" \"$@\" >> \"$OBSERVED\"\nprintf 'fixture-child-stderr\\n' >&2\nprintf '%s' \"$FIXTURE_RC\"\nexit 23\n").unwrap();
-                    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
+                    std::os::unix::fs::symlink(&script, &fake).unwrap();
                     let mut rc = String::from(
                         "export FIXTURE_RC=loaded\ndp() { printf '%s\\0' \"$1\" \"$2\" \"$3\" > \"$PREFIX_OBSERVED\"; shift 2; \"$@\"; }\n",
                     );

@@ -1270,6 +1270,30 @@ fn seconds(text: &str) -> Option<i64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn web_links_require_an_absolute_http_or_https_url_with_a_host() {
+        for url in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "x-man-page://ls",
+            "https://@/",
+            "https://user@/team/app",
+            "https://:443/",
+            "http://exa mple.com/",
+            "//gitlab.example.com/team/app/-/merge_requests/1",
+            "https://",
+        ] {
+            assert!(!is_web_link(url), "{url:?}");
+        }
+        for url in [
+            "https://gitlab.example.com/team/app/-/merge_requests/1",
+            "HTTP://gitlab.example.com:8080/team/app/-/merge_requests/1",
+        ] {
+            assert!(is_web_link(url), "{url:?}");
+        }
+    }
+
     /// What a test holds a child at, between its start and its place in the
     /// live list.
     type Hook = Arc<dyn Fn(u32) + Send + Sync>;

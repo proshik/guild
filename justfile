@@ -46,20 +46,22 @@ build-all *ARGS:
 build-desktop *ARGS:
     python3 scripts/build.py build -p guild-desktop {{ARGS}}
 
-# The quick loop, for the minutes between tasks.
-#
-# It was worth much more while the server shared this tree: it skipped
-# four crates and a database. The workspace now holds the desktop, session,
-# release and CLI crates, so what this saves is the boundaries guard
-# and nothing else — which is still a `cargo tree` per crate, and still
-# worth having between tasks.
-#
-# **It is not a substitute for `check` before a commit:** it says nothing
-# about the boundaries, and those are the rules the compiler cannot see.
-quick:
-    cargo fmt --all
-    cargo clippy --all-targets -- -D warnings
-    cargo test -- --test-threads=4
+# Run a short selection between edits. Use check before a commit.
+quick: fmt lint
+    #!/usr/bin/env bash
+    set -eu
+    for key in "${!GUILD_@}"; do unset "$key"; done
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    export GUILD_STATE_DIR="$scratch/state" GUILD_NO_GLOBAL_HOOKS=1 ZDOTDIR="$scratch/zsh"
+    mkdir "$GUILD_STATE_DIR" "$ZDOTDIR"
+    # libtest matches substrings, including window tests that need fresh helper binaries.
+    cargo test --workspace --locked --lib --test all --test cli --test control -- \
+        --test-threads=4 --skip root:: \
+        actions::tests:: edit::tests:: swipe::tests:: stage:: session_list:: \
+        git_status:: highlight:: document_search::tests:: speed_search:: project_groups:: \
+        status:: command:: layout:: areas:: panes:: terminal_job:: program_status:: \
+        terminal::semantic:: transport:: common_api_ agent_wait_ agent_list_
 
 # All tests. Four concurrent tests bound native processes and filesystem contention;
 # per-test deadlines remain real assertions, not load-dependent startup benchmarks.

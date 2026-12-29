@@ -162,20 +162,18 @@ fn list(f: &mut Fixture<'_>) -> gpui::Bounds<gpui::Pixels> {
 
 /// Scroll the list with the wheel until `selector` is drawn inside it.
 fn wheel_to(f: &mut Fixture<'_>, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
-    let at = list(f).center();
     for _ in 0..200 {
+        let viewport = list(f);
         if let Some(bounds) = f.cx.debug_bounds(selector)
-            && list(f).contains(&bounds.center())
+            && viewport.contains(&bounds.center())
         {
             return bounds;
         }
-        f.cx.simulate_event(gpui::ScrollWheelEvent {
-            position: at,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-90.))),
-            modifiers: gpui::Modifiers::default(),
-            touch_phase: gpui::TouchPhase::Moved,
-        });
-        f.cx.run_until_parked();
+        wheel(
+            f,
+            viewport.center(),
+            -0.75 * f32::from(viewport.size.height),
+        );
     }
     panic!("{selector} never came into the list");
 }

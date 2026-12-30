@@ -36,7 +36,7 @@ pub(crate) type ScreenWork = Box<
 pub(crate) enum Incoming {
     Rpc(Request),
     LaunchChecked(Box<crate::PendingLaunch>, crate::LaunchProof),
-    LaunchReady(crate::AwaitLaunch, bool),
+    LaunchReady(crate::AwaitLaunch, Result<(), crate::Failure>),
     LiveChecked(
         Box<crate::Live>,
         Result<crate::StartupBoundary, crate::Failure>,
@@ -66,6 +66,8 @@ pub(crate) enum Decision {
         guild_session::server::local::StateDirectory,
     ),
 }
+
+pub(crate) type ConnectionProof = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub(crate) struct Peer {
     pub id: Uuid,
@@ -176,7 +178,8 @@ impl Peer {
                                         (serde_json::to_vec(&reply)?, close)
                                     }
                                     Decision::PrepareLaunch(launch) => {
-                                        let inspected = launch.inspect(expires - Duration::from_millis(100));
+                                        let disconnected = || worker_stop.load(Ordering::Acquire) || !Self::socket_open(output.get_ref());
+                                        let inspected = launch.inspect(expires - Duration::from_millis(100), disconnected);
                                         if worker_stop.load(Ordering::Acquire) || Instant::now() >= expires {
                                             break;
                                         }
@@ -184,7 +187,7 @@ impl Peer {
                                             break;
                                         };
                                         let decision = if let Decision::AwaitLaunch(launch) = decision {
-                                            let ready = launch.ready(expires - Duration::from_millis(100), || worker_stop.load(Ordering::Acquire));
+                                            let ready = launch.ready(expires - Duration::from_millis(100), disconnected);
                                             let Some(decision) = dispatch(&queue, id, Incoming::LaunchReady(launch, ready), expires) else {
                                                 break;
                                             };
@@ -287,10 +290,12 @@ impl Peer {
         !self.ended() && !self.stop.load(Ordering::Acquire) && Self::socket_open(&self.socket)
     }
 
-    pub fn input_connection(&self) -> io::Result<impl Fn() -> bool + Send + use<>> {
+    pub fn input_connection(&self) -> io::Result<ConnectionProof> {
         let socket = self.socket.try_clone()?;
         let stop = self.stop.clone();
-        Ok(move || !stop.load(Ordering::Acquire) && Self::socket_open(&socket))
+        Ok(Arc::new(move || {
+            !stop.load(Ordering::Acquire) && Self::socket_open(&socket)
+        }))
     }
 
     fn socket_open(socket: &std::os::unix::net::UnixStream) -> bool {

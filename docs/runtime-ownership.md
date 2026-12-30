@@ -140,15 +140,26 @@ its control loop. Only the still-qualified Desktop can finish that reservation;
 a worker waiting on inspection or job persistence is not evidence that the
 socket is still connected. The owner checks for EOF without consuming input.
 No unknown process is signaled or replaced. A missing original generation is a
-refusal, not a fallback to transcript-only recovery. OpenCode still refuses a
-separate process holder and rechecks the exact standalone export before launch.
+refusal, not a fallback to transcript-only recovery. Claude's directory and
+holder checks use the same pinned transcript descriptor. OpenCode qualifies
+its exact standalone export before and after the replacement PTY is ready.
+A wrapped export initializes the same shell policy on a controlling TTY,
+then captures its JSON separately under the original deadline and cancellation.
+Only the same strictly qualified idle registered service that Standalone
+accepts can be excluded as a holder; custom prefix or arguments, active or
+unknown holders and changed service identity refuse admission.
 For stopped tasks, the server admits a literal argv prompt for Claude Code,
 Codex or OpenCode only after the exact predecessor is proven stopped. A live
 Codex continuation also requires its rollout and foreground proofs. Pi live
 continuation uses the guarded runtime socket; stopped Pi first restores the
 sealed conversation, then submits to its accepted binding and saved leaf.
 Reopening the PTY and observing a native turn start are separate receipts.
-Ordinary managed task send remains distinct from strict continuation.
+Ordinary managed task send remains distinct from strict continuation. The
+Desktop holds a one-use, terminal-scoped connection for an automatic send or
+stopped-task launch. Closing the source pane or taking over with keyboard or
+paste revokes that operation, not the shared control stream. The owner checks
+the connection at the first write or launch grant. Cancellation does not undo
+an admitted effect or authorize a replay.
 
 The managed runtime keeps its status board independently of Desktop and exposes
 its unread and notification positions separately. Desktop mirrors the exact

@@ -159,11 +159,26 @@ fn submit_bounded(
         }
         Ok(link)
     };
+    let cancelled = || {
+        guard
+            .as_ref()
+            .is_some_and(|guard| !guard.grant.is_active() || !(guard.current)())
+    };
+    if cancelled() {
+        return Outcome::Refused;
+    }
     let inspect = Request::Inspect { binding: expected };
     let reply = connect().and_then(|mut link| {
         send(&mut link, &inspect)?;
-        read(&mut link, deadline.min(Instant::now() + DEADLINE))
+        read_until(
+            &mut link,
+            deadline.min(Instant::now() + DEADLINE),
+            &cancelled,
+        )
     });
+    if cancelled() {
+        return Outcome::Refused;
+    }
     let leaf = match reply {
         Ok(Reply::Snapshot { binding, leaf }) if binding == *expected => leaf,
         Ok(Reply::Refused | Reply::Snapshot { .. }) => return Outcome::Refused,
@@ -278,8 +293,19 @@ fn send(link: &mut BufReader<UnixStream>, request: &Request<'_>) -> io::Result<(
 }
 
 fn read(link: &mut BufReader<UnixStream>, until: Instant) -> io::Result<Reply> {
+    read_until(link, until, &|| false)
+}
+
+fn read_until(
+    link: &mut BufReader<UnixStream>,
+    until: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Reply> {
     let mut frame = Vec::new();
     loop {
+        if cancelled() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if Instant::now() >= until {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -287,7 +313,12 @@ fn read(link: &mut BufReader<UnixStream>, until: Instant) -> io::Result<Reply> {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                wait_readable(link.get_ref(), until)?;
+                let slice = until.min(Instant::now() + Duration::from_millis(20));
+                if let Err(error) = wait_readable(link.get_ref(), slice)
+                    && error.kind() != io::ErrorKind::TimedOut
+                {
+                    return Err(error);
+                }
                 continue;
             }
             Err(error) => return Err(error),

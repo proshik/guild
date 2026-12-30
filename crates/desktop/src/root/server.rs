@@ -326,6 +326,7 @@ pub(super) struct Startup {
     pub prompt: Option<String>,
     pub deadline: Option<Instant>,
     pub answer: Option<oneshot::Sender<StartupOutcome>>,
+    pub source: Option<Arc<PanelAdmission>>,
 }
 
 pub(super) enum StartupOutcome {
@@ -466,6 +467,7 @@ impl ManagedLaunch {
             .then(|| ManagedOptions {
                 claude_hooks,
                 deadline_ms,
+                fence: None,
                 direct,
                 prefix: prefix.into(),
                 arguments: self.settings.launch_arguments.get(harness).into(),
@@ -1247,6 +1249,7 @@ struct LiveRequest {
     deadline: Instant,
     answer: oneshot::Sender<LiveOutcome>,
     permit: BusyPermit,
+    panel: Arc<PanelAdmission>,
 }
 
 struct LiveLookup {
@@ -1290,12 +1293,43 @@ enum CloseState {
 }
 
 #[derive(Default)]
+enum PanelSocket {
+    #[default]
+    Pending,
+    Connected(std::os::unix::net::UnixStream),
+    Revoked,
+}
+
+#[derive(Default)]
+pub(super) struct PanelAdmission(Mutex<PanelSocket>);
+
+impl PanelAdmission {
+    fn hold(&self, stream: std::os::unix::net::UnixStream) -> bool {
+        let mut socket = self.0.lock().unwrap();
+        if !matches!(*socket, PanelSocket::Pending) {
+            return false;
+        }
+        *socket = PanelSocket::Connected(stream);
+        true
+    }
+
+    fn revoke(&self) {
+        if let PanelSocket::Connected(stream) =
+            std::mem::replace(&mut *self.0.lock().unwrap(), PanelSocket::Revoked)
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+#[derive(Default)]
 struct Slot {
     admission: Mutex<Option<(Uuid, TerminalId)>>,
     active: Mutex<Option<(Uuid, TerminalId)>>,
     overlays: Mutex<Option<Vec<guild_session::overlay::Overlay>>>,
     agent_status: Mutex<Option<AgentStatus>>,
     live_input_busy: Arc<AtomicBool>,
+    panel: Mutex<Weak<PanelAdmission>>,
     agent_ack: Mutex<Option<AgentAck>>,
     chime: AtomicBool,
     #[cfg(test)]
@@ -1506,6 +1540,8 @@ impl Remote {
         if self.slot.live_input_busy.swap(true, Ordering::AcqRel) {
             return Err(LIVE_NOT_READY.into());
         }
+        let permit = BusyPermit(self.slot.live_input_busy.clone());
+        let panel = self.panel_admission()?;
         let (answer, result) = oneshot::channel();
         self.requests
             .try_send(Request::Live(LiveRequest {
@@ -1517,7 +1553,8 @@ impl Remote {
                 prompt,
                 deadline,
                 answer,
-                permit: BusyPermit(self.slot.live_input_busy.clone()),
+                permit,
+                panel,
             }))
             .map_err(|_| UNAVAILABLE.to_owned())?;
         Ok(result)
@@ -1528,33 +1565,29 @@ impl Remote {
             return false;
         }
         let state = self.slot.view.lock().unwrap();
-        state.live
-            && !state.exited
-            && !state.input_suspended
-            && !self.slot.live_input_busy.load(Ordering::Acquire)
-            && self
-                .requests
-                .try_send(Request::Input(
-                    Arc::downgrade(&self.slot),
-                    state.generation,
-                    bytes.to_vec(),
-                    None,
-                ))
-                .is_ok()
+        if !state.live || state.exited || state.input_suspended {
+            return false;
+        }
+        self.slot.revoke_panel();
+        self.requests
+            .try_send(Request::Input(
+                Arc::downgrade(&self.slot),
+                state.generation,
+                bytes.to_vec(),
+                None,
+            ))
+            .is_ok()
     }
 
     pub fn paste(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
         let view = self.slot.view.lock().unwrap();
-        if !view.live
-            || view.exited
-            || view.input_suspended
-            || self.slot.live_input_busy.load(Ordering::Acquire)
-        {
+        if !view.live || view.exited || view.input_suspended {
             return Err("Terminal paste was not queued: the connection is not current.");
         }
         if self.paste_busy.swap(true, Ordering::AcqRel) {
             return Err("Terminal paste was not queued: another paste is pending.");
         }
+        self.slot.revoke_panel();
         self.requests
             .try_send(Request::Input(
                 Arc::downgrade(&self.slot),
@@ -1579,12 +1612,45 @@ impl Remote {
             deadline: Instant::now() + CLOSE_TIMEOUT,
             answer,
         });
+        self.slot.revoke_panel();
         self.slot.publish(None, false, None, Vec::new());
         Some(result)
+    }
+
+    pub(super) fn panel_admission(&self) -> Result<Arc<PanelAdmission>, String> {
+        self.slot
+            .panel_admission()
+            .ok_or_else(|| LIVE_NOT_READY.into())
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.slot.revoke_panel();
     }
 }
 
 impl Slot {
+    fn panel_admission(&self) -> Option<Arc<PanelAdmission>> {
+        let close = self.close.lock().unwrap();
+        if !matches!(*close, CloseState::Open) {
+            return None;
+        }
+        let mut current = self.panel.lock().unwrap();
+        if current.strong_count() != 0 {
+            return None;
+        }
+        let panel = Arc::new(PanelAdmission::default());
+        *current = Arc::downgrade(&panel);
+        Some(panel)
+    }
+
+    fn revoke_panel(&self) {
+        if let Some(panel) = self.panel.lock().unwrap().upgrade() {
+            panel.revoke();
+        }
+    }
+
     fn report_paste(&self, message: String) {
         *self.paste_notice.lock().unwrap() = Some(message);
         self.changed.notify_one();
@@ -2319,6 +2385,17 @@ impl Actor {
         Ok(())
     }
 
+    fn register_panel(
+        &self,
+        client: &Client,
+        panel: &PanelAdmission,
+        terminal: TerminalId,
+        deadline: Instant,
+    ) -> Result<Uuid, Error> {
+        let socket = SocketPath::new(&self.state, Path::new("/tmp"))?;
+        client.panel_fence(&socket, terminal, deadline, |stream| panel.hold(stream))
+    }
+
     fn submit_live(
         &mut self,
         client: Option<&mut Client>,
@@ -2334,6 +2411,7 @@ impl Actor {
             deadline,
             answer,
             permit,
+            panel,
         } = request;
         let Some(client) = client.filter(|client| client.endpoint().boot == target.boot) else {
             let _ = answer.send(LiveOutcome::Refused(UNAVAILABLE.into()));
@@ -2350,6 +2428,7 @@ impl Actor {
             let _ = answer.send(LiveOutcome::Refused(LIVE_NOT_READY.into()));
             return Ok(());
         }
+        let terminal = target.terminal;
         let input = if ordinary {
             client.prepare_task_send(target, epoch, prompt)
         } else if restored_pi {
@@ -2357,7 +2436,7 @@ impl Actor {
         } else {
             client.prepare_agent_submission(target, epoch, prompt)
         };
-        let submission = match input {
+        let mut submission = match input {
             Ok(submission) => submission,
             Err(error) => {
                 let _ = answer.send(LiveOutcome::Refused(error.to_string()));
@@ -2368,8 +2447,11 @@ impl Actor {
                 };
             }
         };
-        if Instant::now() >= deadline {
-            let _ = answer.send(LiveOutcome::Refused(LIVE_NOT_READY.into()));
+        let admitted = self
+            .register_panel(client, &panel, terminal, deadline)
+            .and_then(|fence| client.fence_submission(&mut submission, fence, deadline));
+        if let Err(error) = admitted {
+            let _ = answer.send(LiveOutcome::Refused(error.to_string()));
             return Ok(());
         }
         // Refresh before exchanging command replies: the next wait must not
@@ -2715,8 +2797,11 @@ impl Actor {
                         attachment.lookup = Some(AgentLookup::Reconnect(target));
                     }
                     ManagedOpen::Launch(mut plan) => {
+                        let startup = plan.startup.take();
+                        let mut source = None;
                         let mut deadline = None;
-                        let prompt = plan.startup.take().and_then(|startup| {
+                        let prompt = startup.and_then(|startup| {
+                            source = startup.source;
                             deadline = startup.deadline;
                             attachment.startup = startup.answer;
                             startup.prompt
@@ -2735,7 +2820,7 @@ impl Actor {
                             );
                             return Ok(());
                         };
-                        let (command, identity, options) =
+                        let (command, identity, mut options) =
                             match plan.command(self.state.path(), client, retry, deadline) {
                                 Ok(launch) => launch,
                                 Err(reason) => {
@@ -2753,6 +2838,31 @@ impl Actor {
                             task: plan.record.task,
                             had_turn: plan.record.had_turn,
                         };
+                        if let Some(deadline) = deadline {
+                            source = source.or_else(|| attachment.slot.panel_admission());
+                            let admitted = source
+                                .as_ref()
+                                .zip(plan.previous.as_ref())
+                                .filter(|(_, target)| target.boot == client.endpoint().boot)
+                                .ok_or(Error::AgentRuntimeChanged)
+                                .and_then(|(panel, target)| {
+                                    self.register_panel(client, panel, target.terminal, deadline)
+                                });
+                            match admitted {
+                                Ok(fence) => {
+                                    options.get_or_insert_with(Default::default).fence = Some(fence)
+                                }
+                                Err(error) => {
+                                    let reason = error.to_string();
+                                    attachment
+                                        .finish_startup(StartupOutcome::Refused(reason.clone()));
+                                    attachment
+                                        .slot
+                                        .publish(None, false, Some(reason), Vec::new());
+                                    return Ok(());
+                                }
+                            }
+                        }
                         let outcome = client.launch_record(
                             command,
                             identity,
@@ -3798,7 +3908,7 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
                     dir.join("bin").display()
                 ),
             )
-            .env("SHELL", "/bin/sh")
+            .env("SHELL", if common { "/bin/zsh" } else { "/bin/sh" })
             .env("ZDOTDIR", dir.join("zdot"))
             .env("CODEX_HOME", dir.join("home/.codex"))
             .env("CLAUDE_CONFIG_DIR", dir.join("home/.claude"))
@@ -4676,6 +4786,125 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
             assert_eq!(witness["prompt"], "Claude retained λ");
             assert!(first.read_with(cx, |root, _| root.tabs.iter().find(|tab| tab.id == old.0).and_then(|tab| tab.panes.body_of(old.1)).is_some_and(|body| matches!(body, crate::Body::Terminal {session, view, ..} if *session == id && view.entity_id() != old.2))));
 
+            let parked = checkout.join(".parked-claude");
+            let release = checkout.join(".release-claude");
+            let rc = dir.join("zdot/.zshrc");
+            std::fs::remove_file(checkout.join(".gld012-claude-startup.json")).unwrap();
+            std::fs::remove_file(checkout.join(".gld012-claude-resumed.json")).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            first.update(cx, |root, _| {
+                root.settings.launch_prefixes.claude = "/usr/bin/env".into()
+            });
+            let source = run(
+                cx,
+                caller,
+                &[
+                    "session",
+                    "new",
+                    "--harness",
+                    "claude",
+                    "--prompt",
+                    "Claude close witness",
+                ],
+                0,
+            );
+            let source = source["session"].as_str().unwrap();
+            let source_id: SessionId = source.parse().unwrap();
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        (root.status_of(source_id) == Status::Done
+                            && root.desk.session(source_id)?.server_runtime.is_some())
+                        .then_some(())
+                    })
+                },
+                "Claude source never bound",
+            );
+            assert_eq!(
+                run(cx, caller, &["agent", "stop", source], 0)["answer"],
+                "done"
+            );
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        (!root.desk.session(source_id)?.open).then_some(())
+                    })
+                },
+                "Claude source did not close",
+            );
+            assert_eq!(
+                run(cx, caller, &["session", "resume", source], 0)["answer"],
+                "resumed"
+            );
+            let source_tab = until(
+                || {
+                    first.update(cx, |root, cx| {
+                root.poll_status(cx);
+                root.tabs.iter().find_map(|tab| tab.bodies().any(|body| matches!(body,
+                    crate::Body::Terminal { session, facts, .. } if *session == source_id && facts.exited()
+                )).then_some(tab.id))
+            })
+                },
+                "Claude source did not stop with a retained pane",
+            );
+            std::fs::write(
+                &rc,
+                format!(
+                    r#"
+if [[ -n $GUILD_RUNTIME ]]; then
+    touch '{}'
+    while [[ ! -f '{}' ]]; do /bin/sleep .01; done
+fi
+"#,
+                    parked.display(),
+                    release.display()
+                ),
+            )
+            .unwrap();
+            let (reply, result) = std::sync::mpsc::channel();
+            first.update(cx, |root, cx| {
+                root.command_resume_task(
+                    source,
+                    "claude-close-before-grant",
+                    "must not launch",
+                    Some(&caller.to_string()),
+                    false,
+                    None,
+                    reply,
+                    cx,
+                );
+            });
+            until(
+                || {
+                    first.update(cx, |root, cx| root.poll_status(cx));
+                    if let Ok(answer) = result.try_recv() {
+                        panic!("Claude settled before reaching its parked PTY: {answer:?}");
+                    }
+                    parked.exists().then_some(())
+                },
+                "Claude replacement did not reach its parked PTY",
+            );
+            let closed = Instant::now();
+            first.update(cx, |root, cx| root.close_tab(source_tab, cx));
+            let answer = until(
+                || {
+                    first.update(cx, |root, cx| root.poll_status(cx));
+                    result.try_recv().ok()
+                },
+                "closing the source did not revoke the Claude launch",
+            );
+            assert!(
+                matches!(answer, guild_session::command::Answer::Refused { .. }),
+                "{answer:?}"
+            );
+            assert!(closed.elapsed() < Duration::from_secs(2));
+            std::fs::write(&release, []).unwrap();
+            std::fs::remove_file(rc).unwrap();
+            first.update(cx, |root, _| root.settings.launch_prefixes.claude.clear());
+            assert!(!marker.exists());
+
             let pi = run(
                 cx,
                 caller,
@@ -4700,6 +4929,73 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
                 })
             };
             let original = until(|| ready(cx), "Pi startup did not complete");
+            let pi_view = first.read_with(cx, |root, _| {
+                root.tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == pi_id => {
+                            Some(view.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            });
+            let hold = checkout.join(".hold-pi-inspect");
+            let inspecting = checkout.join(".pi-inspecting");
+            for (manual, budget) in [
+                (true, Duration::from_secs(4)),
+                (false, Duration::from_millis(750)),
+            ] {
+                std::fs::write(&hold, []).unwrap();
+                let mut outcome = pi_view.read_with(cx, |view, _| {
+                    let remote = view.server_view().unwrap();
+                    remote
+                        .submit_live(
+                            original.clone(),
+                            remote.agent_status().unwrap().input.epoch,
+                            "must not submit".into(),
+                            Instant::now() + budget,
+                        )
+                        .unwrap()
+                });
+                until(
+                    || inspecting.exists().then_some(()),
+                    "Pi did not begin its native Inspect",
+                );
+                if manual {
+                    pi_view.read_with(cx, |view, _| {
+                        let remote = view.server_view().unwrap();
+                        assert!(remote.send(b"manual-key\n"));
+                        remote.paste(b"manual-paste\n".to_vec()).unwrap();
+                    });
+                }
+                let began = Instant::now();
+                let result = until(|| outcome.try_recv().ok(), "Pi input never settled");
+                assert!(began.elapsed() < Duration::from_secs(2));
+                assert!(!matches!(
+                    result,
+                    LiveOutcome::Written
+                        | LiveOutcome::Pi(guild_session::resume_handoff::PiDelivery::Started)
+                ));
+                assert!(!checkout.join(".native-pi-input").exists());
+                std::fs::remove_file(&hold).unwrap();
+                until(
+                    || (!inspecting.exists()).then_some(()),
+                    "Pi did not release its Inspect fixture",
+                );
+                if manual {
+                    until(
+                        || {
+                            let text =
+                                std::fs::read_to_string(checkout.join(".manual-pi-input")).ok()?;
+                            (text == "manual-key\nmanual-paste\n").then_some(())
+                        },
+                        "manual key and paste did not each reach the PTY once",
+                    );
+                }
+            }
+            drop(pi_view);
             assert_eq!(
                 run(
                     cx,
@@ -4887,6 +5183,73 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
                 },
                 "unadopted replacement PTY remained in the inventory",
             );
+            assert_eq!(
+                std::fs::read_to_string(checkout.join(".native-pi-input")).unwrap(),
+                "Pi send λ\nPi live λ\nPi restored λ\n"
+            );
+            std::fs::remove_file(checkout.join(".gld012-pi-startup.json")).unwrap();
+            let closing = run(
+                cx,
+                caller,
+                &[
+                    "session",
+                    "new",
+                    "--harness",
+                    "pi",
+                    "--prompt",
+                    "Pi close witness",
+                ],
+                0,
+            );
+            let closing_id: SessionId = closing["session"].as_str().unwrap().parse().unwrap();
+            let (tab, view, target) = until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        if root.status_of(closing_id) != Status::Done {
+                            return None;
+                        }
+                        let target = root.desk.session(closing_id)?.server_runtime.clone()?;
+                        root.tabs.iter().find_map(|tab| {
+                            tab.bodies().find_map(|body| match body {
+                                crate::Body::Terminal { session, view, .. }
+                                    if *session == closing_id =>
+                                {
+                                    Some((tab.id, view.clone(), target.clone()))
+                                }
+                                _ => None,
+                            })
+                        })
+                    })
+                },
+                "new Pi pane did not become ready",
+            );
+            std::fs::write(&hold, []).unwrap();
+            let mut pending = view.read_with(cx, |view, _| {
+                let remote = view.server_view().unwrap();
+                remote
+                    .submit_live(
+                        target,
+                        remote.agent_status().unwrap().input.epoch,
+                        "do not submit after pane close".into(),
+                        Instant::now() + Duration::from_secs(4),
+                    )
+                    .unwrap()
+            });
+            drop(view);
+            until(
+                || inspecting.exists().then_some(()),
+                "Pi did not Inspect before closing its pane",
+            );
+            first.update(cx, |root, cx| root.close_tab(tab, cx));
+            assert!(matches!(
+                until(
+                    || pending.try_recv().ok(),
+                    "closed pane input did not settle"
+                ),
+                LiveOutcome::Pi(guild_session::resume_handoff::PiDelivery::Refused)
+            ));
+            std::fs::remove_file(&hold).unwrap();
             assert_eq!(
                 std::fs::read_to_string(checkout.join(".native-pi-input")).unwrap(),
                 "Pi send λ\nPi live λ\nPi restored λ\n"

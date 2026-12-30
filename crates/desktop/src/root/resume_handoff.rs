@@ -1,6 +1,7 @@
 //! Managed same-conversation continuation. No blind input or automatic replay.
-mod opencode_service;
 mod pi_startup;
+
+use guild_terminal::terminal::opencode_service;
 
 use crate::{Body, Root};
 use gpui::Context;
@@ -844,10 +845,11 @@ impl Root {
         };
         let is_pi = attempt.kind() == guild_session::HarnessKind::Pi;
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let startup = Startup {
+        let mut startup = Startup {
             prompt: (!is_pi).then(|| prompt.to_owned()),
             deadline: Some(deadline),
             answer: Some(sender),
+            source: None,
         };
         let conversation = Conversation::Resume(attempt.conversation.clone());
         let (tab, retained) = if let Some(previous) = retained {
@@ -859,17 +861,30 @@ impl Root {
                         Body::Terminal { session, view, .. }
                             if *session == attempt.session && view.entity_id() == previous =>
                         {
-                            Some((tab.id, pane))
+                            Some((tab.id, pane, view.clone()))
                         }
                         _ => None,
                     })
             });
-            let Some((tab, pane)) = location else {
+            let Some((tab, pane, source)) = location else {
                 let result = self.continuation_receipts.finish(&attempt, false);
                 let _ = answer.send(reply(
                     result.and(Err("Retained pane no longer matches the task".into())),
                 ));
                 return;
+            };
+            startup.source = match source
+                .read(cx)
+                .server_view()
+                .expect("qualified server pane")
+                .panel_admission()
+            {
+                Ok(panel) => Some(panel),
+                Err(error) => {
+                    let result = self.continuation_receipts.finish(&attempt, false);
+                    let _ = answer.send(reply(result.and(Err(error))));
+                    return;
+                }
             };
             let body = self.open_managed_server_agent(
                 attempt.session,
@@ -1619,7 +1634,32 @@ fn inspect_continuation_snapshot(
         return Ok(None);
     }
     if record.runs.harness() == Some(guild_session::HarnessKind::OpenCode) {
-        opencode_service::inspect(record, conversation, allow_service)
+        if conversation.contains('-') {
+            return Err(
+                "opencode_inspection: invalid exact conversation; no input or launch".into(),
+            );
+        }
+        let path = guild_session::login_path::path()
+            .or_else(|| std::env::var_os("PATH"))
+            .ok_or("opencode_inspection: executable PATH unavailable; no input or launch")?;
+        opencode_service::inspect(
+            conversation,
+            allow_service,
+            None,
+            &|| false,
+            || {
+                super::workflow::continuation_process_snapshot()
+                    .map_err(opencode_service::Refusal::Processes)
+            },
+            || {
+                guild_session::history::opencode::qualify_conversation(
+                    &path,
+                    &record.cwd,
+                    conversation,
+                )
+            },
+        )
+        .map_err(opencode_service::Refusal::into_message)
     } else {
         super::workflow::inspect_task(record, conversation).map(|_| None)
     }
@@ -1683,7 +1723,7 @@ fn inspect_live_runtime(
 #[cfg(test)]
 use guild_terminal::terminal::continuation::{checked_file_holders, inspect_observed};
 pub(super) use guild_terminal::terminal::continuation::{
-    checked_holders, inspect, inspect_command, inspect_command_input, inspect_with_owner,
+    checked_holders, inspect, inspect_command, inspect_with_owner,
 };
 
 #[cfg(test)]

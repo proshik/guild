@@ -229,14 +229,29 @@ if kind == "pi" and native_pi:
         while True:
             link, _ = listener.accept()
             with link, link.makefile() as stream:
-                request = json.loads(stream.readline())
+                line = stream.readline()
+                if not line:
+                    continue
+                request = json.loads(line)
                 assert request["binding"] == binding
 
                 def reply(response):
                     link.sendall((json.dumps(response) + "\n").encode())
 
                 if request["op"] == "inspect":
-                    reply(dict(op="snapshot", binding=binding, leaf=leaf))
+                    hold = cwd / ".hold-pi-inspect"
+                    marker = cwd / ".pi-inspecting" if hold.exists() else None
+                    if marker:
+                        marker.touch()
+                        while hold.exists():
+                            time.sleep(.005)
+                    try:
+                        reply(dict(op="snapshot", binding=binding, leaf=leaf))
+                    except BrokenPipeError:
+                        pass
+                    finally:
+                        if marker:
+                            marker.unlink()
                 else:
                     assert request["op"] == "submit" and request["leaf"] == leaf
                     with (cwd / ".native-pi-input").open("a") as output:
@@ -256,6 +271,9 @@ if kind == "claude" and resuming and os.environ.get("GUILD_MANAGED_SERVER_FIXTUR
 if kind == "claude" and prompt is not None:
     print("\033[?2004h\033]7501;state=working\007\033]7501;state=done\007", end="", flush=True)
 for line in sys.stdin:
+    if kind == "pi" and line.strip() in ("manual-key", "manual-paste"):
+        with (cwd / ".manual-pi-input").open("a") as out:
+            out.write(line)
     if kind == "claude" and prompt is not None:
         with (cwd / ".sent").open("a") as out:
             out.write(line)

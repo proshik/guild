@@ -140,33 +140,56 @@ pub fn inspect_foreground_until(
     {
         return Err("ownership_unqualified: live foreground is not in the retained session".into());
     }
-    let mut command = std::process::Command::new("/bin/ps");
-    command.args(["-axww", "-o", "pid=,ppid=,args="]);
-    let output = inspect_command(command, until)?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        return Err("ownership_unqualified: live process inspection failed".into());
-    }
-    let ps = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "ownership_unqualified: invalid process snapshot")?;
-    checked_holders(ps, "snapshot-validation")?;
-    let args = ps
-        .lines()
-        .find_map(|line| {
-            let mut words = line.trim_start().splitn(2, char::is_whitespace);
-            if words.next()?.parse::<i32>().ok()? != foreground {
-                return None;
-            }
-            let (_, args) = words.next()?.trim_start().split_once(char::is_whitespace)?;
-            Some(args.trim_start())
-        })
-        .ok_or("ownership_unqualified: foreground process disappeared")?;
-    if !kind.impl_().detect_in_front(args) {
+    let args = foreground_command(foreground, until)
+        .ok_or("ownership_unqualified: foreground arguments unavailable")?;
+    if !kind.impl_().detect_in_front(&args) {
         return Err(format!(
             "ownership_unqualified: foreground program is not {}; no input sent",
             kind.program()
         ));
     }
     Ok(())
+}
+
+fn foreground_command(pid: i32, until: std::time::Instant) -> Option<String> {
+    if std::time::Instant::now() >= until {
+        return None;
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut len = buf.len();
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let bytes = buf.get(..len)?;
+    let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    let args = bytes.get(4..)?;
+    let rest = args.get(args.iter().position(|&b| b == 0)? + 1..)?;
+    let argv = rest.iter().position(|&b| b != 0)?;
+    let mut words = rest.get(argv..)?.split(|&b| b == 0);
+    let mut command = String::new();
+    for index in 0..argc.clamp(0, 2) {
+        let word = std::str::from_utf8(words.next()?).ok()?;
+        if index != 0 {
+            command.push(' ');
+        }
+        // The harness predicates take a process listing; keep embedded whitespace inside its argv word.
+        command.extend(
+            word.chars()
+                .map(|c| if c.is_whitespace() { '\u{fffd}' } else { c }),
+        );
+    }
+    Some(command)
 }
 
 fn inspect_before(
@@ -348,78 +371,179 @@ pub fn inspect_command(
     inspect_command_input(command, until, None)
 }
 pub fn inspect_command_input(
-    mut command: std::process::Command,
+    command: std::process::Command,
     until: std::time::Instant,
     input: Option<Vec<u8>>,
 ) -> Result<std::process::Output, String> {
+    inspect_command_cancellable(command, until, input, false, &|| false)
+}
+
+pub fn inspect_command_cancellable(
+    mut command: std::process::Command,
+    until: std::time::Instant,
+    input: Option<Vec<u8>>,
+    tty: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<std::process::Output, String> {
+    use guild_session::{process::ProcessGroup, transport::nonblocking};
     use std::{
         io::{Read, Write},
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
         process::Stdio,
         time::{Duration, Instant},
     };
-    command
-        .stdin(if input.is_some() {
+    let stop_reason = || {
+        if cancelled() {
+            Some("Process inspection cancelled")
+        } else if Instant::now() >= until {
+            Some("Process inspection timed out")
+        } else {
+            None
+        }
+    };
+    if let Some(reason) = stop_reason() {
+        return Err(reason.into());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut terminal = None;
+    let mut master = None;
+    let child = if tty {
+        assert!(input.is_none());
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .map_err(|_| "Inspection terminal unavailable")?;
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(
+                pair.master
+                    .tty_name()
+                    .ok_or("Inspection terminal unavailable")?,
+            )
+            .map_err(|_| "Inspection terminal unavailable")?;
+        nonblocking(
+            pair.master
+                .as_raw_fd()
+                .ok_or("Inspection terminal unavailable")?,
+        )
+        .map_err(|_| "Inspection terminal unavailable")?;
+        terminal = Some(
+            pair.master
+                .try_clone_reader()
+                .map_err(|_| "Inspection terminal unavailable")?,
+        );
+        master = Some(pair.master);
+        ProcessGroup::spawn_with_controlling_tty(&mut command, slave)
+    } else {
+        command.stdin(if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = guild_session::process::ProcessGroup::spawn(&mut command)
-        .map_err(|_| "Process inspection could not start")?;
-    let writer = if let Some(input) = input {
-        let mut pipe = child.take_stdin().ok_or("Inspection input unavailable")?;
-        Some(std::thread::spawn(move || pipe.write_all(&input)))
-    } else {
-        None
+        });
+        ProcessGroup::spawn(&mut command)
     };
-    let stdout = child
-        .take_stdout()
-        .ok_or("Process inspection has no output")?;
-    let stderr = child
-        .take_stderr()
-        .ok_or("Process inspection has no errors pipe")?;
-    let read = |pipe: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            pipe.take(8 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        })
-    };
-    let out = read(Box::new(stdout));
-    let err = read(Box::new(stderr));
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|_| "Process inspection failed")? {
-            break status;
+    drop(command);
+    let mut child = child.map_err(|_| "Process inspection could not start")?;
+    let mut stdout = child.take_stdout();
+    let mut stderr = child.take_stderr();
+    let mut stdin = child.take_stdin();
+    for fd in [
+        stdout.as_ref().map(AsRawFd::as_raw_fd),
+        stderr.as_ref().map(AsRawFd::as_raw_fd),
+        stdin.as_ref().map(AsRawFd::as_raw_fd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        nonblocking(fd).map_err(|_| "Inspection channel unavailable")?;
+    }
+    let mut input = input.as_deref().unwrap_or_default();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let reason = loop {
+        if let Some(reason) = stop_reason() {
+            break reason;
         }
-        if Instant::now() >= until {
-            return Err("Process inspection timed out".into());
+        let mut progress = read_inspection_pipe(&mut stdout, &mut out)?;
+        progress |= read_inspection_pipe(&mut stderr, &mut err)?;
+        if let Some(terminal) = terminal.as_mut() {
+            let mut bytes = [0; 8192];
+            progress |= terminal.read(&mut bytes).is_ok_and(|n| n != 0);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if let Some(pipe) = stdin.as_mut()
+            && !input.is_empty()
+        {
+            match pipe.write(input) {
+                Ok(n) if n != 0 => {
+                    input = &input[n..];
+                    progress = true;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                _ => return Err("Inspection input failed".into()),
+            }
+        }
+        if input.is_empty() {
+            stdin = None;
+        }
+        if let Some(status) = child.try_wait().map_err(|_| "Process inspection failed")?
+            && stdout.is_none()
+            && stderr.is_none()
+            && stdin.is_none()
+        {
+            if let Some(reason) = stop_reason() {
+                break reason;
+            }
+            return Ok(std::process::Output {
+                status,
+                stdout: out,
+                stderr: err,
+            });
+        }
+        if !progress {
+            std::thread::sleep(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5)),
+            );
+        }
     };
-    let collect =
-        |reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| -> Result<Vec<u8>, String> {
-            let bytes = reader
-                .join()
-                .map_err(|_| "Process inspection reader failed")?
-                .map_err(|_| "Process inspection output failed")?;
-            if bytes.len() > 8 * 1024 * 1024 {
+    drop(terminal);
+    drop(master);
+    Err(reason.into())
+}
+
+fn read_inspection_pipe(
+    pipe: &mut Option<impl std::io::Read>,
+    output: &mut Vec<u8>,
+) -> Result<bool, String> {
+    let Some(reader) = pipe else { return Ok(false) };
+    let mut bytes = [0; 8192];
+    match reader.read(&mut bytes) {
+        Ok(0) => {
+            *pipe = None;
+            Ok(true)
+        }
+        Ok(count) => {
+            if output.len() + count > 8 * 1024 * 1024 {
                 return Err("Process inspection output is too large".into());
             }
-            Ok(bytes)
-        };
-    if let Some(writer) = writer {
-        writer
-            .join()
-            .map_err(|_| "Inspection writer failed")?
-            .map_err(|_| "Inspection input failed")?;
+            output.extend_from_slice(&bytes[..count]);
+            Ok(true)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err("Process inspection output failed".into()),
     }
-    Ok(std::process::Output {
-        status,
-        stdout: collect(out)?,
-        stderr: collect(err)?,
-    })
 }
 
 pub fn checked_holders(ps: &str, conversation: &str) -> Result<Vec<(u32, u32, String)>, String> {
@@ -454,6 +578,49 @@ pub fn checked_holders(ps: &str, conversation: &str) -> Result<Vec<(u32, u32, St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inherited_inspection_output_cannot_extend_the_deadline() {
+        use std::time::{Duration, Instant};
+        for cancel in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let exited = fixture.path().join("exiting");
+            let mut command = std::process::Command::new("/usr/bin/python3");
+            command.args(["-I", "-c", "import os,sys,time\nready,ack=os.pipe()\nif os.fork()==0:\n os.setsid()\n os.write(ack,b'1')\n time.sleep(1)\n os._exit(0)\nos.read(ready,1)\nopen(sys.argv[1],'w').close()\nos._exit(0)"]);
+            command.arg(&exited);
+            let started = Instant::now();
+            let observed = std::cell::Cell::new(None);
+            let output = if cancel {
+                super::inspect_command_cancellable(
+                    command,
+                    started + Duration::from_secs(2),
+                    None,
+                    false,
+                    &|| {
+                        if let Some(at) = observed.get() {
+                            return Instant::now() - at > Duration::from_millis(50);
+                        }
+                        if exited.exists() {
+                            observed.set(Some(Instant::now()));
+                        }
+                        false
+                    },
+                )
+            } else {
+                super::inspect_command(command, started + Duration::from_millis(400))
+            };
+            assert!(output.is_err(), "incomplete process output was accepted");
+            let at = if cancel {
+                observed.get().expect("fixture never reached cancellation")
+            } else {
+                started
+            };
+            assert!(
+                at.elapsed() < Duration::from_millis(800),
+                "output wait outlived inspection"
+            );
+        }
+    }
+
     #[test]
     fn live_probe_excludes_only_the_exact_pinned_rollout_descriptor() {
         let rollout = tempfile::NamedTempFile::new().unwrap();

@@ -71,6 +71,13 @@ fn supported_shell(shell: &str) -> bool {
     )
 }
 
+const PARK: &str = r#"printf ready > "$guild_launch_gate/status" || exit 127
+while [ ! -f "$guild_launch_gate/grant" ]; do
+    [ -d "$guild_launch_gate" ] || exit 127
+    /bin/sleep .01
+done
+unset guild_launch_gate"#;
+
 pub struct Gate(tempfile::TempDir);
 
 impl Gate {
@@ -108,6 +115,16 @@ pub fn wrap_managed(
     wrap_managed_with_gate(command, prefix, cwd, shell, network, None)
 }
 
+pub fn wrap_managed_probe(
+    command: CommandBuilder,
+    prefix: &str,
+    cwd: &Path,
+    shell: &str,
+    network: &guild_session::network::Environment,
+) -> anyhow::Result<CommandBuilder> {
+    managed_command(command, prefix, cwd, shell, network, None, true)
+}
+
 pub fn wrap_managed_with_gate(
     command: CommandBuilder,
     prefix: &str,
@@ -116,7 +133,32 @@ pub fn wrap_managed_with_gate(
     network: &guild_session::network::Environment,
     gate: Option<&Gate>,
 ) -> anyhow::Result<CommandBuilder> {
+    managed_command(command, prefix, cwd, shell, network, gate, false)
+}
+
+fn managed_command(
+    command: CommandBuilder,
+    prefix: &str,
+    cwd: &Path,
+    shell: &str,
+    network: &guild_session::network::Environment,
+    gate: Option<&Gate>,
+    probe: bool,
+) -> anyhow::Result<CommandBuilder> {
     let Some(program) = managed_program(prefix).map_err(anyhow::Error::msg)? else {
+        let Some(gate) = gate else { return Ok(command) };
+        let mut command = command;
+        let argv = command.get_argv_mut();
+        argv.splice(
+            0..0,
+            [
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("guild_launch_gate=$1; shift\n{PARK}\nexec \"$@\"").into(),
+                "guild-launch".into(),
+                gate.0.path().as_os_str().to_owned(),
+            ],
+        );
         return Ok(command);
     };
     let words = managed_words(prefix).map_err(anyhow::Error::msg)?;
@@ -132,7 +174,15 @@ pub fn wrap_managed_with_gate(
         })
         .collect::<Vec<_>>()
         .join(" ");
-    wrap_command(command, &prefix, cwd, shell, network, Some(&program), gate)
+    wrap_command(
+        command,
+        &prefix,
+        cwd,
+        shell,
+        network,
+        Some((&program, probe)),
+        gate,
+    )
 }
 
 fn wrap_command(
@@ -141,9 +191,11 @@ fn wrap_command(
     cwd: &Path,
     shell: &str,
     network: &guild_session::network::Environment,
-    managed_program: Option<&str>,
+    managed: Option<(&str, bool)>,
     gate: Option<&Gate>,
 ) -> anyhow::Result<CommandBuilder> {
+    let managed_program = managed.map(|(program, _)| program);
+    let probe = managed.is_some_and(|(_, probe)| probe);
     if prefix.trim().is_empty() {
         return Ok(command);
     }
@@ -206,16 +258,7 @@ fn wrap_command(
     } else {
         r#"case "$1" in */*) ;; *) unset -f "$1";; esac;"#
     };
-    let park = if gate.is_some() {
-        r#"printf ready > "$guild_launch_gate/status" || exit 127
-while [ ! -f "$guild_launch_gate/grant" ]; do
-    [ -d "$guild_launch_gate" ] || exit 127
-    /bin/sleep .01
-done
-unset guild_launch_gate"#
-    } else {
-        ""
-    };
+    let park = if gate.is_some() { PARK } else { "" };
     let (setup, refusal) = if gate.is_some() {
         (
             r#"guild_launch_gate=$1; shift"#,
@@ -230,10 +273,29 @@ unset guild_launch_gate"#
         let program = shell_words::quote(program);
         format!("if ! command -v {program} >/dev/null 2>&1; then printf '%s\\n' 'Guild: launch prefix executable or function is unavailable' >&2; {refusal}exit 127; fi;")
     });
-    let script = format!(
-        "{setup}\n{restore}\n{resolve}\n{remove_function}\n{qualify}\n{park}\n{prefix} \"$@\"\nguild_prefix_status=$?; if [ \"$guild_prefix_status\" -ne 0 ]; then printf 'Guild: wrapped command exited with status %s\\n' \"$guild_prefix_status\" >&2; fi; exit \"$guild_prefix_status\""
+    let mut original = command.get_argv().clone();
+    let exact = if managed_program.is_some() && Path::new(&original[0]).is_absolute() {
+        let short = Path::new(&original[0])
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("harness executable has no name"))?
+            .to_owned();
+        original.insert(1, short);
+        "guild_launch_exact=$1; shift"
+    } else {
+        "unset guild_launch_exact"
+    };
+    let check_exact = format!(
+        r#"if [ -n "${{guild_launch_exact:-}}" ] && ! [ "$guild_launch_program" -ef "$guild_launch_exact" ]; then {refusal}exit 127; fi; unset guild_launch_exact; hash -r"#
     );
-    let original = command.get_argv().clone();
+    // Shell startup gets a real terminal; only the export itself goes to the captured pipes.
+    let capture = if probe {
+        "set +m\nexec 1>&8 2>&9 8>&- 9>&- || exit 127"
+    } else {
+        ""
+    };
+    let script = format!(
+        "{capture}\n{setup}\n{restore}\n{exact}\n{resolve}\n{check_exact}\n{remove_function}\n{qualify}\n{park}\n{prefix} \"$@\"\nguild_prefix_status=$?; if [ \"$guild_prefix_status\" -ne 0 ]; then printf 'Guild: wrapped command exited with status %s\\n' \"$guild_prefix_status\" >&2; fi; exit \"$guild_prefix_status\""
+    );
     let mut argv = vec![
         shell.into(),
         "-l".into(),
@@ -285,6 +347,17 @@ unset guild_launch_gate"#
     }
     argv.push("--".into());
     argv.extend(original);
+    if probe {
+        argv.splice(
+            0..0,
+            [
+                "/bin/sh".into(),
+                "-c".into(),
+                "exec 8>&1 9>&2 >/dev/tty 2>&1 || exit 127; exec \"$@\"".into(),
+                "guild-launch-probe".into(),
+            ],
+        );
+    }
     *command.get_argv_mut() = argv;
     Ok(command)
 }

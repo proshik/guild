@@ -27,19 +27,19 @@ as in Standalone, with the same launch policy and input guards.
 
 ## Acceptance
 
-- [ ] WHEN a supported managed launch or retry uses model, effort, a launch
+- [x] WHEN a supported managed launch or retry uses model, effort, a launch
       prefix or other configured launch options THEN one qualified child runs
       with that exact applicable policy. Exercise Pi as well as Claude,
       Codex and OpenCode. Implicit defaults and explicit overrides agree
       with Standalone; a failed retry does not replace another runtime.
-- [ ] WHEN a GUI gesture or a programmatic Desktop caller submits text THEN
+- [x] WHEN a GUI gesture or a programmatic Desktop caller submits text THEN
       the same eligible target receives it once, and a busy, blocked,
       closed or stale target gets the same guarded outcome as in Standalone.
-- [ ] WHEN recovering THEN a live reconnect attaches to that runtime, an
+- [x] WHEN recovering THEN a live reconnect attaches to that runtime, an
       exited runtime's saved final screen is read-only, and a stopped
       conversation can continue only with qualified identity, quiescence and
       a fresh policy check. No startup prompt or submit is replayed.
-- [ ] WHEN the executable, wrapper, policy or recovery authority cannot be
+- [x] WHEN the executable, wrapper, policy or recovery authority cannot be
       proved THEN return a specific refusal without starting a child or
       dropping the wrapper/sandbox. A refusal for a supported Standalone
       scenario is a gap, not parity.
@@ -100,19 +100,21 @@ neighbors and ends with a local commit. Run one architecture review before
 implementation and the configured code review after; the configured review
 budget and the prohibition on paid checks still apply.
 
-- [ ] **Launch.** Exercise the menu/selected launch and programmatic task launch
+- [x] **Launch.** Exercise the menu/selected launch and programmatic task launch
       with real stand-ins on both backends. Assert literal argv, effective
       Codex permission flags, inherited OpenCode inline fields, Pi model and
       effort precedence, and one wrapper/child. Pin missing executable, malformed
       settings, unprovable wrapper and unsupported protocol refusals before
       spawn. Then share launch preparation and keep server ownership at spawn.
-- [ ] **Retry and recovery.** Pin failed and stale Retry in the exact original
+- [x] **Retry and recovery.** Pin failed and stale Retry in the exact original
       pane, unchanged/changed wrapper policy, no startup prompt replay, and
       positive and negative live reattach, read-only final screen and stopped
       continuation cases. Retain the existing identity/quiescence/Pi seal and
-      receipt checks; only publish a replacement after qualification. Use the
-      existing visual controls; get Penpot approval first if presentation changes.
-- [ ] **Input.** Exercise native entry and paste separately from the Desktop
+      receipt checks; only publish a replacement after qualification. Recheck
+      OpenCode after PTY readiness and pin the Claude descriptor shared by the
+      directory and holder checks. Use the existing visual controls; get
+      Penpot approval first if presentation changes.
+- [x] **Input.** Exercise native entry and paste separately from the Desktop
       command. Pin one observed start, busy/blocked/closed/stale refusal, and an
       interrupted send with no second input. For a wrapped runtime, inspect the
       actual foreground program off the control loop; the same terminal ID,
@@ -122,7 +124,7 @@ budget and the prohibition on paid checks still apply.
       exact native binding. Manual keyboard/paste is intentional input to its
       current view, including permission answers; automated task readiness
       gates must not disable that manual path.
-- [ ] **Verification and lasting rules.** Run the isolated Desktop scenarios and
+- [x] **Verification and lasting rules.** Run the isolated Desktop scenarios and
       `just check`, record pass/fail/unverified evidence, and add an Unreleased
       line for restored behavior. Record any enduring changes in decision 61,
       or state why its existing rules suffice.
@@ -319,17 +321,39 @@ budget and the prohibition on paid checks still apply.
   the Desktop has not received the conversation binding. The original
   continuation deadline is also checked before queuing and at the server's
   stopped PTY admission, separately from Pi's native submission deadline.
-- Remaining review blockers: closing the source pane cannot yet revoke a
-  submitted startup or Pi input RPC independently of its reply, and pending
-  automatic input can make manual input unavailable. OpenCode's wrapped export
-  still needs equivalent PTY conditions, a check after wrapper readiness and
-  bounded output after leader exit. Wrapped launches still pass an absolute
-  harness path, which can disagree with Standalone wrappers and foreground
-  recognition, and staged shells do not yet receive terminal query replies.
-  The test for the original deadline during a delayed Pi Inspect is still
-  missing. Existing OpenCode registered-service and pinned Claude transcript
-  findings were not corrected. Do not mark parity or merge readiness from the
-  positive fixtures alone.
+- Final review corrections: the isolated Desktop fixture closes a retained
+  Claude pane before the launch grant and a live Pi pane during native Inspect.
+  Neither operation sends its prompt. During a separate held Pi Inspect, the
+  manual key and paste each reach the PTY once; a separate short Desktop
+  deadline expires during Inspect without a submit. The real server socket
+  fixture retrieves the same cancellation receipt and submits a different
+  operation on the original connection.
+- A wrapper receives the short CLI name even in a directory with spaces.
+  Resolving that name to a different executable is refused. The guarded send
+  reaches the wrapped harness exactly once and refuses the shell left after it
+  exits. A parked replacement answers the cursor query before admission; a
+  revoked grant retains the old generation and produces no startup prompt.
+- The OpenCode export fixture initializes a wrapper function with a real
+  controlling TTY and keeps its startup banner out of the captured JSON. The
+  post-readiness check runs a real local export with a controlled process
+  snapshot: an unchanged conversation passes, missing history and a late
+  holder refuse. The shared service qualifier passes the idle registration
+  fixture and refuses unknown, active, changed or input-blocked holders;
+  local HTTP authentication and refused status handling are pinned separately.
+  An end-to-end stopped recovery against the installed registered OpenCode
+  service is unverified. No foreign process was changed or excluded to run it.
+- The read deadline and cancellation cover pipes inherited by a process that
+  outlives the inspected leader. The pinned transcript fixture excludes only
+  the exact open descriptor and rejects inode replacement or a second holder.
+- The full isolated `just check` passed on snapshot
+  `02eb40fb20add06aec5c7cc3bbb7fa8486099d7b` combined with main at
+  `028fe4207be83134267607f62db41bf500256dcc` (combined tree
+  `019711514f06d8786a112cd842a0596df77d1f32`). It exited 0 in 316.8 seconds:
+  29 test suites, 3,866 passed, zero failed and 394 ignored, with no file
+  changes during the check. The preceding Desktop failure exposed a diagnostic
+  regression: timeout again reports `Process inspection timed out`, separately
+  from cancellation, with no change to the deadline. The final snapshot has
+  no new native-window keyboard smoke test.
 
 ## Checks
 
@@ -344,6 +368,13 @@ person notices.
 [GLD-014](GLD-014-common-api-gui-and-cli.md) owns CLI discovery and routing;
 [GLD-012](GLD-012-session-server-agents-and-jobs.md) owns managed runtime
 identity. No weakened sandbox or new cross-mode PTY handoff.
+
+Acceptance is verified within the supported configurations and the isolated
+fixtures above. The real Pi 1.7.0 offline check verified the adapter transport,
+not an installed-Pi launch through the production server; the installed Pi
+1.8.0 layout was refused. End-to-end stopped recovery with the installed
+registered OpenCode service remains unverified; the isolated checks do not
+establish that result.
 
 ## Context
 

@@ -920,8 +920,11 @@ here; the comment beside the citation carries the rule it names.
       Negotiate launch policy before sending it; an older owner cannot run a
       reduced command by ignoring the policy. The server assembles its own
       hook, input and process ownership before invoking a configured wrapper.
-      Resolve the wrapper in the initialized PTY that will run it; keep that
-      shell parked until the same qualified Desktop admits the replacement.
+      Resolve the wrapper in the initialized PTY that will run it. Pass the
+      short CLI name only when the restored PATH selects the exact executable.
+      The parked terminal answers emulator queries but does not invoke the
+      wrapper until admission. Recheck stopped OpenCode history and holders
+      after the PTY is ready, off the owner loop, under the original deadline.
       Reaping a positively stopped leader does not retire its final screen;
       remove that generation only after replacement admission succeeds.
       Claude gets one launch-local settings source: preserve the selected
@@ -930,6 +933,12 @@ here; the comment beside the citation carries the rule it names.
       private to the owner and qualified Desktop writer, not the inventory.
       Compare the current prefix to the captured prefix and recheck the
       executable, wrapper and current sandbox policy. Never replay a prompt.
+    - A stopped-task prompt or automatic input from a current pane has a
+      one-use admission tied to the exact Desktop attachment and terminal.
+      A separate local connection lets pane closure or manual input revoke it
+      before the first byte or launch grant, even while the mutation reply is
+      pending. Do not close the shared Desktop connection or resend a prompt
+      whose admission already happened. Preserve the original deadline.
     - In Server mode only the runtime owner can use Pi's launch-private input
       socket. Reserve the operation before sending; verify the socket peer,
       accepted binding and leaf, and fence writes against the current input

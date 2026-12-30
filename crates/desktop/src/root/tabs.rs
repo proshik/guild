@@ -539,6 +539,7 @@ impl Root {
                     prompt: Some(prompt),
                     deadline: None,
                     answer: None,
+                    source: None,
                 }
             });
             self.open_managed_server_agent(id, conversation, false, startup, cx)

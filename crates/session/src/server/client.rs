@@ -154,6 +154,7 @@ pub struct AgentSubmission {
     ordinary: bool,
     restored_pi: bool,
     deadline_ms: Option<u64>,
+    fence: Option<Uuid>,
     target: AgentReconnect,
     operation: OperationId,
     epoch: u64,
@@ -198,6 +199,8 @@ pub struct ManagedOptions {
     pub claude_hooks: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -233,7 +236,7 @@ pub struct RetryTarget {
     pub terminal: TerminalId,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
     pub name: String,
@@ -252,7 +255,7 @@ pub struct Command {
     pub proxy: Option<TerminalProxy>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalProxy {
     address: String,
@@ -1289,6 +1292,7 @@ impl Client {
             ordinary: false,
             restored_pi: false,
             deadline_ms: None,
+            fence: None,
             target,
             operation: self.operation()?,
             epoch,
@@ -1312,6 +1316,7 @@ impl Client {
             ordinary: true,
             restored_pi: false,
             deadline_ms: None,
+            fence: None,
             target,
             operation: self.operation()?,
             epoch,
@@ -1331,6 +1336,67 @@ impl Client {
         submission.deadline_ms = Some(agent_deadline_ms(deadline)?);
         submission.restored_pi = true;
         Ok(submission)
+    }
+
+    pub fn fence_submission(
+        &self,
+        submission: &mut AgentSubmission,
+        fence: Uuid,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        submission.fence = Some(fence);
+        submission.deadline_ms = Some(agent_deadline_ms(deadline)?);
+        Ok(())
+    }
+
+    pub fn panel_fence(
+        &self,
+        socket: &SocketPath,
+        terminal: TerminalId,
+        deadline: Instant,
+        hold: impl FnOnce(UnixStream) -> bool,
+    ) -> Result<Uuid, Error> {
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(IO_TIMEOUT);
+        if timeout.is_zero() {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        let stream = socket.connect(timeout)?;
+        if super::socket::qualify_peer(&stream)? != self.peer_pid || !hold(stream.try_clone()?) {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        let mut wire = Wire::new(stream, Stop::new()?)?;
+        let welcome: Welcome = wire.call(
+            "hello",
+            json!(Hello {
+                generations: vec![GENERATION],
+                build: env!("CARGO_PKG_VERSION").into(),
+                capabilities: vec![Capability::TerminalScreenV1],
+                expected: Some(self.endpoint.identity.clone()),
+            }),
+            Some(deadline),
+        )?;
+        if welcome.generation != GENERATION || welcome.endpoint != self.endpoint {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        if !welcome
+            .methods
+            .iter()
+            .any(|method| method == "desktop.fence")
+        {
+            return Err(Error::AgentOpenUnsupported);
+        }
+        #[derive(Deserialize)]
+        struct Registered {
+            fence: Uuid,
+        }
+        let registered: Registered = wire.call(
+            "desktop.fence",
+            json!({"attachment": self.attached.attachment, "terminal": terminal}),
+            Some(deadline),
+        )?;
+        Ok(registered.fence)
     }
 
     pub fn submit_agent(&mut self, submission: &AgentSubmission) -> Result<AgentDelivery, Error> {
@@ -1378,6 +1444,9 @@ impl Client {
         }
         if let Some(deadline) = submission.deadline_ms {
             params["deadline_ms"] = json!(deadline);
+        }
+        if let Some(fence) = submission.fence {
+            params["fence"] = json!(fence);
         }
         self.wire.call(method, params, None)
     }

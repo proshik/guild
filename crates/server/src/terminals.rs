@@ -523,6 +523,33 @@ impl Terminal {
         self.closing.as_ref().is_some_and(|close| close.unverified)
     }
 
+    fn drain_events(&mut self) -> bool {
+        self.emulator.flush_stale_sync();
+        let mut exited = false;
+        for _ in 0..256 {
+            match self.emulator.next_event() {
+                Some(TerminalEvent::Reply(query)) => {
+                    if !self.answer(&query) && self.waiting.len() < reply::SIZES_WAITING {
+                        self.waiting.push(query);
+                    }
+                }
+                Some(TerminalEvent::Exited) => {
+                    if let Some(grant) = &self.managed_write {
+                        grant.revoke();
+                    }
+                    self.exited = true;
+                    if let Some(agent) = &mut self.agent {
+                        agent.codex = None;
+                    }
+                    exited = true;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        exited
+    }
+
     fn answer(&mut self, query: &reply::Reply) -> bool {
         let Some(answer) =
             self.emulator
@@ -1007,7 +1034,15 @@ impl Terminals {
                 .map_err(|reason| (rpc::ADMISSION_REFUSED, reason))?;
             Vec::new()
         };
-        let gate = if !pi && !prefix.trim().is_empty() {
+        let check_opencode = replacement.is_some()
+            && agent
+                .as_ref()
+                .is_some_and(|a| a.resume && a.harness == guild_session::HarnessKind::OpenCode);
+        let gate = if !pi
+            && (check_opencode
+                || !prefix.trim().is_empty()
+                || options.is_some_and(|o| o.fence.is_some()))
+        {
             if self.staged.is_some() {
                 return Err(WRAPPER_REFUSED);
             }
@@ -1274,6 +1309,7 @@ impl Terminals {
             options: guild_session::server::client::ManagedOptions {
                 prefix: prefix.trim().into(),
                 retry: None,
+                fence: None,
                 ..options.cloned().unwrap_or_default()
             },
             network_failure: false,
@@ -1369,7 +1405,11 @@ impl Terminals {
         }
     }
 
-    pub(super) fn admit_staged(&mut self, id: TerminalId) -> Result<(), Failure> {
+    pub(super) fn admit_staged(
+        &mut self,
+        id: TerminalId,
+        qualified: impl Fn() -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         let Some(mut staged) = self.staged.take().filter(|staged| staged.terminal.id == id) else {
             return Err(WRAPPER_REFUSED);
         };
@@ -1387,10 +1427,12 @@ impl Terminals {
                 return Err(recovery::UNPROVEN);
             }
         }
-        if staged.terminal.emulator.exit_status().is_some() {
+        if staged.terminal.exited || staged.terminal.emulator.exit_status().is_some() {
             return Err(WRAPPER_REFUSED);
         }
+        qualified()?;
         self.release_predecessor(predecessor)?;
+        qualified()?;
         staged.gate.grant().map_err(|_| WRAPPER_REFUSED)?;
         staged
             .terminal
@@ -1864,6 +1906,9 @@ impl Terminals {
         mut changed: impl FnMut(&Self),
     ) {
         self.settle_failed_starts();
+        if let Some(staged) = &mut self.staged {
+            staged.terminal.drain_events();
+        }
         let mut i = 0;
         while i < self.entries.len() {
             let terminal = &mut self.entries[i];
@@ -1906,28 +1951,8 @@ impl Terminals {
                 i += 1;
                 continue;
             }
-            terminal.emulator.flush_stale_sync();
-            for _ in 0..256 {
-                match terminal.emulator.next_event() {
-                    Some(TerminalEvent::Reply(query)) => {
-                        if !terminal.answer(&query) && terminal.waiting.len() < reply::SIZES_WAITING
-                        {
-                            terminal.waiting.push(query);
-                        }
-                    }
-                    Some(TerminalEvent::Exited) => {
-                        if let Some(grant) = &terminal.managed_write {
-                            grant.revoke();
-                        }
-                        terminal.exited = true;
-                        if let Some(agent) = &mut terminal.agent {
-                            agent.codex = None;
-                        }
-                        self.revision += 1;
-                    }
-                    Some(_) => {}
-                    None => break,
-                }
+            if terminal.drain_events() {
+                self.revision += 1;
             }
             if terminal.exited
                 && terminal.agent.is_some()

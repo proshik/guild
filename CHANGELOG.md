@@ -14,6 +14,7 @@ would notice adds its line under `Unreleased` in its own branch.
 ### Fixed
 - In Experimental server mode, retry a failed agent in its original tab without resending the first prompt. If Guild cannot verify the launch, the previous output stays visible.
 - Experimental server mode uses configured agent launch arguments, model choices and supported launch prefixes. Claude Code keeps your selected settings, including permission rules, alongside Guild's hooks. If a stopped conversation cannot be safely continued, its previous terminal output stays visible.
+- In Experimental server mode, closing the source tab cancels an automatic follow-up before Guild sends it. You can type or paste while Guild checks whether a follow-up can be sent.
 - Closing an agent tab or quitting Guild on macOS no longer waits for a terminal process that has already exited and left no jobs running.
 
 ## [nightly-2026-12-28-90ce412] - 2026-12-28

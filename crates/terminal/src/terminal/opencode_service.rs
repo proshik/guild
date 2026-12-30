@@ -1,8 +1,26 @@
-//! Read-only shared-service evidence for managed standalone continuation only.
+//! Read-only shared-service evidence for managed OpenCode continuation.
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 type Check<T> = Result<T, String>;
+
+#[derive(Debug)]
+pub enum Refusal {
+    History(String),
+    Processes(String),
+    Holder(String),
+}
+
+impl Refusal {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::History(message) | Self::Processes(message) | Self::Holder(message) => message,
+        }
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
     dev: u64,
@@ -22,7 +40,7 @@ struct Registration {
     password: String,
 }
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Witness {
+pub struct Witness {
     registration: FileStamp,
     instance: String,
     endpoint: String,
@@ -34,7 +52,7 @@ fn gap(message: &str) -> String {
     format!("opencode_inspection: {message}; no input or launch")
 }
 fn holders(ps: &str) -> Check<Vec<(u32, &str)>> {
-    super::checked_holders(ps, "inspection-validation")?;
+    super::continuation::checked_holders(ps, "inspection-validation")?;
     Ok(ps
         .lines()
         .filter_map(|line| {
@@ -66,47 +84,51 @@ fn only_service(ps: &str, reg: &Registration) -> Check<()> {
 fn inspect_with(
     allow_service: bool,
     conversation: &str,
-    mut processes: impl FnMut() -> Check<String>,
+    mut processes: impl FnMut() -> Result<String, Refusal>,
     registration: impl FnOnce() -> Check<Registration>,
     mut local: impl FnMut(&Registration) -> Check<Witness>,
     mut history: impl FnMut() -> Check<()>,
     mut get: impl FnMut(&Registration, &str) -> Check<Value>,
-) -> Check<Option<Witness>> {
+) -> Result<Option<Witness>, Refusal> {
+    use Refusal::{History, Holder, Processes};
     if conversation.len() > 256
         || !conversation.starts_with("ses_")
         || !conversation
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return Err(gap("invalid exact conversation"));
+        return Err(History(gap("invalid exact conversation")));
     }
     let ps = processes()?;
-    if holders(&ps)?.is_empty() {
-        history()?;
-        if !holders(&processes()?)?.is_empty() {
-            return Err(gap("process snapshot changed"));
+    let candidates = holders(&ps).map_err(Processes)?;
+    if candidates.is_empty() {
+        history().map_err(History)?;
+        if !holders(&processes()?).map_err(Processes)?.is_empty() {
+            return Err(Holder(gap("process snapshot changed")));
         }
         return Ok(None);
     }
-    let candidates = holders(&ps)?;
     if candidates.len() != 1 || {
         let words: Vec<_> = candidates[0].1.split_whitespace().collect();
         words.len() != 3 || words[1..] != ["serve", "--service"]
     } {
-        return Err(gap(
+        return Err(Holder(gap(
             "OpenCode runtime holder exists; exact ownership is unknown",
-        ));
+        )));
+    }
+    if conversation.contains('-') {
+        return Err(Holder(gap("invalid exact service conversation")));
     }
     if !allow_service {
-        return Err(gap(
+        return Err(Holder(gap(
             "custom launch prefix/arguments cannot qualify service exclusion",
-        ));
+        )));
     }
-    let reg = registration()?;
-    only_service(&ps, &reg)?; // Before history subprocesses or shared-service HTTP.
-    let before = local(&reg)?;
-    history()?;
-    let info = get(&reg, "/api/info")?;
+    let reg = registration().map_err(Holder)?;
+    only_service(&ps, &reg).map_err(Holder)?; // Before history subprocesses or shared-service HTTP.
+    let before = local(&reg).map_err(Holder)?;
+    history().map_err(History)?;
+    let info = get(&reg, "/api/info").map_err(Holder)?;
     if info["pid"].as_u64() != Some(reg.pid.into())
         || info["version"].as_str() != Some(&reg.version)
         || !info["urls"].as_array().is_some_and(|urls| {
@@ -116,48 +138,48 @@ fn inspect_with(
             })
         })
     {
-        return Err(gap("API/registration identity differs"));
+        return Err(Holder(gap("API/registration identity differs")));
     }
-    let active = get(&reg, "/api/session/active")?;
+    let active = get(&reg, "/api/session/active").map_err(Holder)?;
     let active = active["data"]
         .as_object()
-        .ok_or_else(|| gap("active response is unsupported"))?;
+        .ok_or_else(|| Holder(gap("active response is unsupported")))?;
     if active.contains_key(conversation) {
-        return Err(gap("target execution is active or waiting"));
+        return Err(Holder(gap("target execution is active or waiting")));
     }
     for tail in ["inbox", "form"] {
-        let response = get(&reg, &format!("/api/session/{conversation}/{tail}"))?;
+        let response = get(&reg, &format!("/api/session/{conversation}/{tail}")).map_err(Holder)?;
         let rows = response["data"]
             .as_array()
-            .ok_or_else(|| gap("pending-input response is unsupported"))?;
+            .ok_or_else(|| Holder(gap("pending-input response is unsupported")))?;
         if !rows.is_empty() {
-            return Err(gap("target has pending input or a human form"));
+            return Err(Holder(gap("target has pending input or a human form")));
         }
     }
-    only_service(&processes()?, &reg)?;
-    let after = local(&reg)?;
+    only_service(&processes()?, &reg).map_err(Holder)?;
+    let after = local(&reg).map_err(Holder)?;
     if before != after {
-        return Err(gap("service/storage generation changed"));
+        return Err(Holder(gap("service/storage generation changed")));
     }
     Ok(Some(after))
 }
 
-pub(super) fn inspect(
-    record: &guild_session::SessionRecord,
+pub fn inspect(
     conversation: &str,
     allow: bool,
-) -> Check<Option<Witness>> {
-    let path = guild_session::login_path::path()
-        .or_else(|| std::env::var_os("PATH"))
-        .ok_or_else(|| gap("executable PATH unavailable"))?;
+    until: Option<Instant>,
+    cancelled: &dyn Fn() -> bool,
+    processes: impl FnMut() -> Result<String, Refusal>,
+    history: impl FnMut() -> Check<()>,
+) -> Result<Option<Witness>, Refusal> {
     inspect_with(
         allow,
         conversation,
-        super::super::workflow::continuation_process_snapshot,
+        processes,
         || read_registration(&registration_path()?),
-        platform,
-        || guild_session::history::opencode::qualify_conversation(&path, &record.cwd, conversation),
-        get,
+        |reg| platform(reg, until, cancelled),
+        history,
+        |reg, path| get(reg, path, until, cancelled),
     )
 }
 
@@ -271,11 +293,10 @@ fn read_registration(path: &std::path::Path) -> Check<Registration> {
         return Err(gap("registration identity/auth unsupported"));
     }
     let url = raw.url.trim_end_matches('/').to_owned();
-    let parsed = gpui::http_client::Url::parse(&url)
-        .map_err(|_| gap("registration endpoint unsupported"))?;
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| gap("registration port missing"))?;
+    let port: u16 = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| gap("registration endpoint unsupported"))?;
     if port == 0 || url != format!("http://127.0.0.1:{port}") {
         return Err(gap("only literal loopback HTTP is supported"));
     }
@@ -295,20 +316,28 @@ fn read_registration(path: &std::path::Path) -> Check<Registration> {
         password: raw.password,
     })
 }
-fn command(program: &str, args: &[&str]) -> Check<std::process::Output> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
-    let out = super::inspect_command(
-        cmd,
-        std::time::Instant::now() + std::time::Duration::from_secs(2),
-    )?;
-    if !out.stderr.is_empty() {
-        return Err(gap("local inspection warning"));
-    }
-    Ok(out)
-}
-fn platform(reg: &Registration) -> Check<Witness> {
+fn platform(
+    reg: &Registration,
+    until: Option<Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> Check<Witness> {
     use std::os::unix::fs::MetadataExt;
+    let command = |program: &str, args: &[&str]| -> Check<std::process::Output> {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        let budget = Instant::now() + Duration::from_secs(2);
+        let out = super::continuation::inspect_command_cancellable(
+            cmd,
+            until.map_or(budget, |end| end.min(budget)),
+            None,
+            false,
+            cancelled,
+        )?;
+        if !out.stderr.is_empty() {
+            return Err(gap("local inspection warning"));
+        }
+        Ok(out)
+    };
     let file = registration_file(&reg.path)?
         .metadata()
         .map_err(|_| gap("registration metadata unavailable"))?;
@@ -405,7 +434,12 @@ fn platform(reg: &Registration) -> Check<Witness> {
         database: (meta.dev(), meta.ino()),
     })
 }
-fn get(reg: &Registration, path: &str) -> Check<Value> {
+fn get(
+    reg: &Registration,
+    path: &str,
+    until: Option<Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> Check<Value> {
     let escaped = reg.password.replace('\\', "\\\\").replace('"', "\\\"");
     let config = format!("user = \"opencode:{escaped}\"\n");
     let mut cmd = std::process::Command::new("/usr/bin/curl");
@@ -440,10 +474,13 @@ fn get(reg: &Registration, path: &str) -> Check<Value> {
     cmd.arg(format!("{}{path}", reg.url));
     // Fixed safe operation metadata only: no credential, body, path ID or raw error.
     tracing::info!("managed OpenCode service inspection GET");
-    let out = super::inspect_command_input(
+    let budget = Instant::now() + Duration::from_secs(3);
+    let out = super::continuation::inspect_command_cancellable(
         cmd,
-        std::time::Instant::now() + std::time::Duration::from_secs(3),
+        until.map_or(budget, |end| end.min(budget)),
         Some(config.into_bytes()),
+        false,
+        cancelled,
     )?;
     if !out.status.success() || !out.stderr.is_empty() {
         return Err(gap("HTTP transport failed"));
@@ -558,7 +595,7 @@ mod tests {
                 })
             },
         );
-        (result, requests.into_inner())
+        (result.map_err(Refusal::into_message), requests.into_inner())
     }
     #[test]
     fn private_registration_rejects_symlinks_permissions_remote_and_schema_changes() {
@@ -619,7 +656,7 @@ mod tests {
                 let body = r#"{"fixture":true}"#;
                 write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             });
-            let result = get(&reg, "/api/info");
+            let result = get(&reg, "/api/info", None, &|| false);
             server.join().unwrap();
             assert_eq!(result.is_ok(), status == 200);
         }

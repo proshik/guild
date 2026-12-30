@@ -546,20 +546,34 @@ fn task_prompt_and_send(wrapped: bool) {
             "record":{"workspace":workspace,"project":Uuid::new_v4(),"task":true,"had_turn":false},"prompt":"--literal λ $HOME"});
         if wrapped {
             use std::os::unix::fs::PermissionsExt as _;
-            let fixture = state.path().join("claude");
+            let bin = state.path().join("harness bin");
+            std::fs::create_dir(&bin).unwrap();
+            let fixture = bin.join("claude");
+            let wrapper = bin.join("wrapper");
+            std::fs::write(
+                &wrapper,
+                "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\n[ \"$1\" = claude ] || exit 29\nexec \"$@\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
             let script = script.replace(
                 "do printf",
                 r#"do if [ "$line" = finish ]; then exec /bin/sh -c 'printf "\033]7501;state=done\007wrapper ready\n"; while IFS= read -r line; do printf "%s" "$line" >> wrapper-input; done'; fi; printf"#,
             );
             std::fs::write(
                 &fixture,
-                format!("#!/bin/sh\n[ \"$1\" = -- ] && shift\n{script}\n"),
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\n[ \"$1\" = -- ] && shift\n{script}\n"
+                ),
             )
             .unwrap();
             std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+            warm_fixture(&wrapper);
+            warm_fixture(&fixture);
             start["command"]["program"] = json!(fixture);
             start["command"]["args"] = json!([]);
-            start["options"] = json!({"prefix":"/usr/bin/env"});
+            start["command"]["path"] = json!(format!("{}:/usr/bin:/bin", bin.display()));
+            start["options"] = json!({"prefix":format!("'{}'", wrapper.display())});
         }
         let opened = result(call(&mut desktop, 3, "agent.startup", start.clone()));
         assert_eq!(
@@ -654,7 +668,7 @@ fn managed_launch_cannot_drop_unnegotiated_policy() {
         let mut params = json!({
             "attachment": attached["attachment"], "operation": operation(&attached),
             "command": {"name": "Claude", "session": session, "program": program,
-                "cwd": state.path(), "geometry": [40, 10]},
+                "cwd": state.path(), "path":format!("{}:/usr/bin:/bin", state.path().display()), "geometry": [40, 10]},
             "agent": {"harness": "claude", "conversation": session, "workspace": Uuid::new_v4(), "resume": false},
             "options": {"prefix": "/usr/bin/env POLICY=applied"}
         });
@@ -717,7 +731,7 @@ fn managed_launch_refuses_a_missing_wrapper_before_admitting_its_pty() {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let session = Uuid::new_v4();
         let mut request = json!({"attachment":a["attachment"], "operation":operation(&a),
-            "command":{"name":"Claude", "session":session, "program":program,"cwd":cwd,"geometry":[40,10]},
+            "command":{"name":"Claude", "session":session, "program":program,"cwd":cwd,"path":format!("{}:/usr/bin:/bin", cwd.display()),"geometry":[40,10]},
             "agent":{"harness":"claude","conversation":session,"workspace":Uuid::new_v4(),"resume":false},
             "options":{"prefix":format!("{} $HOME\n", wrapper.display())}});
         let refused = call(&mut desktop, 3, "agent.open", request.clone());
@@ -746,14 +760,37 @@ fn managed_launch_refuses_a_missing_wrapper_before_admitting_its_pty() {
             refused["error"]
         );
         request["operation"] = operation(&a);
-        let opened = result(call(&mut desktop, 6, "agent.open", request));
+        let opened = result(call(&mut desktop, 6, "agent.open", request.clone()));
         let started = cwd.join("started");
         wait_for_file(&started);
+        assert_eq!(
+            std::fs::read_to_string(&started).unwrap(),
+            "wrapper:$HOME:2\nagent\n"
+        );
+        let shadow = cwd.join("other executable");
+        std::fs::create_dir(&shadow).unwrap();
+        std::fs::copy(&program, shadow.join("claude")).unwrap();
+        let mut different = request;
+        let second = Uuid::new_v4();
+        different["operation"] = operation(&a);
+        different["command"]["session"] = json!(second);
+        different["agent"]["conversation"] = json!(second);
+        different["command"]["path"] = json!(format!(
+            "{}:{}:/usr/bin:/bin",
+            shadow.display(),
+            cwd.display()
+        ));
+        let refused = call(&mut desktop, 7, "agent.open", different);
+        assert_eq!(
+            refused["error"]["message"], "launch prefix could not be qualified in its terminal",
+            "{refused}"
+        );
+        assert!(!cwd.join("launches").exists());
         assert_eq!(
             std::fs::read_to_string(started).unwrap(),
             "wrapper:$HOME:2\nagent\n"
         );
-        let listed = result(call(&mut desktop, 7, "session.list", json!({})));
+        let listed = result(call(&mut desktop, 8, "session.list", json!({})));
         assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(listed["sessions"][0]["terminal"], opened["terminal"]);
     });
@@ -820,7 +857,7 @@ fn managed_direct_route_reaches_the_wrapped_child_without_proxy_variables() {
                 "agent.open",
                 json!({
                     "attachment":a["attachment"], "operation":operation(&a),
-                    "command":{"name":"Claude", "session":session, "program":program,"cwd":cwd,"geometry":[40,10],"args":[marker]},
+                    "command":{"name":"Claude", "session":session, "program":program,"cwd":cwd,"path":format!("{}:/usr/bin:/bin", cwd.display()),"geometry":[40,10],"args":[marker]},
                     "agent":{"harness":"claude","conversation":session,"workspace":Uuid::new_v4(),"resume":false},
                     "options":{"direct":direct,"prefix":"/usr/bin/env GLD103_ROUTE=wrapped"}
                 }),
@@ -895,7 +932,7 @@ read line
             std::fs::write(cwd.join("signal-exit"), []).unwrap();
         }
         let fresh = json!({"attachment":a["attachment"], "operation":operation(&a),
-            "command":{"name":"Codex", "session":session, "program":program,"cwd":cwd,"geometry":[40,10],"args":["fail"]},
+            "command":{"name":"Codex", "session":session, "program":program,"cwd":cwd,"path":format!("{}:/usr/bin:/bin", cwd.display()),"geometry":[40,10],"args":["fail"]},
             "agent":{"harness":"codex","workspace":Uuid::new_v4(),"resume":false},
             "options":{"prefix":if signal { "" } else { "/usr/bin/env RETRY_ROUTE=required" }}});
         let terminal =
@@ -1298,6 +1335,7 @@ fn stopped_managed_codex_startup_uses_the_same_exact_admission() {
 }
 
 fn stopped_managed_agent(codex: bool, startup: bool) {
+    use std::time::Instant;
     struct Server(std::process::Child);
     impl Drop for Server {
         fn drop(&mut self) {
@@ -1488,6 +1526,75 @@ done
             -32602
         );
     }
+    if startup && !codex {
+        let target = json!({"attachment":attachment["attachment"],"terminal":original});
+        let mut fence = connect(&socket);
+        hello(&mut fence);
+        let token = result(call(&mut fence, 2, "desktop.fence", target))["fence"].clone();
+        std::fs::write(
+            zdot.join(".zshrc"),
+            r#"
+if [[ -n $GUILD_RUNTIME ]]; then
+    cd -- "$ZDOTDIR/.." || exit 40
+    touch staged-query-sent
+    stty -icanon -echo
+    printf '\033[6n'
+    IFS= read -r -t 1 -d R position || exit 41
+    printf '%s' "$position" > staged-query-position
+    [[ $position = $'\e['* ]] || exit 42
+    touch staged-terminal-answered
+    while [[ ! -f allow-ready ]]; do /bin/sleep .01; done
+fi
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        let executable = cwd.join("claude");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\nprintf '%s\\n' \"$2\" >> restarts\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        warm_fixture(&executable);
+        let mut cancelled = request();
+        cancelled["command"]["program"] = json!(executable);
+        cancelled["command"]["args"] = json!([]);
+        cancelled["command"]["path"] = json!(format!("{}:/usr/bin:/bin", cwd.display()));
+        cancelled["options"] = json!({"prefix":"/usr/bin/env","fence":token});
+        write_frame(
+            desktop.get_mut(),
+            &serde_json::to_vec(&json!({
+                "jsonrpc":"2.0", "id":33, "method":method, "params":cancelled,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let by = Instant::now() + Duration::from_secs(2);
+        while !cwd.join("staged-terminal-answered").exists() {
+            assert!(
+                Instant::now() < by,
+                "parked terminal did not answer: query sent={}, reply={:?}",
+                cwd.join("staged-query-sent").exists(),
+                std::fs::read(cwd.join("staged-query-position"))
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(fence);
+        let reply: Value =
+            serde_json::from_slice(&read_frame(&mut desktop).unwrap().unwrap()).unwrap();
+        assert_eq!(reply["error"]["code"], refused, "{reply}");
+        assert_eq!(
+            result(call(&mut desktop, 34, "session.list", json!({})))["sessions"][0]["terminal"],
+            original
+        );
+        assert!(!cwd.join("restarts").exists());
+        assert_eq!(
+            call(&mut desktop, 35, "agent.receipt", cancelled)["error"],
+            reply["error"]
+        );
+        std::fs::remove_file(zdot.join(".zshrc")).unwrap();
+    }
     assert!(!cwd.join("restarts").exists());
 
     if !startup {
@@ -1521,6 +1628,7 @@ done
         .unwrap();
         let mut unqualified = request();
         unqualified["command"]["program"] = json!(program);
+        unqualified["command"]["path"] = json!(format!("{}:/usr/bin:/bin", cwd.display()));
         unqualified["command"]["args"] = json!([]);
         unqualified["options"] = json!({"prefix":"retry_wrapper"});
         let denied = call(&mut desktop, 21, method, unqualified.clone());
@@ -2047,7 +2155,8 @@ def deliver():
                     while (base / 'hold-inspect').exists(): time.sleep(.005)
                 observed = 'wrong-leaf' if (base / 'wrong-leaf').exists() else 'leaf'
                 answer = dict(op='snapshot', binding=binding, leaf=observed)
-                link.sendall((json.dumps(answer) + '\n').encode())
+                try: link.sendall((json.dumps(answer) + '\n').encode())
+                except BrokenPipeError: pass
             else:
                 assert request['op'] == 'submit' and request['leaf'] == 'leaf'
                 with (base / 'native-input').open('a') as out:
@@ -2234,6 +2343,43 @@ exec /usr/bin/python3 -I "$@"
     let mut stale = send();
     stale["target"]["conversation"] = json!(Uuid::new_v4());
     assert!(call(&mut desktop, 13, "agent.send", stale)["error"].is_object());
+    let mut fence = connect(&socket);
+    hello(&mut fence);
+    let fence_id = result(call(
+        &mut fence,
+        2,
+        "desktop.fence",
+        json!({"attachment":attached["attachment"],"terminal":terminal}),
+    ))["fence"]
+        .clone();
+    let mut cancelled = send();
+    cancelled["fence"] = fence_id;
+    let inspecting = fixture.path().join("inspecting");
+    std::fs::remove_file(&inspecting).unwrap();
+    std::fs::write(fixture.path().join("hold-inspect"), "").unwrap();
+    write_frame(
+        desktop.get_mut(),
+        &serde_json::to_vec(
+            &json!({"jsonrpc":"2.0","id":38,"method":"agent.send","params":cancelled}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    wait_for_file(&inspecting);
+    drop(fence);
+    let answer: Value =
+        serde_json::from_slice(&read_frame(&mut desktop).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        answer["result"],
+        json!({"delivery":"pi","outcome":"refused"}),
+        "{answer}"
+    );
+    assert_eq!(
+        result(call(&mut desktop, 39, "agent.sent", cancelled)),
+        answer["result"]
+    );
+    assert!(!fixture.path().join("native-input").exists());
+    std::fs::remove_file(fixture.path().join("hold-inspect")).unwrap();
     let send_once = send();
     assert_eq!(
         result(call(&mut desktop, 14, "agent.send", send_once.clone())),

@@ -176,11 +176,19 @@ budget and the prohibition on paid checks still apply.
   session with the original literal wrapper value, model and effort. The
   production Standalone button is lighter than the proposal and says
   "Claude Code" in its message; the same control is used in both modes.
-- One spec review completed with six findings. Ordinary stopped recovery refuses a
-  wrapped predecessor or requested wrapper rather than silently starting bare
-  or discarding saved output when the shell fails qualification. Configured
-  OpenCode still needs its policy applied to the history check. These are
-  gaps, not accepted parity.
+- The configured Desktop fixture first reproduced blanket refusal of stopped
+  wrapped Claude. It now refuses a missing predecessor prefix and admits an
+  exact history through the unchanged, freshly verified wrapper. The real
+  fixture sees one new generation, literal wrapper data and no startup prompt;
+  the same operation receipt names that generation. Stopped Claude/Codex
+  server controls also passed.
+- OpenCode's stopped history check and bound Retry now run their export with
+  the requested wrapper, inline configuration and agent network policy. A
+  local export regression verifies literal wrapper data, exact JSON identity
+  and the absence of inherited authority and proxy variables. The full
+  positive workflow cannot be witnessed on this host while another OpenCode
+  holder is running. The existing holder guard has not been relaxed.
+- One spec review completed with six findings.
 - `managed_direct_route_reaches_the_wrapped_child_without_proxy_variables`:
   before the change the server rejected the Direct field. The qualified
   launch now delivers the exact shared Set/Remove policy: a real wrapped

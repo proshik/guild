@@ -482,30 +482,21 @@ impl PendingLaunch {
             };
             &retry_target
         } else {
-            if !stopped.prefix.is_empty() || self.open.wrapper_prefix().is_some() {
+            if !stopped.prefix.is_empty()
+                && self.open.wrapper_prefix() != Some(stopped.prefix.as_str())
+            {
                 return Err((
                     rpc::ADMISSION_REFUSED,
                     "stopped launch cannot verify the required wrapper before replacing the saved screen",
                 ));
             }
+            self.open.qualify_wrapper(until)?;
             self.open.previous.as_ref().expect("qualified source")
         };
-        if target.harness == guild_session::HarnessKind::OpenCode
-            && (!stopped.prefix.is_empty()
-                || self
-                    .open
-                    .options
-                    .as_ref()
-                    .is_some_and(|options| options.opencode_inline.is_some()))
-        {
-            return Err((
-                rpc::ADMISSION_REFUSED,
-                "OpenCode stopped history cannot be verified with this launch policy",
-            ));
-        }
         stopped.inspect(
             target,
             &self.open.command,
+            self.open.options.as_ref(),
             self.open.prompt.is_some(),
             until,
         )

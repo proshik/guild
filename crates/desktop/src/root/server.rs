@@ -4993,6 +4993,65 @@ mod tests {
                     .is_err_and(|error| error.to_string().contains("required wrapper"))
             );
             assert!(!checkout.join(".gld012-claude-resumed.json").exists());
+            let replacement = client
+                .launch_record(
+                    Command {
+                        name: "claude".into(),
+                        session: Some(previous.terminal.session),
+                        program: dir.join("bin/claude"),
+                        path: Some(guild_session::login_path::path_or_inherited()),
+                        args: vec![
+                            "--resume".into(),
+                            previous.conversation.clone(),
+                            "--settings".into(),
+                            crate::hooks::install(&state.path().join("server-agent-hooks"))
+                                .unwrap()
+                                .settings
+                                .to_str()
+                                .unwrap()
+                                .to_owned(),
+                        ],
+                        cwd: checkout.clone(),
+                        geometry: [40, 10],
+                        display: Display::default(),
+                        proxy: None,
+                    },
+                    ManagedAgent {
+                        harness: previous.harness,
+                        workspace: previous.workspace,
+                        conversation: Some(previous.conversation.clone()),
+                        resume: true,
+                    },
+                    guild_session::server::commands::Record {
+                        project,
+                        workspace: previous.workspace,
+                        task: false,
+                        had_turn: true,
+                    },
+                    Some(previous.clone()),
+                    None,
+                    Some(guild_session::server::client::ManagedOptions {
+                        prefix: "env GLD103_WRAPPED='literal λ $HOME'".into(),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            let terminal = replacement.outcome.unwrap();
+            assert_ne!(terminal, previous.terminal);
+            assert_eq!(
+                client.agent_receipt(&replacement.receipt).unwrap(),
+                terminal
+            );
+            let resumed = until(
+                || {
+                    let bytes = std::fs::read(checkout.join(".gld012-claude-resumed.json")).ok()?;
+                    serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                },
+                "qualified wrapped continuation never started",
+            );
+            assert_eq!(resumed["wrapper"], "literal λ $HOME");
+            assert_eq!(resumed["conversation"], previous.conversation);
+            assert!(resumed["prompt"].is_null());
             let inventory = client.work().unwrap();
             client
                 .guarded_stop(inventory.boot, inventory.inventory_revision)

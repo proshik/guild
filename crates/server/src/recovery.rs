@@ -3,7 +3,7 @@ use guild_session::{
     HarnessKind,
     codex_transcript::SessionStartBoundary,
     server::{
-        client::{AgentReconnect, Command},
+        client::{AgentReconnect, Command, ManagedOptions},
         rpc,
     },
 };
@@ -58,12 +58,13 @@ impl Stopped {
         &self,
         target: &AgentReconnect,
         command: &Command,
+        options: Option<&ManagedOptions>,
         startup: bool,
         until: Instant,
     ) -> Result<Option<SessionStartBoundary>, Failure> {
         self.inspect_generation(command)?;
         if target.harness == HarnessKind::OpenCode {
-            return inspect_opencode(target, &self.cwd, command, until).map(|()| None);
+            return inspect_opencode(target, &self.cwd, command, options, until).map(|()| None);
         }
         inspect_history(target, &self.cwd, startup, until).map_err(|_| HISTORY)
     }
@@ -189,26 +190,78 @@ fn inspect_history(
     }
 }
 
+fn opencode_export(
+    cwd: &Path,
+    command: &Command,
+    id: &str,
+    options: Option<&ManagedOptions>,
+) -> Result<std::process::Command, Failure> {
+    let path = command.path.as_deref().ok_or(HISTORY)?;
+    let path = crate::terminals::launch_path(Some(path))?;
+    let network = crate::terminals::launch_network(command, options)?;
+    let mut builder = portable_pty::CommandBuilder::new(&command.program);
+    builder.args(["session", "export", id, "--standalone"]);
+    builder.env("PATH", &path);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GUILD_") {
+            builder.env_remove(key);
+        }
+    }
+    for (key, value) in &network {
+        match value {
+            Some(value) => builder.env(key, value),
+            None => builder.env_remove(key),
+        }
+    }
+    if let Some(inline) = options.and_then(|options| options.opencode_inline.as_deref()) {
+        if inline.contains('\0')
+            || inline.len() > 64 * 1024
+            || !serde_json::from_str::<serde_json::Value>(inline)
+                .is_ok_and(|value| value.is_object())
+        {
+            return Err(HISTORY);
+        }
+        builder.env("OPENCODE_CONFIG_CONTENT", inline);
+    }
+    let prefix = options.map_or("", |options| options.prefix.as_str());
+    let builder = guild_terminal::terminal::launch_prefix::wrap_managed(
+        builder,
+        prefix,
+        cwd,
+        &crate::terminals::managed_shell(),
+        &network,
+    )
+    .map_err(|_| HISTORY)?;
+    let argv = builder.get_argv();
+    let mut probe = std::process::Command::new(&argv[0]);
+    probe
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(builder.iter_full_env_as_str());
+    Ok(probe)
+}
+
 fn inspect_opencode(
     target: &AgentReconnect,
     cwd: &Path,
     command: &Command,
+    options: Option<&ManagedOptions>,
     until: Instant,
 ) -> Result<(), Failure> {
-    let path = command.path.as_deref().ok_or(HISTORY)?;
     let id = &target.conversation;
-    if !id.starts_with("ses_") || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if !id.starts_with("ses_")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
         return Err(HISTORY);
     }
     let exact = || {
         if Instant::now() >= until {
             return Err(HISTORY);
         }
-        let mut export = std::process::Command::new(&command.program);
-        export
-            .args(["session", "export", id, "--standalone"])
-            .env("PATH", path)
-            .current_dir(cwd);
+        let export = opencode_export(cwd, command, id, options)?;
         let output = continuation::inspect_command(export, until).map_err(|_| HISTORY)?;
         if !output.status.success() {
             return Err(HISTORY);
@@ -243,4 +296,61 @@ fn inspect_opencode(
         ));
     }
     exact()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn opencode_export_uses_the_wrapper_inline_config_and_exact_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let program = cwd.join("opencode");
+        std::fs::write(&program, r#"#!/bin/sh
+[ "$#" = 4 ] && [ "$1" = session ] && [ "$2" = export ] && [ "$4" = --standalone ] || exit 17
+[ "$GLD_EXPORT" = 'literal $HOME' ] && [ "$OPENCODE_CONFIG_CONTENT" = '{"share":"disabled"}' ] || exit 18
+[ -z "${GUILD_SESSION+x}" ] && [ -z "${HTTPS_PROXY+x}" ] || exit 19
+printf '{"info":{"id":"%s","directory":"%s"},"messages":[]}\n' "$3" "$PWD"
+"#).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let command = Command {
+            name: "OpenCode".into(),
+            session: None,
+            program,
+            path: Some("/usr/bin:/bin".into()),
+            args: Vec::new(),
+            cwd: cwd.clone(),
+            geometry: [80, 24],
+            display: Default::default(),
+            proxy: None,
+        };
+        let mut options = ManagedOptions {
+            prefix: "/usr/bin/env GLD_EXPORT='literal $HOME'".into(),
+            opencode_inline: Some(r#"{"share":"disabled"}"#.into()),
+            direct: true,
+            ..Default::default()
+        };
+        let run = |options: &ManagedOptions| {
+            let export = opencode_export(&cwd, &command, "ses_fixture", Some(options)).unwrap();
+            continuation::inspect_command(export, Instant::now() + Duration::from_secs(2)).unwrap()
+        };
+        let output = run(&options);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            guild_session::history::opencode::qualify_export(&output.stdout, &cwd, "ses_fixture")
+                .is_ok()
+        );
+        assert!(
+            guild_session::history::opencode::qualify_export(&output.stdout, &cwd, "ses_different")
+                .is_err()
+        );
+        options.prefix.clear();
+        assert_eq!(run(&options).status.code(), Some(18));
+    }
 }

@@ -536,8 +536,10 @@ impl Root {
             let startup = first.map(|prompt| {
                 self.desk.mark_task(id);
                 super::server::Startup {
-                    prompt,
+                    prompt: Some(prompt),
+                    deadline: None,
                     answer: None,
+                    source: None,
                 }
             });
             self.open_managed_server_agent(id, conversation, false, startup, cx)

@@ -123,6 +123,11 @@ The permission selector applies only to Claude Code. Codex uses its native `/per
 
 A nonempty prefix loads your interactive login shell (zsh/bash/sh) so shell functions work; other shells, including fish, visibly refuse a nonempty prefix. Guild restores cwd, PATH, hooks, provenance and configuration/history directories after startup, preserves literal prompts and flags, and avoids repeated alias/function wrapping. Restoration values stay out of argv. Changes affect future new, restored, resumed and managed terminal sessions; running sessions stay intact. Missing or broken wrappers never fall back to an unwrapped launch. Background reviews, usage and version probes do not use these preferences. Guild does not edit shell configuration or copy proxy credentials.
 
+In Experimental Server, Prefix is a command or shell function followed by literal words, optionally preceded by literal variable assignments. For example, `env LABEL='literal $HOME' wrapper` passes the literal `$HOME` in `LABEL`; it does not expand the variable. Put shell logic in the wrapper itself. Server Retry requires the same prefix as the failed launch. A changed or unavailable prefix leaves the previous screen in place.
+
+<a id="guarded-pi-input"></a>
+**Guarded Pi input.** Programmatic follow-ups and stopped continuation require the launch-private Pi adapter. A Pi version that can open an ordinary tab is not necessarily compatible with this adapter: it checks the installed package layout and the exact runtime files it patches. Pi 1.7.0's qualified npm package passed the guarded transport probe with a local model stand-in; the tested Pi 1.8.0 package failed qualification. If Guild reports that the guarded runtime is unavailable, it does not fall back to typing the task into the terminal or replace an exact stopped session. A successful reopen is not itself confirmation that Pi started a turn.
+
 The pre-commit check is `just check`: formatting, clippy with no warnings, crate boundaries, tests — in that order, because `fmt` changes the files `clippy` then reads. `just test-live` keeps opt-in checks for existing local transcripts and isolated resume persistence; it launches no provider.
 
 Everything else is `just --list`. The toolchain comes from `rust-toolchain.toml` and is installed through rustup.

@@ -13,6 +13,7 @@ pub struct DeliveryBinding {
     pub session_file: PathBuf,
 }
 
+#[derive(Clone)]
 pub struct DeliveryTarget {
     pub socket: PathBuf,
     pub binding: DeliveryBinding,

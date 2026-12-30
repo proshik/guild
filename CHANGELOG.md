@@ -8,6 +8,7 @@ would notice adds its line under `Unreleased` in its own branch.
 ## [Unreleased]
 
 ### Added
+- In Experimental server mode, send follow-ups to Pi tasks and continue stopped Pi conversations at their saved branch with a [compatible guarded Pi runtime](docs/guide.md#guarded-pi-input). Guild reports whether Pi actually started a turn separately from reopening the tab.
 - In Experimental server mode, run `guild` from agents and shells even after reopening Guild. Check running agents and your terminal jobs while the window is closed; reopen it for tasks, worktrees and workflows.
 
 ### Changed
@@ -15,6 +16,9 @@ would notice adds its line under `Unreleased` in its own branch.
 - The Sessions sidebar highlights “Waiting for you” with bolder section headings. Times, branches and merge request numbers are easier to read in both sidebar modes, including on selected and hovered rows.
 
 ### Fixed
+- In Experimental server mode, retry a failed agent in its original tab without resending the first prompt. If Guild cannot verify the launch, the previous output stays visible.
+- Experimental server mode uses configured agent launch arguments, model choices and supported launch prefixes. Claude Code keeps your selected settings, including permission rules, alongside Guild's hooks. If a stopped conversation cannot be safely continued, its previous terminal output stays visible.
+- In Experimental server mode, closing the source tab cancels an automatic follow-up before Guild sends it. You can type or paste while Guild checks whether a follow-up can be sent.
 - Closing an agent tab or quitting Guild on macOS no longer waits for a terminal process that has already exited and left no jobs running.
 - Terminal apps that follow the system colour scheme can switch between Guild's light and dark themes without restarting, even in background tabs.
 

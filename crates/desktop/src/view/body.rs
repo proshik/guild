@@ -138,6 +138,7 @@ impl Root {
             }
             Body::Terminal { view, facts, .. } => {
                 let at = crate::view::menu::TerminalAt::Tab(tab);
+                let failed_view = view.entity_id();
                 let failure = facts.failure().map(|failure| {
                     let ui = self.ui();
                     div()
@@ -173,7 +174,11 @@ impl Root {
                                 .label(ui.text(Text::HarnessRetry))
                                 .disabled(facts.retrying())
                                 .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.retry_harness(tab, pane, window, cx)
+                                    if root.tabs.iter().find(|t| t.id == tab)
+                                        .and_then(|t| t.panes.body_of(pane))
+                                        .is_some_and(|body| matches!(body, Body::Terminal {view, ..} if view.entity_id() == failed_view)) {
+                                        root.retry_harness(tab, pane, window, cx);
+                                    }
                                 })),
                         )
                 });

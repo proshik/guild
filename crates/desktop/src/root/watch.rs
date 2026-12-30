@@ -71,7 +71,7 @@ impl Root {
                 continue;
             };
             let status = remote.agent_status();
-            if remote.exited() && facts.set_exited() {
+            if remote.project_exit(facts) {
                 gpui::App::notify(cx, view.entity_id());
                 changed = true;
             }

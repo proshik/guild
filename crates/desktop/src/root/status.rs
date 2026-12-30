@@ -276,7 +276,7 @@ impl Root {
     pub(crate) fn poll_status(&mut self, cx: &mut Context<Root>) {
         self.project_server_overlays(cx);
         self.project_server_jobs(cx);
-        self.settle_server_startups();
+        self.settle_server_startups(cx);
         self.settle_server_live();
         let mut server_starts = Vec::new();
         let mut changed = false;
@@ -298,13 +298,12 @@ impl Root {
                 else {
                     continue;
                 };
-                if !facts.exited()
-                    && view
-                        .read(cx)
-                        .server_view()
-                        .is_some_and(|remote| remote.exited())
+                if view
+                    .read(cx)
+                    .server_view()
+                    .is_some_and(|remote| remote.project_exit(facts))
                 {
-                    changed |= facts.set_exited();
+                    changed = true;
                     gpui::App::notify(cx, view.entity_id());
                 }
                 let Some(remote) = view.read(cx).server_view() else {

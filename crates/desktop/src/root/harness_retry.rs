@@ -176,6 +176,149 @@ fn admit(record: &SessionRecord, conversation: &Conversation) -> Result<(), ()> 
     Ok(())
 }
 
+struct ServerRetry {
+    tab: TabId,
+    pane: PaneId,
+    view: gpui::EntityId,
+    facts: std::rc::Rc<crate::terminal::facts::Facts>,
+    record: SessionRecord,
+    target: guild_session::server::client::RetryTarget,
+}
+
+impl ServerRetry {
+    fn current(&self, root: &Root) -> bool {
+        root.desk.session(self.record.id).is_some_and(|record| {
+            let requested = &self.record;
+            record.project == requested.project
+                && record.workspace == requested.workspace
+                && record.cwd == requested.cwd
+                && record.runs == requested.runs
+                && record.open == requested.open
+                && record.task == requested.task
+                && record.harness_session == requested.harness_session
+                && record.server_runtime == requested.server_runtime
+                && record.server_admission == requested.server_admission
+                && record.launch_selection == requested.launch_selection
+                && record.launch_permission == requested.launch_permission
+                && record.workflow_run == requested.workflow_run
+        }) && root.tabs.iter().find(|t| t.id == self.tab).and_then(|t| t.panes.body_of(self.pane))
+                .is_some_and(|body| matches!(body, Body::Terminal {session, view, facts} if *session == self.record.id && view.entity_id() == self.view && facts.exited() && facts.failure().is_some()))
+    }
+
+    fn start(self, root: &mut Root, window: &mut Window, cx: &mut Context<Root>) {
+        let conversation = if let Some(target) = &self.record.server_runtime {
+            Choice::Launch(Conversation::Resume(target.conversation.clone()))
+        } else if let Some(conversation) = &self.record.harness_session {
+            // This can name a previous binding if the resume itself failed at
+            // startup. The server must still prove the failed launch and history.
+            Choice::Launch(Conversation::Resume(conversation.clone()))
+        } else if self.record.runs.harness() == Some(guild_session::HarnessKind::Claude) {
+            Choice::Launch(Conversation::New(self.record.id.to_string()))
+        } else {
+            choice(Resumption::Unidentified, self.record.task)
+        };
+        let ui = root.ui();
+        let facts = self.facts.clone();
+        facts.set_retrying(true);
+        cx.notify();
+        match conversation {
+            Choice::Launch(conversation) => self.launch(root, conversation, cx),
+            Choice::Refuse(reason) => {
+                facts.set_retrying(false);
+                root.warn(ui.text(reason).into());
+            }
+            Choice::ConfirmFresh => {
+                let answer = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    ui.text(Text::HarnessRetry),
+                    Some(ui.text(Text::HarnessRetryUnknown)),
+                    &[
+                        gpui::PromptButton::new(ui.text(Text::HarnessRetry)),
+                        gpui::PromptButton::cancel(ui.text(Text::Cancel)),
+                    ],
+                    cx,
+                );
+                cx.spawn(async move |root, cx| {
+                    let confirmed = answer.await == Ok(0);
+                    let _ = root.update(cx, |root, cx| {
+                        if confirmed && self.current(root) {
+                            let conversation = Conversation::New(self.record.id.to_string());
+                            self.launch(root, conversation, cx);
+                        } else {
+                            facts.set_retrying(false);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn launch(self, root: &mut Root, conversation: Conversation, cx: &mut Context<Root>) {
+        use super::server::StartupOutcome;
+        let facts = self.facts.clone();
+        let (remote, result) =
+            match root.retry_server_agent(&self.record, conversation, self.target, cx) {
+                Ok(pending) => pending,
+                Err(reason) => {
+                    facts.set_retrying(false);
+                    root.warn(reason);
+                    cx.notify();
+                    return;
+                }
+            };
+        cx.spawn(async move |root, cx| {
+            let outcome = result.await.unwrap_or(StartupOutcome::Unknown);
+            let _ = root.update(cx, |root, cx| {
+                facts.set_retrying(false);
+                cx.notify();
+                if !self.current(root) {
+                    if matches!(outcome, StartupOutcome::Launched) {
+                        let _ = remote.close();
+                    }
+                    return;
+                }
+                match outcome {
+                    StartupOutcome::Refused(reason) => root.warn(reason),
+                    StartupOutcome::Unknown => {
+                        root.warn("Retry could not be confirmed. No input was replayed.".into())
+                    }
+                    StartupOutcome::Launched => {
+                        let session = self.record.id;
+                        let look = crate::terminal::view::Look::of(&root.settings, root.theme);
+                        let view = crate::terminal::view::server_view(
+                            remote,
+                            &self.record.cwd,
+                            look,
+                            &root.start_size,
+                            cx,
+                        );
+                        Root::hear_terminal_input(&view, cx);
+                        let facts = view.read(cx).facts().clone();
+                        facts.listen(cx.entity_id());
+                        root.forget_status(session);
+                        let tab = root.tabs.iter_mut().find(|t| t.id == self.tab).unwrap();
+                        tab.panes.take(self.pane);
+                        let _ = tab.panes.fill(
+                            self.pane,
+                            Body::Terminal {
+                                session,
+                                view,
+                                facts,
+                            },
+                        );
+                        root.capture_server_bindings(cx);
+                        root.focusing_front = true;
+                        root.save();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
 impl Root {
     pub(crate) fn retry_harness(
         &mut self,
@@ -184,11 +327,6 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
-        if let Err(error) = super::server::require_embedded(cx) {
-            self.warn(error.to_string());
-            cx.notify();
-            return;
-        }
         let Some(Body::Terminal {
             session,
             view,
@@ -210,6 +348,34 @@ impl Root {
         };
         if matches!(record.runs, guild_session::Runs::Pi(_)) {
             self.warn(self.ui().text(Text::PiCannotReopen).into());
+            cx.notify();
+            return;
+        }
+        if let Some(remote) = view.read(cx).server_view() {
+            let Some((boot, terminal)) = remote.admission() else {
+                return;
+            };
+            let expected = record
+                .server_admission
+                .or_else(|| record.server_runtime.as_ref().map(|r| (r.boot, r.terminal)));
+            if expected != Some((boot, terminal)) || !remote.snapshot().live {
+                self.warn(self.ui().text(Text::HarnessRetryIdentity).into());
+                cx.notify();
+                return;
+            }
+            let attempt = ServerRetry {
+                tab,
+                pane,
+                view: view_id,
+                facts,
+                record,
+                target: guild_session::server::client::RetryTarget { boot, terminal },
+            };
+            attempt.start(self, window, cx);
+            return;
+        }
+        if let Err(error) = super::server::require_embedded(cx) {
+            self.warn(error.to_string());
             cx.notify();
             return;
         }

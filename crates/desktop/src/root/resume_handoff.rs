@@ -1,6 +1,7 @@
 //! Managed same-conversation continuation. No blind input or automatic replay.
-mod opencode_service;
 mod pi_startup;
+
+use guild_terminal::terminal::opencode_service;
 
 use crate::{Body, Root};
 use gpui::Context;
@@ -12,8 +13,24 @@ use guild_session::{
 
 pub(crate) struct PendingServerStartup {
     attempt: Attempt,
-    outcome: tokio::sync::oneshot::Receiver<super::server::StartupOutcome>,
+    outcome: Option<tokio::sync::oneshot::Receiver<super::server::StartupOutcome>>,
+    pi: Option<ServerPiStartup>,
+    retained: Option<RetainedServerStartup>,
     answer: std::sync::mpsc::Sender<Answer>,
+}
+
+struct ServerPiStartup {
+    entity: gpui::EntityId,
+    prompt: String,
+    deadline: std::time::Instant,
+}
+
+struct RetainedServerStartup {
+    tab: crate::TabId,
+    pane: guild_session::panes::PaneId,
+    previous: gpui::EntityId,
+    body: Body,
+    front: bool,
 }
 
 pub(crate) struct PendingServerLive {
@@ -468,7 +485,7 @@ impl Root {
                     cx,
                 );
             } else {
-                self.command_server_startup(prepared, prompt, front, answer, cx);
+                self.command_server_startup(prepared, prompt, front, deadline, answer, cx);
             }
             return;
         }
@@ -595,13 +612,15 @@ impl Root {
         cx: &gpui::App,
     ) {
         use super::server::{Connection, LIVE_NOT_READY};
-        use guild_session::HarnessKind::Codex;
+        use guild_session::HarnessKind::{Codex, Pi};
         let prepared = (|| -> Result<_, String> {
             if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
                 return Ok(Err(receipt));
             }
-            if attempt.kind() != Codex {
-                return Err("Only a qualified Codex task accepts live input on the server".into());
+            if !matches!(attempt.kind(), Codex | Pi) {
+                return Err(
+                    "Only a qualified Codex or Pi task accepts live input on the server".into(),
+                );
             }
             let id = attempt.session;
             let record = self.desk.session(id).ok_or(LIVE_NOT_READY)?;
@@ -633,7 +652,7 @@ impl Root {
                     target.boot == boot
                         && target.terminal.session == id
                         && target.workspace == record.workspace
-                        && target.harness == Codex
+                        && target.harness == attempt.kind()
                         && target.conversation == attempt.conversation
                 })
                 .ok_or(LIVE_NOT_READY)?;
@@ -710,6 +729,24 @@ impl Root {
                 Err(TryRecvError::Closed) => LiveOutcome::Unknown,
             };
             let result = match outcome {
+                outcome if pending.attempt.kind() == guild_session::HarnessKind::Pi => {
+                    use resume_handoff::PiDelivery;
+                    let outcome = match outcome {
+                        LiveOutcome::Pi(outcome) => outcome,
+                        LiveOutcome::Refused(_) => PiDelivery::Refused,
+                        LiveOutcome::Written | LiveOutcome::Unknown => {
+                            PiDelivery::Uncertain { admitted: false }
+                        }
+                    };
+                    if pending.attempt.path == Some(resume_handoff::DeliveryPath::Startup) {
+                        self.continuation_receipts
+                            .finish_pi_startup(&pending.attempt, outcome)
+                    } else {
+                        self.continuation_receipts
+                            .finish_pi_live(&pending.attempt, outcome)
+                    }
+                }
+                LiveOutcome::Pi(_) => self.continuation_receipts.finish_unknown(&pending.attempt),
                 LiveOutcome::Written => {
                     self.continuation_starts.insert(
                         pending.attempt.session,
@@ -733,27 +770,33 @@ impl Root {
         prepared: Result<Attempt, String>,
         prompt: &str,
         front: bool,
+        deadline: Option<std::time::Instant>,
         answer: std::sync::mpsc::Sender<Answer>,
         cx: &mut Context<Self>,
     ) {
         use super::server::{Connection, Startup};
+        let deadline = deadline
+            .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
         let prepared = prepared.and_then(|attempt| {
             if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
-                return Ok((attempt, Some(receipt)));
+                return Ok((attempt, Some(receipt), None));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("The continuation deadline expired before launch".into());
             }
             if attempt.path != Some(resume_handoff::DeliveryPath::Startup)
                 || !matches!(
                     attempt.kind(),
-                    guild_session::HarnessKind::Claude | guild_session::HarnessKind::Codex
-                )
-                || !matches!(
-                    self.continuation_runtime(attempt.session, cx)?,
-                    Runtime::Closed
+                    guild_session::HarnessKind::Claude
+                        | guild_session::HarnessKind::Codex
+                        | guild_session::HarnessKind::OpenCode
+                        | guild_session::HarnessKind::Pi
                 )
             {
-                return Err(
-                    "Server startup requires a closed Claude or Codex task; no input sent".into(),
-                );
+                return Err("Server startup requires a stopped task; no input sent".into());
+            }
+            if self.continuation_is_covered(attempt.session) {
+                return Err("input_unqualified: the target input surface is covered".into());
             }
             let record = self
                 .desk
@@ -763,21 +806,35 @@ impl Root {
             let Some(Connection::Running { boot }) = super::server::connection(cx) else {
                 return Err(super::server::UNAVAILABLE.into());
             };
-            if !record.server_runtime.as_ref().is_some_and(|target| {
-                target.boot == boot
-                    && target.terminal.session == attempt.session
-                    && target.workspace == record.workspace
-                    && target.harness == attempt.kind()
-                    && target.conversation == attempt.conversation
-            }) {
-                return Err("No exact stopped server runtime matches this task".into());
-            }
+            let exact = record
+                .server_runtime
+                .as_ref()
+                .filter(|target| {
+                    target.boot == boot
+                        && target.terminal.session == attempt.session
+                        && target.workspace == record.workspace
+                        && target.harness == attempt.kind()
+                        && target.conversation == attempt.conversation
+                })
+                .ok_or("No exact stopped server runtime matches this task")?;
+            let retained = match self.continuation_body(attempt.session)? {
+                None => None,
+                Some(Body::Terminal { view, facts, .. })
+                    if facts.exited()
+                        && view.read(cx).server_view().is_some_and(|remote| {
+                            remote.admission() == Some((boot, exact.terminal))
+                        }) =>
+                {
+                    Some(view.entity_id())
+                }
+                _ => return Err("Server startup requires a stopped task; no input sent".into()),
+            };
             let (receipt, fresh) = self.continuation_receipts.reserve(&attempt)?;
-            Ok((attempt, (!fresh).then_some(receipt)))
+            Ok((attempt, (!fresh).then_some(receipt), retained))
         });
-        let attempt = match prepared {
-            Ok((attempt, None)) => attempt,
-            Ok((_, Some(receipt))) => {
+        let (attempt, retained) = match prepared {
+            Ok((attempt, None, retained)) => (attempt, retained),
+            Ok((_, Some(receipt), _)) => {
                 let _ = answer.send(reply(Ok(receipt)));
                 return;
             }
@@ -786,42 +843,173 @@ impl Root {
                 return;
             }
         };
+        let is_pi = attempt.kind() == guild_session::HarnessKind::Pi;
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let startup = Startup {
-            prompt: prompt.into(),
+        let mut startup = Startup {
+            prompt: (!is_pi).then(|| prompt.to_owned()),
+            deadline: Some(deadline),
             answer: Some(sender),
+            source: None,
         };
-        if self
-            .reopen_server_startup(
+        let conversation = Conversation::Resume(attempt.conversation.clone());
+        let (tab, retained) = if let Some(previous) = retained {
+            let location = self.tabs.iter().find_map(|tab| {
+                tab.panes
+                    .bodies()
+                    .into_iter()
+                    .find_map(|(pane, body)| match body {
+                        Body::Terminal { session, view, .. }
+                            if *session == attempt.session && view.entity_id() == previous =>
+                        {
+                            Some((tab.id, pane, view.clone()))
+                        }
+                        _ => None,
+                    })
+            });
+            let Some((tab, pane, source)) = location else {
+                let result = self.continuation_receipts.finish(&attempt, false);
+                let _ = answer.send(reply(
+                    result.and(Err("Retained pane no longer matches the task".into())),
+                ));
+                return;
+            };
+            startup.source = match source
+                .read(cx)
+                .server_view()
+                .expect("qualified server pane")
+                .panel_admission()
+            {
+                Ok(panel) => Some(panel),
+                Err(error) => {
+                    let result = self.continuation_receipts.finish(&attempt, false);
+                    let _ = answer.send(reply(result.and(Err(error))));
+                    return;
+                }
+            };
+            let body = self.open_managed_server_agent(
                 attempt.session,
-                Conversation::Resume(attempt.conversation.clone()),
-                startup,
-                front,
+                Some(conversation),
+                false,
+                Some(startup),
                 cx,
+            );
+            (
+                tab,
+                Some(RetainedServerStartup {
+                    tab,
+                    pane,
+                    previous,
+                    body,
+                    front,
+                }),
             )
-            .is_none()
-        {
-            let result = self.continuation_receipts.finish(&attempt, false);
-            let _ = answer.send(reply(result.and(Err("Server task did not open".into()))));
-            return;
-        }
+        } else {
+            let Some(tab) =
+                self.reopen_server_startup(attempt.session, conversation, startup, front, cx)
+            else {
+                let result = self.continuation_receipts.finish(&attempt, false);
+                let _ = answer.send(reply(result.and(Err("Server task did not open".into()))));
+                return;
+            };
+            (tab, None)
+        };
+        let pi = if is_pi {
+            let entity = |body: &Body| match body {
+                Body::Terminal { session, view, .. } if *session == attempt.session => {
+                    Some(view.entity_id())
+                }
+                _ => None,
+            };
+            let entity = match retained.as_ref() {
+                Some(retained) => entity(&retained.body),
+                None => self
+                    .tabs
+                    .iter()
+                    .find(|candidate| candidate.id == tab)
+                    .and_then(|tab| tab.bodies().find_map(entity)),
+            };
+            let Some(entity) = entity else {
+                let result = self
+                    .continuation_receipts
+                    .finish_pi_startup(&attempt, resume_handoff::PiDelivery::Unavailable);
+                let _ = answer.send(reply(result));
+                return;
+            };
+            Some(ServerPiStartup {
+                entity,
+                prompt: prompt.into(),
+                deadline,
+            })
+        } else {
+            None
+        };
         self.pending_server_startups.push(PendingServerStartup {
             attempt,
-            outcome: receiver,
+            outcome: Some(receiver),
+            pi,
+            retained,
             answer,
         });
     }
 
-    pub(super) fn settle_server_startups(&mut self) {
+    pub(super) fn settle_server_startups(&mut self, cx: &mut Context<Self>) {
         use super::server::StartupOutcome;
         use tokio::sync::oneshot::error::TryRecvError;
-        self.pending_server_startups.retain_mut(|pending| {
-            let outcome = match pending.outcome.try_recv() {
-                Ok(outcome) => outcome,
-                Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Closed) => StartupOutcome::Unknown,
+        for mut pending in std::mem::take(&mut self.pending_server_startups) {
+            let outcome = match pending.outcome.as_mut().map(|outcome| outcome.try_recv()) {
+                Some(Ok(outcome)) => outcome,
+                Some(Err(TryRecvError::Empty)) => {
+                    self.pending_server_startups.push(pending);
+                    continue;
+                }
+                Some(Err(TryRecvError::Closed)) => StartupOutcome::Unknown,
+                None => StartupOutcome::Launched,
             };
+            let adopted = !matches!(outcome, StartupOutcome::Launched)
+                || pending.retained.take().is_none_or(|retained| {
+                    self.adopt_server_replacement(pending.attempt.session, retained, cx)
+                });
+            if let Some(pi) = &pending.pi
+                && matches!(outcome, StartupOutcome::Launched)
+            {
+                if pending.outcome.take().is_some()
+                    && let Err(error) = self
+                        .continuation_receipts
+                        .mark_pi_launched(&pending.attempt)
+                {
+                    let _ = pending.answer.send(reply(Err(error)));
+                    continue;
+                }
+                if !adopted {
+                    let result = self.continuation_receipts.finish_pi_startup(
+                        &pending.attempt,
+                        resume_handoff::PiDelivery::Unavailable,
+                    );
+                    let _ = pending.answer.send(reply(result));
+                    continue;
+                }
+                match self.queue_server_pi_startup(&pending.attempt, pi, cx) {
+                    Ok(Some(outcome)) => self.pending_server_live.push(PendingServerLive {
+                        attempt: pending.attempt,
+                        entity: pi.entity,
+                        epoch: 0,
+                        outcome,
+                        answer: pending.answer,
+                    }),
+                    Ok(None) => self.pending_server_startups.push(pending),
+                    Err(outcome) => {
+                        let result = self
+                            .continuation_receipts
+                            .finish_pi_startup(&pending.attempt, outcome);
+                        let _ = pending.answer.send(reply(result));
+                    }
+                }
+                continue;
+            }
             let result = match outcome {
+                StartupOutcome::Launched if !adopted => {
+                    self.continuation_receipts.finish_unknown(&pending.attempt)
+                }
                 StartupOutcome::Launched => {
                     if pending.attempt.kind() == guild_session::HarnessKind::Codex
                         && let Some(entity) =
@@ -852,8 +1040,110 @@ impl Root {
                 }
             };
             let _ = pending.answer.send(reply(result));
-            false
-        });
+        }
+    }
+
+    fn adopt_server_replacement(
+        &mut self,
+        session: SessionId,
+        retained: RetainedServerStartup,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let expected = self
+            .desk
+            .session(session)
+            .filter(|record| record.open)
+            .and_then(|record| record.server_runtime.as_ref())
+            .map(|target| (target.boot, target.terminal));
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == retained.tab);
+        let current = expected.is_some()
+            && matches!(tab.as_ref().and_then(|tab| tab.panes.body_of(retained.pane)),
+            Some(Body::Terminal { session: held, view, facts })
+                if *held == session && view.entity_id() == retained.previous && facts.exited()
+                    && view.read(cx).server_view().and_then(|remote| remote.admission()) == expected);
+        let Body::Terminal { view, .. } = &retained.body else {
+            return false;
+        };
+        if !current {
+            if let Some(remote) = view.read(cx).server_view() {
+                let _ = remote.close();
+            }
+            return false;
+        }
+        let tab = tab.expect("current retained pane");
+        Self::hear_terminal_input(view, cx);
+        tab.panes.take(retained.pane);
+        if tab.panes.fill(retained.pane, retained.body).is_err() {
+            return false;
+        }
+        self.forget_status(session);
+        self.capture_server_bindings(cx);
+        if retained.front {
+            self.focus_pane(retained.tab, retained.pane, cx);
+            self.focusing_front = true;
+        }
+        self.save();
+        cx.notify();
+        true
+    }
+
+    fn queue_server_pi_startup(
+        &self,
+        attempt: &Attempt,
+        pi: &ServerPiStartup,
+        cx: &gpui::App,
+    ) -> Result<
+        Option<tokio::sync::oneshot::Receiver<super::server::LiveOutcome>>,
+        resume_handoff::PiDelivery,
+    > {
+        use resume_handoff::PiDelivery::{Refused, Unavailable};
+        if std::time::Instant::now() >= pi.deadline {
+            return Err(Unavailable);
+        }
+        let record = self.desk.session(attempt.session).ok_or(Unavailable)?;
+        if !record.open || self.continuation_is_covered(attempt.session) {
+            return Err(Refused);
+        }
+        let view = self
+            .tabs
+            .iter()
+            .flat_map(crate::Tab::bodies)
+            .find_map(|body| match body {
+                Body::Terminal { session, view, .. }
+                    if *session == attempt.session && view.entity_id() == pi.entity =>
+                {
+                    Some(view.read(cx))
+                }
+                _ => None,
+            })
+            .ok_or(Unavailable)?;
+        let remote = view
+            .server_view()
+            .filter(|_| !view.exited())
+            .ok_or(Unavailable)?;
+        let (Some(target), Some(status)) = (remote.binding(), remote.agent_status()) else {
+            return Ok(None);
+        };
+        if target.terminal != status.terminal
+            || target.terminal.session != attempt.session
+            || target.workspace != record.workspace
+            || target.harness != guild_session::HarnessKind::Pi
+            || target.conversation != attempt.conversation
+            || status.input.pending != 0
+            || status.input.epoch != 0
+            || status.lost_reports != 0
+        {
+            return Err(Refused);
+        }
+        match status.pi_status.as_deref() {
+            None | Some("unknown") => Ok(None),
+            Some("idle") if remote.snapshot().live => remote
+                .submit_restored_pi(target, status.input.epoch, pi.prompt.clone(), pi.deadline)
+                .map(Some)
+                .map_err(|_| Unavailable),
+            Some("idle") => Ok(None),
+            _ => Err(Refused),
+        }
     }
 
     fn continuation_service_launch(&self, id: guild_session::SessionId) -> bool {
@@ -1344,7 +1634,32 @@ fn inspect_continuation_snapshot(
         return Ok(None);
     }
     if record.runs.harness() == Some(guild_session::HarnessKind::OpenCode) {
-        opencode_service::inspect(record, conversation, allow_service)
+        if conversation.contains('-') {
+            return Err(
+                "opencode_inspection: invalid exact conversation; no input or launch".into(),
+            );
+        }
+        let path = guild_session::login_path::path()
+            .or_else(|| std::env::var_os("PATH"))
+            .ok_or("opencode_inspection: executable PATH unavailable; no input or launch")?;
+        opencode_service::inspect(
+            conversation,
+            allow_service,
+            None,
+            &|| false,
+            || {
+                super::workflow::continuation_process_snapshot()
+                    .map_err(opencode_service::Refusal::Processes)
+            },
+            || {
+                guild_session::history::opencode::qualify_conversation(
+                    &path,
+                    &record.cwd,
+                    conversation,
+                )
+            },
+        )
+        .map_err(opencode_service::Refusal::into_message)
     } else {
         super::workflow::inspect_task(record, conversation).map(|_| None)
     }
@@ -1408,7 +1723,7 @@ fn inspect_live_runtime(
 #[cfg(test)]
 use guild_terminal::terminal::continuation::{checked_file_holders, inspect_observed};
 pub(super) use guild_terminal::terminal::continuation::{
-    checked_holders, inspect, inspect_command, inspect_command_input, inspect_with_owner,
+    checked_holders, inspect, inspect_command, inspect_with_owner,
 };
 
 #[cfg(test)]

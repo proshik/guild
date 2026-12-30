@@ -35,6 +35,9 @@ portable-pty = { workspace = true }
 tokio = { version = "1.53", default-features = false, features = ["sync", "macros", "rt"] }
 libc = { workspace = true }
 anyhow = { workspace = true }
+shell-words = "1.1.1"
+socket2 = "0.6.5"
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 percent-encoding = "2.3.2"

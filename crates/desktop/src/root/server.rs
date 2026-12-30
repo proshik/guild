@@ -9,7 +9,7 @@ use guild_session::{
         client::{
             AgentDelivery, AgentNotification, AgentReceipt, AgentReconnect, AgentSnapshot,
             AgentStatus, AgentSubmission, Client, Command, Display, Error, Inventory, JobArchive,
-            JobScope, JobStart, JobView, ManagedAgent, TerminalId, WorkSnapshot,
+            JobScope, JobStart, JobView, ManagedAgent, RetryTarget, TerminalId, WorkSnapshot,
         },
         handshake::Endpoint,
         ide::Event,
@@ -189,12 +189,13 @@ pub(crate) fn require_embedded(cx: &App) -> Result<(), crate::terminal::emulator
     }
 }
 
-pub(super) fn can_launch(cx: &App, prompted: bool) -> bool {
+pub(super) fn can_launch(cx: &App, prompted: bool, configured: bool) -> bool {
     embedded(cx)
         || cx.try_global::<Backend>().is_some_and(|b| {
             !b.draining
                 && b.worker.as_ref().is_some_and(|w| {
                     w.launches[usize::from(prompted)].load(Ordering::Acquire)
+                        && (!configured || w.launches[2].load(Ordering::Acquire))
                         && matches!(*w.status.borrow(), Connection::Running { .. })
                 })
         })
@@ -322,8 +323,10 @@ pub(crate) const UNAVAILABLE: &str =
     "This action is unavailable with the selected terminal backend.";
 
 pub(super) struct Startup {
-    pub prompt: String,
+    pub prompt: Option<String>,
+    pub deadline: Option<Instant>,
     pub answer: Option<oneshot::Sender<StartupOutcome>>,
+    pub source: Option<Arc<PanelAdmission>>,
 }
 
 pub(super) enum StartupOutcome {
@@ -338,14 +341,32 @@ pub(crate) struct ManagedLaunch {
     pub conversation: guild_session::Conversation,
     previous: Option<AgentReconnect>,
     startup: Option<Startup>,
+    retry: Option<(RetryTarget, oneshot::Sender<StartupOutcome>)>,
     pub geometry: [u16; 2],
     display: Display,
     pub network: guild_session::network::Network,
 }
 
 impl ManagedLaunch {
-    fn command(&self, state: &Path) -> Result<(Command, ManagedAgent), String> {
-        use guild_session::{Conversation, network::Scope, server::client::TerminalProxy};
+    fn command(
+        &mut self,
+        state: &Path,
+        client: &mut Client,
+        retry: Option<RetryTarget>,
+        deadline: Option<Instant>,
+    ) -> Result<
+        (
+            Command,
+            ManagedAgent,
+            Option<guild_session::server::client::ManagedOptions>,
+        ),
+        String,
+    > {
+        use guild_session::{
+            Conversation,
+            network::Scope,
+            server::client::{ManagedOptions, TerminalProxy},
+        };
         use std::os::unix::fs::PermissionsExt as _;
 
         let harness = self
@@ -354,15 +375,9 @@ impl ManagedLaunch {
             .harness()
             .expect("managed launch has a harness");
         let resume = matches!(self.conversation, Conversation::Resume(_));
-        if !self.settings.launch_prefixes.get(harness).trim().is_empty()
-            || !self
-                .settings
-                .launch_arguments
-                .get(harness)
-                .trim()
-                .is_empty()
-        {
-            return Err("Experimental server cannot verify this custom harness launch.".into());
+        let prefix = self.settings.launch_prefixes.get(harness).trim();
+        if harness != HarnessKind::Pi {
+            guild_terminal::terminal::launch_prefix::managed_program(prefix)?;
         }
         let path = guild_session::login_path::path_or_inherited();
         let program = std::env::split_paths(&path)
@@ -377,7 +392,8 @@ impl ManagedLaunch {
             .network
             .agent_environment(harness)
             .map_err(str::to_owned)?;
-        let proxy = if environment.is_empty() {
+        let direct = environment == guild_session::network::direct_environment();
+        let proxy = if environment.is_empty() || direct {
             None
         } else {
             let proxy = self
@@ -396,23 +412,33 @@ impl ManagedLaunch {
             conversation: (resume || harness == HarnessKind::Claude)
                 .then(|| self.conversation.id().to_owned()),
         };
-        let mut args = crate::terminal::view::server_agent_args(
+        let retry_inline = if let Some(target) = retry {
+            let saved = client
+                .retry_options(target)
+                .map_err(|error| error.to_string())?;
+            if saved.prefix != prefix {
+                return Err("Launch prefix changed since this agent failed.".into());
+            }
+            self.settings.launch_arguments.set(harness, saved.arguments);
+            saved.opencode_inline
+        } else {
+            None
+        };
+        let (args, opencode_inline) = crate::terminal::view::server_agent_args(
             harness,
             &self.record,
             &self.conversation,
             &self.settings,
+            retry_inline.as_deref(),
         )?;
-        if harness == HarnessKind::Claude {
-            let installed = crate::hooks::install(&state.join("server-agent-hooks"))
+        let deadline_ms = deadline
+            .map(guild_session::server::client::agent_deadline_ms)
+            .transpose()
+            .map_err(|_| "The continuation deadline expired before launch".to_owned())?;
+        let claude_hooks = harness == HarnessKind::Claude;
+        if claude_hooks {
+            crate::hooks::install(&state.join("server-agent-hooks"))
                 .map_err(|err| err.to_string())?;
-            args.push("--settings".into());
-            args.push(
-                installed
-                    .settings
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| "Invalid Claude settings path.")?,
-            );
         }
         Ok((
             Command {
@@ -427,6 +453,28 @@ impl ManagedLaunch {
                 proxy,
             },
             identity,
+            (claude_hooks
+                || deadline_ms.is_some()
+                || retry.is_some()
+                || direct
+                || !prefix.is_empty()
+                || opencode_inline.is_some()
+                || !self
+                    .settings
+                    .launch_arguments
+                    .get(harness)
+                    .trim()
+                    .is_empty())
+            .then(|| ManagedOptions {
+                claude_hooks,
+                deadline_ms,
+                fence: None,
+                direct,
+                prefix: prefix.into(),
+                arguments: self.settings.launch_arguments.get(harness).into(),
+                opencode_inline,
+                retry,
+            }),
         ))
     }
 }
@@ -447,6 +495,45 @@ pub(crate) fn agent(cx: &App, managed: ManagedOpen) -> Result<Remote, String> {
 }
 
 impl crate::Root {
+    fn managed_launch(
+        &self,
+        record: &SessionRecord,
+        conversation: guild_session::Conversation,
+    ) -> ManagedLaunch {
+        let size = self.start_size.get();
+        ManagedLaunch {
+            record: record.clone(),
+            settings: self.session_launch_settings(record.id),
+            conversation,
+            previous: None,
+            startup: None,
+            retry: None,
+            display: crate::terminal::palette::Palette::new(self.theme).display(None),
+            geometry: [
+                size.cols.clamp(2, 512) as u16,
+                size.rows.clamp(1, 256) as u16,
+            ],
+            network: crate::network::snapshot(),
+        }
+    }
+
+    pub(super) fn retry_server_agent(
+        &self,
+        record: &SessionRecord,
+        conversation: guild_session::Conversation,
+        target: RetryTarget,
+        cx: &App,
+    ) -> Result<(Remote, oneshot::Receiver<StartupOutcome>), String> {
+        if !can_launch(cx, false, true) {
+            return Err(UNAVAILABLE.into());
+        }
+        let mut launch = self.managed_launch(record, conversation);
+        let (send, receive) = oneshot::channel();
+        launch.retry = Some((target, send));
+        let remote = agent(cx, ManagedOpen::Launch(Box::new(launch)))?;
+        Ok((remote, receive))
+    }
+
     pub(super) fn open_managed_server_agent(
         &self,
         id: SessionId,
@@ -480,7 +567,9 @@ impl crate::Root {
             } else {
                 let conversation = conversation?;
                 let previous = match &conversation {
-                    guild_session::Conversation::Resume(native) if harness != HarnessKind::Pi => {
+                    guild_session::Conversation::Resume(native)
+                        if harness != HarnessKind::Pi || startup.is_some() =>
+                    {
                         let target = record.server_runtime.as_ref()?;
                         if target.terminal.session != id
                             || target.workspace != record.workspace
@@ -493,20 +582,10 @@ impl crate::Root {
                     }
                     _ => None,
                 };
-                let size = self.start_size.get();
-                Some(ManagedOpen::Launch(Box::new(ManagedLaunch {
-                    record: record.clone(),
-                    settings: self.session_launch_settings(id),
-                    conversation,
-                    previous,
-                    startup,
-                    display: crate::terminal::palette::Palette::new(self.theme).display(None),
-                    geometry: [
-                        size.cols.clamp(2, 512) as u16,
-                        size.rows.clamp(1, 256) as u16,
-                    ],
-                    network: crate::network::snapshot(),
-                })))
+                let mut launch = self.managed_launch(record, conversation);
+                launch.previous = previous;
+                launch.startup = startup;
+                Some(ManagedOpen::Launch(Box::new(launch)))
             }
         });
         let Some(open) = open else {
@@ -850,7 +929,7 @@ pub(super) fn activate(window: &mut gpui::Window, cx: &mut gpui::Context<crate::
 
 struct Worker {
     commands: mpsc::Receiver<commands::Delivery>,
-    launches: Arc<[AtomicBool; 2]>,
+    launches: Arc<[AtomicBool; 3]>,
     activation: ActivationSlot,
     lifetime: EffectiveLifetime,
     notifications: NotificationGate,
@@ -893,7 +972,7 @@ impl Worker {
         let lifetime = EffectiveLifetime::default();
         let activation = ActivationSlot::default();
         let (commands, deliveries) = mpsc::sync_channel(16);
-        let launches = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let launches = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
         let worker = Actor {
             launches: launches.clone(),
             commands,
@@ -1154,6 +1233,7 @@ impl IdeLink {
 }
 
 pub(crate) enum LiveOutcome {
+    Pi(guild_session::resume_handoff::PiDelivery),
     Written,
     Refused(String),
     Unknown,
@@ -1163,6 +1243,7 @@ pub(super) const LIVE_NOT_READY: &str = "managed live input is not qualified; no
 
 struct LiveRequest {
     ordinary: bool,
+    restored_pi: bool,
     slot: Weak<Slot>,
     target: AgentReconnect,
     epoch: u64,
@@ -1170,6 +1251,7 @@ struct LiveRequest {
     deadline: Instant,
     answer: oneshot::Sender<LiveOutcome>,
     permit: BusyPermit,
+    panel: Arc<PanelAdmission>,
 }
 
 struct LiveLookup {
@@ -1181,6 +1263,7 @@ struct LiveLookup {
 
 fn live_outcome(result: Result<AgentDelivery, Error>) -> Result<LiveOutcome, Error> {
     match result {
+        Ok(AgentDelivery::Pi { outcome }) => Ok(LiveOutcome::Pi(outcome)),
         Ok(AgentDelivery::Written) => Ok(LiveOutcome::Written),
         Ok(AgentDelivery::Uncertain) | Err(Error::AgentRuntimeChanged) => Ok(LiveOutcome::Unknown),
         Err(Error::Refused(error)) if error.code != rpc::UNKNOWN_OUTCOME => {
@@ -1212,12 +1295,43 @@ enum CloseState {
 }
 
 #[derive(Default)]
+enum PanelSocket {
+    #[default]
+    Pending,
+    Connected(std::os::unix::net::UnixStream),
+    Revoked,
+}
+
+#[derive(Default)]
+pub(super) struct PanelAdmission(Mutex<PanelSocket>);
+
+impl PanelAdmission {
+    fn hold(&self, stream: std::os::unix::net::UnixStream) -> bool {
+        let mut socket = self.0.lock().unwrap();
+        if !matches!(*socket, PanelSocket::Pending) {
+            return false;
+        }
+        *socket = PanelSocket::Connected(stream);
+        true
+    }
+
+    fn revoke(&self) {
+        if let PanelSocket::Connected(stream) =
+            std::mem::replace(&mut *self.0.lock().unwrap(), PanelSocket::Revoked)
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+#[derive(Default)]
 struct Slot {
     admission: Mutex<Option<(Uuid, TerminalId)>>,
     active: Mutex<Option<(Uuid, TerminalId)>>,
     overlays: Mutex<Option<Vec<guild_session::overlay::Overlay>>>,
     agent_status: Mutex<Option<AgentStatus>>,
     live_input_busy: Arc<AtomicBool>,
+    panel: Mutex<Weak<PanelAdmission>>,
     agent_ack: Mutex<Option<AgentAck>>,
     chime: AtomicBool,
     #[cfg(test)]
@@ -1243,6 +1357,7 @@ pub(crate) struct Snapshot {
     pub screen: Option<Arc<Screen>>,
     pub live: bool,
     pub exited: bool,
+    failure: Option<crate::terminal::failure::Failure>,
     pub problem: Option<String>,
     pub previous_server: bool,
     generation: u64,
@@ -1333,8 +1448,13 @@ impl Remote {
         })
     }
 
-    pub(super) fn exited(&self) -> bool {
-        self.slot.view.lock().unwrap().exited
+    pub(super) fn project_exit(&self, facts: &crate::terminal::facts::Facts) -> bool {
+        let view = self.slot.view.lock().unwrap();
+        if !view.exited {
+            return false;
+        }
+        let exited = facts.set_exited();
+        facts.set_failure(view.failure) || exited
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1398,6 +1518,16 @@ impl Remote {
     ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
         self.queue_submission(target, epoch, prompt, deadline, false)
     }
+    pub(super) fn submit_restored_pi(
+        &self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
+        self.enqueue_submission(target, epoch, prompt, deadline, false, true)
+    }
+
     pub(super) fn queue_submission(
         &self,
         target: AgentReconnect,
@@ -1406,20 +1536,36 @@ impl Remote {
         deadline: Instant,
         ordinary: bool,
     ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
+        self.enqueue_submission(target, epoch, prompt, deadline, ordinary, false)
+    }
+
+    fn enqueue_submission(
+        &self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+        deadline: Instant,
+        ordinary: bool,
+        restored_pi: bool,
+    ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
         if self.slot.live_input_busy.swap(true, Ordering::AcqRel) {
             return Err(LIVE_NOT_READY.into());
         }
+        let permit = BusyPermit(self.slot.live_input_busy.clone());
+        let panel = self.panel_admission()?;
         let (answer, result) = oneshot::channel();
         self.requests
             .try_send(Request::Live(LiveRequest {
                 ordinary,
+                restored_pi,
                 slot: Arc::downgrade(&self.slot),
                 target,
                 epoch,
                 prompt,
                 deadline,
                 answer,
-                permit: BusyPermit(self.slot.live_input_busy.clone()),
+                permit,
+                panel,
             }))
             .map_err(|_| UNAVAILABLE.to_owned())?;
         Ok(result)
@@ -1430,33 +1576,29 @@ impl Remote {
             return false;
         }
         let state = self.slot.view.lock().unwrap();
-        state.live
-            && !state.exited
-            && !state.input_suspended
-            && !self.slot.live_input_busy.load(Ordering::Acquire)
-            && self
-                .requests
-                .try_send(Request::Input(
-                    Arc::downgrade(&self.slot),
-                    state.generation,
-                    bytes.to_vec(),
-                    None,
-                ))
-                .is_ok()
+        if !state.live || state.exited || state.input_suspended {
+            return false;
+        }
+        self.slot.revoke_panel();
+        self.requests
+            .try_send(Request::Input(
+                Arc::downgrade(&self.slot),
+                state.generation,
+                bytes.to_vec(),
+                None,
+            ))
+            .is_ok()
     }
 
     pub fn paste(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
         let view = self.slot.view.lock().unwrap();
-        if !view.live
-            || view.exited
-            || view.input_suspended
-            || self.slot.live_input_busy.load(Ordering::Acquire)
-        {
+        if !view.live || view.exited || view.input_suspended {
             return Err("Terminal paste was not queued: the connection is not current.");
         }
         if self.paste_busy.swap(true, Ordering::AcqRel) {
             return Err("Terminal paste was not queued: another paste is pending.");
         }
+        self.slot.revoke_panel();
         self.requests
             .try_send(Request::Input(
                 Arc::downgrade(&self.slot),
@@ -1481,12 +1623,45 @@ impl Remote {
             deadline: Instant::now() + CLOSE_TIMEOUT,
             answer,
         });
+        self.slot.revoke_panel();
         self.slot.publish(None, false, None, Vec::new());
         Some(result)
+    }
+
+    pub(super) fn panel_admission(&self) -> Result<Arc<PanelAdmission>, String> {
+        self.slot
+            .panel_admission()
+            .ok_or_else(|| LIVE_NOT_READY.into())
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.slot.revoke_panel();
     }
 }
 
 impl Slot {
+    fn panel_admission(&self) -> Option<Arc<PanelAdmission>> {
+        let close = self.close.lock().unwrap();
+        if !matches!(*close, CloseState::Open) {
+            return None;
+        }
+        let mut current = self.panel.lock().unwrap();
+        if current.strong_count() != 0 {
+            return None;
+        }
+        let panel = Arc::new(PanelAdmission::default());
+        *current = Arc::downgrade(&panel);
+        Some(panel)
+    }
+
+    fn revoke_panel(&self) {
+        if let Some(panel) = self.panel.lock().unwrap().upgrade() {
+            panel.revoke();
+        }
+    }
+
     fn report_paste(&self, message: String) {
         *self.paste_notice.lock().unwrap() = Some(message);
         self.changed.notify_one();
@@ -1720,6 +1895,19 @@ impl Attachment {
         };
         if !entry.running {
             let mut view = self.slot.view.lock().unwrap();
+            if let Some((harness, workspace)) = self.agent
+                && entry
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.harness == harness && agent.workspace == workspace)
+                && let Some(code) = entry.agent_exit_code.filter(|code| *code != 0)
+            {
+                view.failure = Some(crate::terminal::failure::Failure {
+                    harness,
+                    code,
+                    network: entry.agent_network_failure,
+                });
+            }
             if !view.exited {
                 view.exited = true;
                 view.changed = true;
@@ -1816,7 +2004,7 @@ impl Attachment {
 
 struct Actor {
     commands: mpsc::SyncSender<commands::Delivery>,
-    launches: Arc<[AtomicBool; 2]>,
+    launches: Arc<[AtomicBool; 3]>,
     pending_commands: Vec<commands::Pending>,
     activation: ActivationSlot,
     pinned: Option<Uuid>,
@@ -1883,6 +2071,10 @@ impl Actor {
                                         Ordering::Release,
                                     );
                                 }
+                                self.launches[2].store(
+                                    connected.supports_agent_launch_policy(),
+                                    Ordering::Release,
+                                );
                                 client = Some(connected);
                                 self.heartbeat = Instant::now();
                                 diagnostic = None;
@@ -2204,6 +2396,17 @@ impl Actor {
         Ok(())
     }
 
+    fn register_panel(
+        &self,
+        client: &Client,
+        panel: &PanelAdmission,
+        terminal: TerminalId,
+        deadline: Instant,
+    ) -> Result<Uuid, Error> {
+        let socket = SocketPath::new(&self.state, Path::new("/tmp"))?;
+        client.panel_fence(&socket, terminal, deadline, |stream| panel.hold(stream))
+    }
+
     fn submit_live(
         &mut self,
         client: Option<&mut Client>,
@@ -2211,6 +2414,7 @@ impl Actor {
     ) -> Result<(), Error> {
         let LiveRequest {
             ordinary,
+            restored_pi,
             slot,
             target,
             epoch,
@@ -2218,6 +2422,7 @@ impl Actor {
             deadline,
             answer,
             permit,
+            panel,
         } = request;
         let Some(client) = client.filter(|client| client.endpoint().boot == target.boot) else {
             let _ = answer.send(LiveOutcome::Refused(UNAVAILABLE.into()));
@@ -2234,12 +2439,15 @@ impl Actor {
             let _ = answer.send(LiveOutcome::Refused(LIVE_NOT_READY.into()));
             return Ok(());
         }
+        let terminal = target.terminal;
         let input = if ordinary {
             client.prepare_task_send(target, epoch, prompt)
+        } else if restored_pi {
+            client.prepare_restored_pi_submission(target, epoch, prompt, deadline)
         } else {
             client.prepare_agent_submission(target, epoch, prompt)
         };
-        let submission = match input {
+        let mut submission = match input {
             Ok(submission) => submission,
             Err(error) => {
                 let _ = answer.send(LiveOutcome::Refused(error.to_string()));
@@ -2250,8 +2458,11 @@ impl Actor {
                 };
             }
         };
-        if Instant::now() >= deadline {
-            let _ = answer.send(LiveOutcome::Refused(LIVE_NOT_READY.into()));
+        let admitted = self
+            .register_panel(client, &panel, terminal, deadline)
+            .and_then(|fence| client.fence_submission(&mut submission, fence, deadline));
+        if let Err(error) = admitted {
+            let _ = answer.send(LiveOutcome::Refused(error.to_string()));
             return Ok(());
         }
         // Refresh before exchanging command replies: the next wait must not
@@ -2597,9 +2808,18 @@ impl Actor {
                         attachment.lookup = Some(AgentLookup::Reconnect(target));
                     }
                     ManagedOpen::Launch(mut plan) => {
-                        let prompt = plan.startup.take().map(|startup| {
+                        let startup = plan.startup.take();
+                        let mut source = None;
+                        let mut deadline = None;
+                        let prompt = startup.and_then(|startup| {
+                            source = startup.source;
+                            deadline = startup.deadline;
                             attachment.startup = startup.answer;
                             startup.prompt
+                        });
+                        let retry = plan.retry.take().map(|(target, answer)| {
+                            attachment.startup = Some(answer);
+                            target
                         });
                         let Some(client) = client.as_mut() else {
                             attachment.finish_startup(StartupOutcome::Refused(UNAVAILABLE.into()));
@@ -2611,24 +2831,57 @@ impl Actor {
                             );
                             return Ok(());
                         };
-                        let (command, identity) = match plan.command(self.state.path()) {
-                            Ok(launch) => launch,
-                            Err(reason) => {
-                                attachment.finish_startup(StartupOutcome::Refused(reason.clone()));
-                                attachment
-                                    .slot
-                                    .publish(None, false, Some(reason), Vec::new());
-                                return Ok(());
-                            }
-                        };
+                        let (command, identity, mut options) =
+                            match plan.command(self.state.path(), client, retry, deadline) {
+                                Ok(launch) => launch,
+                                Err(reason) => {
+                                    attachment
+                                        .finish_startup(StartupOutcome::Refused(reason.clone()));
+                                    attachment
+                                        .slot
+                                        .publish(None, false, Some(reason), Vec::new());
+                                    return Ok(());
+                                }
+                            };
                         let record = guild_session::server::commands::Record {
                             project: plan.record.project,
                             workspace: plan.record.workspace,
                             task: plan.record.task,
                             had_turn: plan.record.had_turn,
                         };
-                        let outcome =
-                            client.launch_record(command, identity, record, plan.previous, prompt);
+                        if let Some(deadline) = deadline {
+                            source = source.or_else(|| attachment.slot.panel_admission());
+                            let admitted = source
+                                .as_ref()
+                                .zip(plan.previous.as_ref())
+                                .filter(|(_, target)| target.boot == client.endpoint().boot)
+                                .ok_or(Error::AgentRuntimeChanged)
+                                .and_then(|(panel, target)| {
+                                    self.register_panel(client, panel, target.terminal, deadline)
+                                });
+                            match admitted {
+                                Ok(fence) => {
+                                    options.get_or_insert_with(Default::default).fence = Some(fence)
+                                }
+                                Err(error) => {
+                                    let reason = error.to_string();
+                                    attachment
+                                        .finish_startup(StartupOutcome::Refused(reason.clone()));
+                                    attachment
+                                        .slot
+                                        .publish(None, false, Some(reason), Vec::new());
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        let outcome = client.launch_record(
+                            command,
+                            identity,
+                            record,
+                            plan.previous,
+                            prompt,
+                            options,
+                        );
                         match outcome {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {
@@ -3473,6 +3726,8 @@ mod tests {
             sessions: vec![Entry {
                 agent: None,
                 agent_bound: false,
+                agent_exit_code: None,
+                agent_network_failure: false,
                 terminal: id,
                 name: "Shell".into(),
                 running: true,
@@ -3547,27 +3802,62 @@ mod tests {
 
     #[test]
     fn isolated_managed_server_tabs_reattach_all_four_harnesses() {
-        run_managed_tabs_fixture(false, false);
+        run_managed_tabs_fixture(false, false, false);
     }
 
     #[test]
     #[ignore = "requires an isolated host with no external OpenCode holder"]
     fn isolated_server_resumes_stopped_opencode_without_other_holders() {
-        run_managed_tabs_fixture(true, false);
+        run_managed_tabs_fixture(true, false, false);
     }
 
     #[test]
     fn isolated_common_api_launch_and_guarded_send() {
-        run_managed_tabs_fixture(false, true);
+        run_managed_tabs_fixture(false, true, false);
     }
 
-    fn run_managed_tabs_fixture(resume_opencode: bool, common: bool) {
+    #[test]
+    fn isolated_managed_launch_preserves_configured_options() {
+        run_managed_tabs_fixture(false, false, true);
+    }
+
+    #[test]
+    fn failed_managed_retry_replaces_only_the_admitted_pane_after_reattach() {
+        for kind in ["claude", "codex", "opencode"] {
+            isolated_tabs(false, false, false, kind, "fresh");
+            if kind != "opencode" {
+                isolated_tabs(false, false, false, kind, "bound");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_continues_claude_history_saved_before_session_start() {
+        isolated_tabs(false, false, false, "claude", "history");
+    }
+
+    #[test]
+    fn retry_adopts_the_replacement_after_renaming_its_pane() {
+        isolated_tabs(false, false, false, "claude", "rename");
+    }
+
+    fn run_managed_tabs_fixture(resume_opencode: bool, common: bool, configured: bool) {
+        isolated_tabs(resume_opencode, common, configured, "", "");
+    }
+
+    fn isolated_tabs(
+        resume_opencode: bool,
+        common: bool,
+        configured: bool,
+        kind: &str,
+        retry: &str,
+    ) {
         let fixture = tempfile::Builder::new()
             .prefix("gld-ms-")
             .tempdir_in("/tmp")
             .unwrap();
         let dir = fixture.path();
-        for child in ["bin", "scripts", "home", "state", "project"] {
+        for child in ["bin", "scripts", "home", "state", "project", "zdot"] {
             std::fs::create_dir(dir.join(child)).unwrap();
         }
         std::fs::write(dir.join("project/.owned-gld-012-fixture"), []).unwrap();
@@ -3582,6 +3872,35 @@ mod tests {
                 &dir.join("bin").join(name),
                 &format!("exec /usr/bin/python3 '{}' \"$@\"\n", script.display()),
             );
+        }
+        if common {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let bin = dir.join("bin");
+            let dist = dir.join("@earendil-works/pi-coding-agent/dist");
+            std::fs::create_dir_all(dist.join("bundle")).unwrap();
+            let bundled = dist.join("bundle/cli.js");
+            std::fs::write(&bundled, "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'pi 99.0.0\\n'; exit 0; fi\nexit 93\n").unwrap();
+            std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(dist.join("cli.js"), "fixture").unwrap();
+            std::fs::remove_file(bin.join("pi")).unwrap();
+            symlink(&bundled, bin.join("pi")).unwrap();
+            let node = bin.join("node");
+            std::fs::write(
+                &node,
+                r#"#!/bin/sh
+case "$1" in */runtime.mjs) test -s "$1" || exit 94;; *) exit 95;; esac
+shift
+if [ "$1" = --check ]; then
+    test -f "$2" || exit 96
+    printf 'guild-pi-guarded-input-v1\n'
+    exit 0
+fi
+shift
+exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(node, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -3599,8 +3918,8 @@ mod tests {
                     dir.join("bin").display()
                 ),
             )
-            .env("SHELL", "/bin/sh")
-            .env("ZDOTDIR", dir.join("home"))
+            .env("SHELL", if common { "/bin/zsh" } else { "/bin/sh" })
+            .env("ZDOTDIR", dir.join("zdot"))
             .env("CODEX_HOME", dir.join("home/.codex"))
             .env("CLAUDE_CONFIG_DIR", dir.join("home/.claude"))
             .env("GUILD_STATE_DIR", dir.join("state"))
@@ -3609,7 +3928,15 @@ mod tests {
             .env_remove("GUILD_SESSION")
             .env_remove("GUILD_HOOK_SOCKET")
             .env("GUILD_MANAGED_SERVER_FIXTURE", dir)
+            .env("GLD103_RETRY", retry)
+            .env("GLD103_KIND", kind)
             .env("GUILD_COMMON_FIXTURE", if common { "1" } else { "0" })
+            .env(
+                "GLD103_CAPTURE_OPTIONS",
+                if common || configured { "1" } else { "0" },
+            )
+            .env("GLD103_EXPECT_OPTIONS", if configured { "1" } else { "0" })
+            .env("OPENCODE_CONFIG_CONTENT", r#"{"share":"disabled"}"#)
             .env(
                 "GUILD_TEST_STOPPED_OPENCODE",
                 if resume_opencode { "1" } else { "0" },
@@ -3748,10 +4075,381 @@ mod tests {
             Runs::OpenCode(SessionMode::Terminal),
             Runs::Pi(SessionMode::Terminal),
         ];
+        let retry = std::env::var("GLD103_RETRY").unwrap();
+        if !retry.is_empty() {
+            cx.executor().allow_parking();
+            let run = runs
+                .into_iter()
+                .find(|run| {
+                    run.harness().unwrap().program() == std::env::var("GLD103_KIND").unwrap()
+                })
+                .unwrap();
+            let kind = run.harness().unwrap();
+            let bound = retry == "bound";
+            let prompt = (kind == HarnessKind::Claude).then(|| "original task".to_owned());
+            let prefix = "env GLD103_WRAPPED='same wrapper'";
+            let id = first.update(cx, |root, cx| {
+                root.settings.launch_prefixes.set(kind, prefix.into());
+                root.settings
+                    .launch_arguments
+                    .set(kind, "--fixture 'saved arguments'".into());
+                root.settings.codex_sandbox = false;
+                root.settings.codex_command_approvals = false;
+                root.open_tab_with_selection(project, run, prompt, true, None, cx)
+                    .unwrap()
+            });
+            let desk = until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let record = root.desk.session(id)?;
+                        (if bound {
+                            record.server_runtime.is_some()
+                        } else {
+                            record.server_admission.is_some()
+                        })
+                        .then(|| root.desk.clone())
+                    })
+                },
+                "no server identity",
+            );
+            first.update(cx, |root, cx| root.stop_every_process(cx));
+            drop(first);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+            let second = cx.update(|cx| {
+                DesktopStartup::qualify(state.path()).unwrap().install(cx);
+                cx.new(|cx| crate::Root::diagnostic(desk, state.path().into(), cx))
+            });
+            second.update(cx, |root, cx| root.restore_tab(id, cx));
+            let (tab, pane, old, facts) = until(
+                || {
+                    second.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let tab = root.tabs.iter().find(|t| t.session() == Some(id))?;
+                        let crate::Body::Terminal { view, facts, .. } = tab.body()? else {
+                            panic!("not a terminal")
+                        };
+                        let remote = view.read(cx).server_view()?;
+                        let snapshot = remote.snapshot();
+                        if !facts.exited()
+                            || !snapshot.live
+                            || !snapshot
+                                .screen?
+                                .rows
+                                .iter()
+                                .any(|row| row.plain_text().contains("retry-final-output"))
+                        {
+                            return None;
+                        }
+                        assert!(!remote.send(b"ignored\n"));
+                        assert_eq!(
+                            facts.failure().map(|f| (f.harness, f.code)),
+                            Some((kind, 127)),
+                            "lost failed generation after reattach"
+                        );
+                        Some((tab.id, tab.panes.focused(), view.entity_id(), facts.clone()))
+                    })
+                },
+                "no retained output",
+            );
+            let window = cx.add_window(|_, _| gpui::Empty);
+            if !bound && kind == HarnessKind::Codex {
+                let original = second.read_with(cx, |root, _| root.desk.clone());
+                window
+                    .update(cx, |_, window, cx| {
+                        second.update(cx, |root, cx| {
+                            root.settings.launch_prefixes.set(kind, prefix.into());
+                            root.retry_harness(tab, pane, window, cx);
+                            assert!(facts.retrying());
+                            root.desk
+                                .record_harness_session(id, "different-conversation".into());
+                        })
+                    })
+                    .unwrap();
+                let ui = second.read_with(cx, |root, _| root.ui());
+                cx.simulate_prompt_answer(ui.text(crate::i18n::Text::HarnessRetry));
+                cx.run_until_parked();
+                assert!(!facts.retrying());
+                second.update(cx, |root, _| root.desk = original);
+                assert_eq!(
+                    std::fs::read_to_string(checkout.join("attempts.jsonl"))
+                        .unwrap()
+                        .lines()
+                        .count(),
+                    1
+                );
+            }
+            for changed in [true, false] {
+                window
+                    .update(cx, |_, window, cx| {
+                        second.update(cx, |root, cx| {
+                            root.settings
+                                .launch_prefixes
+                                .set(kind, if changed { "env NEW=1" } else { prefix }.into());
+                            root.settings.launch_arguments.set(kind, "--changed".into());
+                            root.settings.codex_sandbox = true;
+                            root.settings.codex_command_approvals = true;
+                            root.retry_harness(tab, pane, window, cx);
+                            root.retry_harness(tab, pane, window, cx);
+                            if !changed && retry == "rename" {
+                                assert!(facts.retrying());
+                                root.desk.rename_session(id, "renamed during launch");
+                            }
+                        })
+                    })
+                    .unwrap();
+                until(
+                    || {
+                        cx.executor().advance_clock(Duration::from_millis(20));
+                        cx.run_until_parked();
+                        if cx.has_pending_prompt() {
+                            assert!(!bound && kind != HarnessKind::Claude);
+                            let ui = second.read_with(cx, |root, _| root.ui());
+                            cx.simulate_prompt_answer(ui.text(crate::i18n::Text::HarnessRetry));
+                        }
+                        (!facts.retrying()).then_some(())
+                    },
+                    "retry never settled",
+                );
+                second.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    let body = root
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab)
+                        .unwrap()
+                        .panes
+                        .body_of(pane)
+                        .unwrap();
+                    let crate::Body::Terminal { session, view, .. } = body else {
+                        panic!("lost original pane")
+                    };
+                    assert_eq!(*session, id);
+                    if !changed && retry == "rename" {
+                        assert_eq!(
+                            root.desk.session(id).unwrap().name.as_deref(),
+                            Some("renamed during launch")
+                        );
+                    }
+                    assert_eq!(
+                        view.entity_id() == old,
+                        changed,
+                        "{kind:?} {retry}, changed={changed}"
+                    );
+                    if changed {
+                        assert!(
+                            view.read(cx)
+                                .server_view()
+                                .unwrap()
+                                .snapshot()
+                                .screen
+                                .unwrap()
+                                .rows
+                                .iter()
+                                .any(|row| row.plain_text().contains("retry-final-output"))
+                        );
+                        assert_eq!(
+                            std::fs::read_to_string(checkout.join("attempts.jsonl"))
+                                .unwrap()
+                                .lines()
+                                .count(),
+                            1
+                        );
+                    }
+                });
+            }
+            if bound || retry == "history" {
+                until(
+                    || {
+                        cx.executor().advance_clock(Duration::from_millis(20));
+                        cx.run_until_parked();
+                        second.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            let crate::Body::Terminal { facts, .. } = root
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab)?
+                                .panes
+                                .body_of(pane)?
+                            else {
+                                return None;
+                            };
+                            (facts.failure().is_some()
+                                && root.desk.session(id)?.server_admission.is_some())
+                            .then_some(())
+                        })
+                    },
+                    "interrupted resume did not retain its own failed screen",
+                );
+                window
+                    .update(cx, |_, window, cx| {
+                        second.update(cx, |root, cx| root.retry_harness(tab, pane, window, cx))
+                    })
+                    .unwrap();
+            }
+            until(
+                || {
+                    cx.executor().advance_clock(Duration::from_millis(20));
+                    cx.run_until_parked();
+                    checkout.join("replacement-ready").is_file().then_some(())
+                },
+                "no qualified replacement",
+            );
+            let attempts = std::fs::read_to_string(checkout.join("attempts.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                attempts.len(),
+                if bound || retry == "history" { 3 } else { 2 },
+                "{attempts:?}"
+            );
+            if bound || retry == "history" {
+                assert_eq!(attempts[2]["args"], attempts[1]["args"]);
+                assert_ne!(attempts[2]["runtime"], attempts[1]["runtime"]);
+            }
+            assert_eq!(attempts[1]["session"], id.to_string());
+            assert_eq!(attempts[1]["wrapper"], "same wrapper");
+            assert_ne!(attempts[0]["runtime"], attempts[1]["runtime"]);
+            let args: Vec<String> = serde_json::from_value(attempts[1]["args"].clone()).unwrap();
+            assert!(args.iter().any(|arg| arg == "saved arguments"), "{args:?}");
+            assert!(!args.iter().any(|arg| matches!(
+                arg.as_str(),
+                "original task" | "--changed" | "danger-full-access" | "never"
+            )));
+            if kind == HarnessKind::Codex {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--sandbox", "workspace-write"])
+                );
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--ask-for-approval", "on-request"])
+                );
+            }
+            let resumes = bound || retry == "history";
+            assert_eq!(
+                args.iter().any(|a| a == "resume" || a == "--resume"),
+                resumes
+            );
+            if retry == "history" {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--resume", &id.to_string()])
+                );
+            }
+            if kind == HarnessKind::Claude && !bound {
+                let replacement = until(
+                    || {
+                        second.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            let crate::Body::Terminal { view, .. } = root
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab)?
+                                .panes
+                                .body_of(pane)?
+                            else {
+                                return None;
+                            };
+                            let remote = view.read(cx).server_view()?;
+                            let runtime = root.desk.session(id)?.server_runtime.as_ref()?;
+                            (remote.snapshot().live
+                                && remote.active() == Some((boot, runtime.terminal)))
+                            .then(|| view.clone())
+                        })
+                    },
+                    "replacement never attached",
+                );
+                replacement.update(cx, |view, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string("manual λ".into()));
+                    view.paste(cx);
+                    view.on_key(
+                        &gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        cx,
+                    );
+                });
+                let input = until(
+                    || {
+                        std::fs::read_to_string(checkout.join("replacement-input"))
+                            .ok()
+                            .filter(|text| text.ends_with('\n'))
+                    },
+                    "no manual input to replacement",
+                );
+                assert_eq!(input, "manual λ\n");
+            }
+            second.update(cx, |root, cx| root.stop_every_process(cx));
+            drop(second);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+            let writer = state.writer().unwrap();
+            let expected = Endpoint::local(&state, "fixture").unwrap();
+            let mut client = until(
+                || {
+                    Client::connect(
+                        &socket,
+                        &expected.identity,
+                        writer.generation(),
+                        Stop::new().unwrap(),
+                    )
+                    .ok()
+                },
+                "no control client",
+            );
+            let inventory = client.work().unwrap();
+            client
+                .guarded_stop(inventory.boot, inventory.inventory_revision)
+                .unwrap();
+            assert!(until(|| server.0.try_wait().unwrap(), "server did not stop").success());
+            return;
+        }
+        let configured = std::env::var("GLD103_EXPECT_OPTIONS").as_deref() == Ok("1");
+        if configured {
+            std::fs::write(checkout.join("claude-policy.json"), r#"{"permissions":{"deny":["Bash"]},"hooks":{"SessionStart":[{"matcher":"fixture","hooks":[]}]}}"#).unwrap();
+        }
         let mut starting = first.update(cx, |root, cx| {
             root.theme = crate::theme::Theme::light();
             for runs in runs {
-                root.open_tab(project, runs, cx);
+                if configured {
+                    let harness = runs.harness().unwrap();
+                    root.settings
+                        .launch_prefixes
+                        .set(harness, "env GLD103_WRAPPED='literal λ $HOME'".into());
+                    let arguments = match harness {
+                        HarnessKind::Claude => {
+                            "--model default --effort low --settings claude-policy.json"
+                        }
+                        HarnessKind::Codex => "--model default --sandbox read-only -a never",
+                        HarnessKind::OpenCode => "",
+                        HarnessKind::Pi => "--provider fallback --model default --thinking low",
+                    };
+                    root.settings
+                        .launch_arguments
+                        .set(harness, arguments.into());
+                    root.settings.codex_sandbox = true;
+                    root.settings.codex_command_approvals = true;
+                    root.open_tab_with_selection(
+                        project,
+                        runs,
+                        None,
+                        true,
+                        Some(guild_session::harness::LaunchSelection {
+                            model: Some("fixture/selected".into()),
+                            effort: Some("high".into()),
+                        }),
+                        cx,
+                    )
+                    .unwrap();
+                    root.settings.launch_prefixes.set(harness, String::new());
+                    root.settings.launch_arguments.set(harness, String::new());
+                } else {
+                    root.open_tab(project, runs, cx);
+                }
             }
             if std::env::var("GUILD_COMMON_FIXTURE").as_deref() == Ok("1") {
                 let from = root.desk.active_workspace();
@@ -3803,6 +4501,62 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = markers(&saved);
+        if configured {
+            for (target, witness) in saved.iter().zip(&before) {
+                assert_eq!(
+                    witness["wrapper"], "literal λ $HOME",
+                    "{:?}",
+                    target.harness
+                );
+                let args: Vec<String> = serde_json::from_value(witness["args"].clone()).unwrap();
+                let option = |name| {
+                    args.windows(2)
+                        .rev()
+                        .find(|pair| pair[0] == name)
+                        .map(|pair| pair[1].as_str())
+                };
+                match target.harness {
+                    HarnessKind::Claude => {
+                        assert_eq!(option("--model"), Some("fixture/selected"));
+                        assert_eq!(option("--effort"), Some("high"));
+                        assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
+                        assert_eq!(
+                            witness["settings"]["permissions"]["deny"],
+                            serde_json::json!(["Bash"])
+                        );
+                        let hooks = witness["settings"]["hooks"]["SessionStart"]
+                            .as_array()
+                            .unwrap();
+                        assert_eq!(hooks[0]["matcher"], "fixture");
+                        assert!(hooks.len() > 1);
+                    }
+                    HarnessKind::Codex => {
+                        assert_eq!(option("--model"), Some("fixture/selected"));
+                        assert_eq!(option("--sandbox"), Some("workspace-write"));
+                        assert_eq!(option("--ask-for-approval"), Some("on-request"));
+                        assert!(!args.iter().any(|arg| arg == "read-only" || arg == "never"));
+                        assert!(
+                            args.windows(2)
+                                .any(|pair| pair == ["-c", "model_reasoning_effort=\"high\""])
+                        );
+                    }
+                    HarnessKind::OpenCode => {
+                        assert_eq!(witness["model"], "fixture/selected#high");
+                        assert_eq!(witness["share"], "disabled");
+                    }
+                    HarnessKind::Pi => {
+                        assert_eq!(option("--model"), Some("fixture/selected"));
+                        assert_eq!(option("--thinking"), Some("high"));
+                        assert!(
+                            !args.iter().any(|arg| matches!(
+                                arg.as_str(),
+                                "--provider" | "default" | "low"
+                            ))
+                        );
+                    }
+                }
+            }
+        }
         if std::env::var("GUILD_COMMON_FIXTURE").as_deref() == Ok("1") {
             let caller = saved
                 .iter()
@@ -3870,6 +4624,10 @@ mod tests {
                 first.read_with(cx, |root, _| root.desk.workspaces().len()),
                 2
             );
+            first.update(cx, |root, _| {
+                root.settings.launch_arguments.claude =
+                    "--model 'cli fixture' --effort high".into();
+            });
             let started = run(
                 cx,
                 caller,
@@ -3896,6 +4654,18 @@ mod tests {
                 },
                 "task did not finish its first turn",
             );
+            let witness: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(checkout.join(".gld012-claude-startup.json")).unwrap(),
+            )
+            .unwrap();
+            let argv: Vec<String> = serde_json::from_value(witness["args"].clone()).unwrap();
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--model", "cli fixture"])
+            );
+            assert!(argv.windows(2).any(|pair| pair == ["--effort", "high"]));
+            assert_eq!(witness["prompt"], "--literal λ $HOME");
+            first.update(cx, |root, _| root.settings.launch_arguments.claude.clear());
             assert_eq!(
                 run(cx, id, &["session", "new", "--prompt", "another"], 1)["answer"],
                 "refused"
@@ -3976,6 +4746,526 @@ mod tests {
                 "resume did not reach the original transcript",
             );
             assert_eq!(witness["conversation"], target);
+            std::fs::write(checkout.join(".fixture-detached-exit"), []).unwrap();
+            let old = until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        root.tabs.iter().find_map(|tab| {
+                            tab.panes
+                                .bodies()
+                                .into_iter()
+                                .find_map(|(pane, body)| match body {
+                                    crate::Body::Terminal {
+                                        session,
+                                        view,
+                                        facts,
+                                    } if *session == id && facts.exited() => {
+                                        Some((tab.id, pane, view.entity_id()))
+                                    }
+                                    _ => None,
+                                })
+                        })
+                    })
+                },
+                "Claude did not retain its exited pane",
+            );
+            let task = checkout.join("claude-continuation.txt");
+            std::fs::write(&task, "Claude retained λ").unwrap();
+            assert_eq!(
+                run(
+                    cx,
+                    caller,
+                    &[
+                        "session",
+                        "resume",
+                        target,
+                        "--request-id",
+                        "claude-retained",
+                        "--from-file",
+                        task.to_str().unwrap()
+                    ],
+                    0
+                )["receipt"]["state"],
+                "launched"
+            );
+            let marker = checkout.join(".gld012-claude-resumed-startup.json");
+            let witness: serde_json::Value = until(
+                || serde_json::from_slice(&std::fs::read(&marker).ok()?).ok(),
+                "Claude startup did not reach the retained conversation",
+            );
+            assert_eq!(witness["conversation"], target);
+            assert_eq!(witness["prompt"], "Claude retained λ");
+            assert!(first.read_with(cx, |root, _| root.tabs.iter().find(|tab| tab.id == old.0).and_then(|tab| tab.panes.body_of(old.1)).is_some_and(|body| matches!(body, crate::Body::Terminal {session, view, ..} if *session == id && view.entity_id() != old.2))));
+
+            let parked = checkout.join(".parked-claude");
+            let release = checkout.join(".release-claude");
+            let rc = dir.join("zdot/.zshrc");
+            std::fs::remove_file(checkout.join(".gld012-claude-startup.json")).unwrap();
+            std::fs::remove_file(checkout.join(".gld012-claude-resumed.json")).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            first.update(cx, |root, _| {
+                root.settings.launch_prefixes.claude = "/usr/bin/env".into()
+            });
+            let source = run(
+                cx,
+                caller,
+                &[
+                    "session",
+                    "new",
+                    "--harness",
+                    "claude",
+                    "--prompt",
+                    "Claude close witness",
+                ],
+                0,
+            );
+            let source = source["session"].as_str().unwrap();
+            let source_id: SessionId = source.parse().unwrap();
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        (root.status_of(source_id) == Status::Done
+                            && root.desk.session(source_id)?.server_runtime.is_some())
+                        .then_some(())
+                    })
+                },
+                "Claude source never bound",
+            );
+            assert_eq!(
+                run(cx, caller, &["agent", "stop", source], 0)["answer"],
+                "done"
+            );
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        (!root.desk.session(source_id)?.open).then_some(())
+                    })
+                },
+                "Claude source did not close",
+            );
+            assert_eq!(
+                run(cx, caller, &["session", "resume", source], 0)["answer"],
+                "resumed"
+            );
+            let source_tab = until(
+                || {
+                    first.update(cx, |root, cx| {
+                root.poll_status(cx);
+                root.tabs.iter().find_map(|tab| tab.bodies().any(|body| matches!(body,
+                    crate::Body::Terminal { session, facts, .. } if *session == source_id && facts.exited()
+                )).then_some(tab.id))
+            })
+                },
+                "Claude source did not stop with a retained pane",
+            );
+            std::fs::write(
+                &rc,
+                format!(
+                    r#"
+if [[ -n $GUILD_RUNTIME ]]; then
+    touch '{}'
+    while [[ ! -f '{}' ]]; do /bin/sleep .01; done
+fi
+"#,
+                    parked.display(),
+                    release.display()
+                ),
+            )
+            .unwrap();
+            let (reply, result) = std::sync::mpsc::channel();
+            first.update(cx, |root, cx| {
+                root.command_resume_task(
+                    source,
+                    "claude-close-before-grant",
+                    "must not launch",
+                    Some(&caller.to_string()),
+                    false,
+                    None,
+                    reply,
+                    cx,
+                );
+            });
+            until(
+                || {
+                    first.update(cx, |root, cx| root.poll_status(cx));
+                    if let Ok(answer) = result.try_recv() {
+                        panic!("Claude settled before reaching its parked PTY: {answer:?}");
+                    }
+                    parked.exists().then_some(())
+                },
+                "Claude replacement did not reach its parked PTY",
+            );
+            let closed = Instant::now();
+            first.update(cx, |root, cx| root.close_tab(source_tab, cx));
+            let answer = until(
+                || {
+                    first.update(cx, |root, cx| root.poll_status(cx));
+                    result.try_recv().ok()
+                },
+                "closing the source did not revoke the Claude launch",
+            );
+            assert!(
+                matches!(answer, guild_session::command::Answer::Refused { .. }),
+                "{answer:?}"
+            );
+            assert!(closed.elapsed() < Duration::from_secs(2));
+            std::fs::write(&release, []).unwrap();
+            std::fs::remove_file(rc).unwrap();
+            first.update(cx, |root, _| root.settings.launch_prefixes.claude.clear());
+            assert!(!marker.exists());
+
+            let pi = run(
+                cx,
+                caller,
+                &[
+                    "session",
+                    "new",
+                    "--harness",
+                    "pi",
+                    "--prompt",
+                    "Pi initial λ",
+                ],
+                0,
+            );
+            let pi_target = pi["session"].as_str().unwrap();
+            let pi_id = pi_target.parse().unwrap();
+            let ready = |cx: &mut gpui::TestAppContext| {
+                first.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    (root.status_of(pi_id) == Status::Done)
+                        .then(|| root.desk.session(pi_id)?.server_runtime.clone())
+                        .flatten()
+                })
+            };
+            let original = until(|| ready(cx), "Pi startup did not complete");
+            let pi_view = first.read_with(cx, |root, _| {
+                root.tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == pi_id => {
+                            Some(view.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            });
+            let hold = checkout.join(".hold-pi-inspect");
+            let inspecting = checkout.join(".pi-inspecting");
+            for (manual, budget) in [
+                (true, Duration::from_secs(4)),
+                (false, Duration::from_millis(750)),
+            ] {
+                std::fs::write(&hold, []).unwrap();
+                let mut outcome = pi_view.read_with(cx, |view, _| {
+                    let remote = view.server_view().unwrap();
+                    remote
+                        .submit_live(
+                            original.clone(),
+                            remote.agent_status().unwrap().input.epoch,
+                            "must not submit".into(),
+                            Instant::now() + budget,
+                        )
+                        .unwrap()
+                });
+                until(
+                    || inspecting.exists().then_some(()),
+                    "Pi did not begin its native Inspect",
+                );
+                if manual {
+                    pi_view.read_with(cx, |view, _| {
+                        let remote = view.server_view().unwrap();
+                        assert!(remote.send(b"manual-key\n"));
+                        remote.paste(b"manual-paste\n".to_vec()).unwrap();
+                    });
+                }
+                let began = Instant::now();
+                let result = until(|| outcome.try_recv().ok(), "Pi input never settled");
+                assert!(began.elapsed() < Duration::from_secs(2));
+                assert!(!matches!(
+                    result,
+                    LiveOutcome::Written
+                        | LiveOutcome::Pi(guild_session::resume_handoff::PiDelivery::Started)
+                ));
+                assert!(!checkout.join(".native-pi-input").exists());
+                std::fs::remove_file(&hold).unwrap();
+                until(
+                    || (!inspecting.exists()).then_some(()),
+                    "Pi did not release its Inspect fixture",
+                );
+                if manual {
+                    until(
+                        || {
+                            let text =
+                                std::fs::read_to_string(checkout.join(".manual-pi-input")).ok()?;
+                            (text == "manual-key\nmanual-paste\n").then_some(())
+                        },
+                        "manual key and paste did not each reach the PTY once",
+                    );
+                }
+            }
+            drop(pi_view);
+            assert_eq!(
+                run(
+                    cx,
+                    caller,
+                    &["agent", "send", pi_target, "--prompt", "Pi send λ"],
+                    0
+                )["answer"],
+                "sent"
+            );
+            until(|| ready(cx), "Pi ordinary send did not settle");
+            let path = checkout.join("pi-continuation.txt");
+            std::fs::write(&path, "Pi live λ").unwrap();
+            let resume = |cx: &mut gpui::TestAppContext, key| {
+                run(
+                    cx,
+                    caller,
+                    &[
+                        "session",
+                        "resume",
+                        pi_target,
+                        "--request-id",
+                        key,
+                        "--from-file",
+                        path.to_str().unwrap(),
+                    ],
+                    0,
+                )
+            };
+            let live = resume(cx, "pi-live");
+            assert_eq!(live["receipt"]["pi_delivery"], "started", "{live}");
+            assert_eq!(live["receipt"]["turn_started"], true);
+            assert_eq!(resume(cx, "pi-live"), live);
+            until(|| ready(cx), "Pi live continuation did not settle");
+            let entity = first.update(cx, |root, cx| {
+                let view = root
+                    .tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == pi_id => {
+                            Some(view)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(view.read(cx).server_view().unwrap().send(b"exit\n"));
+                view.entity_id()
+            });
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                root.poll_status(cx);
+                root.tabs.iter().flat_map(crate::Tab::bodies).any(|body| {
+                    matches!(body, crate::Body::Terminal { view, facts, .. } if view.entity_id() == entity && facts.exited())
+                }).then_some(())
+            })
+                },
+                "Pi did not leave a retained screen",
+            );
+            let (expired, result) = std::sync::mpsc::channel();
+            first.update(cx, |root, cx| {
+                root.command_resume_task(
+                    pi_target,
+                    "pi-expired",
+                    "expired prompt",
+                    Some(&caller.to_string()),
+                    false,
+                    Some(Instant::now()),
+                    expired,
+                    cx,
+                );
+            });
+            assert!(matches!(
+                result.try_recv(),
+                Ok(guild_session::command::Answer::Refused { .. })
+            ));
+            assert!(!checkout.join(".gld012-pi-resumed.json").exists());
+            std::fs::write(&path, "Pi restored λ").unwrap();
+            let restored = resume(cx, "pi-restored");
+            assert_eq!(restored["receipt"]["pi_launched"], true, "{restored}");
+            assert_eq!(restored["receipt"]["pi_delivery"], "started", "{restored}");
+            assert_eq!(restored["receipt"]["turn_started"], true);
+            let replacement = until(|| ready(cx), "Pi restored continuation did not settle");
+            assert_ne!(replacement.terminal, original.terminal);
+            assert_eq!(replacement.conversation, original.conversation);
+            assert_eq!(
+                std::fs::read_to_string(checkout.join(".native-pi-input")).unwrap(),
+                "Pi send λ\nPi live λ\nPi restored λ\n"
+            );
+            let tab = first.update(cx, |root, cx| {
+                let tab = root
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.sessions().any(|id| id == pi_id))
+                    .unwrap();
+                let view = tab
+                    .bodies()
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == pi_id => {
+                            Some(view)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(view.read(cx).server_view().unwrap().send(b"exit\n"));
+                tab.id
+            });
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                root.poll_status(cx);
+                root.tabs.iter().find(|candidate| candidate.id == tab)?.bodies().any(|body| {
+                    matches!(body, crate::Body::Terminal { session, facts, .. } if *session == pi_id && facts.exited())
+                }).then_some(())
+            })
+                },
+                "replacement did not stop",
+            );
+            let marker = checkout.join(".gld012-pi-resumed.json");
+            std::fs::remove_file(&marker).unwrap();
+            let (reply, answer) = std::sync::mpsc::channel();
+            first.update(cx, |root, cx| {
+                root.command_resume_task(
+                    pi_target,
+                    "pi-abandoned",
+                    "do not submit",
+                    Some(&caller.to_string()),
+                    false,
+                    None,
+                    reply,
+                    cx,
+                );
+            });
+            until(
+                || marker.is_file().then_some(()),
+                "second replacement was not admitted",
+            );
+            first.update(cx, |root, cx| root.close_tab(tab, cx));
+            let answer = until(
+                || {
+                    first.update(cx, |root, cx| root.poll_status(cx));
+                    answer.try_recv().ok()
+                },
+                "abandoned replacement did not settle",
+            );
+            let answer = serde_json::to_value(answer).unwrap();
+            assert_eq!(answer["receipt"]["pi_delivery"], "unavailable", "{answer}");
+            let mut observer =
+                std::io::BufReader::new(socket.connect(Duration::from_secs(2)).unwrap());
+            observer
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut rpc = |method: &str, params: serde_json::Value| {
+                let frame =
+                    serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+                guild_session::server::wire::write_frame(
+                    observer.get_mut(),
+                    &serde_json::to_vec(&frame).unwrap(),
+                )
+                .unwrap();
+                let reply: serde_json::Value = serde_json::from_slice(
+                    &guild_session::server::wire::read_frame(&mut observer)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(reply.get("error").is_none(), "{reply}");
+                reply["result"].clone()
+            };
+            rpc(
+                "hello",
+                serde_json::json!({"generations":[1], "build":"fixture"}),
+            );
+            until(
+                || {
+                    first.update(cx, |root, cx| root.poll_status(cx));
+                    let inventory = rpc("session.list", serde_json::json!({}));
+                    inventory["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|entry| entry["terminal"]["session"] != pi_target)
+                        .then_some(())
+                },
+                "unadopted replacement PTY remained in the inventory",
+            );
+            assert_eq!(
+                std::fs::read_to_string(checkout.join(".native-pi-input")).unwrap(),
+                "Pi send λ\nPi live λ\nPi restored λ\n"
+            );
+            std::fs::remove_file(checkout.join(".gld012-pi-startup.json")).unwrap();
+            let closing = run(
+                cx,
+                caller,
+                &[
+                    "session",
+                    "new",
+                    "--harness",
+                    "pi",
+                    "--prompt",
+                    "Pi close witness",
+                ],
+                0,
+            );
+            let closing_id: SessionId = closing["session"].as_str().unwrap().parse().unwrap();
+            let (tab, view, target) = until(
+                || {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        if root.status_of(closing_id) != Status::Done {
+                            return None;
+                        }
+                        let target = root.desk.session(closing_id)?.server_runtime.clone()?;
+                        root.tabs.iter().find_map(|tab| {
+                            tab.bodies().find_map(|body| match body {
+                                crate::Body::Terminal { session, view, .. }
+                                    if *session == closing_id =>
+                                {
+                                    Some((tab.id, view.clone(), target.clone()))
+                                }
+                                _ => None,
+                            })
+                        })
+                    })
+                },
+                "new Pi pane did not become ready",
+            );
+            std::fs::write(&hold, []).unwrap();
+            let mut pending = view.read_with(cx, |view, _| {
+                let remote = view.server_view().unwrap();
+                remote
+                    .submit_live(
+                        target,
+                        remote.agent_status().unwrap().input.epoch,
+                        "do not submit after pane close".into(),
+                        Instant::now() + Duration::from_secs(4),
+                    )
+                    .unwrap()
+            });
+            drop(view);
+            until(
+                || inspecting.exists().then_some(()),
+                "Pi did not Inspect before closing its pane",
+            );
+            first.update(cx, |root, cx| root.close_tab(tab, cx));
+            assert!(matches!(
+                until(
+                    || pending.try_recv().ok(),
+                    "closed pane input did not settle"
+                ),
+                LiveOutcome::Pi(guild_session::resume_handoff::PiDelivery::Refused)
+            ));
+            std::fs::remove_file(&hold).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(checkout.join(".native-pi-input")).unwrap(),
+                "Pi send λ\nPi live λ\nPi restored λ\n"
+            );
             first.update(cx, |root, cx| root.stop_every_process(cx));
             drop(first);
             cx.update(|cx| drop(cx.remove_global::<Backend>()));
@@ -4434,6 +5724,118 @@ mod tests {
         assert_eq!(reporting_status(&mut client).notified, 4);
         let inventory = client.inventory().unwrap();
         assert_eq!(inventory.sessions.len(), 4);
+        if configured {
+            let previous = saved
+                .iter()
+                .find(|target| target.harness == HarnessKind::Claude)
+                .unwrap();
+            client.close(previous.terminal).unwrap();
+            until(
+                || {
+                    client
+                        .inventory()
+                        .unwrap()
+                        .sessions
+                        .iter()
+                        .all(|row| row.terminal != previous.terminal)
+                        .then_some(())
+                },
+                "wrapped fixture did not retire",
+            );
+            let attempted = client
+                .resume_agent(
+                    Command {
+                        name: "claude".into(),
+                        session: Some(previous.terminal.session),
+                        program: dir.join("bin/claude"),
+                        path: None,
+                        args: vec!["--resume".into(), previous.conversation.clone()],
+                        cwd: checkout.clone(),
+                        geometry: [40, 10],
+                        display: Display::default(),
+                        proxy: None,
+                    },
+                    ManagedAgent {
+                        harness: previous.harness,
+                        workspace: previous.workspace,
+                        conversation: Some(previous.conversation.clone()),
+                        resume: true,
+                    },
+                    previous.clone(),
+                )
+                .unwrap();
+            assert!(
+                attempted
+                    .outcome
+                    .is_err_and(|error| error.to_string().contains("required wrapper"))
+            );
+            assert!(!checkout.join(".gld012-claude-resumed.json").exists());
+            let replacement = client
+                .launch_record(
+                    Command {
+                        name: "claude".into(),
+                        session: Some(previous.terminal.session),
+                        program: dir.join("bin/claude"),
+                        path: Some(guild_session::login_path::path_or_inherited()),
+                        args: vec![
+                            "--resume".into(),
+                            previous.conversation.clone(),
+                            "--settings".into(),
+                            crate::hooks::install(&state.path().join("server-agent-hooks"))
+                                .unwrap()
+                                .settings
+                                .to_str()
+                                .unwrap()
+                                .to_owned(),
+                        ],
+                        cwd: checkout.clone(),
+                        geometry: [40, 10],
+                        display: Display::default(),
+                        proxy: None,
+                    },
+                    ManagedAgent {
+                        harness: previous.harness,
+                        workspace: previous.workspace,
+                        conversation: Some(previous.conversation.clone()),
+                        resume: true,
+                    },
+                    guild_session::server::commands::Record {
+                        project,
+                        workspace: previous.workspace,
+                        task: false,
+                        had_turn: true,
+                    },
+                    Some(previous.clone()),
+                    None,
+                    Some(guild_session::server::client::ManagedOptions {
+                        prefix: "env GLD103_WRAPPED='literal λ $HOME'".into(),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            let terminal = replacement.outcome.unwrap();
+            assert_ne!(terminal, previous.terminal);
+            assert_eq!(
+                client.agent_receipt(&replacement.receipt).unwrap(),
+                terminal
+            );
+            let resumed = until(
+                || {
+                    let bytes = std::fs::read(checkout.join(".gld012-claude-resumed.json")).ok()?;
+                    serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                },
+                "qualified wrapped continuation never started",
+            );
+            assert_eq!(resumed["wrapper"], "literal λ $HOME");
+            assert_eq!(resumed["conversation"], previous.conversation);
+            assert!(resumed["prompt"].is_null());
+            let inventory = client.work().unwrap();
+            client
+                .guarded_stop(inventory.boot, inventory.inventory_revision)
+                .unwrap();
+            assert!(until(|| server.0.try_wait().unwrap(), "server did not stop").success());
+            return;
+        }
         let stopped: Vec<_> = saved
             .iter()
             .filter(|target| target.harness != HarnessKind::Pi)
@@ -4716,7 +6118,7 @@ mod tests {
         );
         let receipt: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
         assert_eq!(receipt["receipt"]["state"], "launched", "{receipt}");
-        let startup = checkout.join(".gld012-codex-startup.json");
+        let startup = checkout.join(".gld012-codex-resumed-startup.json");
         let witness: serde_json::Value = until(
             || {
                 std::fs::read(&startup)
@@ -5351,8 +6753,20 @@ mod tests {
         client.detach().unwrap();
         drop(writer);
         for opening in 0..2 {
+            let startup = until(
+                || match DesktopStartup::qualify(state.path()) {
+                    Ok(startup) => Some(startup),
+                    Err(error)
+                        if matches!(error.downcast_ref::<LeaseError>(), Some(LeaseError::Busy)) =>
+                    {
+                        None
+                    }
+                    Err(error) => panic!("Desktop could not reattach: {error}"),
+                },
+                "previous Desktop writer did not finish draining",
+            );
             let restored = cx.update(|cx| {
-                DesktopStartup::qualify(state.path()).unwrap().install(cx);
+                startup.install(cx);
                 cx.new(|cx| crate::Root::diagnostic(unbound, state.path().into(), cx))
             });
             restored.update(cx, |root, cx| root.restore_tab(id, cx));

@@ -278,10 +278,13 @@ pub fn nonblocking(fd: i32) -> io::Result<()> {
     Ok(())
 }
 /// Revocable authority carried by a queued input operation down to its writes.
+pub type WriteQualification = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub struct WriteGrant {
     gate: Mutex<()>,
     stop: Arc<Stop>,
     wake: Arc<WakeDescriptor>,
+    qualify: Option<WriteQualification>,
 }
 
 impl WriteGrant {
@@ -293,7 +296,13 @@ impl WriteGrant {
             gate: Mutex::new(()),
             stop,
             wake,
+            qualify: None,
         })
+    }
+
+    pub fn qualified(mut self, qualify: WriteQualification) -> Self {
+        self.qualify = Some(qualify);
+        self
     }
 
     /// After this returns no syscall can write more bytes on the old grant.
@@ -329,6 +338,9 @@ impl<T: AsRawFd> Interruptible<T> {
     pub fn with_deadline(mut self, deadline: Deadline) -> Self {
         self.deadline = Some(deadline);
         self
+    }
+    pub fn get_ref(&self) -> &T {
+        &self.inner
     }
     pub fn wait_readable(&self) -> io::Result<()> {
         self.ready(libc::POLLIN)
@@ -449,7 +461,11 @@ impl<T: AsRawFd + Write> Interruptible<T> {
             }
             // Only the nonblocking syscall is serialized against revocation, not poll.
             let gate = grant.gate.lock().unwrap();
-            if !grant.is_active() || (first_byte.is_some() && !is_current(self.inner.as_raw_fd())) {
+            if !grant.is_active()
+                || first_byte.is_some()
+                    && (!is_current(self.inner.as_raw_fd())
+                        || grant.qualify.as_ref().is_some_and(|current| !current()))
+            {
                 return Ok(false);
             }
             let written = self.inner.write(bytes);

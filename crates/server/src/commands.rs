@@ -357,7 +357,9 @@ impl Terminals {
         json!({"boot":boot,"inventory_revision":self.revision,"sessions":self.entries.iter().map(|entry|json!({
             "terminal":entry.id,"name":entry.name,"running":!entry.exited,"closing":entry.is_closing(),
             "cleanup_unverified":entry.cleanup_unverified(),"agent":entry.agent.as_ref().map(|agent|&agent.identity),
-            "agent_bound":entry.agent.as_ref().is_some_and(|agent|agent.bound),
+            "agent_bound":entry.known_binding(),
+            "agent_exit_code":entry.agent_exit_code(),
+            "agent_network_failure":entry.agent.as_ref().is_some_and(|agent| agent.network_failure),
             "project":entry.record.map(|r|r.project),"worktree":entry.worktree,
         })).collect::<Vec<_>>()})
     }

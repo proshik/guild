@@ -11,8 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-mod launch_options;
-pub(crate) use launch_options::LaunchOptions;
+pub(crate) use guild_terminal::terminal::pi_options::LaunchOptions;
 
 pub(crate) struct PreparedPi {
     pub managed: ManagedPi,

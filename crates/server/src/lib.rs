@@ -105,6 +105,7 @@ fn serve_owned(
         endpoint: endpoint.clone(),
         clock: lifetime::Clock::new(state, grace, listener.published_at()),
         interactive: None,
+        panel_fence: None,
         opening: None,
         menu_revision: None,
         commands: commands::Commands::new(endpoint.boot),
@@ -236,10 +237,16 @@ fn serve_owned(
                 let decision = match call.request {
                     Incoming::Rpc(request) => owner.dispatch(peer, request, call.expires),
                     Incoming::LaunchChecked(launch, inspected) => {
-                        Decision::Reply(owner.finish_launch(peer, *launch, inspected), false)
+                        owner.finish_launch(peer, *launch, inspected)
+                    }
+                    Incoming::LaunchReady(launch, ready) => {
+                        Decision::Reply(owner.finish_staged_launch(peer, launch, ready), false)
                     }
                     Incoming::LiveChecked(live, inspected) => {
                         owner.finish_live(peer, *live, inspected, call.expires)
+                    }
+                    Incoming::TaskChecked(task, reader) => {
+                        owner.finish_task(peer, *task, reader, call.expires)
                     }
                     _ if owner.stopping.is_some() => Decision::Hook(503),
                     Incoming::Hook(hook) => hook_reply(owner.terminals.admit_hook(hook, peer.pid)),
@@ -315,6 +322,7 @@ struct Owner<'a> {
     endpoint: Endpoint,
     clock: lifetime::Clock,
     interactive: Option<Attachment>,
+    panel_fence: Option<PanelFence>,
     opening: Option<menu::Opening>,
     menu_revision: Option<u64>,
     receipts: Receipts,
@@ -331,6 +339,18 @@ struct Owner<'a> {
     managed: Vec<PendingDelivery>,
     stopping: Option<(Uuid, Instant)>,
 }
+
+struct PanelFence {
+    id: Uuid,
+    attachment: Uuid,
+    terminal: TerminalId,
+    connected: peer::ConnectionProof,
+}
+
+const PANEL_REVOKED: Failure = (
+    rpc::ADMISSION_REFUSED,
+    "the source panel no longer permits this operation",
+);
 
 struct Paste {
     id: Uuid,
@@ -389,9 +409,44 @@ struct Open {
     record: Option<guild_session::server::commands::Record>,
     previous: Option<AgentReconnect>,
     prompt: Option<String>,
+    options: Option<guild_session::server::client::ManagedOptions>,
+}
+
+const LAUNCH_EXPIRED: Failure = (
+    rpc::ADMISSION_REFUSED,
+    "continuation deadline expired before launch",
+);
+
+fn launch_budget(deadline_ms: Option<u64>) -> Result<Option<Duration>, Failure> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    deadline_ms
+        .map(|time| {
+            (UNIX_EPOCH + Duration::from_millis(time))
+                .duration_since(SystemTime::now())
+                .ok()
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or(LAUNCH_EXPIRED)
+        })
+        .transpose()
 }
 
 impl Open {
+    fn deadline_ms(&self) -> Option<u64> {
+        self.options.as_ref()?.deadline_ms
+    }
+
+    fn retry_target(&self) -> Option<guild_session::server::client::RetryTarget> {
+        self.options.as_ref()?.retry
+    }
+
+    fn wrapper_prefix(&self) -> Option<&str> {
+        self.agent
+            .as_ref()
+            .filter(|agent| agent.harness != guild_session::HarnessKind::Pi)?;
+        let prefix = self.options.as_ref()?.prefix.trim();
+        (!prefix.is_empty()).then_some(prefix)
+    }
+
     fn uses_ide(&self) -> bool {
         self.agent
             .as_ref()
@@ -414,28 +469,210 @@ pub(crate) struct PendingLaunch {
     open: Open,
     stopped: Option<recovery::Stopped>,
     ide: Option<mpsc::Receiver<()>>,
+    claude_hooks: Option<std::path::PathBuf>,
+    panel: Option<peer::ConnectionProof>,
+}
+
+pub(crate) struct AwaitLaunch {
+    id: rpc::RequestId,
+    attachment: Uuid,
+    operation: OperationId,
+    terminal: TerminalId,
+    status: std::path::PathBuf,
+    deadline_ms: Option<u64>,
+    panel: Option<peer::ConnectionProof>,
+    opencode: Option<Box<OpenCodeRecheck>>,
+}
+
+struct OpenCodeRecheck {
+    stopped: recovery::Stopped,
+    target: AgentReconnect,
+    command: Command,
+    options: Option<guild_session::server::client::ManagedOptions>,
+    service: Option<guild_terminal::terminal::opencode_service::Witness>,
+}
+
+impl AwaitLaunch {
+    pub(crate) fn ready(
+        &self,
+        until: Instant,
+        disconnected: impl Fn() -> bool,
+    ) -> Result<(), Failure> {
+        let now = Instant::now();
+        let until =
+            launch_budget(self.deadline_ms)?.map_or(until, |remaining| until.min(now + remaining));
+        let cancelled = || disconnected() || self.panel.as_ref().is_some_and(|current| !current());
+        wait_for_parked_launch(&self.status, until, &cancelled, || {
+            if let Some(proof) = &self.opencode {
+                let service = proof.stopped.inspect_opencode(
+                    &proof.target,
+                    &proof.command,
+                    proof.options.as_ref(),
+                    until,
+                    &cancelled,
+                )?;
+                if service != proof.service {
+                    return Err(recovery::UNPROVEN);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+fn wait_for_parked_launch(
+    status: &std::path::Path,
+    until: Instant,
+    cancelled: &dyn Fn() -> bool,
+    recheck: impl FnOnce() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    while Instant::now() < until && !cancelled() {
+        match std::fs::read(status).as_deref() {
+            Ok(b"ready") => {
+                recheck()?;
+                if cancelled() {
+                    return Err(PANEL_REVOKED);
+                }
+                if Instant::now() >= until {
+                    return Err(LAUNCH_EXPIRED);
+                }
+                return Ok(());
+            }
+            Ok(b"refused") => return Err(terminals::WRAPPER_REFUSED),
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    if cancelled() {
+        Err(PANEL_REVOKED)
+    } else {
+        Err(terminals::WRAPPER_REFUSED)
+    }
 }
 
 type StartupBoundary = guild_session::codex_transcript::SessionStartBoundary;
-type LaunchProof = Result<Option<StartupBoundary>, Failure>;
+type LaunchProof = Result<LaunchWitness, Failure>;
+
+#[derive(Default)]
+struct LaunchWitness {
+    boundary: Option<StartupBoundary>,
+    pi: Option<guild_terminal::terminal::pi_compatible::Prepared>,
+    claude: Option<terminals::ClaudeSettings>,
+    resume_saved_claude: bool,
+    opencode: Option<Box<OpenCodeRecheck>>,
+}
 
 impl PendingLaunch {
-    pub(crate) fn inspect(&self, until: Instant) -> LaunchProof {
+    pub(crate) fn inspect(&self, until: Instant, disconnected: impl Fn() -> bool) -> LaunchProof {
+        let cancelled = || disconnected() || self.panel.as_ref().is_some_and(|current| !current());
+        if cancelled() {
+            return Err(PANEL_REVOKED);
+        }
+        let now = Instant::now();
+        let until = launch_budget(self.open.deadline_ms())?.map_or(until, |remaining| {
+            now + remaining.min(until.saturating_duration_since(now))
+        });
         if let Some(ready) = &self.ide {
             let budget = until
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_secs(1));
             ready.recv_timeout(budget).map_err(|_| IDE_NOT_READY)?;
         }
+        let mut witness = LaunchWitness::default();
+        if let Some(hooks) = &self.claude_hooks {
+            let command = &self.open.command;
+            witness.claude = Some(terminals::ClaudeSettings::prepare(
+                &command.args,
+                &command.cwd,
+                hooks,
+            )?);
+        }
+        if self
+            .open
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Pi)
+        {
+            let command = &self.open.command;
+            let path = terminals::launch_path(command.path.as_deref())?;
+            witness.pi = guild_terminal::terminal::pi_compatible::Prepared::qualify(
+                &command.program,
+                &command.cwd,
+                &path,
+                until,
+            );
+            if self.open.previous.is_some() && witness.pi.is_none() {
+                return Err((
+                    rpc::ADMISSION_REFUSED,
+                    "stopped Pi continuation requires the qualified guarded runtime",
+                ));
+            }
+        }
+        if let Some(prefix) = self.open.wrapper_prefix() {
+            if prefix.len() > 8192 || prefix.contains('\0') {
+                return Err((rpc::ADMISSION_REFUSED, "invalid managed launch prefix"));
+            }
+            guild_terminal::terminal::launch_prefix::managed_program(prefix)
+                .map_err(|reason| (rpc::ADMISSION_REFUSED, reason))?;
+        }
         let Some(stopped) = &self.stopped else {
-            return Ok(None);
+            return Ok(witness);
         };
-        stopped.inspect(
-            self.open.previous.as_ref().expect("qualified source"),
-            &self.open.command,
-            self.open.prompt.is_some(),
-            until,
-        )
+        let retry_target;
+        let target = if let Some(retry) = self.open.retry_target() {
+            let agent = self.open.agent.as_ref().expect("qualified retry");
+            if !agent.resume {
+                witness.resume_saved_claude =
+                    stopped.inspect_fresh_retry(&self.open.command, agent, until)?;
+                return Ok(witness);
+            }
+            retry_target = AgentReconnect {
+                boot: retry.boot,
+                terminal: retry.terminal,
+                workspace: agent.workspace,
+                harness: agent.harness,
+                conversation: agent.conversation.clone().expect("qualified continuation"),
+            };
+            &retry_target
+        } else {
+            if !stopped.prefix.is_empty()
+                && self
+                    .open
+                    .options
+                    .as_ref()
+                    .map(|options| options.prefix.trim())
+                    != Some(stopped.prefix.as_str())
+            {
+                return Err((
+                    rpc::ADMISSION_REFUSED,
+                    "stopped launch cannot verify the required wrapper before replacing the saved screen",
+                ));
+            }
+            self.open.previous.as_ref().expect("qualified source")
+        };
+        if target.harness == guild_session::HarnessKind::OpenCode {
+            let service = stopped.inspect_opencode(
+                target,
+                &self.open.command,
+                self.open.options.as_ref(),
+                until,
+                &cancelled,
+            )?;
+            witness.opencode = Some(Box::new(OpenCodeRecheck {
+                stopped: stopped.clone(),
+                target: target.clone(),
+                command: self.open.command.clone(),
+                options: self.open.options.clone(),
+                service,
+            }));
+        } else {
+            witness.boundary = stopped.inspect(
+                target,
+                &self.open.command,
+                self.open.prompt.is_some(),
+                until,
+            )?;
+        }
+        Ok(witness)
     }
 }
 
@@ -447,12 +684,25 @@ struct LiveInput {
     target: AgentReconnect,
     epoch: u64,
     prompt: String,
+    #[serde(default)]
+    restored_pi: bool,
+    deadline_ms: Option<u64>,
+    fence: Option<Uuid>,
 }
 
 impl LiveInput {
-    fn intent(&self) -> Vec<u8> {
+    fn intent(&self, verb: &str) -> Vec<u8> {
         let fingerprint = guild_session::resume_handoff::fingerprint(&self.prompt).unwrap();
-        serde_json::to_vec(&("agent.submit", &self.target, self.epoch, fingerprint)).unwrap()
+        serde_json::to_vec(&(
+            verb,
+            &self.target,
+            self.epoch,
+            self.restored_pi,
+            self.deadline_ms,
+            self.fence,
+            fingerprint,
+        ))
+        .unwrap()
     }
 }
 
@@ -462,9 +712,31 @@ pub(crate) struct Live {
     owner: managed_input::LiveOwner,
 }
 
-impl Live {
-    pub(crate) fn inspect(&self, until: Instant) -> Result<StartupBoundary, Failure> {
-        self.owner.inspect(until)
+use guild_terminal::terminal::continuation::ForegroundReader;
+
+pub(crate) struct WrappedTask {
+    id: rpc::RequestId,
+    input: LiveInput,
+    owner: (u32, i32),
+}
+
+pub(crate) enum InputPreparation {
+    Continuation(Box<Live>),
+    Wrapped(Box<WrappedTask>),
+}
+
+impl InputPreparation {
+    pub(crate) fn inspect(self, until: Instant) -> Incoming {
+        match self {
+            Self::Continuation(live) => {
+                let proof = live.owner.inspect(until);
+                Incoming::LiveChecked(live, proof)
+            }
+            Self::Wrapped(task) => {
+                let proof = ForegroundReader::inspect(task.owner, task.input.target.harness, until);
+                Incoming::TaskChecked(task, proof)
+            }
+        }
     }
 }
 
@@ -476,8 +748,16 @@ struct PendingDelivery {
     expires: Instant,
     task: Option<(u64, u64)>,
     written: bool,
-    delivery: mpsc::Receiver<guild_terminal::terminal::emulator::InputDelivery>,
+    delivery: PendingInput,
     reply: mpsc::SyncSender<Reply>,
+}
+
+enum PendingInput {
+    Pty(mpsc::Receiver<guild_terminal::terminal::emulator::InputDelivery>),
+    Pi(
+        guild_terminal::terminal::pi_delivery::Target,
+        mpsc::Receiver<guild_terminal::terminal::pi_delivery::Outcome>,
+    ),
 }
 
 #[derive(Deserialize)]
@@ -610,7 +890,7 @@ impl Owner<'_> {
                 Capability::TerminalProxyV1,
             ];
             if self.hook_socket.is_some() {
-                capabilities.push(Capability::AgentRuntimeV1);
+                capabilities.extend([Capability::AgentRuntimeV1, Capability::AgentLaunchPolicyV1]);
             }
             let welcome = if request.method == "hello" {
                 match serde_json::from_value::<Hello>(request.params) {
@@ -649,6 +929,7 @@ impl Owner<'_> {
                             "agent.delivery",
                             "agent.receipt",
                             "agent.reconnect",
+                            "agent.retry-options",
                             "agent.status",
                             "agent.seen",
                             "agent.notified",
@@ -677,6 +958,7 @@ impl Owner<'_> {
                             "ide.poll",
                             "ide.answer",
                             "desktop.attach",
+                            "desktop.fence",
                             "desktop.detach",
                             "desktop.activation",
                             "desktop.epoch",
@@ -711,6 +993,9 @@ impl Owner<'_> {
                             welcome.capabilities.contains(&Capability::TerminalProxyV1);
                         peer.agent_runtime =
                             welcome.capabilities.contains(&Capability::AgentRuntimeV1);
+                        peer.agent_launch_policy = welcome
+                            .capabilities
+                            .contains(&Capability::AgentLaunchPolicyV1);
                         json!(welcome)
                     })
                     .map_err(|_| (rpc::HANDSHAKE_REFUSED, "incompatible session server hello")),
@@ -788,7 +1073,7 @@ impl Owner<'_> {
                 return self.send_task(peer, id, params, method == "agent.sent", expires);
             }
             "agent.submit" | "agent.delivery" if peer.agent_runtime => {
-                return self.live(peer, id, params, method == "agent.delivery");
+                return self.live(peer, id, params, method == "agent.delivery", expires);
             }
             "terminal.resize" => return Decision::Reply(self.resize(peer, id, params), false),
             "terminal.close" => {
@@ -798,6 +1083,7 @@ impl Owner<'_> {
             _ => {}
         }
         let result = match method {
+            "desktop.fence" => self.register_panel_fence(peer, params),
             "overlay.version" => (|| {
                 let proof: AttachmentProof = parse(params)?;
                 self.qualified(peer, proof.attachment)?;
@@ -842,6 +1128,19 @@ impl Owner<'_> {
             "terminal.paste.part" if peer.paste_parts => self.paste_part(peer, params),
             "terminal.ack" => self.acknowledge(peer, params),
             "terminal.effects" => self.effects(peer, params),
+            "agent.retry-options" if peer.agent_launch_policy => (|| {
+                #[derive(Deserialize)]
+                struct Request {
+                    attachment: Uuid,
+                    target: guild_session::server::client::RetryTarget,
+                }
+                let Request { attachment, target } = parse(params)?;
+                self.qualified(peer, attachment)?;
+                if self.endpoint.boot != target.boot {
+                    return Err(recovery::UNPROVEN);
+                }
+                Ok(json!(self.terminals.retry_options(target.terminal)?))
+            })(),
             "agent.reconnect" if peer.agent_runtime => (|| {
                 let ReconnectAgent { attachment, target } = parse(params)?;
                 self.qualified(peer, attachment)?;
@@ -951,18 +1250,13 @@ impl Owner<'_> {
         let prepare = (|| {
             let input: LiveInput = parse(params)?;
             let attachment = self.qualified(peer, input.attachment)?;
-            if input.target.boot != self.endpoint.boot
+            if input.restored_pi
+                || input.target.boot != self.endpoint.boot
                 || guild_session::resume_handoff::validate("send", &input.prompt).is_err()
             {
                 return Err(managed_input::NOT_READY);
             }
-            let intent = serde_json::to_vec(&(
-                "agent.send",
-                &input.target,
-                input.epoch,
-                guild_session::resume_handoff::fingerprint(&input.prompt).unwrap(),
-            ))
-            .unwrap();
+            let intent = input.intent("agent.send");
             let receipt =
                 self.receipts
                     .lookup(attachment.writer, input.operation, &intent, Instant::now());
@@ -972,18 +1266,56 @@ impl Owner<'_> {
             if self.overlays.covers(input.target.terminal.session) {
                 return Err(overlays::COVERED);
             }
-            let grant = std::sync::Arc::new(
-                guild_session::transport::WriteGrant::new()
-                    .map_err(|_| managed_input::NOT_READY)?,
-            );
-            if !peer.register_grant(&grant) {
+            if input.target.harness == guild_session::HarnessKind::Pi {
+                return Ok(self.admit_pi(peer, id.clone(), input, true, expires));
+            }
+            if let Ok(entry) = self.terminals.get(input.target.terminal)
+                && let Some(owner) = entry.wrapped_reader(&input.target, input.epoch)
+            {
+                return Ok(Decision::PrepareInput(InputPreparation::Wrapped(Box::new(
+                    WrappedTask {
+                        id: id.clone(),
+                        input,
+                        owner,
+                    },
+                ))));
+            }
+            Ok(self.admit_task(peer, id.clone(), input, None, expires))
+        })();
+        prepare.unwrap_or_else(|error| Decision::Reply(answer(id, Err(error)), false))
+    }
+
+    fn finish_task(
+        &mut self,
+        peer: &Peer,
+        task: WrappedTask,
+        reader: Option<ForegroundReader>,
+        expires: Instant,
+    ) -> Decision {
+        self.admit_task(peer, task.id, task.input, reader, expires)
+    }
+
+    fn admit_task(
+        &mut self,
+        peer: &Peer,
+        id: rpc::RequestId,
+        input: LiveInput,
+        reader: Option<ForegroundReader>,
+        expires: Instant,
+    ) -> Decision {
+        let admit = (|| {
+            let attachment = self.qualified(peer, input.attachment)?;
+            if self.stopping.is_some() {
                 return Err(managed_input::NOT_READY);
+            }
+            if self.overlays.covers(input.target.terminal.session) {
+                return Err(overlays::COVERED);
             }
             let admission = self.receipts.admit_from(
                 Pool::Input,
                 attachment.writer,
                 input.operation,
-                &intent,
+                &input.intent("agent.send"),
                 1024,
                 Instant::now(),
             );
@@ -991,10 +1323,19 @@ impl Owner<'_> {
                 return Ok(Decision::Reply(recorded(id.clone(), admission), false));
             }
             let terminal = input.target.terminal;
-            match self.terminals.get(terminal).and_then(|entry| {
-                entry.write_task(&input.target, &input.prompt, input.epoch, grant.clone())
-            }) {
-                Ok((delivery, starts)) => {
+            let delivery = (|| {
+                let grant = self.panel_write_grant(peer, &input)?;
+                let (delivery, starts) = self.terminals.get(terminal)?.write_task(
+                    &input.target,
+                    &input.prompt,
+                    input.epoch,
+                    grant.clone(),
+                    reader,
+                )?;
+                Ok((delivery, starts, grant))
+            })();
+            match delivery {
+                Ok((delivery, starts, grant)) => {
                     let (reply, wait) = mpsc::sync_channel(1);
                     self.terminals.revision += 1;
                     self.managed.push(PendingDelivery {
@@ -1003,7 +1344,7 @@ impl Owner<'_> {
                         terminal,
                         grant,
                         expires,
-                        delivery,
+                        delivery: PendingInput::Pty(delivery),
                         reply,
                         task: Some((starts, input.epoch)),
                         written: false,
@@ -1016,7 +1357,154 @@ impl Owner<'_> {
                 )),
             }
         })();
-        prepare.unwrap_or_else(|error| Decision::Reply(answer(id, Err(error)), false))
+        admit.unwrap_or_else(|error| Decision::Reply(answer(id, Err(error)), false))
+    }
+
+    fn panel_write_grant(
+        &mut self,
+        peer: &Peer,
+        input: &LiveInput,
+    ) -> Result<std::sync::Arc<guild_session::transport::WriteGrant>, Failure> {
+        let panel = self.take_panel_fence(input.fence, input.attachment, input.target.terminal)?;
+        let deadline =
+            launch_budget(input.deadline_ms)?.map(|remaining| Instant::now() + remaining);
+        let grant =
+            guild_session::transport::WriteGrant::new().map_err(|_| managed_input::NOT_READY)?;
+        let grant = std::sync::Arc::new(grant.qualified(std::sync::Arc::new(move || {
+            deadline.is_none_or(|until| Instant::now() < until)
+                && panel.as_ref().is_none_or(|current| current())
+        })));
+        peer.register_grant(&grant)
+            .then_some(grant)
+            .ok_or(managed_input::NOT_READY)
+    }
+
+    fn admit_pi(
+        &mut self,
+        peer: &Peer,
+        id: rpc::RequestId,
+        input: LiveInput,
+        ordinary: bool,
+        expires: Instant,
+    ) -> Decision {
+        use guild_terminal::terminal::pi_delivery;
+
+        let admit = (|| {
+            let attachment = self.qualified(peer, input.attachment)?;
+            let native_deadline = if let Some(millis) = input.deadline_ms {
+                use std::time::{SystemTime, UNIX_EPOCH};
+                let now = Instant::now();
+                let wall = UNIX_EPOCH
+                    .checked_add(Duration::from_millis(millis))
+                    .ok_or(managed_input::NOT_READY)?;
+                let remaining = wall
+                    .duration_since(SystemTime::now())
+                    .map_err(|_| managed_input::NOT_READY)?;
+                now + remaining.min(expires.saturating_duration_since(now))
+            } else {
+                expires
+            }
+            .min(expires - Duration::from_millis(100));
+            if self.stopping.is_some() || Instant::now() >= native_deadline {
+                return Err(managed_input::NOT_READY);
+            }
+            let terminal = input.target.terminal;
+            if self.overlays.covers(terminal.session) {
+                return Err(overlays::COVERED);
+            }
+            let grant = std::sync::Arc::new(
+                guild_session::transport::WriteGrant::new()
+                    .map_err(|_| managed_input::NOT_READY)?,
+            );
+            if !peer.register_grant(&grant) {
+                return Err(managed_input::NOT_READY);
+            }
+            let connected = peer
+                .input_connection()
+                .map_err(|_| managed_input::NOT_READY)?;
+            let method = if ordinary {
+                "agent.send"
+            } else {
+                "agent.submit"
+            };
+            let admission = self.receipts.admit_from(
+                Pool::Input,
+                attachment.writer,
+                input.operation,
+                &input.intent(method),
+                1024,
+                Instant::now(),
+            );
+            if !matches!(admission, Ok(Admission::New)) {
+                return Ok(Decision::Reply(recorded(id.clone(), admission), false));
+            }
+            let panel = match self.take_panel_fence(input.fence, attachment.id, terminal) {
+                Ok(panel) => panel,
+                Err(error) => {
+                    return Ok(Decision::Reply(
+                        self.finish_mutation(id.clone(), input.operation, Err(error)),
+                        false,
+                    ));
+                }
+            };
+            let destination = match self.terminals.get(terminal).and_then(|entry| {
+                entry.reserve_pi_input(
+                    &input.target,
+                    input.epoch,
+                    ordinary,
+                    input.restored_pi,
+                    grant.clone(),
+                )
+            }) {
+                Ok(destination) => destination,
+                Err(error) => {
+                    return Ok(Decision::Reply(
+                        self.finish_mutation(id.clone(), input.operation, Err(error)),
+                        false,
+                    ));
+                }
+            };
+            let (reply, wait) = mpsc::sync_channel(1);
+            let (outcome_tx, delivery) = mpsc::channel();
+            self.terminals.revision += 1;
+            self.managed.push(PendingDelivery {
+                id: id.clone(),
+                operation: input.operation,
+                terminal,
+                grant: grant.clone(),
+                expires,
+                task: None,
+                written: false,
+                delivery: PendingInput::Pi(destination.target.clone(), delivery),
+                reply,
+            });
+            Ok(Decision::DeliverPi(
+                Box::new(move || {
+                    let outcome = pi_delivery::submit_qualified(
+                        &destination.target,
+                        &input.operation.nonce().to_string(),
+                        &input.prompt,
+                        destination
+                            .restored_leaf
+                            .as_ref()
+                            .map(|leaf| leaf.as_deref()),
+                        native_deadline,
+                        pi_delivery::Guard {
+                            grant: &grant,
+                            pid: destination.pid,
+                            current: &|| {
+                                connected()
+                                    && panel.as_ref().is_none_or(|current| current())
+                                    && destination.current()
+                            },
+                        },
+                    );
+                    let _ = outcome_tx.send(outcome);
+                }),
+                wait,
+            ))
+        })();
+        admit.unwrap_or_else(|error| Decision::Reply(answer(id, Err(error)), false))
     }
 
     fn live(
@@ -1025,6 +1513,7 @@ impl Owner<'_> {
         id: rpc::RequestId,
         params: Value,
         receipt_only: bool,
+        expires: Instant,
     ) -> Decision {
         let reply = |id, result| Decision::Reply(answer(id, result), false);
         let input: LiveInput = match parse(params) {
@@ -1038,17 +1527,22 @@ impl Owner<'_> {
         if guild_session::resume_handoff::validate("live", &input.prompt).is_err() {
             return reply(id, Err((-32602, "invalid managed input")));
         }
-        if input.target.boot != self.endpoint.boot {
+        if input.target.boot != self.endpoint.boot
+            || input.restored_pi && input.target.harness != guild_session::HarnessKind::Pi
+        {
             return reply(id, Err(managed_input::NOT_READY));
         }
         let receipt = self.receipts.inspect(
             attachment.writer,
             input.operation,
-            &input.intent(),
+            &input.intent("agent.submit"),
             Instant::now(),
         );
         if receipt_only || !matches!(receipt, Err(ReceiptError::UnknownOutcome)) {
             return Decision::Reply(recorded(id, receipt), false);
+        }
+        if input.target.harness == guild_session::HarnessKind::Pi {
+            return self.admit_pi(peer, id, input, false, expires);
         }
         match self
             .terminals
@@ -1058,7 +1552,11 @@ impl Owner<'_> {
             Ok(_) if self.overlays.covers(input.target.terminal.session) => {
                 reply(id, Err(overlays::COVERED))
             }
-            Ok(owner) => Decision::PrepareLive(Box::new(Live { id, input, owner })),
+            Ok(owner) => Decision::PrepareInput(InputPreparation::Continuation(Box::new(Live {
+                id,
+                input,
+                owner,
+            }))),
             Err(error) => reply(id, Err(error)),
         }
     }
@@ -1087,16 +1585,9 @@ impl Owner<'_> {
             if entry.live_owner(&input.target, input.epoch)? != owner {
                 return Err(managed_input::NOT_READY);
             }
-            let grant = std::sync::Arc::new(
-                guild_session::transport::WriteGrant::new()
-                    .map_err(|_| managed_input::NOT_READY)?,
-            );
-            if !peer.register_grant(&grant) {
-                return Err(managed_input::NOT_READY);
-            }
-            Ok((attachment, grant))
+            Ok(attachment)
         })();
-        let (attachment, grant) = match prepared {
+        let attachment = match prepared {
             Ok(value) => value,
             Err(error) => return Decision::Reply(answer(id, Err(error)), false),
         };
@@ -1104,18 +1595,26 @@ impl Owner<'_> {
             Pool::Input,
             attachment.writer,
             input.operation,
-            &input.intent(),
+            &input.intent("agent.submit"),
             1024,
             Instant::now(),
         );
         if !matches!(admission, Ok(Admission::New)) {
             return Decision::Reply(recorded(id, admission), false);
         }
-        let delivery = self.terminals.get(input.target.terminal).and_then(|entry| {
-            entry.write_managed(&input.prompt, input.epoch, &owner, boundary, grant.clone())
-        });
+        let delivery = (|| {
+            let grant = self.panel_write_grant(peer, &input)?;
+            let delivery = self.terminals.get(input.target.terminal)?.write_managed(
+                &input.prompt,
+                input.epoch,
+                &owner,
+                boundary,
+                grant.clone(),
+            )?;
+            Ok((delivery, grant))
+        })();
         match delivery {
-            Ok(delivery) => {
+            Ok((delivery, grant)) => {
                 let (reply, wait) = mpsc::sync_channel(1);
                 self.terminals.revision += 1;
                 self.managed.push(PendingDelivery {
@@ -1126,7 +1625,7 @@ impl Owner<'_> {
                     terminal: input.target.terminal,
                     grant,
                     expires,
-                    delivery,
+                    delivery: PendingInput::Pty(delivery),
                     reply,
                 });
                 Decision::WaitReceipt(wait)
@@ -1142,10 +1641,43 @@ impl Owner<'_> {
         let mut index = 0;
         while index < self.managed.len() {
             let pending = &mut self.managed[index];
+            let delivery = match &pending.delivery {
+                PendingInput::Pty(delivery) => delivery,
+                PendingInput::Pi(target, delivery) => {
+                    use guild_terminal::terminal::pi_delivery::Outcome;
+                    let outcome = match delivery.try_recv() {
+                        Ok(outcome) => outcome,
+                        Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.expires => {
+                            index += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            pending.grant.revoke();
+                            delivery
+                                .try_recv()
+                                .unwrap_or(Outcome::Uncertain { admitted: false })
+                        }
+                    };
+                    if self
+                        .terminals
+                        .get(pending.terminal)
+                        .is_ok_and(|terminal| terminal.settle_pi_input(target, outcome))
+                    {
+                        self.terminals.board.report(pending.terminal.session, None);
+                        self.terminals.agent_revision += 1;
+                    }
+                    let pending = self.managed.swap_remove(index);
+                    self.terminals.revision += 1;
+                    let result = Ok(json!({"delivery":"pi", "outcome":outcome}));
+                    let reply = self.finish_mutation(pending.id, pending.operation, result);
+                    let _ = pending.reply.try_send(reply);
+                    continue;
+                }
+            };
             let mut outcome = if pending.written {
                 InputDelivery::Written
             } else {
-                match pending.delivery.try_recv() {
+                match delivery.try_recv() {
                     Ok(outcome) => outcome,
                     Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.expires => {
                         index += 1;
@@ -1153,10 +1685,7 @@ impl Owner<'_> {
                     }
                     Err(_) => {
                         pending.grant.revoke();
-                        pending
-                            .delivery
-                            .try_recv()
-                            .unwrap_or(InputDelivery::Uncertain)
+                        delivery.try_recv().unwrap_or(InputDelivery::Uncertain)
                     }
                 }
             };
@@ -1381,6 +1910,58 @@ impl Owner<'_> {
             seen.completion,
             notified
         )?))
+    }
+
+    fn register_panel_fence(&mut self, peer: &Peer, params: Value) -> Result<Value, Failure> {
+        let target: Target = parse(params)?;
+        let owner = self
+            .interactive
+            .filter(|owner| {
+                owner.id == target.attachment
+                    && owner.peer != peer.id
+                    && self
+                        .state
+                        .qualifies_desktop(peer.pid, owner.writer)
+                        .unwrap_or(false)
+            })
+            .ok_or(PANEL_REVOKED)?;
+        if !peer.connected()
+            || self
+                .panel_fence
+                .as_ref()
+                .is_some_and(|fence| fence.attachment == owner.id && (fence.connected)())
+        {
+            return Err(PANEL_REVOKED);
+        }
+        let id = Uuid::new_v4();
+        self.panel_fence = Some(PanelFence {
+            id,
+            attachment: owner.id,
+            terminal: target.terminal,
+            connected: peer.input_connection().map_err(|_| PANEL_REVOKED)?,
+        });
+        peer.mark_attached();
+        Ok(json!({"fence": id}))
+    }
+
+    fn take_panel_fence(
+        &mut self,
+        id: Option<Uuid>,
+        attachment: Uuid,
+        terminal: TerminalId,
+    ) -> Result<Option<peer::ConnectionProof>, Failure> {
+        let Some(id) = id else { return Ok(None) };
+        let matches = self.panel_fence.as_ref().is_some_and(|fence| {
+            fence.id == id && fence.attachment == attachment && fence.terminal == terminal
+        });
+        if !matches {
+            return Err(PANEL_REVOKED);
+        }
+        let connected = self.panel_fence.take().expect("matched fence").connected;
+        if !connected() {
+            return Err(PANEL_REVOKED);
+        }
+        Ok(Some(connected))
     }
 
     fn qualified(&self, peer: &Peer, id: Uuid) -> Result<Attachment, Failure> {
@@ -1713,6 +2294,22 @@ impl Owner<'_> {
         if managed != open.agent.is_some() || !managed && open.command.path.is_some() {
             return reply(id, Err((-32602, "invalid managed launch parameters")));
         }
+        if open.options.is_some() && !(managed && peer.agent_launch_policy) {
+            return reply(
+                id,
+                Err((
+                    rpc::ADMISSION_REFUSED,
+                    "managed launch policy was not negotiated",
+                )),
+            );
+        }
+        let claude_hooks = open
+            .options
+            .as_ref()
+            .is_some_and(|options| options.claude_hooks);
+        if claude_hooks && !open.uses_ide() {
+            return reply(id, Err((-32602, "invalid managed Claude settings")));
+        }
         if let Some(agent) = &open.agent {
             if !peer.agent_runtime {
                 return reply(
@@ -1751,7 +2348,10 @@ impl Owner<'_> {
                 use guild_session::HarnessKind;
                 !open.agent.as_ref().is_some_and(|agent| {
                     if agent.resume {
-                        matches!(agent.harness, HarnessKind::Claude | HarnessKind::Codex)
+                        matches!(
+                            agent.harness,
+                            HarnessKind::Claude | HarnessKind::Codex | HarnessKind::OpenCode
+                        )
                     } else {
                         open.record.is_some_and(|r| r.task) && peer.commands
                     }
@@ -1788,6 +2388,7 @@ impl Owner<'_> {
                 &open.agent,
                 &open.previous,
                 open.record,
+                &open.options,
                 fingerprint,
             ))
             .unwrap()
@@ -1798,6 +2399,7 @@ impl Owner<'_> {
                 &open.agent,
                 &open.previous,
                 open.record,
+                &open.options,
             ))
             .unwrap()
         };
@@ -1815,13 +2417,6 @@ impl Owner<'_> {
                 false,
             );
         }
-        let needs_proof = open
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.resume && agent.harness != guild_session::HarnessKind::Pi);
-        if !needs_proof && open.previous.is_some() {
-            return reply(id, Err((-32602, "unexpected stopped agent source")));
-        }
         let admission = self.receipts.admit_from(
             Pool::Ordinary,
             attachment.writer,
@@ -1833,52 +2428,105 @@ impl Owner<'_> {
         if !matches!(admission, Ok(Admission::New)) {
             return Decision::Reply(recorded(id, admission), false);
         }
-        let stopped = if needs_proof {
-            let agent = open.agent.as_ref().unwrap();
-            let source = open
+        let panel = match open.options.as_ref().and_then(|options| options.fence) {
+            Some(fence) => match open
                 .previous
                 .as_ref()
-                .ok_or(recovery::UNPROVEN)
+                .ok_or(PANEL_REVOKED)
                 .and_then(|target| {
-                    if target.boot != self.endpoint.boot
-                        || Some(target.terminal.session) != open.command.session
-                        || target.workspace != agent.workspace
-                        || target.harness != agent.harness
-                        || Some(target.conversation.as_str()) != agent.conversation.as_deref()
-                    {
-                        return Err(recovery::UNPROVEN);
-                    }
-                    self.terminals.stopped(target)
-                });
-            match source {
-                Ok(stopped) => Some(stopped),
+                    self.take_panel_fence(Some(fence), attachment.id, target.terminal)
+                }) {
+                Ok(panel) => panel,
                 Err(error) => {
                     return Decision::Reply(
                         self.finish_mutation(id, open.operation, Err(error)),
                         false,
                     );
                 }
+            },
+            None => None,
+        };
+        let stopped = match self.launch_source(&open) {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                return Decision::Reply(
+                    self.finish_mutation(id, open.operation, Err(error)),
+                    false,
+                );
             }
-        } else {
-            None
         };
         let ide = self
             .ide
             .as_mut()
             .filter(|_| open.uses_ide())
             .and_then(|adapter| adapter.wait_for(open.attachment));
-        if stopped.is_some() || ide.is_some() {
+        if stopped.is_some()
+            || ide.is_some()
+            || claude_hooks
+            || open.wrapper_prefix().is_some()
+            || open
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Pi)
+        {
             self.prepare(&open, &id);
             return Decision::PrepareLaunch(Box::new(PendingLaunch {
                 id,
                 open,
                 stopped,
                 ide,
+                panel,
+                claude_hooks: claude_hooks.then(|| {
+                    self.state
+                        .path()
+                        .join("server-agent-hooks/claude-settings.json")
+                }),
             }));
         }
         let operation = open.operation;
-        let result = self.launch(open, None, None);
+        let result = self
+            .launch(open, None, LaunchWitness::default(), None)
+            .map(|terminal| json!({"terminal": terminal}));
         Decision::Reply(self.finish_mutation(id, operation, result), false)
+    }
+
+    fn launch_source(&mut self, open: &Open) -> Result<Option<recovery::Stopped>, Failure> {
+        if let Some(retry) = open.retry_target() {
+            let agent = open.agent.as_ref().ok_or(recovery::UNPROVEN)?;
+            if retry.boot != self.endpoint.boot
+                || Some(retry.terminal.session) != open.command.session
+                || open.previous.is_some()
+                || open.prompt.is_some()
+                || agent.harness == guild_session::HarnessKind::Pi
+            {
+                return Err(recovery::UNPROVEN);
+            }
+            let options = open.options.as_ref().expect("retry has managed options");
+            return self
+                .terminals
+                .failed_retry(retry.terminal, agent, options)
+                .map(Some);
+        }
+        let Some(agent) = open.agent.as_ref().filter(|agent| {
+            agent.resume
+                && (agent.harness != guild_session::HarnessKind::Pi || open.previous.is_some())
+        }) else {
+            return if open.previous.is_none() {
+                Ok(None)
+            } else {
+                Err((-32602, "unexpected stopped agent source"))
+            };
+        };
+        let target = open.previous.as_ref().ok_or(recovery::UNPROVEN)?;
+        if target.boot != self.endpoint.boot
+            || Some(target.terminal.session) != open.command.session
+            || target.workspace != agent.workspace
+            || target.harness != agent.harness
+            || Some(target.conversation.as_str()) != agent.conversation.as_deref()
+        {
+            return Err(recovery::UNPROVEN);
+        }
+        self.terminals.stopped(target).map(Some)
     }
 
     fn finish_launch(
@@ -1886,21 +2534,94 @@ impl Owner<'_> {
         peer: &Peer,
         launch: PendingLaunch,
         inspected: LaunchProof,
-    ) -> Reply {
+    ) -> Decision {
         let PendingLaunch {
-            id, open, stopped, ..
+            id,
+            open,
+            stopped,
+            panel,
+            ..
         } = launch;
         let operation = open.operation;
+        let attachment = open.attachment;
+        let deadline_ms = open.deadline_ms();
+        if !self.preparing(operation) {
+            return Decision::Reply(answer(id, Err(recovery::UNPROVEN)), false);
+        }
+        let mut opencode = None;
+        let result = inspected.and_then(|mut witness| {
+            self.qualified(peer, attachment)?;
+            if self.stopping.is_some() || !peer.connected() {
+                return Err(recovery::UNPROVEN);
+            }
+            if panel.as_ref().is_some_and(|current| !current()) {
+                return Err(PANEL_REVOKED);
+            }
+            opencode = witness.opencode.take();
+            self.launch(open, stopped.as_ref(), witness, panel.as_deref())
+        });
+        if let Ok(terminal) = result
+            && let Some(status) = self.terminals.staged_status(terminal)
+        {
+            return Decision::AwaitLaunch(AwaitLaunch {
+                id,
+                attachment,
+                operation,
+                terminal,
+                status,
+                deadline_ms,
+                panel,
+                opencode,
+            });
+        }
+        self.finish_preparation(operation);
+        Decision::Reply(
+            self.finish_mutation(
+                id,
+                operation,
+                result.map(|terminal| json!({"terminal": terminal})),
+            ),
+            false,
+        )
+    }
+
+    fn finish_staged_launch(
+        &mut self,
+        peer: &Peer,
+        launch: AwaitLaunch,
+        ready: Result<(), Failure>,
+    ) -> Reply {
+        let AwaitLaunch {
+            id,
+            attachment,
+            operation,
+            terminal,
+            deadline_ms,
+            panel,
+            ..
+        } = launch;
         if !self.finish_preparation(operation) {
             return answer(id, Err(recovery::UNPROVEN));
         }
-        let result = inspected.and_then(|boundary| {
-            self.qualified(peer, open.attachment)?;
-            if self.stopping.is_some() {
-                return Err(recovery::UNPROVEN);
+        let result = self.qualified(peer, attachment).and_then(|_| {
+            launch_budget(deadline_ms)?;
+            ready?;
+            if !peer.connected() || self.stopping.is_some() {
+                return Err(terminals::WRAPPER_REFUSED);
             }
-            self.launch(open, stopped.as_ref(), boundary)
+            let connection = peer.input_connection().map_err(|_| PANEL_REVOKED)?;
+            self.terminals.admit_staged(terminal, || {
+                if !connection() || panel.as_ref().is_some_and(|current| !current()) {
+                    return Err(PANEL_REVOKED);
+                }
+                launch_budget(deadline_ms)?;
+                Ok(())
+            })?;
+            Ok(json!({"terminal": terminal}))
         });
+        if result.is_err() {
+            self.terminals.cancel_staged();
+        }
         self.finish_mutation(id, operation, result)
     }
 
@@ -1908,8 +2629,56 @@ impl Owner<'_> {
         &mut self,
         mut open: Open,
         stopped: Option<&recovery::Stopped>,
-        boundary: Option<StartupBoundary>,
-    ) -> Result<Value, Failure> {
+        witness: LaunchWitness,
+        panel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<TerminalId, Failure> {
+        let LaunchWitness {
+            boundary,
+            pi,
+            claude,
+            resume_saved_claude,
+            ..
+        } = witness;
+        let replacement = if let Some(stopped) = stopped {
+            if self.launch_source(&open)?.as_ref() != Some(stopped) {
+                return Err(recovery::UNPROVEN);
+            }
+            let terminal = open
+                .retry_target()
+                .map(|target| target.terminal)
+                .or_else(|| open.previous.as_ref().map(|target| target.terminal))
+                .expect("qualified predecessor");
+            Some((terminal, stopped))
+        } else {
+            None
+        };
+        if resume_saved_claude {
+            let agent = open.agent.as_mut().expect("qualified Claude retry");
+            let conversation = agent
+                .conversation
+                .as_deref()
+                .expect("qualified conversation");
+            let args = &mut open.command.args;
+            let mut session = None;
+            for (i, arg) in args.iter().enumerate().take_while(|(_, arg)| *arg != "--") {
+                let flag = arg.split('=').next().unwrap_or(arg);
+                match flag {
+                    "--session-id"
+                        if arg == flag
+                            && session.is_none()
+                            && args.get(i + 1).is_some_and(|id| id == conversation) =>
+                    {
+                        session = Some(i)
+                    }
+                    "--session-id" | "--resume" | "-r" | "--continue" | "-c" => {
+                        return Err(recovery::UNPROVEN);
+                    }
+                    _ => {}
+                }
+            }
+            args[session.ok_or(recovery::UNPROVEN)?] = "--resume".into();
+            agent.resume = true;
+        }
         if let Some(agent) = &open.agent
             && agent.harness != guild_session::HarnessKind::Pi
             && let Some(prompt) = open.prompt.take()
@@ -1932,6 +2701,10 @@ impl Owner<'_> {
         } else {
             None
         };
+        launch_budget(open.deadline_ms())?;
+        if panel.is_some_and(|current| !current()) {
+            return Err(PANEL_REVOKED);
+        }
         let terminal = self.terminals.open(
             open.command,
             open.agent,
@@ -1939,18 +2712,19 @@ impl Owner<'_> {
                 endpoint: &self.endpoint,
                 record: open.record,
                 pi_prompt: open.prompt.as_deref(),
+                pi_adapter: pi,
+                claude_settings: claude,
                 hook_socket: self.hook_socket.as_deref(),
                 state: self.state.path(),
                 ide_port,
+                options: open.options.as_ref(),
             },
-            open.previous.as_ref().zip(stopped),
+            replacement,
         )?;
-        if let Some(boundary) = boundary
-            && let Some(agent) = self.terminals.get(terminal)?.agent.as_mut()
-        {
-            agent.codex_startup = Some(boundary);
+        if let Some(boundary) = boundary {
+            self.terminals.set_startup_boundary(terminal, boundary)?;
         }
-        Ok(json!({"terminal": terminal}))
+        Ok(terminal)
     }
 
     fn mutate(

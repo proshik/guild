@@ -145,10 +145,16 @@ pub struct AgentInput {
 pub enum AgentDelivery {
     Written,
     Uncertain,
+    Pi {
+        outcome: crate::resume_handoff::PiDelivery,
+    },
 }
 
 pub struct AgentSubmission {
     ordinary: bool,
+    restored_pi: bool,
+    deadline_ms: Option<u64>,
+    fence: Option<Uuid>,
     target: AgentReconnect,
     operation: OperationId,
     epoch: u64,
@@ -183,9 +189,54 @@ pub struct AgentReceipt {
     agent: ManagedAgent,
     previous: Option<AgentReconnect>,
     prompt: Option<String>,
+    options: Option<ManagedOptions>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedOptions {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_hooks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arguments: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_inline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryTarget>,
+}
+
+pub fn agent_deadline_ms(deadline: Instant) -> Result<u64, Error> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or(Error::AgentRuntimeChanged)?;
+    let wall = SystemTime::now()
+        .checked_add(remaining)
+        .ok_or(Error::AgentRuntimeChanged)?;
+    u64::try_from(
+        wall.duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::AgentRuntimeChanged)?
+            .as_millis(),
+    )
+    .map_err(|_| Error::AgentRuntimeChanged)
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryTarget {
+    pub boot: Uuid,
+    pub terminal: TerminalId,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
     pub name: String,
@@ -204,7 +255,7 @@ pub struct Command {
     pub proxy: Option<TerminalProxy>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalProxy {
     address: String,
@@ -354,6 +405,10 @@ pub struct Entry {
     pub agent: Option<ManagedAgent>,
     #[serde(default)]
     pub agent_bound: bool,
+    #[serde(default)]
+    pub agent_exit_code: Option<u32>,
+    #[serde(default)]
+    pub agent_network_failure: bool,
     pub terminal: TerminalId,
     pub name: String,
     pub running: bool,
@@ -384,6 +439,8 @@ pub enum Error {
     PasteUnsupported,
     #[error("this session server does not support the configured terminal proxy")]
     ProxyUnsupported,
+    #[error("this session server does not support the configured managed launch policy")]
+    AgentLaunchPolicyUnsupported,
     #[error("this session server does not support managed runtime admission")]
     AgentOpenUnsupported,
     #[error("this session server does not support managed runtime reconnection")]
@@ -406,6 +463,7 @@ impl Error {
                 | Self::PasteUnsupported
                 | Self::ProxyUnsupported
                 | Self::AgentOpenUnsupported
+                | Self::AgentLaunchPolicyUnsupported
                 | Self::AgentReconnectUnsupported
                 | Self::JobsUnsupported
                 | Self::OverlaysUnsupported
@@ -438,6 +496,7 @@ pub struct Client {
     lifecycle: bool,
     commands: bool,
     agent_open: bool,
+    agent_launch_policy: bool,
     agent_startup: bool,
     overlays: bool,
     jobs: bool,
@@ -509,6 +568,7 @@ impl Client {
                     Capability::TerminalPastePartsV1,
                     Capability::TerminalProxyV1,
                     Capability::AgentRuntimeV1,
+                    Capability::AgentLaunchPolicyV1,
                     Capability::CommandV1,
                     Capability::LifecycleV1,
                 ],
@@ -571,6 +631,9 @@ impl Client {
                 && ["desktop.command", "desktop.settle"]
                     .iter()
                     .all(|method| welcome.methods.iter().any(|m| m == method)),
+            agent_launch_policy: welcome
+                .capabilities
+                .contains(&Capability::AgentLaunchPolicyV1),
             agent_open: welcome.capabilities.contains(&Capability::AgentRuntimeV1)
                 && ["agent.open", "agent.receipt"]
                     .iter()
@@ -869,6 +932,9 @@ impl Client {
         Ok(list)
     }
 
+    pub fn supports_agent_launch_policy(&self) -> bool {
+        self.agent_launch_policy
+    }
     pub fn launch_commands(&self, prompted: bool) -> bool {
         self.commands && self.agent_open && (!prompted || self.agent_startup)
     }
@@ -1066,6 +1132,21 @@ impl Client {
         Ok(opened.terminal)
     }
 
+    /// Launch arguments belong to the qualified writer, never the public inventory.
+    pub fn retry_options(&mut self, target: RetryTarget) -> Result<ManagedOptions, Error> {
+        if !self.agent_launch_policy {
+            return Err(Error::AgentLaunchPolicyUnsupported);
+        }
+        if target.boot != self.endpoint.boot {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        self.wire.call(
+            "agent.retry-options",
+            json!({"attachment":self.attached.attachment, "target":target}),
+            None,
+        )
+    }
+
     pub fn launch_record(
         &mut self,
         command: Command,
@@ -1073,6 +1154,7 @@ impl Client {
         record: Record,
         previous: Option<AgentReconnect>,
         prompt: Option<String>,
+        options: Option<ManagedOptions>,
     ) -> Result<AgentOpen, Error> {
         if previous
             .as_ref()
@@ -1086,6 +1168,7 @@ impl Client {
             previous,
             prompt,
             self.commands.then_some(record),
+            options,
         )
     }
 
@@ -1094,7 +1177,7 @@ impl Client {
         command: Command,
         agent: ManagedAgent,
     ) -> Result<AgentOpen, Error> {
-        self.open_managed_agent(command, agent, None, None, None)
+        self.open_managed_agent(command, agent, None, None, None, None)
     }
 
     pub fn resume_agent(
@@ -1106,7 +1189,7 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous), None, None)
+        self.open_managed_agent(command, agent, Some(previous), None, None, None)
     }
 
     pub fn resume_agent_with_prompt(
@@ -1119,7 +1202,7 @@ impl Client {
         if previous.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.open_managed_agent(command, agent, Some(previous), Some(prompt), None)
+        self.open_managed_agent(command, agent, Some(previous), Some(prompt), None, None)
     }
 
     fn open_managed_agent(
@@ -1129,7 +1212,11 @@ impl Client {
         previous: Option<AgentReconnect>,
         prompt: Option<String>,
         record: Option<Record>,
+        options: Option<ManagedOptions>,
     ) -> Result<AgentOpen, Error> {
+        if options.is_some() && !self.agent_launch_policy {
+            return Err(Error::AgentLaunchPolicyUnsupported);
+        }
         if !self.agent_open || prompt.is_some() && !self.agent_startup {
             return Err(Error::AgentOpenUnsupported);
         }
@@ -1144,6 +1231,7 @@ impl Client {
             agent,
             previous,
             prompt,
+            options,
         };
         let method = if receipt.prompt.is_some() {
             "agent.startup"
@@ -1177,7 +1265,7 @@ impl Client {
             method,
             json!({"attachment": self.attached.attachment, "operation": receipt.operation,
                 "command": receipt.command, "record":receipt.record,"agent": receipt.agent, "previous": receipt.previous,
-                "prompt": receipt.prompt}),
+                "prompt": receipt.prompt, "options": receipt.options}),
             None,
         )?;
         if receipt.command.session != Some(opened.terminal.session)
@@ -1202,6 +1290,9 @@ impl Client {
         }
         Ok(AgentSubmission {
             ordinary: false,
+            restored_pi: false,
+            deadline_ms: None,
+            fence: None,
             target,
             operation: self.operation()?,
             epoch,
@@ -1223,11 +1314,89 @@ impl Client {
         }
         Ok(AgentSubmission {
             ordinary: true,
+            restored_pi: false,
+            deadline_ms: None,
+            fence: None,
             target,
             operation: self.operation()?,
             epoch,
             prompt,
         })
+    }
+
+    /// Prepare an exact native submission to a freshly restored Pi runtime.
+    pub fn prepare_restored_pi_submission(
+        &mut self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+        deadline: Instant,
+    ) -> Result<AgentSubmission, Error> {
+        let mut submission = self.prepare_agent_submission(target, epoch, prompt)?;
+        submission.deadline_ms = Some(agent_deadline_ms(deadline)?);
+        submission.restored_pi = true;
+        Ok(submission)
+    }
+
+    pub fn fence_submission(
+        &self,
+        submission: &mut AgentSubmission,
+        fence: Uuid,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        submission.fence = Some(fence);
+        submission.deadline_ms = Some(agent_deadline_ms(deadline)?);
+        Ok(())
+    }
+
+    pub fn panel_fence(
+        &self,
+        socket: &SocketPath,
+        terminal: TerminalId,
+        deadline: Instant,
+        hold: impl FnOnce(UnixStream) -> bool,
+    ) -> Result<Uuid, Error> {
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(IO_TIMEOUT);
+        if timeout.is_zero() {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        let stream = socket.connect(timeout)?;
+        if super::socket::qualify_peer(&stream)? != self.peer_pid || !hold(stream.try_clone()?) {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        let mut wire = Wire::new(stream, Stop::new()?)?;
+        let welcome: Welcome = wire.call(
+            "hello",
+            json!(Hello {
+                generations: vec![GENERATION],
+                build: env!("CARGO_PKG_VERSION").into(),
+                capabilities: vec![Capability::TerminalScreenV1],
+                expected: Some(self.endpoint.identity.clone()),
+            }),
+            Some(deadline),
+        )?;
+        if welcome.generation != GENERATION || welcome.endpoint != self.endpoint {
+            return Err(Error::AgentRuntimeChanged);
+        }
+        if !welcome
+            .methods
+            .iter()
+            .any(|method| method == "desktop.fence")
+        {
+            return Err(Error::AgentOpenUnsupported);
+        }
+        #[derive(Deserialize)]
+        struct Registered {
+            fence: Uuid,
+        }
+        let registered: Registered = wire.call(
+            "desktop.fence",
+            json!({"attachment": self.attached.attachment, "terminal": terminal}),
+            Some(deadline),
+        )?;
+        Ok(registered.fence)
     }
 
     pub fn submit_agent(&mut self, submission: &AgentSubmission) -> Result<AgentDelivery, Error> {
@@ -1263,17 +1432,23 @@ impl Client {
         if submission.target.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.wire.call(
-            method,
-            json!({
-                "attachment": self.attached.attachment,
-                "operation": submission.operation,
-                "target": submission.target,
-                "epoch": submission.epoch,
-                "prompt": submission.prompt,
-            }),
-            None,
-        )
+        let mut params = json!({
+            "attachment": self.attached.attachment,
+            "operation": submission.operation,
+            "target": submission.target,
+            "epoch": submission.epoch,
+            "prompt": submission.prompt,
+        });
+        if submission.restored_pi {
+            params["restored_pi"] = json!(true);
+        }
+        if let Some(deadline) = submission.deadline_ms {
+            params["deadline_ms"] = json!(deadline);
+        }
+        if let Some(fence) = submission.fence {
+            params["fence"] = json!(fence);
+        }
+        self.wire.call(method, params, None)
     }
 
     pub fn input(&mut self, terminal: TerminalId, bytes: &[u8]) -> Result<(), Error> {
@@ -1646,6 +1821,7 @@ mod tests {
             lifecycle: false,
             commands: false,
             agent_open: false,
+            agent_launch_policy: false,
             agent_startup: false,
             overlays: false,
             jobs: false,

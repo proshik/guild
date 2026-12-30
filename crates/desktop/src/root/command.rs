@@ -341,16 +341,27 @@ impl Root {
         if super::server::embedded(cx) {
             return Ok(());
         }
-        if !super::server::can_launch(cx, prompt.is_some())
+        let configured = crate::network::snapshot().agent_route(harness)
+            == guild_session::network::AgentRoute::Direct
             || !self.settings.launch_prefixes.get(harness).trim().is_empty()
             || !self
                 .settings
                 .launch_arguments
                 .get(harness)
                 .trim()
-                .is_empty()
-        {
+                .is_empty();
+        if !super::server::can_launch(cx, prompt.is_some(), configured) {
             return Err(super::server::UNAVAILABLE.into());
+        }
+        if harness == guild_session::HarnessKind::Pi {
+            super::pi_managed::LaunchOptions::configured(&self.settings)?;
+        } else {
+            guild_terminal::terminal::launch_prefix::managed_program(
+                self.settings.launch_prefixes.get(harness),
+            )?;
+            let arguments = super::body::launch_arguments(&self.settings, harness);
+            shell_words::split(&arguments)
+                .map_err(|err| format!("Invalid launch arguments: {err}"))?;
         }
         if let Some(prompt) = prompt {
             guild_session::resume_handoff::validate("startup", prompt)?;
@@ -1572,7 +1583,8 @@ impl Root {
                 Settles::ServerTurn { by, outcome, .. } => {
                     use super::server::LiveOutcome;
                     let because = match outcome.try_recv() {
-                        Ok(LiveOutcome::Written) => {let _=answer.send(reply);continue;}
+                        Ok(LiveOutcome::Written | LiveOutcome::Pi(guild_session::resume_handoff::PiDelivery::Started)) => {let _=answer.send(reply);continue;}
+                        Ok(LiveOutcome::Pi(outcome)) => crate::terminal::view::pi::delivery::description(outcome).into(),
                         Ok(LiveOutcome::Refused(reason)) => reason,
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty) if std::time::Instant::now() < *by => {
                             still.push((settles,answer,reply));continue;
@@ -1609,7 +1621,14 @@ impl Root {
                                 .unwrap_or_else(|| {
                                     "Session launch outcome unknown; inspect its tab".into()
                                 });
-                        let _ = answer.send(Answer::Refused { because });
+                        let failure = Answer::Refused { because };
+                        let failure = match reply {
+                            Answer::Created {
+                                path, branch, base, ..
+                            } => guild_session::command::with_session(path, branch, base, failure),
+                            _ => failure,
+                        };
+                        let _ = answer.send(failure);
                         continue;
                     }
                     false
@@ -2543,6 +2562,40 @@ mod agent_choice_tests {
             Answer::Refused { because } => because,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[gpui::test]
+    fn settled_launch_refusal_reports_the_worktree_already_created(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let path = fixture.folder.path().to_path_buf();
+        let branch = "topic";
+        let (send, recv) = std::sync::mpsc::channel();
+        fixture.root.update(cx, |root, cx| {
+            let session = guild_session::SessionId::new();
+            root.pending_settle.push((
+                Settles::Launch {
+                    session,
+                    by: std::time::Instant::now(),
+                },
+                send,
+                Answer::Created {
+                    path: path.clone(),
+                    branch: branch.into(),
+                    base: None,
+                    session: Some(session.to_string()),
+                },
+            ));
+            root.answer_settled(cx);
+        });
+        let reason = refused(recv.try_recv().unwrap());
+        assert!(
+            reason.contains(&format!("created {} on branch {branch}", path.display())),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Session launch outcome unknown"),
+            "{reason}"
+        );
     }
 
     /// `guild session new` without `--harness` on a Mac with Codex and no

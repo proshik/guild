@@ -76,6 +76,31 @@ impl ProcessGroup {
     /// Start a command in a new group, independent of Guild's process group.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         command.process_group(0);
+        Self::start(command)
+    }
+
+    /// The caller supplies an owned PTY slave as stdin and keeps its master alive.
+    #[cfg(target_os = "macos")]
+    pub fn spawn_with_controlling_tty(
+        command: &mut Command,
+        slave: std::fs::File,
+    ) -> io::Result<Self> {
+        command.stdin(slave);
+        // setsid also makes this child its process-group leader.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY.into(), 0) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Self::start(command)
+    }
+
+    fn start(command: &mut Command) -> io::Result<Self> {
         Ok(Self {
             child: command.spawn()?,
             status: None,

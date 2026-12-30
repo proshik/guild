@@ -24,6 +24,11 @@ pub struct OperationId {
 }
 
 impl OperationId {
+    /// Correlate a native delivery with this operation.
+    pub fn nonce(self) -> Uuid {
+        self.nonce
+    }
+
     /// Issue a fresh nonce under the server's admission epoch.
     pub fn new(epoch: Epoch) -> Self {
         Self {

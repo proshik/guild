@@ -17,13 +17,11 @@ use socket2::{Domain, SockAddr, Socket, Type};
 const MAX_FRAME: usize = 8 * 1024;
 const DEADLINE: Duration = Duration::from_secs(4);
 
-pub(crate) use guild_terminal::terminal::pi_status::{
-    DeliveryBinding as Binding, DeliveryTarget as Target,
-};
+pub use super::pi_status::{DeliveryBinding as Binding, DeliveryTarget as Target};
+pub use guild_session::resume_handoff::PiDelivery as Outcome;
+use guild_session::transport::{Interruptible, Stop, WriteGrant};
 
-pub(crate) use guild_session::resume_handoff::PiDelivery as Outcome;
-
-pub(crate) fn description(outcome: Outcome) -> &'static str {
+pub fn description(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Unavailable => "Pi live input is unavailable. Type directly in the Pi tab.",
         Outcome::Refused => {
@@ -79,7 +77,7 @@ enum Disposition {
     FailedAfterAdmission,
 }
 
-pub(crate) fn submit(socket: &Path, expected: &Binding, id: &str, text: &str) -> Outcome {
+pub fn submit(socket: &Path, expected: &Binding, id: &str, text: &str) -> Outcome {
     submit_bounded(
         socket,
         expected,
@@ -87,10 +85,11 @@ pub(crate) fn submit(socket: &Path, expected: &Binding, id: &str, text: &str) ->
         text,
         None,
         Instant::now() + 2 * DEADLINE,
+        None,
     )
 }
 
-pub(crate) fn submit_restored(
+pub fn submit_restored(
     target: &Target,
     leaf: Option<&str>,
     id: &str,
@@ -104,6 +103,32 @@ pub(crate) fn submit_restored(
         text,
         Some(leaf),
         deadline,
+        None,
+    )
+}
+
+pub struct Guard<'a> {
+    pub grant: &'a WriteGrant,
+    pub pid: u32,
+    pub current: &'a dyn Fn() -> bool,
+}
+
+pub fn submit_qualified(
+    target: &Target,
+    id: &str,
+    text: &str,
+    restored_leaf: Option<Option<&str>>,
+    deadline: Instant,
+    guard: Guard<'_>,
+) -> Outcome {
+    submit_bounded(
+        &target.socket,
+        &target.binding,
+        id,
+        text,
+        restored_leaf,
+        deadline,
+        Some(guard),
     )
 }
 
@@ -114,6 +139,7 @@ fn submit_bounded(
     text: &str,
     restored_leaf: Option<Option<&str>>,
     deadline: Instant,
+    guard: Option<Guard<'_>>,
 ) -> Outcome {
     if id.is_empty()
         || id.len() > 128
@@ -123,11 +149,36 @@ fn submit_bounded(
     {
         return Outcome::Refused;
     }
+    let connect = || {
+        let link = connect_until(socket, deadline)?;
+        if let Some(guard) = &guard
+            && (!guard.grant.is_active()
+                || guild_session::server::socket::qualify_peer(link.get_ref())? != guard.pid)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(link)
+    };
+    let cancelled = || {
+        guard
+            .as_ref()
+            .is_some_and(|guard| !guard.grant.is_active() || !(guard.current)())
+    };
+    if cancelled() {
+        return Outcome::Refused;
+    }
     let inspect = Request::Inspect { binding: expected };
-    let reply = connect_until(socket, deadline).and_then(|mut link| {
+    let reply = connect().and_then(|mut link| {
         send(&mut link, &inspect)?;
-        read(&mut link, deadline.min(Instant::now() + DEADLINE))
+        read_until(
+            &mut link,
+            deadline.min(Instant::now() + DEADLINE),
+            &cancelled,
+        )
     });
+    if cancelled() {
+        return Outcome::Refused;
+    }
     let leaf = match reply {
         Ok(Reply::Snapshot { binding, leaf }) if binding == *expected => leaf,
         Ok(Reply::Refused | Reply::Snapshot { .. }) => return Outcome::Refused,
@@ -150,13 +201,18 @@ fn submit_bounded(
         text,
         expires,
     };
-    let Ok(mut link) = connect_until(socket, deadline) else {
+    let Ok(mut link) = connect() else {
         return Outcome::Unavailable;
     };
     if Instant::now() >= deadline {
         return Outcome::Unavailable;
     }
-    if send(&mut link, &request).is_err() {
+    if let Some(guard) = guard {
+        let sent = send_guarded(&mut link, &request, deadline, guard);
+        if let Err(outcome) = sent {
+            return outcome;
+        }
+    } else if send(&mut link, &request).is_err() {
         return Outcome::Uncertain { admitted: false };
     }
     let until = deadline.min(Instant::now() + DEADLINE);
@@ -196,6 +252,37 @@ fn connect_until(path: &Path, deadline: Instant) -> io::Result<BufReader<UnixStr
     Ok(BufReader::new(stream))
 }
 
+fn send_guarded(
+    link: &mut BufReader<UnixStream>,
+    request: &Request<'_>,
+    until: Instant,
+    guard: Guard<'_>,
+) -> Result<(), Outcome> {
+    let unavailable = |_| Outcome::Unavailable;
+    let mut frame = serde_json::to_vec(request).map_err(|_| Outcome::Refused)?;
+    frame.push(b'\n');
+    let stop = Stop::new().map_err(unavailable)?;
+    let deadline = std::sync::Arc::new(std::sync::Mutex::new(Some(until)));
+    let stream = link.get_ref();
+    let mut writer = Interruptible::new(stream.try_clone().map_err(unavailable)?, stop)
+        .map_err(unavailable)?
+        .with_deadline(deadline);
+    let mut started = false;
+    let wrote = writer.write_granted_checked(
+        &frame,
+        guard.grant,
+        |_| (guard.current)(),
+        || started = true,
+    );
+    match wrote {
+        Ok(true) => stream
+            .shutdown(Shutdown::Write)
+            .map_err(|_| Outcome::Uncertain { admitted: false }),
+        _ if started => Err(Outcome::Uncertain { admitted: false }),
+        _ => Err(Outcome::Refused),
+    }
+}
+
 fn send(link: &mut BufReader<UnixStream>, request: &Request<'_>) -> io::Result<()> {
     let frame = serde_json::to_vec(request)?;
     let mut stream = link.get_ref();
@@ -206,8 +293,19 @@ fn send(link: &mut BufReader<UnixStream>, request: &Request<'_>) -> io::Result<(
 }
 
 fn read(link: &mut BufReader<UnixStream>, until: Instant) -> io::Result<Reply> {
+    read_until(link, until, &|| false)
+}
+
+fn read_until(
+    link: &mut BufReader<UnixStream>,
+    until: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Reply> {
     let mut frame = Vec::new();
     loop {
+        if cancelled() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if Instant::now() >= until {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -215,7 +313,12 @@ fn read(link: &mut BufReader<UnixStream>, until: Instant) -> io::Result<Reply> {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                wait_readable(link.get_ref(), until)?;
+                let slice = until.min(Instant::now() + Duration::from_millis(20));
+                if let Err(error) = wait_readable(link.get_ref(), slice)
+                    && error.kind() != io::ErrorKind::TimedOut
+                {
+                    return Err(error);
+                }
                 continue;
             }
             Err(error) => return Err(error),

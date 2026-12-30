@@ -36,10 +36,12 @@ pub(crate) type ScreenWork = Box<
 pub(crate) enum Incoming {
     Rpc(Request),
     LaunchChecked(Box<crate::PendingLaunch>, crate::LaunchProof),
+    LaunchReady(crate::AwaitLaunch, Result<(), crate::Failure>),
     LiveChecked(
         Box<crate::Live>,
         Result<crate::StartupBoundary, crate::Failure>,
     ),
+    TaskChecked(Box<crate::WrappedTask>, Option<crate::ForegroundReader>),
     Hook(crate::hooks::Hook),
     CodexStart(crate::hooks::CodexWitness),
     CodexEvent(
@@ -53,8 +55,10 @@ pub(crate) enum Incoming {
 pub(crate) enum Decision {
     Reply(Reply, bool),
     PrepareLaunch(Box<crate::PendingLaunch>),
-    PrepareLive(Box<crate::Live>),
+    AwaitLaunch(crate::AwaitLaunch),
+    PrepareInput(crate::InputPreparation),
     WaitReceipt(mpsc::Receiver<Reply>),
+    DeliverPi(Box<dyn FnOnce() + Send>, mpsc::Receiver<Reply>),
     Screen(RequestId, ScreenWork),
     Hook(u16),
     PersistCodex(
@@ -62,6 +66,8 @@ pub(crate) enum Decision {
         guild_session::server::local::StateDirectory,
     ),
 }
+
+pub(crate) type ConnectionProof = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub(crate) struct Peer {
     pub id: Uuid,
@@ -71,6 +77,7 @@ pub(crate) struct Peer {
     pub paste_parts: bool,
     pub terminal_proxy: bool,
     pub agent_runtime: bool,
+    pub agent_launch_policy: bool,
     pub commands: bool,
     pub lifecycle: bool,
     pub stop: Arc<Stop>,
@@ -166,26 +173,37 @@ impl Peer {
                                     break;
                                 };
                                 match decision {
-                                    Decision::Hook(_) | Decision::PersistCodex(..) => break,
+                                    Decision::Hook(_) | Decision::PersistCodex(..) | Decision::AwaitLaunch(_) => break,
                                     Decision::Reply(reply, close) => {
                                         (serde_json::to_vec(&reply)?, close)
                                     }
                                     Decision::PrepareLaunch(launch) => {
-                                        let inspected = launch.inspect(expires - Duration::from_millis(100));
+                                        let disconnected = || worker_stop.load(Ordering::Acquire) || !Self::socket_open(output.get_ref());
+                                        let inspected = launch.inspect(expires - Duration::from_millis(100), disconnected);
                                         if worker_stop.load(Ordering::Acquire) || Instant::now() >= expires {
                                             break;
                                         }
-                                        let Some(Decision::Reply(reply, close)) = dispatch(&queue, id, Incoming::LaunchChecked(launch, inspected), expires) else {
+                                        let Some(decision) = dispatch(&queue, id, Incoming::LaunchChecked(launch, inspected), expires) else {
                                             break;
                                         };
+                                        let decision = if let Decision::AwaitLaunch(launch) = decision {
+                                            let ready = launch.ready(expires - Duration::from_millis(100), disconnected);
+                                            let Some(decision) = dispatch(&queue, id, Incoming::LaunchReady(launch, ready), expires) else {
+                                                break;
+                                            };
+                                            decision
+                                        } else {
+                                            decision
+                                        };
+                                        let Decision::Reply(reply, close) = decision else { break };
                                         (serde_json::to_vec(&reply)?, close)
                                     }
-                                    Decision::PrepareLive(live) => {
-                                        let inspected = live.inspect(expires - Duration::from_millis(100));
+                                    Decision::PrepareInput(work) => {
+                                        let checked = work.inspect(expires - Duration::from_millis(100));
                                         if worker_stop.load(Ordering::Acquire) || Instant::now() >= expires {
                                             break;
                                         }
-                                        match dispatch(&queue, id, Incoming::LiveChecked(live, inspected), expires) {
+                                        match dispatch(&queue, id, checked, expires) {
                                             Some(Decision::Reply(reply, close)) => (serde_json::to_vec(&reply)?, close),
                                             Some(Decision::WaitReceipt(wait)) => {
                                                 let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };
@@ -193,6 +211,11 @@ impl Peer {
                                             }
                                             _ => break,
                                         }
+                                    }
+                                    Decision::DeliverPi(deliver, wait) => {
+                                        deliver();
+                                        let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };
+                                        (serde_json::to_vec(&reply)?, false)
                                     }
                                     Decision::WaitReceipt(wait) => {
                                         let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };
@@ -246,6 +269,7 @@ impl Peer {
             paste_parts: false,
             terminal_proxy: false,
             agent_runtime: false,
+            agent_launch_policy: false,
             commands: false,
             lifecycle: false,
             stop,
@@ -263,12 +287,21 @@ impl Peer {
     // A worker waiting for the owner or the IDE cannot observe EOF itself. Only
     // ended() permits joining it; qualification must not drain its next frame.
     pub fn connected(&self) -> bool {
+        !self.ended() && !self.stop.load(Ordering::Acquire) && Self::socket_open(&self.socket)
+    }
+
+    pub fn input_connection(&self) -> io::Result<ConnectionProof> {
+        let socket = self.socket.try_clone()?;
+        let stop = self.stop.clone();
+        Ok(Arc::new(move || {
+            !stop.load(Ordering::Acquire) && Self::socket_open(&socket)
+        }))
+    }
+
+    fn socket_open(socket: &std::os::unix::net::UnixStream) -> bool {
         use std::os::fd::AsRawFd;
-        if self.ended() || self.stop.load(Ordering::Acquire) {
-            return false;
-        }
         let mut fd = libc::pollfd {
-            fd: self.socket.as_raw_fd(),
+            fd: socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };

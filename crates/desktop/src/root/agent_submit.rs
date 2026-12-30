@@ -156,7 +156,9 @@ impl Root {
             refuse("Session is no longer open".into());
             return;
         };
-        if record.runs.harness() == Some(guild_session::HarnessKind::Pi) {
+        if super::server::embedded(cx)
+            && record.runs.harness() == Some(guild_session::HarnessKind::Pi)
+        {
             self.submit_pi_agent_prompt(id, text, answer, cx);
             return;
         }
@@ -213,12 +215,14 @@ impl Root {
             refuse("A request is already awaiting delivery".into());
             return;
         }
-        if let Some(because) = origin.refusal(
-            status,
-            turned,
-            view.read(cx).initial_prompt(),
-            view.read(cx).accepts_submission(),
-        ) {
+        if record.runs.harness() != Some(guild_session::HarnessKind::Pi)
+            && let Some(because) = origin.refusal(
+                status,
+                turned,
+                view.read(cx).initial_prompt(),
+                view.read(cx).accepts_submission(),
+            )
+        {
             refuse(format!("{session}: {because}"));
             return;
         }

@@ -2,20 +2,20 @@
 
 use guild_session::{HarnessKind, Settings, harness::LaunchSelection};
 
-pub(crate) struct LaunchOptions {
+pub struct LaunchOptions {
     pub environment: Vec<(String, String)>,
     arguments: Vec<String>,
 }
 
 impl LaunchOptions {
-    pub(crate) fn configured(settings: &Settings) -> Result<Self, String> {
+    pub fn configured(settings: &Settings) -> Result<Self, String> {
         Self::parse(
             settings.launch_prefixes.get(HarnessKind::Pi),
             settings.launch_arguments.get(HarnessKind::Pi),
         )
     }
 
-    pub(crate) fn parse(prefix: &str, arguments: &str) -> Result<Self, String> {
+    pub fn parse(prefix: &str, arguments: &str) -> Result<Self, String> {
         Ok(Self {
             environment: environment(prefix)?,
             arguments: native_arguments(arguments)?,
@@ -25,7 +25,7 @@ impl LaunchOptions {
     /// Workflow choices are frozen in the session record. An explicit workflow
     /// model also takes precedence over the Settings provider, which Pi would
     /// otherwise use when resolving that model.
-    pub(crate) fn arguments_for(self, selection: Option<&LaunchSelection>) -> Vec<String> {
+    pub fn arguments_for(self, selection: Option<&LaunchSelection>) -> Vec<String> {
         self.arguments
             .as_chunks::<2>()
             .0
@@ -43,7 +43,7 @@ impl LaunchOptions {
     }
 }
 
-fn environment(prefix: &str) -> Result<Vec<(String, String)>, String> {
+pub fn environment(prefix: &str) -> Result<Vec<(String, String)>, String> {
     const SYNTAX: &str = "Use env NAME=value with literal assignments for the Pi launch prefix.";
     let words = shell_words::split(prefix).map_err(|_| SYNTAX)?;
     let Some((command, assignments)) = words.split_first() else {
@@ -103,8 +103,16 @@ fn protected_environment(name: &str) -> bool {
 }
 
 fn native_arguments(arguments: &str) -> Result<Vec<String>, String> {
-    const SYNTAX: &str = "Pi launch arguments accept --model, --provider, --models and --thinking with separate values.";
-    let args = shell_words::split(arguments).map_err(|_| SYNTAX)?;
+    let args = shell_words::split(arguments).map_err(|_| PI_ARGUMENT_SYNTAX)?;
+    validate_arguments(&args)?;
+    Ok(args)
+}
+
+const PI_ARGUMENT_SYNTAX: &str =
+    "Pi launch arguments accept --model, --provider, --models and --thinking with separate values.";
+
+pub fn validate_arguments(args: &[String]) -> Result<(), String> {
+    const SYNTAX: &str = PI_ARGUMENT_SYNTAX;
     let (pairs, remainder) = args.as_chunks::<2>();
     if !remainder.is_empty() {
         return Err(SYNTAX.into());
@@ -133,7 +141,7 @@ fn native_arguments(arguments: &str) -> Result<Vec<String>, String> {
     if provider && !model {
         return Err("Pi launch arguments require --model when setting --provider.".into());
     }
-    Ok(args)
+    Ok(())
 }
 
 #[cfg(test)]

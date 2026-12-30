@@ -5,6 +5,7 @@ import pathlib
 import re
 import socket
 import sys
+import threading
 import time
 import uuid
 
@@ -52,19 +53,50 @@ def hook(**fields):
     assert b" 204 " in response, response
 
 
+def claude_history(conversation):
+    directory = pathlib.Path(os.environ["HOME"]) / ".claude" / "projects" / "fixture"
+    return directory / f"{conversation}.jsonl"
+
+
+def save_claude_history(conversation):
+    history = claude_history(conversation)
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text(json.dumps({"type": "user", "cwd": str(cwd), "sessionId": conversation,
+                                  "message": {"role": "user", "content": "fixture"}}) + "\n")
+
+
+retry = os.getenv("GLD103_RETRY")
+if retry:
+    attempts = cwd / "attempts.jsonl"
+    first = not attempts.exists()
+    captured = [a for a in args if not a.startswith('shell_environment_policy.set.')]
+    if kind == "claude":
+        captured[captured.index("--settings") + 1] = json.dumps(
+            json.loads(pathlib.Path(option("--settings")).read_text()), sort_keys=True)
+    with attempts.open("a") as out:
+        print(json.dumps(dict(args=captured, session=session, runtime=runtime,
+                              wrapper=os.getenv("GLD103_WRAPPED"))), file=out)
+    if first and retry == "history":
+        save_claude_history(option("--session-id"))
+    if (first and retry in ("fresh", "history", "rename")) or (
+        not first and retry == "bound" and not (cwd / "resume-failed").exists()
+    ) or (not first and retry == "history" and not (cwd / "history-resume-failed").exists()):
+        if not first and retry == "history":
+            assert option("--resume") == session
+            (cwd / "history-resume-failed").touch()
+        (cwd / "resume-failed").touch()
+        print("retry-final-output", flush=True)
+        sys.exit(127)
+
 if kind == "claude":
     assert args.count("--ide") == 1 and int(os.environ["CLAUDE_CODE_SSE_PORT"]) > 0
     resuming = "--resume" in args
     conversation = option("--resume" if resuming else "--session-id")
     assert pathlib.Path(option("--settings")).is_file()
-    directory = pathlib.Path(os.environ["HOME"]) / ".claude" / "projects" / "fixture"
-    history = directory / f"{conversation}.jsonl"
     if resuming:
-        assert history.is_file()
+        assert claude_history(conversation).is_file()
     else:
-        directory.mkdir(parents=True, exist_ok=True)
-        history.write_text(json.dumps({"type": "user", "cwd": str(cwd), "sessionId": conversation,
-                                      "message": {"role": "user", "content": "fixture"}}) + "\n")
+        save_claude_history(conversation)
     hook(session_id=conversation, hook_event_name="SessionStart")
 elif kind == "codex":
     assert "--no-daemon" in args
@@ -94,25 +126,59 @@ elif kind == "opencode":
 elif kind == "pi":
     extension = pathlib.Path(option("--extension")).read_text()
     config = json.loads(re.search(r"^const launch = (.*);$", extension, re.M)[1])
-    conversation = option("--session-id")
-    file = pathlib.Path(option("--session-dir")) / f"{conversation}.jsonl"
+    resuming = "--session" in args
+    if resuming:
+        file = pathlib.Path(option("--session"))
+        entries = [json.loads(line) for line in file.read_text().splitlines()]
+        conversation, leaf = entries[0]["id"], entries[-1]["id"]
+    else:
+        conversation = option("--session-id")
+        file = pathlib.Path(option("--session-dir")) / f"{conversation}.jsonl"
+        leaf = ""
     report = {"generation": 1, "id": conversation, "cwd": str(cwd), "file": str(file)}
     receipt = str(uuid.uuid4())
-    assert send(config["bindingSocket"], dict(report, event="bind", leaf="", receipt=receipt)) == receipt.encode()
+    assert send(config["bindingSocket"], dict(report, event="bind", leaf=leaf, receipt=receipt)) == receipt.encode()
+    native_pi = config["prompt"] is not None or resuming
+    if native_pi:
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(config["delivery"])
+        listener.listen(4)
     report.update(pid=os.getpid(), sequence=1, turn=0)
-    hook(pi_event=dict(report, event="bind"))
+    hook(pi_event=dict(report, event="bind", delivery=native_pi))
 else:
     raise AssertionError(kind)
 
+if retry:
+    if first:
+        print("retry-final-output", flush=True)
+        sys.exit(127)
+    (cwd / "replacement-ready").touch()
+    for line in sys.stdin:
+        with (cwd / "replacement-input").open("a") as out:
+            out.write(line)
+        print(line, flush=True)
+    sys.exit(0)
+
 prompt = option("--") if "--" in args else None
-suffix = "-startup" if prompt is not None else "-resumed" if resuming else ""
+if kind == "pi" and native_pi and config["prompt"] is not None:
+    prompt = pathlib.Path(config["prompt"]).read_text()
+suffix = "-resumed-startup" if resuming and prompt is not None else "-startup" if prompt is not None else "-resumed" if resuming else ""
 marker = cwd / f".gld012-{kind}{suffix}.json"
 if "GUILD_SERVER_ROUTE" in os.environ:
     assert "GUILD_SOCKET" not in os.environ
     if os.environ.get("GUILD_MANAGED_SERVER_FIXTURE"):
         (cwd / f".route-{session}").write_text(os.environ["GUILD_SERVER_ROUTE"])
 with marker.open("x") as output:
-    json.dump(dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt), output)
+    witness = dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt)
+    if os.environ.get("GLD103_CAPTURE_OPTIONS") == "1":
+        witness.update(args=args, wrapper=os.environ.get("GLD103_WRAPPED"))
+        if kind == "claude":
+            effective = next(args[at + 1] for at in reversed(range(len(args))) if args[at] == "--settings")
+            witness["settings"] = json.loads(pathlib.Path(effective).read_text())
+        if kind == "opencode":
+            config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
+            witness.update(model=config.get("model"), share=config.get("share"))
+    json.dump(witness, output)
 print(f"GLD-012 {kind}: pid={os.getpid()} conversation={conversation}", flush=True)
 if (kind == "opencode" and not resuming and prompt is None
         and os.environ.get("GUILD_MANAGED_SERVER_FIXTURE")
@@ -153,6 +219,71 @@ stty -echo
 printf '\033[?2004h\033]7501;state=done\007'
 while IFS= read -r line; do printf '%s\n' "$line" >> .gld012-codex-live; done
 """], os.environ)
+if kind == "pi" and native_pi:
+    if not resuming:
+        leaf = "fixture-leaf"
+        file.write_text(json.dumps(dict(type="session", version=3, id=conversation, cwd=str(cwd))) + "\n"
+                        + json.dumps(dict(type="custom", customType="fixture", id=leaf, parentId=None)) + "\n")
+        receipt = str(uuid.uuid4())
+        assert send(config["bindingSocket"], dict(event="checkpoint", generation=1, id=conversation,
+                    cwd=str(cwd), file=str(file), leaf=leaf, receipt=receipt)) == receipt.encode()
+
+    def begin_pi(startup=False):
+        report["turn"] += 1
+        report["sequence"] += 1
+        hook(pi_event=dict(report, event="begin", startup=startup))
+        print("\033]7501;app=pi:state=working\007", end="", flush=True)
+
+    def settle_pi():
+        report["sequence"] += 1
+        hook(pi_event=dict(report, event="settle", aborted=False))
+        print("\033]7501;app=pi:state=done\007", end="", flush=True)
+
+    if prompt is None:
+        print("\033]7501;app=pi:state=idle\007", end="", flush=True)
+    else:
+        begin_pi(startup=True)
+        settle_pi()
+
+    def native_input():
+        binding = dict(runtime=runtime, generation=1, sessionId=conversation, sessionFile=str(file))
+        while True:
+            link, _ = listener.accept()
+            with link, link.makefile() as stream:
+                line = stream.readline()
+                if not line:
+                    continue
+                request = json.loads(line)
+                assert request["binding"] == binding
+
+                def reply(response):
+                    link.sendall((json.dumps(response) + "\n").encode())
+
+                if request["op"] == "inspect":
+                    hold = cwd / ".hold-pi-inspect"
+                    marker = cwd / ".pi-inspecting" if hold.exists() else None
+                    if marker:
+                        marker.touch()
+                        while hold.exists():
+                            time.sleep(.005)
+                    try:
+                        reply(dict(op="snapshot", binding=binding, leaf=leaf))
+                    except BrokenPipeError:
+                        pass
+                    finally:
+                        if marker:
+                            marker.unlink()
+                else:
+                    assert request["op"] == "submit" and request["leaf"] == leaf
+                    with (cwd / ".native-pi-input").open("a") as output:
+                        print(request["text"], file=output)
+                    reply(dict(op="delivery", id=request["id"], disposition="admitted"))
+                    begin_pi()
+                    reply(dict(op="delivery", id=request["id"], disposition="started"))
+                    settle_pi()
+
+    threading.Thread(target=native_input, daemon=True).start()
+
 if kind == "claude" and resuming and os.environ.get("GUILD_MANAGED_SERVER_FIXTURE"):
     while not (cwd / ".fixture-detached-exit").exists():
         time.sleep(.01)
@@ -161,6 +292,9 @@ if kind == "claude" and resuming and os.environ.get("GUILD_MANAGED_SERVER_FIXTUR
 if kind == "claude" and prompt is not None:
     print("\033[?2004h\033]7501;state=working\007\033]7501;state=done\007", end="", flush=True)
 for line in sys.stdin:
+    if kind == "pi" and line.strip() in ("manual-key", "manual-paste"):
+        with (cwd / ".manual-pi-input").open("a") as out:
+            out.write(line)
     if kind == "claude" and prompt is not None:
         with (cwd / ".sent").open("a") as out:
             out.write(line)

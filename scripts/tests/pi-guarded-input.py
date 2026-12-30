@@ -14,8 +14,8 @@ from pathlib import Path
 from threading import Thread
 
 
-HOOKS = Path(__file__).resolve().parents[2] / "crates/desktop/assets/hooks"
-BRIDGE = HOOKS / "pi-guarded-runtime.mjs"
+PI_ASSETS = Path(__file__).resolve().parents[2] / "crates/terminal/assets/pi"
+BRIDGE = PI_ASSETS / "pi-guarded-runtime.mjs"
 EXTENSION = r"""
 import { appendFileSync, existsSync, readFileSync, unlinkSync } from "node:fs";
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -126,7 +126,7 @@ def check(cli: Path, transport=False):
         socket_path = root / "r.sock"
         if transport:
             env.update(PROBE_SOCKET=str(socket_path),
-                       PROBE_DELIVERY=(HOOKS.parents[2] / "terminal/assets/pi/pi-delivery.mjs").as_uri())
+                       PROBE_DELIVERY=(PI_ASSETS / "pi-delivery.mjs").as_uri())
         argv = ["node", str(BRIDGE)]
         try:
             verified = subprocess.run([*argv, "--check", str(cli)], check=True,

@@ -8,6 +8,7 @@ pub mod emulator;
 pub mod failure;
 pub mod launch_prefix;
 pub mod ownership;
+pub mod pi_compatible;
 pub mod pi_delivery;
 pub mod pi_managed;
 pub mod pi_options;

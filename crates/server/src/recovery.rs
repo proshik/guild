@@ -22,7 +22,7 @@ const HISTORY: Failure = (
     "exact stopped conversation could not be qualified",
 );
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stopped {
     pub cwd: PathBuf,
     pub leader: Option<u32>,
@@ -35,13 +35,18 @@ impl Stopped {
         command: &Command,
         agent: &guild_session::server::client::ManagedAgent,
         until: Instant,
-    ) -> Result<(), Failure> {
+    ) -> Result<bool, Failure> {
         self.inspect_generation(command)?;
-        if agent.harness == HarnessKind::Claude {
-            let conversation = agent.conversation.as_deref().ok_or(HISTORY)?;
-            inspect_unused_claude(conversation, until)?;
+        if agent.harness != HarnessKind::Claude {
+            return Ok(false);
         }
-        Ok(())
+        let conversation = agent.conversation.as_deref().ok_or(HISTORY)?;
+        if let Some(file) = claude_history(conversation, until)? {
+            inspect_claude(conversation, &file, &self.cwd, until).map_err(|_| HISTORY)?;
+            return Ok(true);
+        }
+        inspect_unused_claude(conversation, until)?;
+        Ok(false)
     }
 
     fn inspect_generation(&self, command: &Command) -> Result<(), Failure> {
@@ -73,29 +78,46 @@ impl Stopped {
     }
 }
 
-fn inspect_unused_claude(id: &str, until: Instant) -> Result<(), Failure> {
-    use std::io::ErrorKind::NotFound;
+fn claude_history(id: &str, until: Instant) -> Result<Option<PathBuf>, Failure> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     uuid::Uuid::parse_str(id).map_err(|_| HISTORY)?;
     let projects = guild_session::transcript::projects_dir();
+    let mut exact = None;
     match std::fs::read_dir(projects) {
         Ok(entries) => {
             for entry in entries {
                 if Instant::now() >= until {
                     return Err(HISTORY);
                 }
-                let entry = entry.map_err(|_| HISTORY)?;
-                let kind = entry.file_type().map_err(|_| HISTORY)?;
-                if kind.is_dir() || kind.is_symlink() {
-                    match entry.path().join(format!("{id}.jsonl")).symlink_metadata() {
-                        Err(error) if error.kind() == NotFound => {}
-                        _ => return Err(HISTORY),
-                    }
+                let file = entry
+                    .map_err(|_| HISTORY)?
+                    .path()
+                    .join(format!("{id}.jsonl"));
+                match file.symlink_metadata() {
+                    Ok(metadata) if metadata.is_file() && exact.is_none() => exact = Some(file),
+                    Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
+                    _ => return Err(HISTORY),
                 }
             }
         }
         Err(error) if error.kind() == NotFound => {}
         Err(_) => return Err(HISTORY),
     }
+    Ok(exact)
+}
+
+fn inspect_claude(id: &str, file: &Path, cwd: &Path, until: Instant) -> Result<(), ()> {
+    let input = std::fs::File::open(file).map_err(|_| ())?;
+    let len = input.metadata().map_err(|_| ())?.len();
+    let (saved, _) =
+        guild_session::history::claude::read(&mut std::io::BufReader::new(input), len).ok_or(())?;
+    if saved != cwd {
+        return Err(());
+    }
+    continuation::inspect_until(id, file, until).map_err(|_| ())
+}
+
+fn inspect_unused_claude(id: &str, until: Instant) -> Result<(), Failure> {
     let mut ps = std::process::Command::new("/bin/ps");
     ps.args(["-axww", "-o", "pid=,ppid=,args="]);
     let out = continuation::inspect_command(ps, until).map_err(|_| UNPROVEN)?;
@@ -109,6 +131,9 @@ fn inspect_unused_claude(id: &str, until: Instant) -> Result<(), Failure> {
     {
         return Err(UNPROVEN);
     }
+    if claude_history(id, until)?.is_some() {
+        return Err(HISTORY);
+    }
     Ok(())
 }
 
@@ -121,42 +146,10 @@ fn inspect_history(
     let conversation = &target.conversation;
     match target.harness {
         HarnessKind::Claude => {
-            uuid::Uuid::parse_str(conversation).map_err(|_| ())?;
-            let projects = guild_session::transcript::projects_dir();
-            let mut exact = None;
-            for directory in std::fs::read_dir(&projects).map_err(|_| ())? {
-                let candidate = directory
-                    .map_err(|_| ())?
-                    .path()
-                    .join(format!("{conversation}.jsonl"));
-                match candidate.metadata() {
-                    Ok(metadata) if metadata.is_file() && exact.is_none() => {
-                        exact = Some(candidate)
-                    }
-                    Ok(_) => return Err(()),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) => {}
-                    Err(_) => return Err(()),
-                }
-            }
-            let file = exact.ok_or(())?;
-            if !guild_session::transcript::has_conversation(&projects, conversation) {
-                return Err(());
-            }
-            let input = std::fs::File::open(&file).map_err(|_| ())?;
-            let len = input.metadata().map_err(|_| ())?.len();
-            let (saved, _) =
-                guild_session::history::claude::read(&mut std::io::BufReader::new(input), len)
-                    .ok_or(())?;
-            if saved != cwd {
-                return Err(());
-            }
-            continuation::inspect_until(conversation, &file, until)
-                .map(|()| None)
-                .map_err(|_| ())
+            let file = claude_history(conversation, until)
+                .map_err(|_| ())?
+                .ok_or(())?;
+            inspect_claude(conversation, &file, cwd, until).map(|()| None)
         }
         HarnessKind::Codex => {
             uuid::Uuid::parse_str(conversation).map_err(|_| ())?;

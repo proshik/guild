@@ -15,7 +15,7 @@ import time
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-BRIDGE = SCRIPTS.parent / "crates/desktop/assets/hooks/pi-guarded-runtime.mjs"
+BRIDGE = SCRIPTS.parent / "crates/terminal/assets/pi/pi-guarded-runtime.mjs"
 HARNESS = runpy.run_path(str(SCRIPTS / "test-pi-managed-native.py"))
 Model = HARNESS["Model"]
 Pi = HARNESS["Pi"]

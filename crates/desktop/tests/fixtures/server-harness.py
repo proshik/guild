@@ -53,15 +53,32 @@ def hook(**fields):
     assert b" 204 " in response, response
 
 
+def claude_history(conversation):
+    directory = pathlib.Path(os.environ["HOME"]) / ".claude" / "projects" / "fixture"
+    return directory / f"{conversation}.jsonl"
+
+
+def save_claude_history(conversation):
+    history = claude_history(conversation)
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text(json.dumps({"type": "user", "cwd": str(cwd), "sessionId": conversation,
+                                  "message": {"role": "user", "content": "fixture"}}) + "\n")
+
+
 retry = os.getenv("GLD103_RETRY")
 if retry:
     attempts = cwd / "attempts.jsonl"
     first = not attempts.exists()
     captured = [a for a in args if not a.startswith('shell_environment_policy.set.')]
+    if kind == "claude":
+        captured[captured.index("--settings") + 1] = json.dumps(
+            json.loads(pathlib.Path(option("--settings")).read_text()), sort_keys=True)
     with attempts.open("a") as out:
         print(json.dumps(dict(args=captured, session=session, runtime=runtime,
                               wrapper=os.getenv("GLD103_WRAPPED"))), file=out)
-    if (first and retry == "fresh") or (
+    if first and retry == "history":
+        save_claude_history(option("--session-id"))
+    if (first and retry in ("fresh", "history", "rename")) or (
         not first and retry == "bound" and not (cwd / "resume-failed").exists()
     ):
         (cwd / "resume-failed").touch()
@@ -73,14 +90,10 @@ if kind == "claude":
     resuming = "--resume" in args
     conversation = option("--resume" if resuming else "--session-id")
     assert pathlib.Path(option("--settings")).is_file()
-    directory = pathlib.Path(os.environ["HOME"]) / ".claude" / "projects" / "fixture"
-    history = directory / f"{conversation}.jsonl"
     if resuming:
-        assert history.is_file()
+        assert claude_history(conversation).is_file()
     else:
-        directory.mkdir(parents=True, exist_ok=True)
-        history.write_text(json.dumps({"type": "user", "cwd": str(cwd), "sessionId": conversation,
-                                      "message": {"role": "user", "content": "fixture"}}) + "\n")
+        save_claude_history(conversation)
     hook(session_id=conversation, hook_event_name="SessionStart")
 elif kind == "codex":
     assert "--no-daemon" in args
@@ -146,7 +159,7 @@ if retry:
 prompt = option("--") if "--" in args else None
 if kind == "pi" and native_pi and config["prompt"] is not None:
     prompt = pathlib.Path(config["prompt"]).read_text()
-suffix = "-startup" if prompt is not None else "-resumed" if resuming else ""
+suffix = "-resumed-startup" if resuming and prompt is not None else "-startup" if prompt is not None else "-resumed" if resuming else ""
 marker = cwd / f".gld012-{kind}{suffix}.json"
 if "GUILD_SERVER_ROUTE" in os.environ:
     assert "GUILD_SOCKET" not in os.environ
@@ -156,6 +169,9 @@ with marker.open("x") as output:
     witness = dict(pid=os.getpid(), conversation=conversation, runtime=runtime, prompt=prompt)
     if os.environ.get("GLD103_CAPTURE_OPTIONS") == "1":
         witness.update(args=args, wrapper=os.environ.get("GLD103_WRAPPED"))
+        if kind == "claude":
+            effective = next(args[at + 1] for at in reversed(range(len(args))) if args[at] == "--settings")
+            witness["settings"] = json.loads(pathlib.Path(effective).read_text())
         if kind == "opencode":
             config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
             witness.update(model=config.get("model"), share=config.get("share"))

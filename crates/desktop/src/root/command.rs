@@ -1621,7 +1621,14 @@ impl Root {
                                 .unwrap_or_else(|| {
                                     "Session launch outcome unknown; inspect its tab".into()
                                 });
-                        let _ = answer.send(Answer::Refused { because });
+                        let failure = Answer::Refused { because };
+                        let failure = match reply {
+                            Answer::Created {
+                                path, branch, base, ..
+                            } => guild_session::command::with_session(path, branch, base, failure),
+                            _ => failure,
+                        };
+                        let _ = answer.send(failure);
                         continue;
                     }
                     false
@@ -2555,6 +2562,40 @@ mod agent_choice_tests {
             Answer::Refused { because } => because,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[gpui::test]
+    fn settled_launch_refusal_reports_the_worktree_already_created(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let path = fixture.folder.path().to_path_buf();
+        let branch = "topic";
+        let (send, recv) = std::sync::mpsc::channel();
+        fixture.root.update(cx, |root, cx| {
+            let session = guild_session::SessionId::new();
+            root.pending_settle.push((
+                Settles::Launch {
+                    session,
+                    by: std::time::Instant::now(),
+                },
+                send,
+                Answer::Created {
+                    path: path.clone(),
+                    branch: branch.into(),
+                    base: None,
+                    session: Some(session.to_string()),
+                },
+            ));
+            root.answer_settled(cx);
+        });
+        let reason = refused(recv.try_recv().unwrap());
+        assert!(
+            reason.contains(&format!("created {} on branch {branch}", path.display())),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Session launch outcome unknown"),
+            "{reason}"
+        );
     }
 
     /// `guild session new` without `--harness` on a Mac with Codex and no

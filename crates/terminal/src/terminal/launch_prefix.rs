@@ -18,7 +18,7 @@ pub fn wrap_policy(
     shell: &str,
     network: &guild_session::network::Environment,
 ) -> anyhow::Result<CommandBuilder> {
-    wrap_command(command, prefix, cwd, shell, network, None)
+    wrap_command(command, prefix, cwd, shell, network, None, None)
 }
 
 pub fn managed_program(prefix: &str) -> Result<Option<String>, &'static str> {
@@ -26,66 +26,42 @@ pub fn managed_program(prefix: &str) -> Result<Option<String>, &'static str> {
     if prefix.is_empty() {
         return Ok(None);
     }
+    let words = managed_words(prefix)?;
+    Ok(words
+        .iter()
+        .find(|word| assignment(word).is_none())
+        .cloned())
+}
+
+fn assignment(word: &str) -> Option<(&str, &str)> {
+    let (name, value) = word.split_once('=')?;
+    let mut bytes = name.bytes();
+    (bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some((name, value))
+}
+
+fn managed_words(prefix: &str) -> Result<Vec<String>, &'static str> {
     let invalid = "Launch prefix must begin with a verifiable command.";
     let words = shell_words::split(prefix).map_err(|_| invalid)?;
-    let program = words.first().ok_or(invalid)?;
-    if program.starts_with('-')
-        || !prefix.starts_with(program)
-        || !program
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
-        || prefix[program.len()..]
-            .chars()
-            .next()
-            .is_some_and(|c| !c.is_ascii_whitespace())
-        || matches!(program.as_str(), "exec" | "eval" | "command" | "builtin")
+    let program = words
+        .iter()
+        .find(|word| assignment(word).is_none())
+        .ok_or(invalid)?;
+    if program.is_empty()
+        || program.starts_with('-')
+        || program.chars().any(char::is_control)
+        || (!program.contains('/')
+            && !program
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
+        || matches!(program.as_str(), "exec" | "eval" | "builtin")
     {
         return Err(invalid);
     }
-    Ok(Some(program.clone()))
-}
-
-/// Check an initialized shell without running the prefix or passing it launch authority.
-pub fn qualify_managed(
-    prefix: &str,
-    cwd: &Path,
-    shell: &str,
-    path: &std::ffi::OsStr,
-    until: std::time::Instant,
-) -> Result<(), &'static str> {
-    let Some(program) = managed_program(prefix)? else {
-        return Ok(());
-    };
-    let refused = "launch prefix executable or function is unavailable";
-    if !supported_shell(shell) || std::time::Instant::now() >= until {
-        return Err(refused);
-    }
-    let marker = uuid::Uuid::new_v4().to_string();
-    let mut command = std::process::Command::new(shell);
-    command
-        .args([
-            "-l",
-            "-i",
-            "-c",
-            r#"export PATH="$1"; command -v "$2" >/dev/null 2>&1 && printf '\n%s\n' "$3""#,
-            "guild-qualify-prefix",
-        ])
-        .arg(path)
-        .arg(program)
-        .arg(&marker)
-        .current_dir(cwd)
-        .env("PATH", path);
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GUILD_") {
-            command.env_remove(key);
-        }
-    }
-    let output = super::continuation::inspect_command(command, until).map_err(|_| refused)?;
-    if output.status.success() && output.stdout.ends_with(format!("\n{marker}\n").as_bytes()) {
-        Ok(())
-    } else {
-        Err(refused)
-    }
+    Ok(words)
 }
 
 fn supported_shell(shell: &str) -> bool {
@@ -95,6 +71,33 @@ fn supported_shell(shell: &str) -> bool {
     )
 }
 
+pub struct Gate(tempfile::TempDir);
+
+impl Gate {
+    pub fn new() -> std::io::Result<Self> {
+        tempfile::Builder::new()
+            .prefix("guild-wrapper-")
+            .tempdir()
+            .map(Self)
+    }
+
+    pub fn status(&self) -> std::path::PathBuf {
+        self.0.path().join("status")
+    }
+
+    pub fn into_directory(self) -> tempfile::TempDir {
+        self.0
+    }
+
+    pub fn grant(&self) -> std::io::Result<()> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.0.path().join("grant"))?;
+        Ok(())
+    }
+}
+
 pub fn wrap_managed(
     command: CommandBuilder,
     prefix: &str,
@@ -102,9 +105,34 @@ pub fn wrap_managed(
     shell: &str,
     network: &guild_session::network::Environment,
 ) -> anyhow::Result<CommandBuilder> {
-    let program = managed_program(prefix).map_err(anyhow::Error::msg)?;
-    let prefix = shell_words::join(shell_words::split(prefix)?);
-    wrap_command(command, &prefix, cwd, shell, network, program.as_deref())
+    wrap_managed_with_gate(command, prefix, cwd, shell, network, None)
+}
+
+pub fn wrap_managed_with_gate(
+    command: CommandBuilder,
+    prefix: &str,
+    cwd: &Path,
+    shell: &str,
+    network: &guild_session::network::Environment,
+    gate: Option<&Gate>,
+) -> anyhow::Result<CommandBuilder> {
+    let Some(program) = managed_program(prefix).map_err(anyhow::Error::msg)? else {
+        return Ok(command);
+    };
+    let words = managed_words(prefix).map_err(anyhow::Error::msg)?;
+    let mut command_started = false;
+    let prefix = words
+        .iter()
+        .map(|word| {
+            if !command_started && let Some((name, value)) = assignment(word) {
+                return format!("{name}={}", shell_words::quote(value));
+            }
+            command_started = true;
+            shell_words::quote(word).into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    wrap_command(command, &prefix, cwd, shell, network, Some(&program), gate)
 }
 
 fn wrap_command(
@@ -114,6 +142,7 @@ fn wrap_command(
     shell: &str,
     network: &guild_session::network::Environment,
     managed_program: Option<&str>,
+    gate: Option<&Gate>,
 ) -> anyhow::Result<CommandBuilder> {
     if prefix.trim().is_empty() {
         return Ok(command);
@@ -177,11 +206,32 @@ fn wrap_command(
     } else {
         r#"case "$1" in */*) ;; *) unset -f "$1";; esac;"#
     };
+    let park = if gate.is_some() {
+        r#"printf ready > "$guild_launch_gate/status" || exit 127
+while [ ! -f "$guild_launch_gate/grant" ]; do
+    [ -d "$guild_launch_gate" ] || exit 127
+    /bin/sleep .01
+done
+unset guild_launch_gate"#
+    } else {
+        ""
+    };
+    let (setup, refusal) = if gate.is_some() {
+        (
+            r#"guild_launch_gate=$1; shift"#,
+            r#"printf refused > "$guild_launch_gate/status"; "#,
+        )
+    } else {
+        ("", "")
+    };
+    let restore = restore.replacen("|| exit;", &format!("|| {{ {refusal}exit 127; }};"), 1);
+    let resolve = resolve.replacen("exit 127;", &format!("{refusal}exit 127;"), 1);
     let qualify = managed_program.map_or_else(String::new, |program| {
-        format!("if ! command -v '{program}' >/dev/null 2>&1; then printf '%s\\n' 'Guild: launch prefix executable or function is unavailable' >&2; exit 127; fi;")
+        let program = shell_words::quote(program);
+        format!("if ! command -v {program} >/dev/null 2>&1; then printf '%s\\n' 'Guild: launch prefix executable or function is unavailable' >&2; {refusal}exit 127; fi;")
     });
     let script = format!(
-        "{restore}\n{resolve}\n{remove_function}\n{qualify}\n{prefix} \"$@\"\nguild_prefix_status=$?; if [ \"$guild_prefix_status\" -ne 0 ]; then printf 'Guild: wrapped command exited with status %s\\n' \"$guild_prefix_status\" >&2; fi; exit \"$guild_prefix_status\""
+        "{setup}\n{restore}\n{resolve}\n{remove_function}\n{qualify}\n{park}\n{prefix} \"$@\"\nguild_prefix_status=$?; if [ \"$guild_prefix_status\" -ne 0 ]; then printf 'Guild: wrapped command exited with status %s\\n' \"$guild_prefix_status\" >&2; fi; exit \"$guild_prefix_status\""
     );
     let original = command.get_argv().clone();
     let mut argv = vec![
@@ -192,6 +242,9 @@ fn wrap_command(
         script.into(),
     ];
     argv.push("guild-launch-prefix".into());
+    if let Some(gate) = gate {
+        argv.push(gate.0.path().as_os_str().to_owned());
+    }
     argv.push(cwd.as_os_str().to_owned());
     static NEXT_SNAPSHOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     // Allocate a namespace absent from the inherited environment, including
@@ -519,6 +572,96 @@ mod tests {
         process.args(&command.get_argv()[1..]);
         process.env_clear().envs(command.iter_full_env_as_str());
         process.output().unwrap()
+    }
+
+    #[test]
+    fn managed_wrapper_qualification_matches_terminal_rc_and_restores_cwd() {
+        if let Some(cwd) = std::env::var_os("GUILD_QUALIFICATION_FIXTURE") {
+            use super::super::emulator::{Emulator, GridSize, Launch};
+            use std::time::{Duration, Instant};
+            let cwd = Path::new(&cwd);
+            for (prefix, code) in [("tty_wrapper", 71), ("'./wrapper path'", 72)] {
+                let gate = Gate::new().unwrap();
+                let mut command = CommandBuilder::new("/usr/bin/true");
+                command.env("PATH", "/usr/bin:/bin");
+                let mut terminal = Emulator::spawn_harness_with(
+                    command,
+                    cwd,
+                    GridSize::new(80, 24),
+                    Launch::default(),
+                    |command| {
+                        wrap_managed_with_gate(
+                            command,
+                            prefix,
+                            cwd,
+                            "/bin/zsh",
+                            &vec![],
+                            Some(&gate),
+                        )
+                        .map_err(super::super::emulator::TerminalError::Pty)
+                    },
+                )
+                .unwrap();
+                let until = Instant::now() + Duration::from_secs(2);
+                while !matches!(std::fs::read(gate.status()).as_deref(), Ok(b"ready")) {
+                    assert!(terminal.exit_status().is_none());
+                    assert!(Instant::now() < until, "wrapper not qualified: {prefix}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(terminal.exit_status().is_none());
+                gate.grant().unwrap();
+                loop {
+                    if let Some(exit) = terminal.exit_status() {
+                        assert_eq!(exit.exit_code(), code);
+                        break;
+                    }
+                    assert!(Instant::now() < until, "wrapper not invoked: {prefix}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".zshrc"),
+            "cd /\nif [ -t 0 ]; then\n  tty_wrapper() { return 71; }\nfi\n",
+        )
+        .unwrap();
+        let wrapper = dir.path().join("wrapper path");
+        std::fs::write(&wrapper, "#!/bin/sh\nexit 72\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args([
+            "--exact", "terminal::launch_prefix::tests::managed_wrapper_qualification_matches_terminal_rc_and_restores_cwd",
+        ]).env("GUILD_QUALIFICATION_FIXTURE", dir.path()).env("ZDOTDIR", dir.path()).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn managed_prefix_accepts_literal_assignments_and_quoted_executable_paths() {
+        let prefix = "TAG='literal $HOME' '/tmp/with spaces/wrapper' 'argument λ'";
+        assert_eq!(
+            managed_program(prefix),
+            Ok(Some("/tmp/with spaces/wrapper".into()))
+        );
+        let command = wrap_managed(
+            CommandBuilder::new("/bin/true"),
+            prefix,
+            Path::new("/tmp"),
+            "/bin/sh",
+            &Vec::new(),
+        )
+        .unwrap();
+        let script = command.get_argv()[4].to_str().unwrap();
+        assert!(
+            script.contains("TAG='literal $HOME' '/tmp/with spaces/wrapper' 'argument λ' \"$@\""),
+            "{script}"
+        );
     }
 
     #[test]

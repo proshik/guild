@@ -187,8 +187,21 @@ struct ServerRetry {
 
 impl ServerRetry {
     fn current(&self, root: &Root) -> bool {
-        root.desk.session(self.record.id) == Some(&self.record)
-            && root.tabs.iter().find(|t| t.id == self.tab).and_then(|t| t.panes.body_of(self.pane))
+        root.desk.session(self.record.id).is_some_and(|record| {
+            let requested = &self.record;
+            record.project == requested.project
+                && record.workspace == requested.workspace
+                && record.cwd == requested.cwd
+                && record.runs == requested.runs
+                && record.open == requested.open
+                && record.task == requested.task
+                && record.harness_session == requested.harness_session
+                && record.server_runtime == requested.server_runtime
+                && record.server_admission == requested.server_admission
+                && record.launch_selection == requested.launch_selection
+                && record.launch_permission == requested.launch_permission
+                && record.workflow_run == requested.workflow_run
+        }) && root.tabs.iter().find(|t| t.id == self.tab).and_then(|t| t.panes.body_of(self.pane))
                 .is_some_and(|body| matches!(body, Body::Terminal {session, view, facts} if *session == self.record.id && view.entity_id() == self.view && facts.exited() && facts.failure().is_some()))
     }
 

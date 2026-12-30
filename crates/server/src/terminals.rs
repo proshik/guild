@@ -76,6 +76,7 @@ impl PiInput {
 
 struct PiRuntime {
     tracker: Tracker,
+    _adapter: Option<tempfile::TempDir>,
     restored_leaf: Option<Option<String>>,
     authority: Option<Arc<BindingAuthority>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -88,6 +89,7 @@ impl PiRuntime {
         launch: PiLaunch,
         tracker: Tracker,
         session: guild_session::SessionId,
+        adapter: Option<tempfile::TempDir>,
     ) -> Result<Self, Failure> {
         let unavailable = (rpc::ADMISSION_REFUSED, "Pi ownership could not start");
         let pid = emulator.process_id().ok_or(unavailable)?;
@@ -106,6 +108,7 @@ impl PiRuntime {
             .map_err(|_| unavailable)?;
         Ok(Self {
             tracker,
+            _adapter: adapter,
             restored_leaf,
             authority: Some(authority),
             worker: Some(worker),
@@ -201,6 +204,7 @@ pub(crate) struct Agent {
     input: InputClock,
     published_input: AgentInput,
     pi: Option<PiRuntime>,
+    _claude_settings: Option<tempfile::NamedTempFile>,
 }
 
 impl Agent {
@@ -226,6 +230,14 @@ struct Closing {
 }
 
 impl Terminal {
+    pub(crate) fn known_binding(&self) -> bool {
+        self.agent.as_ref().is_some_and(|agent| {
+            agent.bound
+                || ((self.exited || self.is_closing())
+                    && agent.pi.is_some()
+                    && agent.identity.conversation.is_some())
+        })
+    }
     pub(crate) fn send_input(&mut self, bytes: &[u8], grant: Arc<WriteGrant>) -> bool {
         if let Some(active) = &self.managed_write {
             active.revoke();
@@ -239,10 +251,7 @@ impl Terminal {
     }
 
     pub(super) fn agent_exit_code(&self) -> Option<u32> {
-        self.agent_exit
-            .as_ref()
-            .filter(|exit| exit.signal().is_none())
-            .map(|exit| exit.exit_code())
+        self.agent_exit.as_ref().map(|exit| exit.exit_code())
     }
 
     fn stopped_generation(&self, failed: bool) -> Result<Stopped, Failure> {
@@ -549,9 +558,22 @@ pub(crate) struct Terminals {
     pub(super) board: Board,
     rollout_reads: RolloutReads,
     retired: std::collections::VecDeque<Retired>,
+    staged: Option<Staged>,
     failed_starts: Vec<CleanupReceipt>,
     unverified_start: bool,
 }
+
+struct Staged {
+    terminal: Terminal,
+    predecessor: Option<(TerminalId, Stopped)>,
+    gate: guild_terminal::terminal::launch_prefix::Gate,
+    cleanup: CleanupReceipt,
+}
+
+pub(super) const WRAPPER_REFUSED: Failure = (
+    rpc::ADMISSION_REFUSED,
+    "launch prefix could not be qualified in its terminal",
+);
 
 struct Retired {
     terminal: TerminalId,
@@ -612,10 +634,109 @@ pub(super) fn launch_network(
         .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid terminal proxy policy"))
 }
 
+pub(crate) struct ClaudeSettings {
+    argument: std::ops::Range<usize>,
+    file: tempfile::NamedTempFile,
+}
+
+impl ClaudeSettings {
+    pub(super) fn prepare(args: &[String], cwd: &Path, hooks: &Path) -> Result<Self, Failure> {
+        use serde_json::{Map, Value};
+        use std::io::{Read, Write};
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+        const INVALID: Failure = (
+            rpc::ADMISSION_REFUSED,
+            "Claude settings could not be combined with the required Guild hooks",
+        );
+        let read = |path: &Path| -> Result<Map<String, Value>, Failure> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|_| INVALID)?;
+            if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err(INVALID);
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_SETTINGS_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| INVALID)?;
+            if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+                return Err(INVALID);
+            }
+            serde_json::from_slice(&bytes).map_err(|_| INVALID)
+        };
+        let mut source = None;
+        let mut arguments = args.iter().enumerate();
+        while let Some((index, arg)) = arguments.next() {
+            if arg == "--" {
+                break;
+            }
+            let (range, value) = if arg == "--settings" {
+                let (_, value) = arguments.next().ok_or(INVALID)?;
+                (index..index + 2, value.as_str())
+            } else if let Some(value) = arg.strip_prefix("--settings=") {
+                (index..index + 1, value)
+            } else {
+                continue;
+            };
+            if source.is_some() || value.is_empty() || value.starts_with("--") {
+                return Err(INVALID);
+            }
+            source = Some((range, value));
+        }
+        let (argument, mut settings) = match source {
+            Some((range, value)) if value.trim_start().starts_with('{') => {
+                (range, serde_json::from_str(value).map_err(|_| INVALID)?)
+            }
+            Some((range, value)) => (range, read(&cwd.join(value))?),
+            None => (0..0, Map::new()),
+        };
+        if settings
+            .get("disableAllHooks")
+            .is_some_and(|value| value != &Value::Bool(false))
+        {
+            return Err(INVALID);
+        }
+        let mut guild = read(hooks)?;
+        let Value::Object(guild_hooks) = guild.remove("hooks").ok_or(INVALID)? else {
+            return Err(INVALID);
+        };
+        for (key, value) in guild {
+            settings.entry(key).or_insert(value);
+        }
+        let hooks = settings
+            .entry("hooks")
+            .or_insert_with(|| Value::Object(Map::new()));
+        let hooks = hooks.as_object_mut().ok_or(INVALID)?;
+        for (event, groups) in guild_hooks {
+            let Value::Array(groups) = groups else {
+                return Err(INVALID);
+            };
+            let existing = hooks
+                .entry(event)
+                .or_insert_with(|| Value::Array(Vec::new()));
+            existing.as_array_mut().ok_or(INVALID)?.extend(groups);
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix("guild-claude-")
+            .suffix(".json")
+            .tempfile()
+            .map_err(|_| INVALID)?;
+        serde_json::to_writer(file.as_file_mut(), &settings).map_err(|_| INVALID)?;
+        file.flush().map_err(|_| INVALID)?;
+        Ok(Self { argument, file })
+    }
+}
+
 pub(crate) struct LaunchEnvironment<'a> {
     pub endpoint: &'a Endpoint,
     pub record: Option<Record>,
     pub pi_prompt: Option<&'a str>,
+    pub pi_adapter: Option<guild_terminal::terminal::pi_compatible::Prepared>,
+    pub claude_settings: Option<ClaudeSettings>,
     pub hook_socket: Option<&'a Path>,
     pub state: &'a Path,
     pub ide_port: Option<u16>,
@@ -674,19 +795,28 @@ impl Terminals {
             .collect())
     }
 
-    fn check_live_capacity(&self) -> Result<(), Failure> {
+    fn check_live_capacity(&self, predecessor: Option<TerminalId>) -> Result<(), Failure> {
         let live = self
             .entries
             .iter()
             .filter(|entry| {
-                !entry.exited
-                    || !entry
-                        .job_cleanup
-                        .as_ref()
-                        .is_some_and(|cleanup| cleanup.settled() == Some(true))
+                Some(entry.id) != predecessor
+                    && (!entry.exited
+                        || !entry
+                            .job_cleanup
+                            .as_ref()
+                            .is_some_and(|cleanup| cleanup.settled() == Some(true)))
             })
             .count();
-        if live + self.failed_starts.len() >= MAX_TERMINALS {
+        let reserved = usize::from(self.staged.as_ref().is_some_and(|staged| {
+            !self.entries.iter().any(|entry| {
+                staged
+                    .predecessor
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == entry.id)
+            })
+        }));
+        if live + self.failed_starts.len() + reserved >= MAX_TERMINALS {
             return Err((rpc::ADMISSION_REFUSED, "terminal capacity exceeded"));
         }
         Ok(())
@@ -698,11 +828,14 @@ impl Terminals {
             .iter_mut()
             .find(|entry| entry.id == target.terminal)
         {
-            entry
-                .agent
-                .as_ref()
-                .filter(|agent| agent.bound && matches_agent(&agent.identity, target))
-                .ok_or(recovery::UNPROVEN)?;
+            if !entry.known_binding()
+                || !entry
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| matches_agent(&agent.identity, target))
+            {
+                return Err(recovery::UNPROVEN);
+            }
             return entry.stopped_generation(false);
         }
         if self
@@ -801,12 +934,15 @@ impl Terminals {
             endpoint,
             record,
             pi_prompt,
+            pi_adapter,
+            claude_settings,
             hook_socket,
             state,
             ide_port,
             options,
         } = environment;
-        self.check_live_capacity()?;
+        let predecessor = replacement.map(|(terminal, _)| terminal);
+        self.check_live_capacity(predecessor)?;
         let session = command.session.unwrap_or_default();
         let pi = agent
             .as_ref()
@@ -865,7 +1001,17 @@ impl Terminals {
                 .map_err(|reason| (rpc::ADMISSION_REFUSED, reason))?;
             Vec::new()
         };
-        let predecessor = replacement.map(|(terminal, _)| terminal);
+        let gate = if !pi && !prefix.trim().is_empty() {
+            if self.staged.is_some() {
+                return Err(WRAPPER_REFUSED);
+            }
+            Some(
+                guild_terminal::terminal::launch_prefix::Gate::new()
+                    .map_err(|_| WRAPPER_REFUSED)?,
+            )
+        } else {
+            None
+        };
         let record = if options.is_some_and(|options| options.retry.is_some()) {
             let entry = self.get(predecessor.ok_or(recovery::UNPROVEN)?)?;
             entry.record.map(|mut record| {
@@ -933,7 +1079,15 @@ impl Terminals {
             builder.arg("--ide");
             builder.env("CLAUDE_CODE_SSE_PORT", port.to_string());
         }
-        builder.args(command.args);
+        let mut args: Vec<std::ffi::OsString> = command.args.into_iter().map(Into::into).collect();
+        let claude_settings = claude_settings.map(|settings| {
+            args.splice(
+                settings.argument,
+                ["--settings".into(), settings.file.path().into()],
+            );
+            settings.file
+        });
+        builder.args(args);
         let path = launch_path(command.path.as_deref())?;
         builder.env("PATH", &path);
         let managed_cwd = agent
@@ -984,10 +1138,17 @@ impl Terminals {
             )
             .map_err(|_| refused)?;
             let executable = std::env::current_exe().map_err(|_| refused)?;
+            let adapter = pi_adapter.map(|adapter| adapter.apply(&mut builder));
             let mut wrapper = vec![executable.into_os_string()];
             wrapper.extend(launch.gate.wrapper_args(&launch.lease, PI_GRANT_TIMEOUT));
             builder.get_argv_mut().splice(..0, wrapper);
-            Some((managed, launch, material, Tracker::new(cwd, delivery)))
+            Some((
+                managed,
+                launch,
+                material,
+                Tracker::new(cwd, delivery),
+                adapter,
+            ))
         } else {
             None
         };
@@ -1065,7 +1226,7 @@ impl Terminals {
                     "terminal shell integration could not start",
                 )
             })?;
-        if pi.is_none() {
+        if pi.is_none() && gate.is_none() {
             self.release_predecessor(replacement)?;
         }
         let cleanup = CleanupReceipt::default();
@@ -1076,64 +1237,55 @@ impl Terminals {
             GridSize::new(command.geometry[0].into(), command.geometry[1].into()),
             Launch {
                 hostname: endpoint.machine_label.clone(),
-                cleanup: Some(cleanup),
+                cleanup: Some(cleanup.clone()),
                 ..Default::default()
             },
             |builder| {
-                guild_terminal::terminal::launch_prefix::wrap_managed(
+                guild_terminal::terminal::launch_prefix::wrap_managed_with_gate(
                     builder,
                     if pi.is_some() { "" } else { prefix },
                     &command.cwd,
                     &shell,
                     &network,
+                    gate.as_ref(),
                 )
                 .map_err(guild_terminal::terminal::emulator::TerminalError::Pty)
             },
         )
         .map_err(|_| (rpc::ADMISSION_REFUSED, "terminal could not start"))?;
         let pi = pi
-            .map(|(managed, launch, material, tracker)| {
+            .map(|(managed, launch, material, tracker, adapter)| {
                 emulator.hold_launch_material(material);
-                PiRuntime::start(&emulator, managed, launch, tracker, session)
+                PiRuntime::start(&emulator, managed, launch, tracker, session, adapter)
             })
             .transpose()?;
-        // Reaping a proven predecessor preserves its screen until replacement succeeds.
-        if let Some(predecessor) = predecessor {
-            self.entries.retain(|entry| entry.id != predecessor);
-            self.board.forget(session);
-        }
-        self.retired
-            .retain(|entry| entry.terminal.session != session);
-        // A successful open now owes its cleanup through the inventory entry.
         self.failed_starts.pop();
         emulator.hold_shell_material(material);
-        let agent = agent.zip(hook_nonce).map(|(identity, hook_nonce)| {
-            self.agent_revision += 1;
-            Agent {
-                identity,
-                bound: false,
-                hook_nonce,
-                options: guild_session::server::client::ManagedOptions {
-                    prefix: prefix.trim().into(),
-                    retry: None,
-                    ..options.cloned().unwrap_or_default()
-                },
-                network_failure: false,
-                cwd: managed_cwd.expect("managed launch has a checkout"),
-                codex: None,
-                codex_startup: None,
-                starts: 0,
-                turns: 0,
-                completion: 0,
-                seen: 0,
-                notified: 0,
-                lost_reports: 0,
-                input: Default::default(),
-                published_input: Default::default(),
-                pi,
-            }
+        let agent = agent.zip(hook_nonce).map(|(identity, hook_nonce)| Agent {
+            identity,
+            bound: false,
+            hook_nonce,
+            options: guild_session::server::client::ManagedOptions {
+                prefix: prefix.trim().into(),
+                retry: None,
+                ..options.cloned().unwrap_or_default()
+            },
+            network_failure: false,
+            cwd: managed_cwd.expect("managed launch has a checkout"),
+            codex: None,
+            codex_startup: None,
+            starts: 0,
+            turns: 0,
+            completion: 0,
+            seen: 0,
+            notified: 0,
+            lost_reports: 0,
+            input: Default::default(),
+            published_input: Default::default(),
+            _claude_settings: claude_settings,
+            pi,
         });
-        self.entries.push(Terminal {
+        let terminal = Terminal {
             id,
             emulator,
             name: command.name,
@@ -1150,9 +1302,97 @@ impl Terminals {
             managed_write: None,
             waiting: Vec::new(),
             closing: None,
-        });
-        self.revision += 1;
+        };
+        if let Some(gate) = gate {
+            self.staged = Some(Staged {
+                terminal,
+                predecessor: replacement.map(|(id, stopped)| (id, stopped.clone())),
+                gate,
+                cleanup,
+            });
+        } else {
+            self.publish(terminal, predecessor);
+        }
         Ok(id)
+    }
+
+    fn publish(&mut self, terminal: Terminal, predecessor: Option<TerminalId>) {
+        let session = terminal.id.session;
+        if let Some(predecessor) = predecessor {
+            self.entries.retain(|entry| entry.id != predecessor);
+            self.board.forget(session);
+        }
+        self.retired
+            .retain(|entry| entry.terminal.session != session);
+        self.agent_revision += u64::from(terminal.agent.is_some());
+        self.entries.push(terminal);
+        self.revision += 1;
+    }
+
+    pub(super) fn set_startup_boundary(
+        &mut self,
+        id: TerminalId,
+        boundary: StartupBoundary,
+    ) -> Result<(), Failure> {
+        let terminal = if self
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.terminal.id == id)
+        {
+            &mut self.staged.as_mut().unwrap().terminal
+        } else {
+            self.get(id)?
+        };
+        if let Some(agent) = terminal.agent.as_mut() {
+            agent.codex_startup = Some(boundary);
+        }
+        Ok(())
+    }
+
+    pub(super) fn staged_status(&self, id: TerminalId) -> Option<PathBuf> {
+        let staged = self
+            .staged
+            .as_ref()
+            .filter(|staged| staged.terminal.id == id)?;
+        Some(staged.gate.status())
+    }
+
+    pub(super) fn cancel_staged(&mut self) {
+        if let Some(staged) = self.staged.take() {
+            self.failed_starts.push(staged.cleanup);
+        }
+    }
+
+    pub(super) fn admit_staged(&mut self, id: TerminalId) -> Result<(), Failure> {
+        let Some(mut staged) = self.staged.take().filter(|staged| staged.terminal.id == id) else {
+            return Err(WRAPPER_REFUSED);
+        };
+        self.failed_starts.push(staged.cleanup);
+        let predecessor = staged
+            .predecessor
+            .as_ref()
+            .map(|(id, stopped)| (*id, stopped));
+        if let Some((id, checked)) = predecessor {
+            if let Some(entry) = self.entries.iter().find(|entry| entry.id == id) {
+                if entry.stopped_generation(false).as_ref() != Ok(checked) {
+                    return Err(recovery::UNPROVEN);
+                }
+            } else if !self.retired.iter().any(|entry| entry.terminal == id) {
+                return Err(recovery::UNPROVEN);
+            }
+        }
+        if staged.terminal.emulator.exit_status().is_some() {
+            return Err(WRAPPER_REFUSED);
+        }
+        self.release_predecessor(predecessor)?;
+        staged.gate.grant().map_err(|_| WRAPPER_REFUSED)?;
+        staged
+            .terminal
+            .emulator
+            .hold_launch_material(staged.gate.into_directory());
+        self.failed_starts.pop();
+        self.publish(staged.terminal, predecessor.map(|(id, _)| id));
+        Ok(())
     }
 
     pub(crate) fn open_job(
@@ -1161,7 +1401,7 @@ impl Terminals {
         proxy: guild_session::network::Environment,
         hostname: &str,
     ) -> Result<TerminalId, Failure> {
-        self.check_live_capacity()?;
+        self.check_live_capacity(None)?;
         let id = TerminalId {
             session: guild_session::SessionId::new(),
             generation: Uuid::new_v4(),
@@ -1498,9 +1738,11 @@ impl Terminals {
         let agent = self
             .entries
             .iter()
-            .find(|entry| entry.id == target.terminal && !entry.is_closing())
+            .find(|entry| {
+                entry.id == target.terminal && !entry.is_closing() && entry.known_binding()
+            })
             .and_then(|entry| entry.agent.as_ref())
-            .filter(|agent| agent.bound && matches_agent(&agent.identity, target))
+            .filter(|agent| matches_agent(&agent.identity, target))
             .ok_or((rpc::TERMINAL_NOT_FOUND, "managed runtime is not available"))?;
         Ok(self.agent_status(target.terminal, agent))
     }
@@ -1623,8 +1865,9 @@ impl Terminals {
                 let result = closing.receipt.as_ref().map(Receiver::try_recv);
                 match result {
                     Some(Ok(true)) => {
+                        let terminal = &self.entries[i];
                         if let Some(agent) = &terminal.agent {
-                            if agent.bound {
+                            if terminal.known_binding() {
                                 if self.retired.len() == MAX_TERMINALS * 2 {
                                     self.retired.pop_front();
                                 }
@@ -1833,6 +2076,8 @@ mod tests {
                     .unwrap(),
                     record: None,
                     pi_prompt: None,
+                    pi_adapter: None,
+                    claude_settings: None,
                     hook_socket: None,
                     state: cwd.path(),
                     ide_port: None,
@@ -1853,6 +2098,8 @@ mod tests {
                     .unwrap(),
                     record: None,
                     pi_prompt: None,
+                    pi_adapter: None,
+                    claude_settings: None,
                     hook_socket: None,
                     state: cwd.path(),
                     ide_port: None,

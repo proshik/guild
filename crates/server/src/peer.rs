@@ -36,6 +36,7 @@ pub(crate) type ScreenWork = Box<
 pub(crate) enum Incoming {
     Rpc(Request),
     LaunchChecked(Box<crate::PendingLaunch>, crate::LaunchProof),
+    LaunchReady(crate::AwaitLaunch, bool),
     LiveChecked(
         Box<crate::Live>,
         Result<crate::StartupBoundary, crate::Failure>,
@@ -54,6 +55,7 @@ pub(crate) enum Incoming {
 pub(crate) enum Decision {
     Reply(Reply, bool),
     PrepareLaunch(Box<crate::PendingLaunch>),
+    AwaitLaunch(crate::AwaitLaunch),
     PrepareInput(crate::InputPreparation),
     WaitReceipt(mpsc::Receiver<Reply>),
     DeliverPi(Box<dyn FnOnce() + Send>, mpsc::Receiver<Reply>),
@@ -169,7 +171,7 @@ impl Peer {
                                     break;
                                 };
                                 match decision {
-                                    Decision::Hook(_) | Decision::PersistCodex(..) => break,
+                                    Decision::Hook(_) | Decision::PersistCodex(..) | Decision::AwaitLaunch(_) => break,
                                     Decision::Reply(reply, close) => {
                                         (serde_json::to_vec(&reply)?, close)
                                     }
@@ -178,9 +180,19 @@ impl Peer {
                                         if worker_stop.load(Ordering::Acquire) || Instant::now() >= expires {
                                             break;
                                         }
-                                        let Some(Decision::Reply(reply, close)) = dispatch(&queue, id, Incoming::LaunchChecked(launch, inspected), expires) else {
+                                        let Some(decision) = dispatch(&queue, id, Incoming::LaunchChecked(launch, inspected), expires) else {
                                             break;
                                         };
+                                        let decision = if let Decision::AwaitLaunch(launch) = decision {
+                                            let ready = launch.ready(expires - Duration::from_millis(100), || worker_stop.load(Ordering::Acquire));
+                                            let Some(decision) = dispatch(&queue, id, Incoming::LaunchReady(launch, ready), expires) else {
+                                                break;
+                                            };
+                                            decision
+                                        } else {
+                                            decision
+                                        };
+                                        let Decision::Reply(reply, close) = decision else { break };
                                         (serde_json::to_vec(&reply)?, close)
                                     }
                                     Decision::PrepareInput(work) => {
@@ -272,12 +284,19 @@ impl Peer {
     // A worker waiting for the owner or the IDE cannot observe EOF itself. Only
     // ended() permits joining it; qualification must not drain its next frame.
     pub fn connected(&self) -> bool {
+        !self.ended() && !self.stop.load(Ordering::Acquire) && Self::socket_open(&self.socket)
+    }
+
+    pub fn input_connection(&self) -> io::Result<impl Fn() -> bool + Send + use<>> {
+        let socket = self.socket.try_clone()?;
+        let stop = self.stop.clone();
+        Ok(move || !stop.load(Ordering::Acquire) && Self::socket_open(&socket))
+    }
+
+    fn socket_open(socket: &std::os::unix::net::UnixStream) -> bool {
         use std::os::fd::AsRawFd;
-        if self.ended() || self.stop.load(Ordering::Acquire) {
-            return false;
-        }
         let mut fd = libc::pollfd {
-            fd: self.socket.as_raw_fd(),
+            fd: socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };

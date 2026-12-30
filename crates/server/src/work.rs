@@ -34,12 +34,14 @@ impl Owner<'_> {
         });
         self.terminals.revision += 1;
     }
-    pub(super) fn finish_preparation(&mut self, operation: OperationId) -> bool {
-        if self
-            .preparing
+    pub(super) fn preparing(&self, operation: OperationId) -> bool {
+        self.preparing
             .as_ref()
             .is_some_and(|p| p.operation == operation)
-        {
+    }
+
+    pub(super) fn finish_preparation(&mut self, operation: OperationId) -> bool {
+        if self.preparing(operation) {
             self.preparing = None;
             self.terminals.revision += 1;
             true
@@ -49,6 +51,7 @@ impl Owner<'_> {
     }
     pub(super) fn cancel_preparation(&mut self) {
         if let Some(preparing) = self.preparing.take() {
+            self.terminals.cancel_staged();
             self.terminals.revision += 1;
             self.finish_mutation(
                 preparing.request,

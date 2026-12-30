@@ -14,6 +14,7 @@ pub(crate) struct PendingServerStartup {
     attempt: Attempt,
     outcome: Option<tokio::sync::oneshot::Receiver<super::server::StartupOutcome>>,
     pi: Option<ServerPiStartup>,
+    retained: Option<RetainedServerStartup>,
     answer: std::sync::mpsc::Sender<Answer>,
 }
 
@@ -21,7 +22,6 @@ struct ServerPiStartup {
     entity: gpui::EntityId,
     prompt: String,
     deadline: std::time::Instant,
-    retained: Option<RetainedServerStartup>,
 }
 
 struct RetainedServerStartup {
@@ -778,7 +778,6 @@ impl Root {
             if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
                 return Ok((attempt, Some(receipt), None));
             }
-            let is_pi = attempt.kind() == guild_session::HarnessKind::Pi;
             if attempt.path != Some(resume_handoff::DeliveryPath::Startup)
                 || !matches!(
                     attempt.kind(),
@@ -815,8 +814,7 @@ impl Root {
             let retained = match self.continuation_body(attempt.session)? {
                 None => None,
                 Some(Body::Terminal { view, facts, .. })
-                    if is_pi
-                        && facts.exited()
+                    if facts.exited()
                         && view.read(cx).server_view().is_some_and(|remote| {
                             remote.admission() == Some((boot, exact.terminal))
                         }) =>
@@ -861,10 +859,10 @@ impl Root {
                     })
             });
             let Some((tab, pane)) = location else {
-                let result = self
-                    .continuation_receipts
-                    .finish_pi_startup(&attempt, resume_handoff::PiDelivery::Unavailable);
-                let _ = answer.send(reply(result));
+                let result = self.continuation_receipts.finish(&attempt, false);
+                let _ = answer.send(reply(
+                    result.and(Err("Retained pane no longer matches the task".into())),
+                ));
                 return;
             };
             let body = self.open_managed_server_agent(
@@ -919,7 +917,6 @@ impl Root {
             Some(ServerPiStartup {
                 entity,
                 prompt: prompt.into(),
-                retained,
                 deadline: deadline.unwrap_or_else(|| {
                     std::time::Instant::now() + std::time::Duration::from_secs(10)
                 }),
@@ -931,6 +928,7 @@ impl Root {
             attempt,
             outcome: Some(receiver),
             pi,
+            retained,
             answer,
         });
     }
@@ -948,7 +946,11 @@ impl Root {
                 Some(Err(TryRecvError::Closed)) => StartupOutcome::Unknown,
                 None => StartupOutcome::Launched,
             };
-            if let Some(pi) = &mut pending.pi
+            let adopted = !matches!(outcome, StartupOutcome::Launched)
+                || pending.retained.take().is_none_or(|retained| {
+                    self.adopt_server_replacement(pending.attempt.session, retained, cx)
+                });
+            if let Some(pi) = &pending.pi
                 && matches!(outcome, StartupOutcome::Launched)
             {
                 if pending.outcome.take().is_some()
@@ -959,9 +961,7 @@ impl Root {
                     let _ = pending.answer.send(reply(Err(error)));
                     continue;
                 }
-                if let Some(retained) = pi.retained.take()
-                    && !self.adopt_server_pi_replacement(pending.attempt.session, retained, cx)
-                {
+                if !adopted {
                     let result = self.continuation_receipts.finish_pi_startup(
                         &pending.attempt,
                         resume_handoff::PiDelivery::Unavailable,
@@ -988,6 +988,9 @@ impl Root {
                 continue;
             }
             let result = match outcome {
+                StartupOutcome::Launched if !adopted => {
+                    self.continuation_receipts.finish_unknown(&pending.attempt)
+                }
                 StartupOutcome::Launched => {
                     if pending.attempt.kind() == guild_session::HarnessKind::Codex
                         && let Some(entity) =
@@ -1021,32 +1024,35 @@ impl Root {
         }
     }
 
-    fn adopt_server_pi_replacement(
+    fn adopt_server_replacement(
         &mut self,
         session: SessionId,
         retained: RetainedServerStartup,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(record) = self.desk.session(session).filter(|record| record.open) else {
-            return false;
-        };
-        let expected = record
-            .server_runtime
-            .as_ref()
+        let expected = self
+            .desk
+            .session(session)
+            .filter(|record| record.open)
+            .and_then(|record| record.server_runtime.as_ref())
             .map(|target| (target.boot, target.terminal));
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == retained.tab) else {
-            return false;
-        };
-        if !matches!(tab.panes.body_of(retained.pane),
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == retained.tab);
+        let current = expected.is_some()
+            && matches!(tab.as_ref().and_then(|tab| tab.panes.body_of(retained.pane)),
             Some(Body::Terminal { session: held, view, facts })
                 if *held == session && view.entity_id() == retained.previous && facts.exited()
-                    && view.read(cx).server_view().and_then(|remote| remote.admission()) == expected)
-        {
+                    && view.read(cx).server_view().and_then(|remote| remote.admission()) == expected);
+        let Body::Terminal { view, .. } = &retained.body else {
+            return false;
+        };
+        if !current {
+            if let Some(remote) = view.read(cx).server_view() {
+                let _ = remote.close();
+            }
             return false;
         }
-        if let Body::Terminal { view, .. } = &retained.body {
-            Self::hear_terminal_input(view, cx);
-        }
+        let tab = tab.expect("current retained pane");
+        Self::hear_terminal_input(view, cx);
         tab.panes.take(retained.pane);
         if tab.panes.fill(retained.pane, retained.body).is_err() {
             return false;

@@ -23,7 +23,7 @@ pub fn register_pi_launch_helper(executable: PathBuf) {
 
 /// The helper owns resolution and qualification after the PTY has started.
 /// It then replaces itself, preserving the PTY leader and native exit status.
-pub(crate) fn wrap_launch(command: &mut CommandBuilder, launch_dir: &Path) {
+pub fn wrap_launch(command: &mut CommandBuilder, launch_dir: &Path) {
     if let Some(helper) = HELPER.get() {
         command.get_argv_mut().splice(
             0..0,
@@ -89,9 +89,42 @@ pub fn pi_launch_helper(args: &[OsString]) -> Option<io::Error> {
     Some(run().unwrap_err())
 }
 
+pub struct Prepared {
+    qualified: Qualified,
+    material: tempfile::TempDir,
+}
+
+impl Prepared {
+    pub fn qualify(program: &Path, cwd: &Path, path: &OsStr, until: Instant) -> Option<Self> {
+        if std::env::var_os("NODE_OPTIONS").is_some_and(|value| !value.is_empty())
+            || first_executable(path, cwd, "pi")? != program.canonicalize().ok()?
+        {
+            return None;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let runtime = Runtime::discover(path, cwd, &home, data.as_deref())?;
+        let material = tempfile::Builder::new()
+            .prefix("guild-pi-adapter-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .ok()?;
+        let qualified = runtime.qualify_until(material.path(), path, cwd, until)?;
+        Some(Self {
+            qualified,
+            material,
+        })
+    }
+
+    pub fn apply(self, command: &mut CommandBuilder) -> tempfile::TempDir {
+        self.qualified.apply(command);
+        self.material
+    }
+}
+
 const PROBE_OUTPUT: &[u8] = b"guild-pi-guarded-input-v1\n";
 const MANAGED_LAUNCHER: &str = "da0c6a49fe94aadc9765cc7afc6ba6b17e553eed0247d0385c160bc188f5cfbb";
-const RUNTIME: &str = include_str!("../../../../assets/hooks/pi-guarded-runtime.mjs");
+const RUNTIME: &str = include_str!("../../assets/pi/pi-guarded-runtime.mjs");
 
 pub(crate) struct Runtime {
     node: PathBuf,
@@ -154,6 +187,25 @@ impl Runtime {
 
     /// Qualification starts only the adapter's file check. Call on a worker.
     pub(crate) fn qualify(self, launch_dir: &Path, path: &OsStr, cwd: &Path) -> Option<Qualified> {
+        self.qualify_until(
+            launch_dir,
+            path,
+            cwd,
+            Instant::now() + Duration::from_secs(2),
+        )
+    }
+
+    fn qualify_until(
+        self,
+        launch_dir: &Path,
+        path: &OsStr,
+        cwd: &Path,
+        until: Instant,
+    ) -> Option<Qualified> {
+        let until = until.min(Instant::now() + Duration::from_secs(2));
+        if Instant::now() >= until {
+            return None;
+        }
         let adapter = launch_dir.join("runtime.mjs");
         fs::write(&adapter, RUNTIME).ok()?;
         let mut command = Command::new(&self.node);
@@ -170,7 +222,6 @@ impl Runtime {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut probe = ProcessGroup::spawn(&mut command).ok()?;
-        let until = Instant::now() + Duration::from_secs(2);
         loop {
             if let Some(status) = probe.try_wait().ok()? {
                 let mut output = Vec::with_capacity(PROBE_OUTPUT.len());

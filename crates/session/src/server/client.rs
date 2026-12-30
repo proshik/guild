@@ -153,6 +153,7 @@ pub enum AgentDelivery {
 pub struct AgentSubmission {
     ordinary: bool,
     restored_pi: bool,
+    deadline_ms: Option<u64>,
     target: AgentReconnect,
     operation: OperationId,
     epoch: u64,
@@ -193,6 +194,8 @@ pub struct AgentReceipt {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedOptions {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_hooks: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1267,6 +1270,7 @@ impl Client {
         Ok(AgentSubmission {
             ordinary: false,
             restored_pi: false,
+            deadline_ms: None,
             target,
             operation: self.operation()?,
             epoch,
@@ -1289,6 +1293,7 @@ impl Client {
         Ok(AgentSubmission {
             ordinary: true,
             restored_pi: false,
+            deadline_ms: None,
             target,
             operation: self.operation()?,
             epoch,
@@ -1302,8 +1307,23 @@ impl Client {
         target: AgentReconnect,
         epoch: u64,
         prompt: String,
+        deadline: Instant,
     ) -> Result<AgentSubmission, Error> {
         let mut submission = self.prepare_agent_submission(target, epoch, prompt)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Error::AgentRuntimeChanged)?;
+        let wall = std::time::SystemTime::now()
+            .checked_add(remaining)
+            .ok_or(Error::AgentRuntimeChanged)?;
+        submission.deadline_ms = Some(
+            u64::try_from(
+                wall.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| Error::AgentRuntimeChanged)?
+                    .as_millis(),
+            )
+            .map_err(|_| Error::AgentRuntimeChanged)?,
+        );
         submission.restored_pi = true;
         Ok(submission)
     }
@@ -1350,6 +1370,9 @@ impl Client {
         });
         if submission.restored_pi {
             params["restored_pi"] = json!(true);
+        }
+        if let Some(deadline) = submission.deadline_ms {
+            params["deadline_ms"] = json!(deadline);
         }
         self.wire.call(method, params, None)
     }

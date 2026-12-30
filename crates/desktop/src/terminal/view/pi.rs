@@ -20,5 +20,5 @@ pub(super) fn prepare(
     Ok((dir, Tracker::new(cwd, delivery_socket)))
 }
 
-pub(crate) mod compatible;
+pub(crate) use guild_terminal::terminal::pi_compatible as compatible;
 pub(crate) use guild_terminal::terminal::pi_delivery as delivery;

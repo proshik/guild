@@ -920,8 +920,12 @@ here; the comment beside the citation carries the rule it names.
       Negotiate launch policy before sending it; an older owner cannot run a
       reduced command by ignoring the policy. The server assembles its own
       hook, input and process ownership before invoking a configured wrapper.
+      Resolve the wrapper in the initialized PTY that will run it; keep that
+      shell parked until the same qualified Desktop admits the replacement.
       Reaping a positively stopped leader does not retire its final screen;
       remove that generation only after replacement admission succeeds.
+      Claude gets one launch-local settings source: preserve the selected
+      settings and append the required Guild hooks, or refuse before launch.
       Retry names an exact failed generation. Its launch arguments stay
       private to the owner and qualified Desktop writer, not the inventory.
       Compare the current prefix to the captured prefix and recheck the

@@ -251,7 +251,56 @@ budget and the prohibition on paid checks still apply.
 - The Penpot proposal `GLD-103 — Experimental Server — failed agent Retry`
   (board `fb05f654-0be3-804f-8009-2c092f6140f7`) was exported, checked
   visually and approved by the user on 2026-12-29: reuse the Standalone
-  Retry banner above the retained output in the same pane.
+  Retry banner above the retained output in the same pane. The integration
+  owner reported promotion to the Guild Screens board
+  `fb05f654-0be3-804f-8009-2ca308bdae9c`; the implementation did not revise
+  the approved appearance.
+- The first code review covered `df622c4..76c5485` with `codex-only` in the
+  visible review terminal. It reported 17 findings; the verifier did not
+  complete. Its saved diagnostics record a model discovery timeout and
+  `workspace routing discovery failed` after the WebSocket-to-HTTPS fallback.
+  These are unverified findings, not a passing review. The second round is
+  not a connectivity probe.
+- The wrapped replacement regression reproduced a lookup that succeeded in
+  a separate shell but failed in the actual launch shell after admission. The
+  actual initialized PTY now parks before invoking the wrapper. A failed
+  lookup returns the original refusal receipt and retains the old inventory
+  generation. The PTY fixture also checks a TTY-only function and a quoted
+  relative executable after startup files change the working directory.
+- Claude's selected `--settings` used to be shadowed by a second flag. The
+  configured Desktop fixture now observes one settings source with the
+  original permission denial, original hooks and the appended Guild hooks.
+  Retry resumes exact Claude history written before `SessionStart`, keeps a
+  name changed during launch, and never replays the original prompt. The
+  server fixtures admit a signalled failure, replace one slot at capacity,
+  refuse an otherwise valid unnegotiated launch, and observe all eight proxy
+  variables with Inherit and none with Direct. An asynchronous session launch
+  refusal still reports the worktree and branch already created.
+- The Pi server fixture rejects an unavailable guarded adapter before
+  replacing the old screen, retains the verified identity on clean unbind,
+  and observes no input on disconnect before submit or after the original
+  deadline. The isolated Desktop test closes the retained pane after the
+  new Pi starts but before adopting it; the exact replacement leaves the
+  server inventory without getting the prompt. The integration owner also
+  ran the shipped JS adapter with Pi 1.7.0, a real PTY, local HTTP stand-in and
+  `--offline`: transport passed. The qualification check refused installed
+  Pi 1.8.0. That external fixture does not verify an installed-Pi launch
+  through the production server or extend supported Pi layouts.
+- The native launch trial was repeated after the PTY admission and Claude
+  settings corrections. The Standalone and Experimental Server windows each
+  started exactly one local Claude stand-in with the same model, effort and
+  wrapper value; this trial does not cover native keyboard input or Retry.
+- The first workspace check after the review corrections passed formatting,
+  Clippy and dependency boundaries. The all-four reattach test waited for the
+  fresh Codex marker after a resumed launch; the fixture publishes a distinct
+  marker for that case. The assertion now reads the resumed marker and still
+  checks the exact native conversation, prompt and replayed receipt. The
+  subsequent reopen waits for the prior fixture Desktop's writer to finish
+  draining instead of assuming the asynchronous save released it already;
+  any qualification error other than a still-held writer fails the test.
+  Both Desktop suites then passed. The workspace run exposed the previously
+  observed Codex input witness race in server control: publish the accumulated
+  input atomically, without changing the input assertion or timeout.
 
 ## Checks
 

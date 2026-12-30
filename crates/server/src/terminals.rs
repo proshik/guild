@@ -271,6 +271,7 @@ impl Terminal {
             cwd: agent.cwd.clone(),
             leader,
             prefix: agent.options.prefix.clone(),
+            resume_required: agent.identity.resume,
         })
     }
 
@@ -854,6 +855,7 @@ impl Terminals {
                 cwd: record.cwd.clone(),
                 leader: None,
                 prefix: record.prefix.clone(),
+                resume_required: true,
             })
             .ok_or(recovery::UNPROVEN)
     }
@@ -882,6 +884,10 @@ impl Terminals {
             // An admitted resume can fail before its first binding hook. Only a
             // verified continuation of that exact history may replace it.
             || (agent.bound || agent.identity.resume) != requested.resume
+                && !(agent.identity.harness == guild_session::HarnessKind::Claude
+                    && !agent.bound
+                    && agent.identity.resume
+                    && !requested.resume)
             || agent.pi.is_some()
             || !agent.bound
                 && agent.identity.conversation.is_none()

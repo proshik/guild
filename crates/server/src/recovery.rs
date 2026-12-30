@@ -27,6 +27,7 @@ pub(crate) struct Stopped {
     pub cwd: PathBuf,
     pub leader: Option<u32>,
     pub prefix: String,
+    pub resume_required: bool,
 }
 
 impl Stopped {
@@ -44,6 +45,9 @@ impl Stopped {
         if let Some(file) = claude_history(conversation, until)? {
             inspect_claude(conversation, &file, &self.cwd, until).map_err(|_| HISTORY)?;
             return Ok(true);
+        }
+        if self.resume_required {
+            return Err(HISTORY);
         }
         inspect_unused_claude(conversation, until)?;
         Ok(false)

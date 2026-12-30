@@ -2219,7 +2219,12 @@ exec /usr/bin/python3 -I "$@"
     assert!(!fixture.path().join("native-input").exists());
     drop(desktop);
     let mut desktop = connect(&socket);
-    hello(&mut desktop);
+    result(call(
+        &mut desktop,
+        1,
+        "hello",
+        json!({"generations":[1], "build":"fixture", "capabilities":["agent.runtime.v1","agent.launch-policy.v1","command.v1"]}),
+    ));
     let attached = desktop_attachment(&mut desktop, writer.generation());
     let send = || {
         json!({"attachment":attached["attachment"], "operation":operation(&attached), "epoch":recovered["input"]["epoch"], "prompt":"Pi λ", "target":{
@@ -2359,6 +2364,21 @@ exec /usr/bin/python3 -I "$@"
     std::fs::remove_file(fixture.path().join("resumed")).unwrap();
     let mut replace = resume(&report["id"]);
     replace["previous"] = restored_target.clone();
+    let mut expired = replace.clone();
+    expired["operation"] = operation(&attached);
+    expired["options"] = json!({"deadline_ms":1});
+    let denied = call(&mut desktop, 35, "agent.open", expired.clone());
+    assert_eq!(
+        denied["error"]["message"], "continuation deadline expired before launch",
+        "{denied}"
+    );
+    assert_eq!(
+        call(&mut desktop, 36, "agent.receipt", expired)["error"],
+        denied["error"]
+    );
+    let retained = result(call(&mut desktop, 37, "session.list", json!({})));
+    assert_eq!(retained["sessions"][0]["terminal"], resumed["terminal"]);
+    assert!(!fixture.path().join("resumed").exists());
     let unsupported = fixture.path().join("unsupported");
     std::fs::create_dir(&unsupported).unwrap();
     let bare = unsupported.join("pi");

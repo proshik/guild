@@ -80,7 +80,10 @@ if retry:
         save_claude_history(option("--session-id"))
     if (first and retry in ("fresh", "history", "rename")) or (
         not first and retry == "bound" and not (cwd / "resume-failed").exists()
-    ):
+    ) or (not first and retry == "history" and not (cwd / "history-resume-failed").exists()):
+        if not first and retry == "history":
+            assert option("--resume") == session
+            (cwd / "history-resume-failed").touch()
         (cwd / "resume-failed").touch()
         print("retry-final-output", flush=True)
         sys.exit(127)

@@ -324,6 +324,7 @@ pub(crate) const UNAVAILABLE: &str =
 
 pub(super) struct Startup {
     pub prompt: Option<String>,
+    pub deadline: Option<Instant>,
     pub answer: Option<oneshot::Sender<StartupOutcome>>,
 }
 
@@ -350,6 +351,7 @@ impl ManagedLaunch {
         state: &Path,
         client: &mut Client,
         retry: Option<RetryTarget>,
+        deadline: Option<Instant>,
     ) -> Result<
         (
             Command,
@@ -427,6 +429,10 @@ impl ManagedLaunch {
             &self.settings,
             retry_inline.as_deref(),
         )?;
+        let deadline_ms = deadline
+            .map(guild_session::server::client::agent_deadline_ms)
+            .transpose()
+            .map_err(|_| "The continuation deadline expired before launch".to_owned())?;
         let claude_hooks = harness == HarnessKind::Claude;
         if claude_hooks {
             crate::hooks::install(&state.join("server-agent-hooks"))
@@ -446,6 +452,7 @@ impl ManagedLaunch {
             },
             identity,
             (claude_hooks
+                || deadline_ms.is_some()
                 || retry.is_some()
                 || direct
                 || !prefix.is_empty()
@@ -458,6 +465,7 @@ impl ManagedLaunch {
                     .is_empty())
             .then(|| ManagedOptions {
                 claude_hooks,
+                deadline_ms,
                 direct,
                 prefix: prefix.into(),
                 arguments: self.settings.launch_arguments.get(harness).into(),
@@ -2707,7 +2715,9 @@ impl Actor {
                         attachment.lookup = Some(AgentLookup::Reconnect(target));
                     }
                     ManagedOpen::Launch(mut plan) => {
+                        let mut deadline = None;
                         let prompt = plan.startup.take().and_then(|startup| {
+                            deadline = startup.deadline;
                             attachment.startup = startup.answer;
                             startup.prompt
                         });
@@ -2726,7 +2736,7 @@ impl Actor {
                             return Ok(());
                         };
                         let (command, identity, options) =
-                            match plan.command(self.state.path(), client, retry) {
+                            match plan.command(self.state.path(), client, retry, deadline) {
                                 Ok(launch) => launch,
                                 Err(reason) => {
                                     attachment
@@ -4127,7 +4137,7 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
                     }
                 });
             }
-            if bound {
+            if bound || retry == "history" {
                 until(
                     || {
                         cx.executor().advance_clock(Duration::from_millis(20));
@@ -4169,8 +4179,12 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
                 .lines()
                 .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(attempts.len(), if bound { 3 } else { 2 }, "{attempts:?}");
-            if bound {
+            assert_eq!(
+                attempts.len(),
+                if bound || retry == "history" { 3 } else { 2 },
+                "{attempts:?}"
+            );
+            if bound || retry == "history" {
                 assert_eq!(attempts[2]["args"], attempts[1]["args"]);
                 assert_ne!(attempts[2]["runtime"], attempts[1]["runtime"]);
             }
@@ -4745,6 +4759,24 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
                 },
                 "Pi did not leave a retained screen",
             );
+            let (expired, result) = std::sync::mpsc::channel();
+            first.update(cx, |root, cx| {
+                root.command_resume_task(
+                    pi_target,
+                    "pi-expired",
+                    "expired prompt",
+                    Some(&caller.to_string()),
+                    false,
+                    Some(Instant::now()),
+                    expired,
+                    cx,
+                );
+            });
+            assert!(matches!(
+                result.try_recv(),
+                Ok(guild_session::command::Answer::Refused { .. })
+            ));
+            assert!(!checkout.join(".gld012-pi-resumed.json").exists());
             std::fs::write(&path, "Pi restored λ").unwrap();
             let restored = resume(cx, "pi-restored");
             assert_eq!(restored["receipt"]["pi_launched"], true, "{restored}");

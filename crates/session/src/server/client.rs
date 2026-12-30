@@ -196,6 +196,8 @@ pub struct AgentReceipt {
 pub struct ManagedOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claude_hooks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -206,6 +208,22 @@ pub struct ManagedOptions {
     pub opencode_inline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryTarget>,
+}
+
+pub fn agent_deadline_ms(deadline: Instant) -> Result<u64, Error> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or(Error::AgentRuntimeChanged)?;
+    let wall = SystemTime::now()
+        .checked_add(remaining)
+        .ok_or(Error::AgentRuntimeChanged)?;
+    u64::try_from(
+        wall.duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::AgentRuntimeChanged)?
+            .as_millis(),
+    )
+    .map_err(|_| Error::AgentRuntimeChanged)
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -1310,20 +1328,7 @@ impl Client {
         deadline: Instant,
     ) -> Result<AgentSubmission, Error> {
         let mut submission = self.prepare_agent_submission(target, epoch, prompt)?;
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(Error::AgentRuntimeChanged)?;
-        let wall = std::time::SystemTime::now()
-            .checked_add(remaining)
-            .ok_or(Error::AgentRuntimeChanged)?;
-        submission.deadline_ms = Some(
-            u64::try_from(
-                wall.duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| Error::AgentRuntimeChanged)?
-                    .as_millis(),
-            )
-            .map_err(|_| Error::AgentRuntimeChanged)?,
-        );
+        submission.deadline_ms = Some(agent_deadline_ms(deadline)?);
         submission.restored_pi = true;
         Ok(submission)
     }

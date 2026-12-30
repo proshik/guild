@@ -774,9 +774,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         use super::server::{Connection, Startup};
+        let deadline = deadline
+            .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
         let prepared = prepared.and_then(|attempt| {
             if let Some(receipt) = self.continuation_receipts.existing(&attempt)? {
                 return Ok((attempt, Some(receipt), None));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("The continuation deadline expired before launch".into());
             }
             if attempt.path != Some(resume_handoff::DeliveryPath::Startup)
                 || !matches!(
@@ -841,6 +846,7 @@ impl Root {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let startup = Startup {
             prompt: (!is_pi).then(|| prompt.to_owned()),
+            deadline: Some(deadline),
             answer: Some(sender),
         };
         let conversation = Conversation::Resume(attempt.conversation.clone());
@@ -917,9 +923,7 @@ impl Root {
             Some(ServerPiStartup {
                 entity,
                 prompt: prompt.into(),
-                deadline: deadline.unwrap_or_else(|| {
-                    std::time::Instant::now() + std::time::Duration::from_secs(10)
-                }),
+                deadline,
             })
         } else {
             None

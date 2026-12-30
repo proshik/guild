@@ -537,6 +537,7 @@ impl Root {
                 self.desk.mark_task(id);
                 super::server::Startup {
                     prompt: Some(prompt),
+                    deadline: None,
                     answer: None,
                 }
             });

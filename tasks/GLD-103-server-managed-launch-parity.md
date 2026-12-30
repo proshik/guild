@@ -301,6 +301,35 @@ budget and the prohibition on paid checks still apply.
   Both Desktop suites then passed. The workspace run exposed the previously
   observed Codex input witness race in server control: publish the accumulated
   input atomically, without changing the input assertion or timeout.
+- At `efd732e`, the parallel `just check` passed formatting, Clippy,
+  dependency boundaries and both Desktop suites (1174 and 1566 passed).
+  Server control reported timeouts in the first Claude IDE and managed Pi
+  fixtures; another four-thread control run timed out in the wrapped send
+  fixture. A sequential run of the remaining Server, Session and Terminal
+  suites passed without changing any deadline (server control: 70 passed,
+  two ignored). The integration owner also reports a single green `just
+  check` for the isolated combined tree `83a57dc35b3d8aa115e7efe862e53b93deb1c65c`
+  (`efd732e` with `028fe42`): 3864 passed, zero failed and 394 ignored. That
+  preliminary integration check does not cover subsequent changes.
+- Code review 2 covered `df622c4..efd732e` using the same `codex-only` profile
+  in the visible terminal. All four sources and verification completed; it
+  returned findings (15 active and two pre-existing), not a clean review.
+  An offline regression now repeats Retry after two Claude failures before
+  `SessionStart`; an admitted resume still requires exact history even if
+  the Desktop has not received the conversation binding. The original
+  continuation deadline is also checked before queuing and at the server's
+  stopped PTY admission, separately from Pi's native submission deadline.
+- Remaining review blockers: closing the source pane cannot yet revoke a
+  submitted startup or Pi input RPC independently of its reply, and pending
+  automatic input can make manual input unavailable. OpenCode's wrapped export
+  still needs equivalent PTY conditions, a check after wrapper readiness and
+  bounded output after leader exit. Wrapped launches still pass an absolute
+  harness path, which can disagree with Standalone wrappers and foreground
+  recognition, and staged shells do not yet receive terminal query replies.
+  The test for the original deadline during a delayed Pi Inspect is still
+  missing. Existing OpenCode registered-service and pinned Claude transcript
+  findings were not corrected. Do not mark parity or merge readiness from the
+  positive fixtures alone.
 
 ## Checks
 

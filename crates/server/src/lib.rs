@@ -398,7 +398,29 @@ struct Open {
     options: Option<guild_session::server::client::ManagedOptions>,
 }
 
+const LAUNCH_EXPIRED: Failure = (
+    rpc::ADMISSION_REFUSED,
+    "continuation deadline expired before launch",
+);
+
+fn launch_budget(deadline_ms: Option<u64>) -> Result<Option<Duration>, Failure> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    deadline_ms
+        .map(|time| {
+            (UNIX_EPOCH + Duration::from_millis(time))
+                .duration_since(SystemTime::now())
+                .ok()
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or(LAUNCH_EXPIRED)
+        })
+        .transpose()
+}
+
 impl Open {
+    fn deadline_ms(&self) -> Option<u64> {
+        self.options.as_ref()?.deadline_ms
+    }
+
     fn retry_target(&self) -> Option<guild_session::server::client::RetryTarget> {
         self.options.as_ref()?.retry
     }
@@ -442,6 +464,7 @@ pub(crate) struct AwaitLaunch {
     operation: OperationId,
     terminal: TerminalId,
     status: std::path::PathBuf,
+    deadline_ms: Option<u64>,
 }
 
 impl AwaitLaunch {
@@ -470,6 +493,10 @@ struct LaunchWitness {
 
 impl PendingLaunch {
     pub(crate) fn inspect(&self, until: Instant) -> LaunchProof {
+        let now = Instant::now();
+        let until = launch_budget(self.open.deadline_ms())?.map_or(until, |remaining| {
+            now + remaining.min(until.saturating_duration_since(now))
+        });
         if let Some(ready) = &self.ide {
             let budget = until
                 .saturating_duration_since(Instant::now())
@@ -2319,6 +2346,7 @@ impl Owner<'_> {
         } = launch;
         let operation = open.operation;
         let attachment = open.attachment;
+        let deadline_ms = open.deadline_ms();
         if !self.preparing(operation) {
             return Decision::Reply(answer(id, Err(recovery::UNPROVEN)), false);
         }
@@ -2338,6 +2366,7 @@ impl Owner<'_> {
                 operation,
                 terminal,
                 status,
+                deadline_ms,
             });
         }
         self.finish_preparation(operation);
@@ -2357,12 +2386,14 @@ impl Owner<'_> {
             attachment,
             operation,
             terminal,
+            deadline_ms,
             ..
         } = launch;
         if !self.finish_preparation(operation) {
             return answer(id, Err(recovery::UNPROVEN));
         }
         let result = self.qualified(peer, attachment).and_then(|_| {
+            launch_budget(deadline_ms)?;
             if !ready || !peer.connected() || self.stopping.is_some() {
                 return Err(terminals::WRAPPER_REFUSED);
             }
@@ -2449,6 +2480,7 @@ impl Owner<'_> {
         } else {
             None
         };
+        launch_budget(open.deadline_ms())?;
         let terminal = self.terminals.open(
             open.command,
             open.agent,

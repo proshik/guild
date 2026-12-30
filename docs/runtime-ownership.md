@@ -142,10 +142,13 @@ socket is still connected. The owner checks for EOF without consuming input.
 No unknown process is signaled or replaced. A missing original generation is a
 refusal, not a fallback to transcript-only recovery. OpenCode still refuses a
 separate process holder and rechecks the exact standalone export before launch.
-For stopped tasks, the server admits a literal argv prompt for Claude Code or
-Codex only after the exact predecessor is proven stopped. In a running task,
-only Codex can qualify for automatic follow-up; other live harnesses still
-refuse.
+For stopped tasks, the server admits a literal argv prompt for Claude Code,
+Codex or OpenCode only after the exact predecessor is proven stopped. A live
+Codex continuation also requires its rollout and foreground proofs. Pi live
+continuation uses the guarded runtime socket; stopped Pi first restores the
+sealed conversation, then submits to its accepted binding and saved leaf.
+Reopening the PTY and observing a native turn start are separate receipts.
+Ordinary managed task send remains distinct from strict continuation.
 
 The managed runtime keeps its status board independently of Desktop and exposes
 its unread and notification positions separately. Desktop mirrors the exact

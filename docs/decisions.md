@@ -926,6 +926,13 @@ here; the comment beside the citation carries the rule it names.
       private to the owner and qualified Desktop writer, not the inventory.
       Compare the current prefix to the captured prefix and recheck the
       executable, wrapper and current sandbox policy. Never replay a prompt.
+    - In Server mode only the runtime owner can use Pi's launch-private input
+      socket. Reserve the operation before sending; verify the socket peer,
+      accepted binding and leaf, and fence writes against the current input
+      grant. Stopped continuation restores the sealed conversation before
+      submitting at its saved leaf. PTY admission and native turn start are
+      distinct receipts. Unknown delivery never falls back to terminal input
+      or authorizes a replay.
     - A lifecycle subscription starts with inventory and agent state at one
       boot and sequence. Resume in order from the last complete cursor, or
       replace it with a fresh snapshot on a gap or boot change. Retain bounded

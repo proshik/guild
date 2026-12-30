@@ -5,6 +5,7 @@ import pathlib
 import re
 import socket
 import sys
+import threading
 import time
 import uuid
 
@@ -109,13 +110,25 @@ elif kind == "opencode":
 elif kind == "pi":
     extension = pathlib.Path(option("--extension")).read_text()
     config = json.loads(re.search(r"^const launch = (.*);$", extension, re.M)[1])
-    conversation = option("--session-id")
-    file = pathlib.Path(option("--session-dir")) / f"{conversation}.jsonl"
+    resuming = "--session" in args
+    if resuming:
+        file = pathlib.Path(option("--session"))
+        entries = [json.loads(line) for line in file.read_text().splitlines()]
+        conversation, leaf = entries[0]["id"], entries[-1]["id"]
+    else:
+        conversation = option("--session-id")
+        file = pathlib.Path(option("--session-dir")) / f"{conversation}.jsonl"
+        leaf = ""
     report = {"generation": 1, "id": conversation, "cwd": str(cwd), "file": str(file)}
     receipt = str(uuid.uuid4())
-    assert send(config["bindingSocket"], dict(report, event="bind", leaf="", receipt=receipt)) == receipt.encode()
+    assert send(config["bindingSocket"], dict(report, event="bind", leaf=leaf, receipt=receipt)) == receipt.encode()
+    native_pi = config["prompt"] is not None or resuming
+    if native_pi:
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(config["delivery"])
+        listener.listen(4)
     report.update(pid=os.getpid(), sequence=1, turn=0)
-    hook(pi_event=dict(report, event="bind"))
+    hook(pi_event=dict(report, event="bind", delivery=native_pi))
 else:
     raise AssertionError(kind)
 
@@ -131,6 +144,8 @@ if retry:
     sys.exit(0)
 
 prompt = option("--") if "--" in args else None
+if kind == "pi" and native_pi and config["prompt"] is not None:
+    prompt = pathlib.Path(config["prompt"]).read_text()
 suffix = "-startup" if prompt is not None else "-resumed" if resuming else ""
 marker = cwd / f".gld012-{kind}{suffix}.json"
 if "GUILD_SERVER_ROUTE" in os.environ:
@@ -164,6 +179,56 @@ stty -echo
 printf '\033[?2004h\033]7501;state=done\007'
 while IFS= read -r line; do printf '%s\n' "$line" >> .gld012-codex-live; done
 """], os.environ)
+if kind == "pi" and native_pi:
+    if not resuming:
+        leaf = "fixture-leaf"
+        file.write_text(json.dumps(dict(type="session", version=3, id=conversation, cwd=str(cwd))) + "\n"
+                        + json.dumps(dict(type="custom", customType="fixture", id=leaf, parentId=None)) + "\n")
+        receipt = str(uuid.uuid4())
+        assert send(config["bindingSocket"], dict(event="checkpoint", generation=1, id=conversation,
+                    cwd=str(cwd), file=str(file), leaf=leaf, receipt=receipt)) == receipt.encode()
+
+    def begin_pi(startup=False):
+        report["turn"] += 1
+        report["sequence"] += 1
+        hook(pi_event=dict(report, event="begin", startup=startup))
+        print("\033]7501;app=pi:state=working\007", end="", flush=True)
+
+    def settle_pi():
+        report["sequence"] += 1
+        hook(pi_event=dict(report, event="settle", aborted=False))
+        print("\033]7501;app=pi:state=done\007", end="", flush=True)
+
+    if prompt is None:
+        print("\033]7501;app=pi:state=idle\007", end="", flush=True)
+    else:
+        begin_pi(startup=True)
+        settle_pi()
+
+    def native_input():
+        binding = dict(runtime=runtime, generation=1, sessionId=conversation, sessionFile=str(file))
+        while True:
+            link, _ = listener.accept()
+            with link, link.makefile() as stream:
+                request = json.loads(stream.readline())
+                assert request["binding"] == binding
+
+                def reply(response):
+                    link.sendall((json.dumps(response) + "\n").encode())
+
+                if request["op"] == "inspect":
+                    reply(dict(op="snapshot", binding=binding, leaf=leaf))
+                else:
+                    assert request["op"] == "submit" and request["leaf"] == leaf
+                    with (cwd / ".native-pi-input").open("a") as output:
+                        print(request["text"], file=output)
+                    reply(dict(op="delivery", id=request["id"], disposition="admitted"))
+                    begin_pi()
+                    reply(dict(op="delivery", id=request["id"], disposition="started"))
+                    settle_pi()
+
+    threading.Thread(target=native_input, daemon=True).start()
+
 if kind == "claude" and resuming and os.environ.get("GUILD_MANAGED_SERVER_FIXTURE"):
     while not (cwd / ".fixture-detached-exit").exists():
         time.sleep(.01)

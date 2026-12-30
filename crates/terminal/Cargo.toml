@@ -36,6 +36,7 @@ tokio = { version = "1.53", default-features = false, features = ["sync", "macro
 libc = { workspace = true }
 anyhow = { workspace = true }
 shell-words = "1.1.1"
+socket2 = "0.6.5"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 percent-encoding = "2.3.2"

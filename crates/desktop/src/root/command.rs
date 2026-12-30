@@ -1583,7 +1583,8 @@ impl Root {
                 Settles::ServerTurn { by, outcome, .. } => {
                     use super::server::LiveOutcome;
                     let because = match outcome.try_recv() {
-                        Ok(LiveOutcome::Written) => {let _=answer.send(reply);continue;}
+                        Ok(LiveOutcome::Written | LiveOutcome::Pi(guild_session::resume_handoff::PiDelivery::Started)) => {let _=answer.send(reply);continue;}
+                        Ok(LiveOutcome::Pi(outcome)) => crate::terminal::view::pi::delivery::description(outcome).into(),
                         Ok(LiveOutcome::Refused(reason)) => reason,
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty) if std::time::Instant::now() < *by => {
                             still.push((settles,answer,reply));continue;

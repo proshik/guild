@@ -21,4 +21,4 @@ pub(super) fn prepare(
 }
 
 pub(crate) mod compatible;
-pub(crate) mod delivery;
+pub(crate) use guild_terminal::terminal::pi_delivery as delivery;

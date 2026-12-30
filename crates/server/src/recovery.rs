@@ -63,6 +63,9 @@ impl Stopped {
         until: Instant,
     ) -> Result<Option<SessionStartBoundary>, Failure> {
         self.inspect_generation(command)?;
+        if target.harness == HarnessKind::Pi {
+            return Ok(None);
+        }
         if target.harness == HarnessKind::OpenCode {
             return inspect_opencode(target, &self.cwd, command, options, until).map(|()| None);
         }

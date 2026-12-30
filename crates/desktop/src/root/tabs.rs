@@ -536,7 +536,7 @@ impl Root {
             let startup = first.map(|prompt| {
                 self.desk.mark_task(id);
                 super::server::Startup {
-                    prompt,
+                    prompt: Some(prompt),
                     answer: None,
                 }
             });

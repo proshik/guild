@@ -207,7 +207,22 @@ budget and the prohibition on paid checks still apply.
   lookup. After a manual key sequence changes the foreground to a shell, an
   automatic send refuses even though the retained PTY still reports Done.
   The wrapped and unwrapped fixtures passed with zsh and sh; targeted Clippy
-  passed for `guild-server` and `guild-terminal`. Pi native send is still open.
+  passed for `guild-server` and `guild-terminal`.
+- `managed_pi_publishes_only_the_binding_accepted_from_its_pty_process`:
+  ordinary send originally refused a qualified Pi target. The real PTY and
+  private Unix socket now see one native request; stale and busy targets get
+  no input. A stale predecessor leaves the retained terminal in place.
+  Restoring the exact stopped source starts a new generation without a prompt;
+  its later native submission refuses a changed leaf. Admission without a start leaves
+  an uncertain receipt; another lookup or submit of that operation returns
+  the same result, and a new operation cannot send to that unresolved runtime.
+- `isolated_common_api_launch_and_guarded_send`: the built `guild` CLI and
+  isolated GPUI Desktop use the production Server and local Pi stand-in.
+  Ordinary send, live continuation and continuation of a retained stopped
+  task each deliver one literal Unicode prompt. The live receipt is reused,
+  and the stopped receipt records both the launch and the native start in
+  a new generation of the same conversation. The server and both shared
+  client tests also passed.
 - `session-server-preview` (`native-policy-probe`): Clippy and build passed.
   In two isolated native windows, Standalone and Experimental Server each
   started exactly one Claude stand-in with the selected model/effort and the

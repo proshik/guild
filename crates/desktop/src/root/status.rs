@@ -276,7 +276,7 @@ impl Root {
     pub(crate) fn poll_status(&mut self, cx: &mut Context<Root>) {
         self.project_server_overlays(cx);
         self.project_server_jobs(cx);
-        self.settle_server_startups();
+        self.settle_server_startups(cx);
         self.settle_server_live();
         let mut server_starts = Vec::new();
         let mut changed = false;

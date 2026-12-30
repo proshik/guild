@@ -145,10 +145,14 @@ pub struct AgentInput {
 pub enum AgentDelivery {
     Written,
     Uncertain,
+    Pi {
+        outcome: crate::resume_handoff::PiDelivery,
+    },
 }
 
 pub struct AgentSubmission {
     ordinary: bool,
+    restored_pi: bool,
     target: AgentReconnect,
     operation: OperationId,
     epoch: u64,
@@ -1262,6 +1266,7 @@ impl Client {
         }
         Ok(AgentSubmission {
             ordinary: false,
+            restored_pi: false,
             target,
             operation: self.operation()?,
             epoch,
@@ -1283,11 +1288,24 @@ impl Client {
         }
         Ok(AgentSubmission {
             ordinary: true,
+            restored_pi: false,
             target,
             operation: self.operation()?,
             epoch,
             prompt,
         })
+    }
+
+    /// Prepare an exact native submission to a freshly restored Pi runtime.
+    pub fn prepare_restored_pi_submission(
+        &mut self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+    ) -> Result<AgentSubmission, Error> {
+        let mut submission = self.prepare_agent_submission(target, epoch, prompt)?;
+        submission.restored_pi = true;
+        Ok(submission)
     }
 
     pub fn submit_agent(&mut self, submission: &AgentSubmission) -> Result<AgentDelivery, Error> {
@@ -1323,17 +1341,17 @@ impl Client {
         if submission.target.boot != self.endpoint.boot {
             return Err(Error::AgentRuntimeChanged);
         }
-        self.wire.call(
-            method,
-            json!({
-                "attachment": self.attached.attachment,
-                "operation": submission.operation,
-                "target": submission.target,
-                "epoch": submission.epoch,
-                "prompt": submission.prompt,
-            }),
-            None,
-        )
+        let mut params = json!({
+            "attachment": self.attached.attachment,
+            "operation": submission.operation,
+            "target": submission.target,
+            "epoch": submission.epoch,
+            "prompt": submission.prompt,
+        });
+        if submission.restored_pi {
+            params["restored_pi"] = json!(true);
+        }
+        self.wire.call(method, params, None)
     }
 
     pub fn input(&mut self, terminal: TerminalId, bytes: &[u8]) -> Result<(), Error> {

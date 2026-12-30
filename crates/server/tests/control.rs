@@ -1794,12 +1794,22 @@ fn managed_pi_publishes_only_the_binding_accepted_from_its_pty_process() {
             .unwrap(),
     );
     let mut desktop = connect_starting_server(&socket, Duration::from_secs(4));
-    managed_hello(&mut desktop);
+    let hello = |desktop: &mut BufReader<UnixStream>| {
+        result(call(
+            desktop,
+            1,
+            "hello",
+            json!({
+                "build":"fixture", "generations":[1], "capabilities":["agent.runtime.v1","command.v1","agent.launch-policy.v1"]
+            }),
+        ))
+    };
+    hello(&mut desktop);
     let attached = desktop_attachment(&mut desktop, writer.generation());
     let session = guild_session::SessionId::new();
     let workspace = Uuid::new_v4();
     let script = r#"
-import json, os, pathlib, socket, sys, time, uuid
+import json, os, pathlib, socket, sys, threading, time, uuid
 args = sys.argv[1:]
 option = lambda name: args[args.index(name) + 1]
 extension = pathlib.Path(option('--extension')).read_text()
@@ -1840,7 +1850,10 @@ def hook(event, sequence, turn, expected=204, **extra):
         link.connect(config['socket'])
         link.sendall(b'POST /hook HTTP/1.1\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
         assert int(link.makefile('rb').readline().split()[1]) == expected
-hook('bind', 1, 0)
+native = socket.socket(socket.AF_UNIX)
+native.bind(config['delivery'])
+native.listen(4)
+hook('bind', 1, 0, delivery=True)
 if not restoring:
     print('\033]7501;app=pi:state=done\007\033]7501;app=pi:state=blocked:kind=question\007', end='', flush=True)
     while not (base / 'begin').exists(): time.sleep(.01)
@@ -1853,8 +1866,35 @@ if not restoring:
     hook('settle', 3, 1, aborted=False)
     hook('settle', 4, 1, 403, aborted=False)
     print('\033]7501;app=pi:state=done\007', end='', flush=True)
+else:
+    print('\033]7501;app=pi:state=idle\007', end='', flush=True)
 (base / ('resumed' if restoring else 'bound')).write_text(str(os.getpid()))
-sys.stdin.readline()
+def deliver():
+    binding = dict(runtime=config['runtime'], generation=1, sessionId=id, sessionFile=str(file))
+    for _ in range(3 if restoring else 2):
+        link, _ = native.accept()
+        with link, link.makefile() as io:
+            request = json.loads(io.readline())
+            assert request['binding'] == binding
+            if request['op'] == 'inspect':
+                observed = 'wrong-leaf' if (base / 'wrong-leaf').exists() else 'leaf'
+                answer = dict(op='snapshot', binding=binding, leaf=observed)
+                link.sendall((json.dumps(answer) + '\n').encode())
+            else:
+                assert request['op'] == 'submit' and request['leaf'] == 'leaf'
+                with (base / 'native-input').open('a') as out:
+                    print(request['text'], file=out)
+                if (base / 'drop-start').exists():
+                    answer = dict(op='delivery', id=request['id'], disposition='admitted')
+                    link.sendall((json.dumps(answer) + '\n').encode())
+                    continue
+                hook('begin', 2 if restoring else 5, 1 if restoring else 2)
+                print('\033]7501;app=pi:state=working\007', end='', flush=True)
+                for disposition in ('admitted', 'started'):
+                    answer = dict(op='delivery', id=request['id'], disposition=disposition)
+                    link.sendall((json.dumps(answer) + '\n').encode())
+threading.Thread(target=deliver, daemon=True).start()
+while not (restoring and (base / 'exit-restored').exists()): time.sleep(.01)
 "#;
     let terminal = result(call(
         &mut desktop,
@@ -1864,7 +1904,8 @@ sys.stdin.readline()
             "attachment": attached["attachment"], "operation": operation(&attached),
             "command": {"name": "Pi", "session": session, "program": "/usr/bin/python3",
                         "cwd": fixture.path(), "geometry": [40, 10], "args": ["-c", script]},
-            "agent": {"harness": "pi", "workspace": workspace, "resume": false}
+            "agent": {"harness": "pi", "workspace": workspace, "resume": false},
+            "record": {"workspace": workspace, "project":Uuid::new_v4(), "task":true, "had_turn":false}
         }),
     ))["terminal"]
         .clone();
@@ -1912,7 +1953,7 @@ sys.stdin.readline()
 
     let writer = state.writer().unwrap();
     let mut desktop = connect(&socket);
-    managed_hello(&mut desktop);
+    hello(&mut desktop);
     let attached = desktop_attachment(&mut desktop, writer.generation());
     let recovered = result(call(
         &mut desktop,
@@ -1927,12 +1968,35 @@ sys.stdin.readline()
     assert_eq!(recovered["completion"], 1);
     assert_eq!(recovered["seen"], 0);
     assert!(server.0.try_wait().unwrap().is_none());
+    let send = || {
+        json!({"attachment":attached["attachment"], "operation":operation(&attached), "epoch":recovered["input"]["epoch"], "prompt":"Pi λ", "target":{
+            "boot":snapshot["boot"], "terminal":terminal, "workspace":workspace, "harness":"pi", "conversation":report["id"]
+        }})
+    };
+    let mut stale = send();
+    stale["target"]["conversation"] = json!(Uuid::new_v4());
+    assert!(call(&mut desktop, 13, "agent.send", stale)["error"].is_object());
+    let send_once = send();
+    assert_eq!(
+        result(call(&mut desktop, 14, "agent.send", send_once.clone())),
+        json!({"delivery":"pi", "outcome":"started"})
+    );
+    assert_eq!(
+        result(call(&mut desktop, 15, "agent.sent", send_once)),
+        json!({"delivery":"pi", "outcome":"started"})
+    );
+    assert!(call(&mut desktop, 16, "agent.send", send())["error"].is_object());
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("native-input")).unwrap(),
+        "Pi λ\n"
+    );
     let resume = |conversation: &Value| {
         json!({
             "attachment": attached["attachment"], "operation": operation(&attached),
             "command": {"name": "Pi", "session": session, "program": "/usr/bin/python3",
                         "cwd": fixture.path(), "geometry": [40, 10], "args": ["-c", script]},
-            "agent": {"harness": "pi", "workspace": workspace, "resume": true, "conversation": conversation}
+            "agent": {"harness": "pi", "workspace": workspace, "resume": true, "conversation": conversation},
+            "record": {"workspace": workspace, "project": Uuid::new_v4(), "task": true, "had_turn": true}
         })
     };
     let early = call(&mut desktop, 4, "agent.open", resume(&report["id"]));
@@ -1979,6 +2043,105 @@ sys.stdin.readline()
         report["id"]
     );
     assert_eq!(inventory["sessions"][0]["running"], true);
+    let restored_target = json!({"boot": inventory["boot"], "terminal": resumed["terminal"],
+        "workspace": workspace, "harness": "pi", "conversation": report["id"]});
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    let restored_input = loop {
+        let mut params = restored_target.clone();
+        params["attachment"] = attached["attachment"].clone();
+        let state = result(call(&mut desktop, 17, "agent.reconnect", params));
+        if state["status"] == "idle" {
+            break state["input"].clone();
+        }
+        assert!(std::time::Instant::now() < until, "{state}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let restore_input = || {
+        json!({"attachment": attached["attachment"],
+        "operation": operation(&attached), "target": restored_target,
+        "epoch": restored_input["epoch"], "prompt": "restored λ", "restored_pi": true})
+    };
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("native-input")).unwrap(),
+        "Pi λ\n"
+    );
+    std::fs::write(fixture.path().join("wrong-leaf"), "").unwrap();
+    assert_eq!(
+        result(call(&mut desktop, 18, "agent.submit", restore_input())),
+        json!({"delivery":"pi", "outcome":"refused"})
+    );
+    std::fs::remove_file(fixture.path().join("wrong-leaf")).unwrap();
+    let submission = restore_input();
+    assert_eq!(
+        result(call(&mut desktop, 19, "agent.submit", submission.clone())),
+        json!({"delivery":"pi", "outcome":"started"})
+    );
+    assert_eq!(
+        result(call(&mut desktop, 20, "agent.delivery", submission)),
+        json!({"delivery":"pi", "outcome":"started"})
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("native-input")).unwrap(),
+        "Pi λ\nrestored λ\n"
+    );
+    std::fs::write(fixture.path().join("exit-restored"), "").unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let inventory = result(call(&mut desktop, 21, "session.list", json!({})));
+        if inventory["sessions"][0]["running"] == false {
+            assert_eq!(inventory["sessions"][0]["terminal"], resumed["terminal"]);
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{inventory}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut stale = resume(&report["id"]);
+    stale["previous"] = restored_target.clone();
+    stale["previous"]["terminal"]["generation"] = json!(Uuid::new_v4());
+    assert!(call(&mut desktop, 22, "agent.open", stale)["error"].is_object());
+    let retained = result(call(&mut desktop, 23, "session.list", json!({})));
+    assert_eq!(retained["sessions"][0]["terminal"], resumed["terminal"]);
+    std::fs::remove_file(fixture.path().join("exit-restored")).unwrap();
+    std::fs::remove_file(fixture.path().join("resumed")).unwrap();
+    let mut replace = resume(&report["id"]);
+    replace["previous"] = restored_target.clone();
+    let replaced = result(call(&mut desktop, 24, "agent.open", replace));
+    assert_ne!(replaced["terminal"], resumed["terminal"]);
+    wait_for_file(&fixture.path().join("resumed"));
+    let mut unknown = restore_input();
+    unknown["target"]["terminal"] = replaced["terminal"].clone();
+    unknown["prompt"] = json!("uncertain λ");
+    let mut reconnect = unknown["target"].clone();
+    reconnect["attachment"] = attached["attachment"].clone();
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let state = result(call(&mut desktop, 26, "agent.reconnect", reconnect.clone()));
+        if state["pi_status"] == "idle" {
+            unknown["epoch"] = state["input"]["epoch"].clone();
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{state}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(fixture.path().join("drop-start"), "").unwrap();
+    let uncertain = json!({"delivery":"pi", "outcome":{"uncertain":{"admitted":true}}});
+    for (id, verb) in [
+        (27, "agent.submit"),
+        (28, "agent.delivery"),
+        (29, "agent.submit"),
+    ] {
+        assert_eq!(
+            result(call(&mut desktop, id, verb, unknown.clone())),
+            uncertain
+        );
+    }
+    unknown["operation"] = json!(operation(&attached));
+    assert!(call(&mut desktop, 30, "agent.submit", unknown)["error"].is_object());
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("native-input")).unwrap(),
+        "Pi λ\nrestored λ\nuncertain λ\n"
+    );
+    let inventory = result(call(&mut desktop, 25, "session.list", json!({})));
     let legacy = call(
         &mut desktop,
         10,

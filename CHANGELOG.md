@@ -8,6 +8,7 @@ would notice adds its line under `Unreleased` in its own branch.
 ## [Unreleased]
 
 ### Added
+- In Experimental server mode, send follow-ups to Pi tasks and continue stopped Pi conversations at their saved branch. Guild reports whether Pi actually started a turn separately from reopening the tab.
 - In Experimental server mode, run `guild` from agents and shells even after reopening Guild. Check running agents and your terminal jobs while the window is closed; reopen it for tasks, worktrees and workflows.
 
 ### Fixed

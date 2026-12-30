@@ -56,6 +56,7 @@ pub(crate) enum Decision {
     PrepareLaunch(Box<crate::PendingLaunch>),
     PrepareInput(crate::InputPreparation),
     WaitReceipt(mpsc::Receiver<Reply>),
+    DeliverPi(Box<dyn FnOnce() + Send>, mpsc::Receiver<Reply>),
     Screen(RequestId, ScreenWork),
     Hook(u16),
     PersistCodex(
@@ -195,6 +196,11 @@ impl Peer {
                                             }
                                             _ => break,
                                         }
+                                    }
+                                    Decision::DeliverPi(deliver, wait) => {
+                                        deliver();
+                                        let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };
+                                        (serde_json::to_vec(&reply)?, false)
                                     }
                                     Decision::WaitReceipt(wait) => {
                                         let Ok(reply) = wait.recv_timeout(expires.saturating_duration_since(Instant::now())) else { break };

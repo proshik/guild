@@ -323,7 +323,7 @@ pub(crate) const UNAVAILABLE: &str =
     "This action is unavailable with the selected terminal backend.";
 
 pub(super) struct Startup {
-    pub prompt: String,
+    pub prompt: Option<String>,
     pub answer: Option<oneshot::Sender<StartupOutcome>>,
 }
 
@@ -560,7 +560,9 @@ impl crate::Root {
             } else {
                 let conversation = conversation?;
                 let previous = match &conversation {
-                    guild_session::Conversation::Resume(native) if harness != HarnessKind::Pi => {
+                    guild_session::Conversation::Resume(native)
+                        if harness != HarnessKind::Pi || startup.is_some() =>
+                    {
                         let target = record.server_runtime.as_ref()?;
                         if target.terminal.session != id
                             || target.workspace != record.workspace
@@ -1224,6 +1226,7 @@ impl IdeLink {
 }
 
 pub(crate) enum LiveOutcome {
+    Pi(guild_session::resume_handoff::PiDelivery),
     Written,
     Refused(String),
     Unknown,
@@ -1233,6 +1236,7 @@ pub(super) const LIVE_NOT_READY: &str = "managed live input is not qualified; no
 
 struct LiveRequest {
     ordinary: bool,
+    restored_pi: bool,
     slot: Weak<Slot>,
     target: AgentReconnect,
     epoch: u64,
@@ -1251,6 +1255,7 @@ struct LiveLookup {
 
 fn live_outcome(result: Result<AgentDelivery, Error>) -> Result<LiveOutcome, Error> {
     match result {
+        Ok(AgentDelivery::Pi { outcome }) => Ok(LiveOutcome::Pi(outcome)),
         Ok(AgentDelivery::Written) => Ok(LiveOutcome::Written),
         Ok(AgentDelivery::Uncertain) | Err(Error::AgentRuntimeChanged) => Ok(LiveOutcome::Unknown),
         Err(Error::Refused(error)) if error.code != rpc::UNKNOWN_OUTCOME => {
@@ -1465,6 +1470,16 @@ impl Remote {
     ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
         self.queue_submission(target, epoch, prompt, deadline, false)
     }
+    pub(super) fn submit_restored_pi(
+        &self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
+        self.enqueue_submission(target, epoch, prompt, deadline, false, true)
+    }
+
     pub(super) fn queue_submission(
         &self,
         target: AgentReconnect,
@@ -1473,6 +1488,18 @@ impl Remote {
         deadline: Instant,
         ordinary: bool,
     ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
+        self.enqueue_submission(target, epoch, prompt, deadline, ordinary, false)
+    }
+
+    fn enqueue_submission(
+        &self,
+        target: AgentReconnect,
+        epoch: u64,
+        prompt: String,
+        deadline: Instant,
+        ordinary: bool,
+        restored_pi: bool,
+    ) -> Result<oneshot::Receiver<LiveOutcome>, String> {
         if self.slot.live_input_busy.swap(true, Ordering::AcqRel) {
             return Err(LIVE_NOT_READY.into());
         }
@@ -1480,6 +1507,7 @@ impl Remote {
         self.requests
             .try_send(Request::Live(LiveRequest {
                 ordinary,
+                restored_pi,
                 slot: Arc::downgrade(&self.slot),
                 target,
                 epoch,
@@ -2295,6 +2323,7 @@ impl Actor {
     ) -> Result<(), Error> {
         let LiveRequest {
             ordinary,
+            restored_pi,
             slot,
             target,
             epoch,
@@ -2320,6 +2349,8 @@ impl Actor {
         }
         let input = if ordinary {
             client.prepare_task_send(target, epoch, prompt)
+        } else if restored_pi {
+            client.prepare_restored_pi_submission(target, epoch, prompt)
         } else {
             client.prepare_agent_submission(target, epoch, prompt)
         };
@@ -2681,7 +2712,7 @@ impl Actor {
                         attachment.lookup = Some(AgentLookup::Reconnect(target));
                     }
                     ManagedOpen::Launch(mut plan) => {
-                        let prompt = plan.startup.take().map(|startup| {
+                        let prompt = plan.startup.take().and_then(|startup| {
                             attachment.startup = startup.answer;
                             startup.prompt
                         });
@@ -4507,6 +4538,102 @@ mod tests {
                 "resume did not reach the original transcript",
             );
             assert_eq!(witness["conversation"], target);
+
+            let pi = run(
+                cx,
+                caller,
+                &[
+                    "session",
+                    "new",
+                    "--harness",
+                    "pi",
+                    "--prompt",
+                    "Pi initial λ",
+                ],
+                0,
+            );
+            let pi_target = pi["session"].as_str().unwrap();
+            let pi_id = pi_target.parse().unwrap();
+            let ready = |cx: &mut gpui::TestAppContext| {
+                first.update(cx, |root, cx| {
+                    root.poll_status(cx);
+                    (root.status_of(pi_id) == Status::Done)
+                        .then(|| root.desk.session(pi_id)?.server_runtime.clone())
+                        .flatten()
+                })
+            };
+            let original = until(|| ready(cx), "Pi startup did not complete");
+            assert_eq!(
+                run(
+                    cx,
+                    caller,
+                    &["agent", "send", pi_target, "--prompt", "Pi send λ"],
+                    0
+                )["answer"],
+                "sent"
+            );
+            until(|| ready(cx), "Pi ordinary send did not settle");
+            let path = checkout.join("pi-continuation.txt");
+            std::fs::write(&path, "Pi live λ").unwrap();
+            let resume = |cx: &mut gpui::TestAppContext, key| {
+                run(
+                    cx,
+                    caller,
+                    &[
+                        "session",
+                        "resume",
+                        pi_target,
+                        "--request-id",
+                        key,
+                        "--from-file",
+                        path.to_str().unwrap(),
+                    ],
+                    0,
+                )
+            };
+            let live = resume(cx, "pi-live");
+            assert_eq!(live["receipt"]["pi_delivery"], "started", "{live}");
+            assert_eq!(live["receipt"]["turn_started"], true);
+            assert_eq!(resume(cx, "pi-live"), live);
+            until(|| ready(cx), "Pi live continuation did not settle");
+            let entity = first.update(cx, |root, cx| {
+                let view = root
+                    .tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == pi_id => {
+                            Some(view)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(view.read(cx).server_view().unwrap().send(b"exit\n"));
+                view.entity_id()
+            });
+            until(
+                || {
+                    first.update(cx, |root, cx| {
+                root.poll_status(cx);
+                root.tabs.iter().flat_map(crate::Tab::bodies).any(|body| {
+                    matches!(body, crate::Body::Terminal { view, facts, .. } if view.entity_id() == entity && facts.exited())
+                }).then_some(())
+            })
+                },
+                "Pi did not leave a retained screen",
+            );
+            std::fs::write(&path, "Pi restored λ").unwrap();
+            let restored = resume(cx, "pi-restored");
+            assert_eq!(restored["receipt"]["pi_launched"], true, "{restored}");
+            assert_eq!(restored["receipt"]["pi_delivery"], "started", "{restored}");
+            assert_eq!(restored["receipt"]["turn_started"], true);
+            let replacement = until(|| ready(cx), "Pi restored continuation did not settle");
+            assert_ne!(replacement.terminal, original.terminal);
+            assert_eq!(replacement.conversation, original.conversation);
+            assert_eq!(
+                std::fs::read_to_string(checkout.join(".native-pi-input")).unwrap(),
+                "Pi send λ\nPi live λ\nPi restored λ\n"
+            );
             first.update(cx, |root, cx| root.stop_every_process(cx));
             drop(first);
             cx.update(|cx| drop(cx.remove_global::<Backend>()));

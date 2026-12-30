@@ -23,6 +23,7 @@ use guild_terminal::terminal::{
     emulator::{
         CleanupReceipt, Emulator, GridSize, InputClock, InputDelivery, Launch, TerminalEvent,
     },
+    pi_delivery,
     pi_managed::{BindingAuthority, ManagedPi, PiLaunch, PiSource, prepare_extension},
     pi_status::{Tracker, Witness},
     reply,
@@ -43,8 +44,39 @@ const MAX_TERMINALS: usize = 32;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(4);
 const PI_GRANT_TIMEOUT: Duration = Duration::from_secs(4);
 
+pub(super) struct PiInput {
+    pub target: pi_delivery::Target,
+    pub pid: u32,
+    pub restored_leaf: Option<Option<String>>,
+    authority: std::sync::Weak<BindingAuthority>,
+    cwd: PathBuf,
+    clock: InputClock,
+    epoch: u64,
+}
+
+impl PiInput {
+    pub fn current(&self) -> bool {
+        let binding = &self.target.binding;
+        let progress = self.clock.progress();
+        progress.pending == 0
+            && progress.epoch == self.epoch
+            && Uuid::parse_str(&binding.session_id).is_ok_and(|id| {
+                self.authority.upgrade().is_some_and(|owner| {
+                    owner.permits(
+                        self.pid,
+                        binding.generation,
+                        id,
+                        &binding.session_file,
+                        &self.cwd,
+                    )
+                })
+            })
+    }
+}
+
 struct PiRuntime {
     tracker: Tracker,
+    restored_leaf: Option<Option<String>>,
     authority: Option<Arc<BindingAuthority>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -61,6 +93,11 @@ impl PiRuntime {
         let pid = emulator.process_id().ok_or(unavailable)?;
         let (authority, stop) = BindingAuthority::new().map_err(|_| unavailable)?;
         let owner = Arc::downgrade(&authority);
+        let restored_leaf = matches!(
+            launch.conversation(),
+            guild_session::Conversation::Resume(_)
+        )
+        .then(|| launch.leaf.clone());
         let worker = std::thread::Builder::new()
             .name("guild-server-pi-binding".into())
             .spawn(move || {
@@ -69,6 +106,7 @@ impl PiRuntime {
             .map_err(|_| unavailable)?;
         Ok(Self {
             tracker,
+            restored_leaf,
             authority: Some(authority),
             worker: Some(worker),
         })
@@ -269,6 +307,96 @@ impl Terminal {
                 .filter(|pid| *pid > 0)
                 .ok_or(NOT_READY)?,
         })
+    }
+
+    pub(super) fn reserve_pi_input(
+        &mut self,
+        target: &AgentReconnect,
+        epoch: u64,
+        ordinary: bool,
+        restored: bool,
+        grant: Arc<WriteGrant>,
+    ) -> Result<PiInput, Failure> {
+        let agent = self
+            .agent
+            .as_ref()
+            .filter(|agent| {
+                agent.bound && matches_agent(&agent.identity, target) && agent.lost_reports == 0
+            })
+            .ok_or(NOT_READY)?;
+        let record = self.record.filter(|record| record.task).ok_or(NOT_READY)?;
+        let pi = agent.pi.as_ref().ok_or(NOT_READY)?;
+        if self.exited
+            || self.managed_write.is_some()
+            || !matches!(
+                pi.tracker.status(),
+                "done" | "idle" | "failed" | "cancelled"
+            )
+            || ordinary && pi.tracker.status() == "idle" && !(record.had_turn || agent.turns > 0)
+        {
+            return Err(NOT_READY);
+        }
+        let restored_leaf = if restored {
+            if epoch != 0 || agent.turns != 0 || pi.tracker.status() != "idle" {
+                return Err(NOT_READY);
+            }
+            Some(pi.restored_leaf.clone().ok_or(NOT_READY)?)
+        } else {
+            None
+        };
+        let authority = pi.authority.as_ref().ok_or(NOT_READY)?;
+        let runtime = agent.hook_nonce.to_string();
+        let identity = pi
+            .tracker
+            .usage_binding(&runtime, authority)
+            .ok_or(NOT_READY)?
+            .identity;
+        let input = PiInput {
+            target: pi
+                .tracker
+                .delivery_target(&runtime, &target.conversation, &identity.file)
+                .ok_or(NOT_READY)?,
+            pid: self.emulator.process_id().ok_or(NOT_READY)?,
+            restored_leaf,
+            authority: Arc::downgrade(authority),
+            cwd: agent.cwd.clone(),
+            clock: agent.input.clone(),
+            epoch,
+        };
+        if !input.current() {
+            return Err(NOT_READY);
+        }
+        self.managed_write = Some(grant);
+        Ok(input)
+    }
+
+    pub(super) fn settle_pi_input(
+        &mut self,
+        target: &pi_delivery::Target,
+        outcome: pi_delivery::Outcome,
+    ) -> bool {
+        self.managed_write = None;
+        let Some(pi) = self.agent.as_mut().and_then(|agent| agent.pi.as_mut()) else {
+            return false;
+        };
+        let previous = pi.tracker.status();
+        match outcome {
+            pi_delivery::Outcome::Started => pi.tracker.confirm_delivery_start(target),
+            pi_delivery::Outcome::Uncertain { .. } => {
+                let binding = &target.binding;
+                if pi
+                    .tracker
+                    .delivery_target(&binding.runtime, &binding.session_id, &binding.session_file)
+                    .is_some_and(|current| {
+                        current.binding == *binding && current.turn == target.turn
+                    })
+                {
+                    pi.tracker.discontinuity();
+                }
+            }
+            _ => {}
+        }
+        pi.tracker.status() != previous
     }
 
     pub(super) fn wrapped_reader(&self, target: &AgentReconnect, epoch: u64) -> Option<(u32, i32)> {
@@ -645,6 +773,23 @@ impl Terminals {
         entry.stopped_generation(true)
     }
 
+    fn release_predecessor(
+        &mut self,
+        replacement: Option<(TerminalId, &Stopped)>,
+    ) -> Result<(), Failure> {
+        if let Some((terminal, checked)) = replacement
+            && let Some(leader) = checked.leader
+        {
+            let entry = self.get(terminal).map_err(|_| recovery::UNPROVEN)?;
+            entry
+                .emulator
+                .release_quiescent(leader)
+                .map_err(|_| recovery::UNPROVEN)?;
+            entry.released_quiescent = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn open(
         &mut self,
         command: Command,
@@ -822,6 +967,8 @@ impl Terminals {
                 PiSource::Fresh
             };
             let managed = ManagedPi::open(state).map_err(|_| refused)?;
+            // The journal must see the exited leader gone, not merely quiescent.
+            self.release_predecessor(replacement)?;
             let launch = managed
                 .prepare(session, &command.cwd, source)
                 .map_err(|_| refused)?;
@@ -918,19 +1065,8 @@ impl Terminals {
                     "terminal shell integration could not start",
                 )
             })?;
-        if let Some((terminal, checked)) = replacement
-            && let Some(leader) = checked.leader
-        {
-            let index = self
-                .entries
-                .iter()
-                .position(|entry| entry.id == terminal)
-                .ok_or(recovery::UNPROVEN)?;
-            self.entries[index]
-                .emulator
-                .release_quiescent(leader)
-                .map_err(|_| recovery::UNPROVEN)?;
-            self.entries[index].released_quiescent = true;
+        if pi.is_none() {
+            self.release_predecessor(replacement)?;
         }
         let cleanup = CleanupReceipt::default();
         self.failed_starts.push(cleanup.clone());
@@ -1127,6 +1263,9 @@ impl Terminals {
                 Witness::Ignored => return false,
                 Witness::Pending => {}
                 Witness::Bound(identity) => {
+                    if let Some(grant) = &terminal.managed_write {
+                        grant.revoke();
+                    }
                     self.revision += 1;
                     agent.identity.conversation = Some(identity.id);
                     agent.bound = true;
@@ -1138,6 +1277,9 @@ impl Terminals {
                     }
                 }
                 Witness::Unbound => {
+                    if let Some(grant) = &terminal.managed_write {
+                        grant.revoke();
+                    }
                     self.revision += 1;
                     agent.bound = false;
                     self.board.forget(terminal.id.session);
@@ -1482,9 +1624,7 @@ impl Terminals {
                 match result {
                     Some(Ok(true)) => {
                         if let Some(agent) = &terminal.agent {
-                            if agent.bound
-                                && agent.identity.harness != guild_session::HarnessKind::Pi
-                            {
+                            if agent.bound {
                                 if self.retired.len() == MAX_TERMINALS * 2 {
                                     self.retired.pop_front();
                                 }
@@ -1527,6 +1667,9 @@ impl Terminals {
                         }
                     }
                     Some(TerminalEvent::Exited) => {
+                        if let Some(grant) = &terminal.managed_write {
+                            grant.revoke();
+                        }
                         terminal.exited = true;
                         if let Some(agent) = &mut terminal.agent {
                             agent.codex = None;

@@ -255,6 +255,35 @@ pub struct Command {
     pub proxy: Option<TerminalProxy>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelKind {
+    Shell,
+    Run,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelLaunch {
+    pub boot: Uuid,
+    pub terminal: TerminalId,
+    pub kind: PanelKind,
+    pub command: Command,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub previous: Option<TerminalId>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PanelStatus {
+    Running,
+    Finished { code: u32 },
+    Stopped,
+    Unverified,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalProxy {
@@ -567,6 +596,7 @@ impl Client {
                     Capability::TerminalDeltaPartsV1,
                     Capability::TerminalPastePartsV1,
                     Capability::TerminalProxyV1,
+                    Capability::TerminalPanelV1,
                     Capability::AgentRuntimeV1,
                     Capability::AgentLaunchPolicyV1,
                     Capability::CommandV1,
@@ -1130,6 +1160,51 @@ impl Client {
         let operation = self.operation()?;
         let opened: Opened = self.wire.call("terminal.open", json!({"attachment": self.attached.attachment, "operation": operation, "command": command}), None)?;
         Ok(opened.terminal)
+    }
+
+    pub fn open_panel(&mut self, launch: &PanelLaunch) -> Result<(), Error> {
+        if launch.command.proxy.is_some() && !self.terminal_proxy {
+            return Err(Error::ProxyUnsupported);
+        }
+        let mut params = serde_json::to_value(launch)?;
+        params["attachment"] = json!(self.attached.attachment);
+        params["operation"] = json!(self.operation()?);
+        let reply: Value = self.wire.call("terminal.panel.open", params, None)?;
+        if reply["terminal"] != json!(launch.terminal) {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+
+    pub fn panel_status(&mut self, boot: Uuid, terminal: TerminalId) -> Result<PanelStatus, Error> {
+        self.wire.call(
+            "terminal.panel.status",
+            json!({
+                "attachment": self.attached.attachment, "boot": boot, "terminal": terminal
+            }),
+            None,
+        )
+    }
+
+    pub fn stop_panel(&mut self, boot: Uuid, terminal: TerminalId) -> Result<(), Error> {
+        self.control_panel("terminal.panel.stop", boot, terminal)
+    }
+
+    pub fn clear_panel(&mut self, boot: Uuid, terminal: TerminalId) -> Result<(), Error> {
+        self.control_panel("terminal.panel.clear", boot, terminal)
+    }
+
+    fn control_panel(
+        &mut self,
+        method: &str,
+        boot: Uuid,
+        terminal: TerminalId,
+    ) -> Result<(), Error> {
+        let operation = self.operation()?;
+        self.wire.call::<Value>(method, json!({
+            "attachment": self.attached.attachment, "boot": boot, "terminal": terminal, "operation": operation
+        }), None)?;
+        Ok(())
     }
 
     /// Launch arguments belong to the qualified writer, never the public inventory.

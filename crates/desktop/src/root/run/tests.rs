@@ -649,6 +649,7 @@ fn elapsed_time_does_not_notify_root_or_hidden_output(cx: &mut TestAppContext) {
                     line: "synthetic".into(),
                     view: None,
                     restart: None,
+                    previous_server_view: None,
                     started: Instant::now() - Duration::from_secs(5),
                     ended: None,
                     state: run::State::Running,

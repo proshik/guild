@@ -10,6 +10,7 @@ would notice adds its line under `Unreleased` in its own branch.
 ### Added
 - In Experimental server mode, send follow-ups to Pi tasks and continue stopped Pi conversations at their saved branch with a [compatible guarded Pi runtime](docs/guide.md#guarded-pi-input). Guild reports whether Pi actually started a turn separately from reopening the tab.
 - In Experimental server mode, run `guild` from agents and shells even after reopening Guild. Check running agents and your terminal jobs while the window is closed; reopen it for tasks, worktrees and workflows.
+- In Experimental server mode, use the Terminal dock and Run as usual. Reopen Guild while the server is still running to return to the same shells and see the output and exit result of commands that finished while the window was closed.
 
 ### Changed
 - The workspace name and project sort or session filter now share one row, leaving more room for the list. In Light, a darker sidebar and a clearer edge separate navigation from your work.

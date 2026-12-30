@@ -368,6 +368,7 @@ impl Terminals {
         let snapshot = self.agents(boot);
         self.entries
             .iter()
+            .filter(|entry| !entry.is_panel())
             .filter_map(|entry| {
                 let session = entry.id.session;
                 let status = snapshot.agents.iter().find(|a| a.terminal == entry.id);

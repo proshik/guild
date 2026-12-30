@@ -1,6 +1,7 @@
 //! Local server startup and the ordered Desktop connection worker.
 
 mod commands;
+pub(crate) mod panels;
 use crate::terminal::view::TerminalTab;
 use gpui::{App, Entity, Global, WeakEntity};
 use guild_session::{
@@ -56,6 +57,7 @@ pub struct DesktopStartup {
     writer: Arc<DesktopWriter>,
     mode: Result<Mode, io::Error>,
     runtime: Option<Result<RuntimeLease, LeaseError>>,
+    panel_views: panels::SavedViews,
 }
 
 impl DesktopStartup {
@@ -102,8 +104,14 @@ impl DesktopStartup {
         };
         let initial_lifetime = state.lifetime().unwrap_or_default().choice;
         let runtime = matches!(mode, Ok(Mode::Standalone)).then(|| state.runtime());
+        let panel_views = if matches!(mode, Ok(Mode::ExperimentalServer)) {
+            panels::store(&state).load().unwrap_or_default()
+        } else {
+            panels::SavedViews::default()
+        };
         Ok(Self {
             state,
+            panel_views,
             initial_lifetime,
             connected,
             next_mode,
@@ -154,6 +162,7 @@ impl DesktopStartup {
             runtime,
             receipts: Vec::new(),
             views: Vec::new(),
+            panels_restored: false,
             draining: false,
         });
     }
@@ -169,6 +178,7 @@ struct Backend {
     runtime: Option<RuntimeLease>,
     receipts: Vec<CleanupReceipt>,
     views: Vec<WeakEntity<TerminalTab>>,
+    panels_restored: bool,
     draining: bool,
 }
 impl Global for Backend {}
@@ -1179,6 +1189,12 @@ enum Request {
     Inventory(ResultSender<WorkSnapshot>),
     Restart(Uuid, u64, ResultSender<Restarted>),
     Open(SessionId, Option<Command>, Arc<Slot>),
+    PanelOpen(
+        panels::Target,
+        Option<Box<guild_session::server::client::PanelLaunch>>,
+        Arc<Slot>,
+    ),
+    PanelControl(panels::Target, panels::Control, ResultSender<()>),
     Managed(ManagedOpen, Arc<Slot>),
     Input(Weak<Slot>, u64, Vec<u8>, Option<BusyPermit>),
     Live(LiveRequest),
@@ -1332,6 +1348,9 @@ struct Slot {
     agent_status: Mutex<Option<AgentStatus>>,
     live_input_busy: Arc<AtomicBool>,
     panel: Mutex<Weak<PanelAdmission>>,
+    dock_panel: Mutex<Option<(panels::Target, panels::Phase)>>,
+    #[cfg(test)]
+    lose_panel_launch_reply: AtomicBool,
     agent_ack: Mutex<Option<AgentAck>>,
     chime: AtomicBool,
     #[cfg(test)]
@@ -2223,6 +2242,7 @@ impl Actor {
                                 }
                             }
                         }
+                        self.refresh_panels(connected)?;
                         self.heartbeat = Instant::now() + Duration::from_millis(500);
                     }
                     self.refresh(connected)?;
@@ -2764,6 +2784,33 @@ impl Actor {
                 }
                 self.views.push(attachment);
             }
+            Request::PanelOpen(target, launch, slot) => {
+                self.open_panel(client.as_mut(), target, launch, slot)?;
+            }
+            Request::PanelControl(target, control, answer) => {
+                let outcome = client
+                    .as_mut()
+                    .filter(|client| client.endpoint().boot == target.boot)
+                    .map(|client| match control {
+                        panels::Control::Stop => client.stop_panel(target.boot, target.terminal),
+                        panels::Control::Clear => client.clear_panel(target.boot, target.terminal),
+                    });
+                self.heartbeat = Instant::now();
+                match outcome {
+                    Some(Ok(())) => {
+                        let _ = answer.send(Ok(()));
+                    }
+                    Some(Err(error)) => {
+                        let _ = answer.send(Err(error.to_string()));
+                        if !error.definite_refusal() {
+                            return Err(error);
+                        }
+                    }
+                    None => {
+                        let _ = answer.send(Err(UNAVAILABLE.into()));
+                    }
+                }
+            }
             Request::Managed(open, slot) => {
                 if Arc::strong_count(&slot) == 1 || slot.close_deadline().is_some() {
                     if slot.close_deadline().is_some() {
@@ -3128,6 +3175,15 @@ impl Actor {
                 );
                 continue;
             }
+            if slot
+                .dock_panel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(_, phase)| !matches!(phase, panels::Phase::Ready(_)))
+            {
+                continue;
+            }
             let fit = slot.desired.lock().unwrap().clone();
             let update = (|| {
                 let slot = &view.slot;
@@ -3316,6 +3372,7 @@ mod tests {
             runtime: None,
             receipts: vec![],
             views: vec![],
+            panels_restored: false,
             draining: false,
         };
         (backend, actor, boot)
@@ -7001,6 +7058,329 @@ fi
             .guarded_stop(inventory.boot, inventory.inventory_revision)
             .unwrap();
         assert!(until(|| server.0.try_wait().unwrap(), "server did not stop").success());
+    }
+
+    #[gpui::test]
+    fn project_dock_and_run_use_the_selected_server(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use guild_session::{Desk, Tool};
+        let home = tempfile::tempdir().unwrap();
+        if !crate::root::isolation::isolated_test_with(
+            concat!(
+                module_path!(),
+                "::project_dock_and_run_use_the_selected_server"
+            ),
+            &[
+                ("HOME", home.path().as_os_str()),
+                ("ZDOTDIR", home.path().as_os_str()),
+                ("SHELL", std::ffi::OsStr::new("/bin/sh")),
+            ],
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        #[track_caller]
+        fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Some(found) = check() {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "server fixture did not settle");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let state = StateDirectory::open(&fixture.path().join("state")).unwrap();
+        let mut desk = Desk::default();
+        let paths = ["first", "second"].map(|name| {
+            let path = fixture.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            path.canonicalize().unwrap()
+        });
+        let projects = paths
+            .each_ref()
+            .map(|path| desk.open_in(desk.active_workspace(), path));
+        state
+            .writer()
+            .unwrap()
+            .set_mode(Mode::ExperimentalServer)
+            .unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("guild-server");
+        let launch_server = || {
+            Fixture(
+                std::process::Command::new(&binary)
+                    .arg("--state-dir")
+                    .arg(state.path())
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let mut server = launch_server();
+        let socket = SocketPath::new(&state, Path::new("/tmp")).unwrap();
+        until(|| socket.connect(Duration::from_millis(10)).ok());
+        let root = cx.update(|cx| {
+            DesktopStartup::qualify(state.path()).unwrap().install(cx);
+            cx.new(|cx| crate::Root::from_state(Settings::default(), desk.clone(), cx))
+        });
+        until(|| {
+            cx.update(|cx| matches!(connection(cx), Some(Connection::Running { .. })).then_some(()))
+        });
+        let mut shell_targets = Vec::new();
+        for project in projects {
+            let view = root.update(cx, |root, cx| {
+                root.select_project(project, cx);
+                root.reveal_tool(Tool::Terminal, cx);
+                root.new_panel_terminal(cx);
+                let view = root.active_panel_terminal().expect("dock shell was not routed to the server");
+                root.start_run("printf x >> starts; while [ ! -f release ]; do /bin/sleep .02; done; printf '%s\\n' \"${PWD##*/}\"; exit 37".into(), cx);
+                assert!(root.active_run().is_some(), "Run was not routed to the server");
+                view
+            });
+            let target = until(|| {
+                view.read_with(cx, |view, _| {
+                    let remote = view.server_view()?;
+                    remote.snapshot().live.then(|| remote.panel().unwrap().0)
+                })
+            });
+            assert!(view.read_with(cx, |view, _| {
+                view.server_view()
+                    .unwrap()
+                    .send(b"printf y >> shell-input\n")
+            }));
+            shell_targets.push(target);
+        }
+        for path in &paths {
+            until(|| {
+                (std::fs::read(path.join("starts")).ok()? == b"x"
+                    && std::fs::read(path.join("shell-input")).ok()? == b"y")
+                    .then_some(())
+            });
+        }
+        use guild_session::server::client::PanelStatus;
+        let active_runs = until(|| {
+            root.update(cx, |root, cx| {
+                root.poll_runs(cx);
+                let running = |project| {
+                    let remote = root
+                        .runs
+                        .get(&project)?
+                        .active()?
+                        .value
+                        .view
+                        .as_ref()?
+                        .read(cx)
+                        .server_view()?;
+                    let (target, phase) = remote.panel()?;
+                    (phase == panels::Phase::Ready(PanelStatus::Running)).then_some(target)
+                };
+                Some([running(projects[0])?, running(projects[1])?])
+            })
+        });
+        root.update(cx, |root, cx| {
+            root.select_project(projects[0], cx);
+            root.hide_dock(root.docks().dock_of(Tool::Terminal), cx);
+            panels::LOSE_NEXT_LAUNCH_REPLY.set(true);
+            root.rerun(cx);
+            root.rerun(cx);
+        });
+        let replacement = until(|| {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            root.update(cx, |root, cx| {
+                root.poll_runs(cx);
+                let remote = root.active_run()?.view.as_ref()?.read(cx).server_view()?;
+                let (target, phase) = remote.panel()?;
+                if target == active_runs[0]
+                    || phase != panels::Phase::Ready(PanelStatus::Running)
+                    || !remote.snapshot().live
+                {
+                    return None;
+                }
+                let unchanged = root
+                    .runs
+                    .get(&projects[1])?
+                    .active()?
+                    .value
+                    .view
+                    .as_ref()?
+                    .read(cx)
+                    .server_view()?
+                    .panel()?;
+                assert_eq!(
+                    unchanged,
+                    (active_runs[1], panels::Phase::Ready(PanelStatus::Running))
+                );
+                assert_eq!(target.boot, active_runs[0].boot);
+                assert_eq!(target.terminal.session, active_runs[0].terminal.session);
+                Some(target)
+            })
+        });
+        assert!(!panels::LOSE_NEXT_LAUNCH_REPLY.get());
+        let run_targets = [replacement, active_runs[1]];
+        for (path, starts) in paths.iter().zip([b"xx".as_slice(), b"x"]) {
+            until(|| (std::fs::read(path.join("starts")).ok()? == starts).then_some(()));
+        }
+        root.update(cx, |root, cx| root.stop_every_process(cx));
+        drop(root);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        guild_session::store::flush();
+        for path in &paths {
+            std::fs::write(path.join("release"), []).unwrap();
+        }
+        let startup = until(|| DesktopStartup::qualify(state.path()).ok());
+        let root = cx.update(|cx| {
+            startup.install(cx);
+            cx.new(|cx| crate::Root::from_state(Settings::default(), desk.clone(), cx))
+        });
+        for (((project, text), target), run_target) in projects
+            .into_iter()
+            .zip(["first", "second"])
+            .zip(shell_targets)
+            .zip(run_targets)
+        {
+            until(|| {
+                root.update(cx, |root, cx| {
+                    root.poll_runs(cx);
+                    let shell = root
+                        .panel_terminals
+                        .get(&project)?
+                        .active()?
+                        .value
+                        .read(cx)
+                        .server_view()?;
+                    assert_eq!(
+                        shell.panel()?.0,
+                        target,
+                        "restore must use the same shell generation"
+                    );
+                    if !shell.snapshot().live {
+                        return None;
+                    }
+                    let run = &root.runs.get(&project)?.active()?.value;
+                    let remote = run.view.as_ref()?.read(cx).server_view()?;
+                    assert_eq!(
+                        remote.panel()?.0,
+                        run_target,
+                        "restore must not replace a Run generation"
+                    );
+                    let screen = remote.snapshot().screen?;
+                    (run.state == crate::run::State::Finished { code: 37 }
+                        && screen
+                            .rows
+                            .iter()
+                            .any(|row| row.plain_text().trim() == text))
+                    .then_some(())
+                })
+            });
+        }
+        for (path, starts) in paths.iter().zip([b"xx".as_slice(), b"x"]) {
+            assert_eq!(std::fs::read(path.join("starts")).unwrap(), starts);
+            assert_eq!(std::fs::read(path.join("shell-input")).unwrap(), b"y");
+        }
+        root.update(cx, |root, cx| root.stop_every_process(cx));
+        drop(root);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        let writer = until(|| state.writer().ok());
+        let endpoint = Endpoint::local(&state, "fixture").unwrap();
+        let mut client = until(|| {
+            Client::connect(
+                &socket,
+                &endpoint.identity,
+                writer.generation(),
+                Stop::new().unwrap(),
+            )
+            .ok()
+        });
+        let work = client.work().unwrap();
+        client
+            .guarded_stop(work.boot, work.inventory_revision)
+            .unwrap();
+        assert!(until(|| server.0.try_wait().unwrap()).success());
+        drop((client, writer));
+        guild_session::store::flush();
+        let mut server = launch_server();
+        until(|| socket.connect(Duration::from_millis(10)).ok());
+        let root = cx.update(|cx| {
+            DesktopStartup::qualify(state.path()).unwrap().install(cx);
+            cx.new(|cx| crate::Root::from_state(Settings::default(), desk, cx))
+        });
+        until(|| {
+            cx.update(|cx| {
+                matches!(connection(cx), Some(Connection::Running { boot }) if boot != work.boot)
+                    .then_some(())
+            })
+        });
+        root.update(cx, |root, cx| {
+            root.select_project(projects[0], cx);
+            root.reveal_tool(Tool::Terminal, cx);
+            root.poll_runs(cx);
+            root.ensure_panel_terminals(cx);
+            assert!(
+                root.active_panel_terminal().is_none(),
+                "restoring an old boot must not launch a new shell"
+            );
+        });
+        root.update(cx, |root, cx| {
+            let selected_target = |root: &crate::Root, cx: &gpui::App| {
+                root.active_run()
+                    .unwrap()
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .server_view()
+                    .unwrap()
+                    .panel()
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(selected_target(root, cx), run_targets[0]);
+            root.rerun(cx);
+            assert_eq!(
+                selected_target(root, cx),
+                run_targets[0],
+                "Rerun must not lose its stale predecessor and turn into a fresh launch"
+            );
+            root.stop_every_process(cx);
+        });
+        drop(root);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        let writer = until(|| state.writer().ok());
+        let mut client = until(|| {
+            Client::connect(
+                &socket,
+                &endpoint.identity,
+                writer.generation(),
+                Stop::new().unwrap(),
+            )
+            .ok()
+        });
+        assert!(
+            client.inventory().unwrap().sessions.is_empty(),
+            "stale targets must not start a shell or Run on a replacement boot"
+        );
+        let work = client.work().unwrap();
+        client
+            .guarded_stop(work.boot, work.inventory_revision)
+            .unwrap();
+        assert!(until(|| server.0.try_wait().unwrap()).success());
     }
 
     #[gpui::test]

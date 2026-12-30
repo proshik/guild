@@ -462,6 +462,28 @@ pub(super) fn launch_path(path: Option<&str>) -> Result<std::ffi::OsString, Fail
     .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid CLI path"))
 }
 
+pub(super) fn launch_network(
+    command: &Command,
+    options: Option<&guild_session::server::client::ManagedOptions>,
+) -> Result<guild_session::network::Environment, Failure> {
+    if options.is_some_and(|options| options.direct) {
+        if command.proxy.is_some() {
+            return Err((
+                rpc::ADMISSION_REFUSED,
+                "conflicting terminal proxy policies",
+            ));
+        }
+        return Ok(guild_session::network::direct_environment());
+    }
+    command
+        .proxy
+        .as_ref()
+        .map(|proxy| proxy.environment())
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid terminal proxy policy"))
+}
+
 pub(crate) struct LaunchEnvironment<'a> {
     pub endpoint: &'a Endpoint,
     pub record: Option<Record>,
@@ -751,6 +773,7 @@ impl Terminals {
             .as_ref()
             .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Claude);
         let codex = command.program.file_name().is_some_and(|n| n == "codex");
+        let network = launch_network(&command, options)?;
         let mut builder = CommandBuilder::new(command.program);
         if let Some(inline) = options.and_then(|options| options.opencode_inline.as_deref()) {
             builder.env("OPENCODE_CONFIG_CONTENT", inline);
@@ -881,13 +904,6 @@ impl Terminals {
                 builder.get_argv_mut().splice(1..1, flags);
             }
         }
-        let network = command
-            .proxy
-            .as_ref()
-            .map(|proxy| proxy.environment())
-            .transpose()
-            .map_err(|_| (rpc::ADMISSION_REFUSED, "invalid terminal proxy policy"))?
-            .unwrap_or_default();
         for (key, value) in &network {
             if let Some(value) = value {
                 builder.env(key, value);

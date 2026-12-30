@@ -685,7 +685,7 @@ fn managed_launch_refuses_a_missing_wrapper_before_admitting_its_pty() {
         let wrapper = cwd.join("wrapper");
         std::fs::write(
             &program,
-            "#!/bin/sh\nprintf 'agent\\n' >> launches\nmv launches started\nread line\n",
+            "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\nprintf 'agent\\n' >> launches\nmv launches started\nread line\n",
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -708,10 +708,13 @@ fn managed_launch_refuses_a_missing_wrapper_before_admitting_its_pty() {
         assert!(!cwd.join("started").exists());
         std::fs::write(
             &wrapper,
-            "#!/bin/sh\nprintf 'wrapper:%s:%s\\n' \"$1\" \"$#\" >> launches\nshift\nexec \"$@\"\n",
+            "#!/bin/sh\n[ \"$1\" = --warm ] && exit 0\nprintf 'wrapper:%s:%s\\n' \"$1\" \"$#\" >> launches\nshift\nexec \"$@\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        warm_fixture(&program);
+        warm_fixture(&wrapper);
+        assert!(!cwd.join("launches").exists() && !cwd.join("started").exists());
         assert_eq!(
             call(&mut desktop, 5, "agent.open", request.clone())["error"],
             refused["error"]
@@ -727,6 +730,48 @@ fn managed_launch_refuses_a_missing_wrapper_before_admitting_its_pty() {
         let listed = result(call(&mut desktop, 7, "session.list", json!({})));
         assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(listed["sessions"][0]["terminal"], opened["terminal"]);
+    });
+}
+
+#[test]
+fn managed_direct_route_reaches_the_wrapped_child_without_proxy_variables() {
+    use std::os::unix::fs::PermissionsExt as _;
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        result(call(
+            &mut desktop,
+            1,
+            "hello",
+            json!({
+                "build":"fixture", "generations":[1], "capabilities":["agent.runtime.v1","agent.launch-policy.v1"]
+            }),
+        ));
+        let a = desktop_attachment(&mut desktop, writer.generation());
+        let cwd = state.path();
+        let program = cwd.join("claude");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n{ printf 'wrapper=%s\\n' \"$GLD103_ROUTE\"; /usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/grep -E '^(https?_proxy|all_proxy|no_proxy)$' -i; } > snapshot.pending\nmv snapshot.pending snapshot\nread line\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let session = Uuid::new_v4();
+        result(call(
+            &mut desktop,
+            3,
+            "agent.open",
+            json!({
+                "attachment":a["attachment"], "operation":operation(&a),
+                "command":{"name":"Claude", "session":session, "program":program,"cwd":cwd,"geometry":[40,10]},
+                "agent":{"harness":"claude","conversation":session,"workspace":Uuid::new_v4(),"resume":false},
+                "options":{"direct":true,"prefix":"/usr/bin/env GLD103_ROUTE=wrapped"}
+            }),
+        ));
+        let snapshot = cwd.join("snapshot");
+        wait_for_file(&snapshot);
+        let snapshot = std::fs::read_to_string(snapshot).unwrap();
+        assert_eq!(snapshot, "wrapper=wrapped\n");
     });
 }
 
@@ -834,6 +879,15 @@ fn managed_hello(client: &mut BufReader<UnixStream>) {
         json!({"generations": [1], "build": "fixture", "capabilities": ["agent.runtime.v1"]}),
     ));
     assert_eq!(welcome["capabilities"], json!(["agent.runtime.v1"]));
+}
+
+fn warm_fixture(program: &std::path::Path) {
+    let status = std::process::Command::new(program)
+        .arg("--warm")
+        .env_clear()
+        .status()
+        .unwrap();
+    assert!(status.success(), "warming {}: {status}", program.display());
 }
 
 #[test]

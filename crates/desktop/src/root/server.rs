@@ -388,7 +388,8 @@ impl ManagedLaunch {
             .network
             .agent_environment(harness)
             .map_err(str::to_owned)?;
-        let proxy = if environment.is_empty() {
+        let direct = environment == guild_session::network::direct_environment();
+        let proxy = if environment.is_empty() || direct {
             None
         } else {
             let proxy = self
@@ -452,6 +453,7 @@ impl ManagedLaunch {
             },
             identity,
             (retry.is_some()
+                || direct
                 || !prefix.is_empty()
                 || opencode_inline.is_some()
                 || !self
@@ -461,6 +463,7 @@ impl ManagedLaunch {
                     .trim()
                     .is_empty())
             .then(|| ManagedOptions {
+                direct,
                 prefix: prefix.into(),
                 arguments: self.settings.launch_arguments.get(harness).into(),
                 opencode_inline,

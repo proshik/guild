@@ -179,9 +179,16 @@ budget and the prohibition on paid checks still apply.
 - One spec review completed with six findings. Ordinary stopped recovery refuses a
   wrapped predecessor or requested wrapper rather than silently starting bare
   or discarding saved output when the shell fails qualification. Configured
-  OpenCode still needs its policy applied to the history check. The
-  pre-existing refusal of an explicit Direct proxy route has not changed.
-  These are gaps, not accepted parity.
+  OpenCode still needs its policy applied to the history check. These are
+  gaps, not accepted parity.
+- `managed_direct_route_reaches_the_wrapped_child_without_proxy_variables`:
+  before the change the server rejected the Direct field. The qualified
+  launch now delivers the exact shared Set/Remove policy: a real wrapped
+  child saw none of the eight inherited proxy/bypass variables. The shell
+  initialization regression also passed. The missing-wrapper fixture warms
+  both scripts with the same side-effect-free `--warm` helper as main; its
+  deadline and launch assertions are unchanged. It passed in the parallel
+  managed-scenario run, which had a separate Retry fixture timeout.
 - `wrapped_task_prompt_and_observed_send_are_each_delivered_once`: before the
   fix the configured PTY was admitted but ordinary send refused the wrapper.
   The server now inspects the actual foreground off its control loop and

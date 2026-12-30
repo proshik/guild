@@ -341,7 +341,9 @@ impl Root {
         if super::server::embedded(cx) {
             return Ok(());
         }
-        let configured = !self.settings.launch_prefixes.get(harness).trim().is_empty()
+        let configured = crate::network::snapshot().agent_route(harness)
+            == guild_session::network::AgentRoute::Direct
+            || !self.settings.launch_prefixes.get(harness).trim().is_empty()
             || !self
                 .settings
                 .launch_arguments

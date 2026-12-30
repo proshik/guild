@@ -58,6 +58,12 @@ pub const PROXY_KEYS: [&str; 8] = [
     "NO_PROXY",
     "no_proxy",
 ];
+
+/// Clear all inherited proxy and bypass settings, including after shell initialization.
+pub fn direct_environment() -> Environment {
+    PROXY_KEYS.into_iter().map(|key| (key, None)).collect()
+}
+
 /// Persisted global settings. Debug never prints address/draft contents.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -169,7 +175,7 @@ impl Network {
         match self.agent_route(harness) {
             AgentRoute::Follow => Ok(self.policy(Scope::Agent)?.map(|p|p.environment()).unwrap_or_default()),
             AgentRoute::Proxy => self.custom().map(|p|p.environment()).map_err(|_| "This harness needs a valid saved HTTP proxy address and bypass in Settings → Network"),
-            AgentRoute::Direct => Ok(PROXY_KEYS.into_iter().map(|key|(key,None)).collect()),
+            AgentRoute::Direct => Ok(direct_environment()),
             AgentRoute::Unsupported => Err("Unsupported proxy choice for this harness in Settings → Network"),
         }
     }

@@ -189,6 +189,8 @@ pub struct AgentReceipt {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedOptions {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub arguments: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

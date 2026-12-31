@@ -7,6 +7,8 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+## [nightly-2026-12-31-e3e5f84] - 2026-12-31
+
 ### Added
 - In Experimental server mode, use the Terminal dock and Run as usual. Reopen Guild while the server is still running to return to the same shells and see the output and exit result of commands that finished while the window was closed.
 

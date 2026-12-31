@@ -132,7 +132,7 @@ languages:
         отвечает на командную строку, которой пользуются и ваши агенты.
 
 params:
-  nightlyTag: nightly-2026-12-31-e3e5f84
+  nightlyTag: nightly-2026-12-31-2845200
   externalLinkDecoration: false
 
   navbar:

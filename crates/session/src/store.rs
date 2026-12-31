@@ -501,8 +501,13 @@ impl Layout {
 pub(crate) fn placement(
     path: PathBuf,
     placement: crate::persist::Placement,
+    completion: Option<Completion>,
 ) -> Result<(), StoreError> {
-    writer().queue(path, |_| Snapshot::Placement(Box::new(placement)), None)
+    writer().queue(
+        path,
+        |_| Snapshot::Placement(Box::new(placement)),
+        completion,
+    )
 }
 
 pub(crate) enum Change {

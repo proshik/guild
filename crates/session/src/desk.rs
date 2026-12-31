@@ -244,6 +244,9 @@ pub struct SessionRecord {
     /// A positive launch receipt before the harness proves its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_admission: Option<(Uuid, crate::server::client::TerminalId)>,
+    /// Starting generation and fallback placement even if its receipt is saved first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_launch_intent: Option<(Uuid, crate::server::client::TerminalId)>,
     /// The absolute session file reported by the owned Pi runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_session_file: Option<PathBuf>,
@@ -310,6 +313,7 @@ impl SessionRecord {
             last_activity: None,
             server_runtime: None,
             server_admission: None,
+            server_launch_intent: None,
         }
     }
 
@@ -1099,7 +1103,10 @@ impl Desk {
 
     /// Close a tab, keeping the session.
     pub fn close_session(&mut self, id: SessionId) {
-        self.with_session(id, |session| session.open = false);
+        self.with_session(id, |session| {
+            session.open = false;
+            session.server_launch_intent = None;
+        });
     }
 
     /// Show a closed session as a tab again.
@@ -1229,6 +1236,33 @@ impl Desk {
             record.harness_session = Some(conversation);
             record.pi_session_file = Some(file);
         }
+    }
+
+    /// Reserve an exact server generation before any launch is sent.
+    pub fn record_server_launch_intent(
+        &mut self,
+        boot: Uuid,
+        terminal: crate::server::client::TerminalId,
+    ) {
+        self.session_mut(terminal.session)
+            .expect("launch has a session record")
+            .server_launch_intent = Some((boot, terminal));
+    }
+
+    /// Discard only the reservation this launch was refused for.
+    pub fn clear_server_launch_intent(
+        &mut self,
+        boot: Uuid,
+        terminal: crate::server::client::TerminalId,
+    ) -> bool {
+        let Some(record) = self.session_mut(terminal.session) else {
+            return false;
+        };
+        if record.server_launch_intent != Some((boot, terminal)) {
+            return false;
+        }
+        record.server_launch_intent = None;
+        true
     }
 
     /// Never infer a conversation from the reserved ID of a starting process.

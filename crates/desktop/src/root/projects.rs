@@ -449,30 +449,43 @@ impl Root {
         }
         let holders = self.desk.holders(project);
         let released = holders.len() <= 1;
-        if released
-            && super::server::modes(cx).0
-                == Some(guild_session::server::local::Mode::ExperimentalServer)
+        if super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer)
         {
-            self.restore_server_panels(cx);
-            if !super::server::panels::restored(cx) && self.saved_panel_targets(project, cx) {
+            if released {
+                self.restore_server_panels(cx);
+            }
+            if (released
+                && !super::server::panels::restored(cx)
+                && self.saved_panel_targets(project, cx))
+                || self.has_unattached_server_records(seat, cx)
+            {
                 self.warn(
                     "The session server is not ready to close this project's terminals.".into(),
                 );
                 cx.notify();
                 return;
             }
-            let views = self.dock_runtime_views_of(project);
+            let mut views: Vec<_> = self.seat_terminal_views(seat).collect();
+            if released {
+                views.extend(self.dock_runtime_views_of(project));
+            }
             let captured = views.clone();
-            if self.wait_for_panel_close(
+            if self.wait_for_server_close(
                 &views,
                 move |root, cx| {
                     if !root.desk.holders(project).contains(&workspace) {
                         return;
                     }
-                    if root
-                        .dock_runtime_views_of(project)
-                        .iter()
-                        .any(|view| !captured.contains(view))
+                    if (root.desk.holders(project).len() <= 1) != released
+                        || root
+                            .seat_terminal_views(seat)
+                            .any(|view| !captured.contains(&view))
+                        || released
+                            && root
+                                .dock_runtime_views_of(project)
+                                .iter()
+                                .any(|view| !captured.contains(view))
                     {
                         root.warn(
                             "The project terminals changed. Close the project again to confirm."

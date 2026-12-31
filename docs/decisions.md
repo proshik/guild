@@ -979,6 +979,19 @@ here; the comment beside the citation carries the rule it names.
       gone; a timeout is not proof of retirement. Neither is inferred from
       hiding a dock or detaching Desktop. Run uses the terminal supervisor, not
       the Terminal Jobs registry or receipts.
+    - [GLD-105](../tasks/GLD-105-server-layout-reconciliation.md) makes a fresh
+      managed launch conditional on a confirmed Desktop checkpoint of its seat
+      and exact boot/generation intent. The intent carries no startup text and
+      proves no process. An admitted runtime keeps its fallback placement until
+      Close, in case the saved strip is older than the checkout record. Restore
+      may attach using qualified evidence, but never launch. A lost Close keeps
+      its view recoverable; observed cleanup is followed read-only for a bounded
+      interval. Explicit, verified retirement is an exact, bounded same-boot
+      fact from the owner, including before conversation binding; a missing
+      inventory row, natural exit or an evicted fact is not that proof. A Close
+      racing with an already admitted replacement does not send its cancelled
+      input or retarget to the successor. Reconciliation changes only loaded
+      views and never acts on a PTY.
     - Stable Guild endpoints start with capabilities and a protocol
       generation, use one bounded framed stream over a private Unix socket
       or SSH stdio, and are not ACP or LSP endpoints. No server TCP listener.

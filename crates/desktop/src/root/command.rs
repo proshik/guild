@@ -897,10 +897,25 @@ impl Root {
                     }
                     _ => None,
                 });
-            // Take the close receipt before let_go publishes the same close intent.
-            let remote = view
-                .as_ref()
-                .and_then(|view| view.read(cx).server_view()?.close());
+            if let Some(view) = view.as_ref()
+                && let Some(remote) = view.read(cx).server_view()
+            {
+                if remote.close_pending() {
+                    return Err("The session's close is still awaiting confirmation.".into());
+                }
+                if let Some(outcome) = remote.close() {
+                    return Ok((
+                        None,
+                        false,
+                        Some(RemoteTaskClose {
+                            tab,
+                            pane,
+                            view: view.entity_id(),
+                            outcome,
+                        }),
+                    ));
+                }
+            }
             let (completion, already_stopped) = view
                 .map(|view| {
                     view.update(cx, |view, _| {
@@ -911,7 +926,7 @@ impl Root {
                 .unwrap_or((None, false));
             // Close only this task's pane. Existing split/user bodies survive.
             self.close_pane(tab, pane, cx);
-            Ok((completion, already_stopped, remote))
+            Ok((completion, already_stopped, None))
         })();
         match result {
             Ok((completion, already_stopped, remote)) => TaskStop {
@@ -1574,8 +1589,17 @@ impl Root {
         let mut still = Vec::new();
         for (mut settles, answer, reply) in std::mem::take(&mut self.pending_settle) {
             let shown = match &mut settles {
-                Settles::Closed(outcome) => match outcome.try_recv() {
-                    Ok(Ok(())) => true,
+                Settles::Closed(close) => match close.outcome.try_recv() {
+                    Ok(Ok(())) => {
+                        if self.tabs.iter().any(|tab| {
+                            tab.id == close.tab && tab.panes.bodies().into_iter().any(|(pane, body)| {
+                                pane == close.pane && matches!(body, crate::Body::Terminal { view, .. } if view.entity_id() == close.view)
+                            })
+                        }) {
+                            self.close_pane(close.tab, close.pane, cx);
+                        }
+                        true
+                    }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
                     result => {
                         let because = match result {
@@ -1971,9 +1995,16 @@ fn validate_launch_selection(
     Ok(())
 }
 
+pub(crate) struct RemoteTaskClose {
+    tab: crate::TabId,
+    pane: guild_session::PaneId,
+    view: gpui::EntityId,
+    outcome: tokio::sync::oneshot::Receiver<Result<(), String>>,
+}
+
 /// A native task stop acknowledgement is separate from actual group completion.
 pub(super) struct TaskStop {
-    remote: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+    remote: Option<RemoteTaskClose>,
     pub answer: Answer,
     pub completion: Option<std::sync::mpsc::Receiver<()>>,
     pub already_stopped: bool,
@@ -2005,7 +2036,7 @@ const OPENCODE_FLOOR: &str = "OpenCode v2 is required — please update OpenCode
 
 /// What has to be true of the window before a held answer may go.
 pub(crate) enum Settles {
-    Closed(tokio::sync::oneshot::Receiver<Result<(), String>>),
+    Closed(RemoteTaskClose),
     ServerTurn {
         session: guild_session::SessionId,
         by: std::time::Instant,

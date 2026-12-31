@@ -969,6 +969,7 @@ impl Owner<'_> {
                             "terminal.panel.stop",
                             "terminal.panel.clear",
                             "terminal.close",
+                            "terminal.retired",
                             "terminal.resize",
                             "terminal.input",
                             "terminal.paste.begin",
@@ -1095,6 +1096,11 @@ impl Owner<'_> {
             _ => {}
         }
         let result = match method {
+            "terminal.retired" => (|| {
+                let target: Target = parse(params)?;
+                self.qualified(peer, target.attachment)?;
+                Ok(json!(self.terminals.closed(target.terminal)))
+            })(),
             "desktop.fence" => self.register_panel_fence(peer, params),
             "overlay.version" => (|| {
                 let proof: AttachmentProof = parse(params)?;

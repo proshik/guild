@@ -641,13 +641,35 @@ impl Checkpoint {
         self.publish(desk, global)
     }
 
+    /// Confirm the placement or its recovery copy before an external effect.
+    pub fn save_confirmation(
+        &mut self,
+        desk: &mut Desk,
+        global: &Path,
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), StoreError>>, StoreError> {
+        self.queue_checkouts(desk);
+        let (send, receive) = std::sync::mpsc::channel();
+        self.publish_with(desk, global, Some(send))?;
+        Ok(receive)
+    }
+
     fn publish(&self, desk: &mut Desk, global: &Path) -> Result<(), StoreError> {
+        self.publish_with(desk, global, None)
+    }
+
+    fn publish_with(
+        &self,
+        desk: &mut Desk,
+        global: &Path,
+        completion: Option<std::sync::mpsc::Sender<Result<(), StoreError>>>,
+    ) -> Result<(), StoreError> {
         crate::store::placement(
             global.to_owned(),
             Placement {
                 desk: desk.placement(),
                 recovery: self.recovery.as_ref().unwrap().clone(),
             },
+            completion,
         )
     }
 

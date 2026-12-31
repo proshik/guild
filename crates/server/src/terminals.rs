@@ -666,6 +666,7 @@ pub(crate) struct Terminals {
     pub(super) board: Board,
     rollout_reads: RolloutReads,
     retired: std::collections::VecDeque<Retired>,
+    closed: std::collections::VecDeque<TerminalId>,
     staged: Option<Staged>,
     failed_starts: Vec<CleanupReceipt>,
     unverified_start: bool,
@@ -1182,8 +1183,13 @@ impl Terminals {
         }
         let id = TerminalId {
             session,
-            generation: Uuid::new_v4(),
+            generation: options
+                .and_then(|options| options.layout_generation)
+                .unwrap_or_else(Uuid::new_v4),
         };
+        if id.generation.is_nil() || Some(id) == predecessor || self.closed.contains(&id) {
+            return Err((rpc::ADMISSION_REFUSED, "terminal generation is not fresh"));
+        }
         let claude = agent
             .as_ref()
             .is_some_and(|agent| agent.harness == guild_session::HarnessKind::Claude);
@@ -2120,6 +2126,10 @@ impl Terminals {
         Ok(())
     }
 
+    pub(crate) fn closed(&self, id: TerminalId) -> bool {
+        self.closed.contains(&id)
+    }
+
     pub(crate) fn close(&mut self, id: TerminalId) -> Result<(), Failure> {
         let entry = self.get(id)?;
         if entry.job_cleanup.is_some() {
@@ -2188,6 +2198,10 @@ impl Terminals {
                 match result {
                     Some(Ok(true)) => {
                         let terminal = &self.entries[i];
+                        if self.closed.len() == MAX_TERMINALS * 2 {
+                            self.closed.pop_front();
+                        }
+                        self.closed.push_back(terminal.id);
                         if let Some(agent) = &terminal.agent {
                             if terminal.known_binding() {
                                 if self.retired.len() == MAX_TERMINALS * 2 {

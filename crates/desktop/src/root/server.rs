@@ -43,7 +43,8 @@ const TICK: Duration = Duration::from_millis(32);
 const BACKOFF: Duration = Duration::from_millis(250);
 const STARTUP: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
-const CLOSE_UNKNOWN: &str = "The session server could not confirm that the terminal closed.";
+pub(super) const CLOSE_UNKNOWN: &str =
+    "The session server could not confirm that the terminal closed.";
 const BUNDLE_REPLACEMENT_WAIT: Duration = Duration::from_secs(75);
 
 type InitialConnection = (Client, Arc<Stop>);
@@ -355,6 +356,8 @@ pub(crate) struct ManagedLaunch {
     pub geometry: [u16; 2],
     display: Display,
     pub network: guild_session::network::Network,
+    layout_intent: Option<(Uuid, TerminalId)>,
+    layout_write: Option<mpsc::Receiver<Result<(), guild_session::StoreError>>>,
 }
 
 impl ManagedLaunch {
@@ -379,6 +382,11 @@ impl ManagedLaunch {
         };
         use std::os::unix::fs::PermissionsExt as _;
 
+        let layout_generation = match self.layout_intent {
+            Some((boot, terminal)) if boot == client.endpoint().boot => Some(terminal.generation),
+            Some(_) => return Err("The original session server is no longer connected.".into()),
+            None => None,
+        };
         let harness = self
             .record
             .runs
@@ -469,6 +477,7 @@ impl ManagedLaunch {
                 || direct
                 || !prefix.is_empty()
                 || opencode_inline.is_some()
+                || layout_generation.is_some()
                 || !self
                     .settings
                     .launch_arguments
@@ -484,6 +493,7 @@ impl ManagedLaunch {
                 arguments: self.settings.launch_arguments.get(harness).into(),
                 opencode_inline,
                 retry,
+                layout_generation,
             }),
         ))
     }
@@ -501,7 +511,14 @@ pub(crate) fn agent(cx: &App, managed: ManagedOpen) -> Result<Remote, String> {
         .worker
         .as_ref()
         .ok_or_else(|| backend.error.clone().unwrap_or_else(|| UNAVAILABLE.into()))?;
-    worker.open_view(|slot| Request::Managed(managed, slot))
+    worker.open_view(|slot| {
+        #[cfg(test)]
+        slot.lose_agent_launch_reply.store(
+            LOSE_NEXT_AGENT_LAUNCH_REPLY.replace(false),
+            Ordering::Release,
+        );
+        Request::Managed(managed, slot)
+    })
 }
 
 impl crate::Root {
@@ -524,6 +541,8 @@ impl crate::Root {
                 size.rows.clamp(1, 256) as u16,
             ],
             network: crate::network::snapshot(),
+            layout_intent: None,
+            layout_write: None,
         }
     }
 
@@ -544,8 +563,54 @@ impl crate::Root {
         Ok((remote, receive))
     }
 
+    fn checkpoint_server_launch(
+        &mut self,
+        plan: &mut ManagedLaunch,
+        cx: &App,
+    ) -> Result<(), String> {
+        let Some(Connection::Running { boot }) = connection(cx) else {
+            return Err(UNAVAILABLE.into());
+        };
+        if self
+            .pending_workspace_move
+            .as_ref()
+            .is_some_and(|pending| pending.publishing)
+            || !self.desk.recovering_workspace_receipt().is_empty()
+        {
+            return Err("The workspace is still saving a move.".into());
+        }
+        if plan.record.server_launch_intent.is_some() {
+            return Err("The previous launch is not confirmed.".into());
+        }
+        let terminal = TerminalId {
+            session: plan.record.id,
+            generation: Uuid::new_v4(),
+        };
+        #[cfg(test)]
+        let terminal = if REFUSE_NEXT_AGENT_LAUNCH.replace(false) {
+            TerminalId {
+                generation: Uuid::nil(),
+                ..terminal
+            }
+        } else {
+            terminal
+        };
+        self.desk.record_server_launch_intent(boot, terminal);
+        let global = self.integrations.state_dir().join("workspace.json");
+        let write = match self.checkpoint.save_confirmation(&mut self.desk, &global) {
+            Ok(write) => write,
+            Err(error) => {
+                self.desk.clear_server_launch_intent(boot, terminal);
+                return Err(error.to_string());
+            }
+        };
+        plan.layout_intent = Some((boot, terminal));
+        plan.layout_write = Some(write);
+        Ok(())
+    }
+
     pub(super) fn open_managed_server_agent(
-        &self,
+        &mut self,
         id: SessionId,
         conversation: Option<guild_session::Conversation>,
         restore: bool,
@@ -555,7 +620,8 @@ impl crate::Root {
         let open = self.desk.session(id).and_then(|record| {
             let harness = record.runs.harness()?;
             if restore {
-                if let Some((boot, terminal)) = record.server_admission
+                if let Some((boot, terminal)) =
+                    record.server_admission.or(record.server_launch_intent)
                     && terminal.session == id
                     && record.server_runtime.is_none()
                 {
@@ -598,12 +664,30 @@ impl crate::Root {
                 Some(ManagedOpen::Launch(Box::new(launch)))
             }
         });
-        let Some(open) = open else {
+        let Some(mut open) = open else {
             return crate::Body::Broken {
                 session: id,
                 reason: "No qualified managed runtime matches this tab.".into(),
             };
         };
+        if let ManagedOpen::Launch(plan) = &mut open
+            && matches!(plan.conversation, guild_session::Conversation::New(_))
+            && plan.record.server_runtime.is_none()
+            && plan.record.server_admission.is_none()
+            && let Err(reason) = self.checkpoint_server_launch(plan, cx)
+        {
+            if let Some(answer) = plan
+                .startup
+                .as_mut()
+                .and_then(|startup| startup.answer.take())
+            {
+                let _ = answer.send(StartupOutcome::Refused(reason.clone()));
+            }
+            return crate::Body::Broken {
+                session: id,
+                reason,
+            };
+        }
         let record = self.desk.session(id).expect("managed session has a record");
         let look = crate::terminal::view::Look::of(&self.settings, self.theme);
         match crate::terminal::view::open_server_agent(
@@ -987,6 +1071,7 @@ impl Worker {
             launches: launches.clone(),
             commands,
             pending_commands: Vec::new(),
+            checkpoint_launches: Vec::new(),
             activation: activation.clone(),
             pinned: connected.as_ref().map(|(c, _)| c.endpoint().boot),
             connected,
@@ -1305,10 +1390,14 @@ impl Drop for BusyPermit {
 #[cfg(test)]
 thread_local! {
     static EXPIRE_NEXT_CLOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_NEXT_CLOSE_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_NEXT_AGENT_LAUNCH_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSE_NEXT_AGENT_LAUNCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct CloseIntent {
     deadline: Instant,
+    attempted: bool,
     answer: ResultSender<()>,
 }
 
@@ -1341,6 +1430,10 @@ impl PanelAdmission {
         true
     }
 
+    pub(super) fn revoked(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), PanelSocket::Revoked)
+    }
+
     fn revoke(&self) {
         if let PanelSocket::Connected(stream) =
             std::mem::replace(&mut *self.0.lock().unwrap(), PanelSocket::Revoked)
@@ -1361,11 +1454,17 @@ struct Slot {
     dock_panel: Mutex<Option<(panels::Target, panels::Phase)>>,
     #[cfg(test)]
     lose_panel_launch_reply: AtomicBool,
+    #[cfg(test)]
+    lose_agent_launch_reply: AtomicBool,
+    #[cfg(test)]
+    lose_close_request: AtomicBool,
+    refused_launch: Mutex<Option<(Uuid, TerminalId)>>,
     agent_ack: Mutex<Option<AgentAck>>,
     chime: AtomicBool,
     #[cfg(test)]
     notification_probe: Mutex<Option<(mpsc::Sender<bool>, mpsc::Receiver<bool>)>>,
     binding: Mutex<Option<AgentReconnect>>,
+    retired: AtomicBool,
     close: Mutex<CloseState>,
     paste_notice: Mutex<Option<String>>,
     changed: Arc<Notify>,
@@ -1642,8 +1741,16 @@ impl Remote {
         self.slot.paste_notice.lock().unwrap().take()
     }
 
-    pub(in crate::root) fn panel_is_closing(&self) -> bool {
+    pub(in crate::root) fn close_pending(&self) -> bool {
         self.slot.close_deadline().is_some()
+    }
+
+    pub(super) fn take_refused_launch(&self) -> Option<(Uuid, TerminalId)> {
+        self.slot.refused_launch.lock().unwrap().take()
+    }
+
+    pub(super) fn retired(&self) -> bool {
+        self.slot.retired.load(Ordering::Acquire)
     }
 
     pub fn close(&self) -> Option<oneshot::Receiver<Result<(), String>>> {
@@ -1664,7 +1771,15 @@ impl Remote {
         } else {
             deadline
         };
-        *close = CloseState::Pending(CloseIntent { deadline, answer });
+        #[cfg(test)]
+        self.slot
+            .lose_close_request
+            .store(LOSE_NEXT_CLOSE_REQUEST.replace(false), Ordering::Release);
+        *close = CloseState::Pending(CloseIntent {
+            deadline,
+            attempted: false,
+            answer,
+        });
         self.slot.revoke_panel();
         self.slot.publish(None, false, None, Vec::new());
         Some(result)
@@ -1716,8 +1831,21 @@ impl Slot {
         }
     }
 
+    fn admit_close_attempt(&self) -> bool {
+        match &mut *self.close.lock().unwrap() {
+            CloseState::Pending(intent) => !std::mem::replace(&mut intent.attempted, true),
+            _ => false,
+        }
+    }
+
+    fn refuse_launch(&self, intent: Option<(Uuid, TerminalId)>, reason: String) {
+        *self.refused_launch.lock().unwrap() = intent;
+        self.finish_close(Ok(()));
+        self.publish(None, false, Some(reason), Vec::new());
+    }
+
     fn finish_close(&self, result: Result<(), String>) {
-        let retry = result.is_err() && self.dock_panel.lock().unwrap().is_some();
+        let retry = result.is_err();
         let mut close = self.close.lock().unwrap();
         let next = if retry {
             CloseState::Open
@@ -1786,9 +1914,29 @@ enum AgentLookup {
     Admitted(Uuid, TerminalId),
     Receipt(Box<AgentReceipt>),
     Reconnect(AgentReconnect),
+    Closing {
+        boot: Uuid,
+        terminal: TerminalId,
+        next_poll: Instant,
+        deadline: Instant,
+    },
+}
+
+impl AgentLookup {
+    fn due(&self) -> bool {
+        match self {
+            Self::Closing { next_poll, .. } => Instant::now() >= *next_poll,
+            _ => true,
+        }
+    }
 }
 
 impl Attachment {
+    fn refuse_launch(&mut self, intent: Option<(Uuid, TerminalId)>, reason: String) {
+        self.slot.refuse_launch(intent, reason.clone());
+        self.finish_startup(StartupOutcome::Refused(reason));
+    }
+
     fn finish_startup(&mut self, outcome: StartupOutcome) {
         if let Some(answer) = self.startup.take() {
             let _ = answer.send(outcome);
@@ -1980,8 +2128,14 @@ impl Attachment {
         }
     }
 
+    fn confirm_retirement(&mut self) {
+        self.slot.finish_close(Ok(()));
+        self.slot.retired.store(true, Ordering::Release);
+        self.lookup = None;
+    }
+
     fn resolve_agent(&mut self, client: &mut Client) -> Result<(), Error> {
-        let Some(lookup) = &self.lookup else {
+        let Some(lookup) = &mut self.lookup else {
             return Ok(());
         };
         let result = match lookup {
@@ -2021,6 +2175,21 @@ impl Attachment {
             AgentLookup::Reconnect(target) => {
                 client.reconnect_agent(target).map(|agent| agent.terminal)
             }
+            AgentLookup::Closing {
+                boot,
+                terminal,
+                next_poll,
+                deadline,
+            } => {
+                if client.terminal_retired(*boot, *terminal)? {
+                    self.confirm_retirement();
+                } else if client.endpoint().boot != *boot || Instant::now() >= *deadline {
+                    self.lookup = None;
+                } else {
+                    *next_poll = Instant::now() + Duration::from_millis(250);
+                }
+                return Ok(());
+            }
         };
         match result {
             Ok(terminal) => {
@@ -2032,6 +2201,36 @@ impl Attachment {
                 return Err(error);
             }
             Err(error) => {
+                let saved = match lookup {
+                    AgentLookup::Admitted(boot, terminal) => Some((*boot, *terminal)),
+                    AgentLookup::Reconnect(target) => Some((target.boot, target.terminal)),
+                    AgentLookup::Receipt(_) | AgentLookup::Closing { .. } => None,
+                };
+                if let Some((boot, terminal)) =
+                    saved.filter(|(boot, _)| *boot == client.endpoint().boot)
+                {
+                    let closing = client
+                        .inventory()?
+                        .sessions
+                        .iter()
+                        .any(|entry| entry.terminal == terminal && entry.closing);
+                    if client.terminal_retired(boot, terminal)? {
+                        self.confirm_retirement();
+                        return Ok(());
+                    }
+                    if closing {
+                        self.slot
+                            .publish(None, false, Some(error.to_string()), Vec::new());
+                        let now = Instant::now();
+                        self.lookup = Some(AgentLookup::Closing {
+                            boot,
+                            terminal,
+                            next_poll: now + Duration::from_millis(250),
+                            deadline: now + CLOSE_TIMEOUT,
+                        });
+                        return Ok(());
+                    }
+                }
                 self.finish_startup(
                     if error.code(rpc::UNKNOWN_OUTCOME)
                         || matches!(error, Error::AgentRuntimeChanged)
@@ -2054,6 +2253,7 @@ struct Actor {
     commands: mpsc::SyncSender<commands::Delivery>,
     launches: Arc<[AtomicBool; 3]>,
     pending_commands: Vec<commands::Pending>,
+    checkpoint_launches: Vec<(ManagedOpen, Arc<Slot>)>,
     activation: ActivationSlot,
     pinned: Option<Uuid>,
     connected: Option<InitialConnection>,
@@ -2176,13 +2376,19 @@ impl Actor {
             if self.restart {
                 continue;
             }
+            for (open, slot) in std::mem::take(&mut self.checkpoint_launches) {
+                if let Err(error) = self.handle(&mut client, Request::Managed(open, slot)) {
+                    diagnostic = Some(error.to_string());
+                    client = None;
+                }
+            }
             let mut inventory = None;
             let checked = (|| {
                 self.resolve_live(client.as_mut())?;
                 self.resolve_jobs(client.as_mut())?;
                 if let Some(client) = client.as_mut() {
                     for view in &mut self.views {
-                        if view.lookup.is_some() {
+                        if view.lookup.as_ref().is_some_and(AgentLookup::due) {
                             // A reconnect can be read-only. Check exit before the first fit or input.
                             self.heartbeat = Instant::now();
                             view.resolve_agent(client)?;
@@ -2845,12 +3051,41 @@ impl Actor {
                     }
                 }
             }
-            Request::Managed(open, slot) => {
-                if Arc::strong_count(&slot) == 1 || slot.close_deadline().is_some() {
-                    if slot.close_deadline().is_some() {
-                        slot.finish_close(Ok(()));
-                    }
+            Request::Managed(mut open, slot) => {
+                let closing = slot.close_deadline().is_some();
+                if matches!(open, ManagedOpen::Launch(_)) && closing {
+                    slot.finish_close(Ok(()));
                     return Ok(());
+                }
+                if Arc::strong_count(&slot) == 1 && !closing {
+                    return Ok(());
+                }
+                if let ManagedOpen::Launch(plan) = &mut open
+                    && let Some(write) = plan.layout_write.take()
+                {
+                    let reason = match write.try_recv() {
+                        Ok(Ok(())) => None,
+                        Err(mpsc::TryRecvError::Empty) if self.checkpoint_launches.len() < 128 => {
+                            plan.layout_write = Some(write);
+                            self.checkpoint_launches.push((open, slot));
+                            return Ok(());
+                        }
+                        Ok(Err(error)) => Some(error.to_string()),
+                        Err(_) => {
+                            Some("The session's launch checkpoint could not be confirmed.".into())
+                        }
+                    };
+                    if let Some(reason) = reason {
+                        if let Some(answer) = plan
+                            .startup
+                            .as_mut()
+                            .and_then(|startup| startup.answer.take())
+                        {
+                            let _ = answer.send(StartupOutcome::Refused(reason.clone()));
+                        }
+                        slot.refuse_launch(plan.layout_intent, reason);
+                        return Ok(());
+                    }
                 }
                 let (session, harness, workspace) = match &open {
                     ManagedOpen::Admitted(_, terminal, harness, workspace) => {
@@ -2902,25 +3137,16 @@ impl Actor {
                             attachment.startup = Some(answer);
                             target
                         });
+                        let intent = plan.layout_intent;
                         let Some(client) = client.as_mut() else {
-                            attachment.finish_startup(StartupOutcome::Refused(UNAVAILABLE.into()));
-                            attachment.slot.publish(
-                                None,
-                                false,
-                                Some(UNAVAILABLE.into()),
-                                Vec::new(),
-                            );
+                            attachment.refuse_launch(intent, UNAVAILABLE.into());
                             return Ok(());
                         };
                         let (command, identity, mut options) =
                             match plan.command(self.state.path(), client, retry, deadline) {
                                 Ok(launch) => launch,
                                 Err(reason) => {
-                                    attachment
-                                        .finish_startup(StartupOutcome::Refused(reason.clone()));
-                                    attachment
-                                        .slot
-                                        .publish(None, false, Some(reason), Vec::new());
+                                    attachment.refuse_launch(intent, reason);
                                     return Ok(());
                                 }
                             };
@@ -2946,11 +3172,7 @@ impl Actor {
                                 }
                                 Err(error) => {
                                     let reason = error.to_string();
-                                    attachment
-                                        .finish_startup(StartupOutcome::Refused(reason.clone()));
-                                    attachment
-                                        .slot
-                                        .publish(None, false, Some(reason), Vec::new());
+                                    attachment.refuse_launch(intent, reason);
                                     return Ok(());
                                 }
                             }
@@ -2963,6 +3185,19 @@ impl Actor {
                             prompt,
                             options,
                         );
+                        #[cfg(test)]
+                        let outcome = outcome.map(|mut open| {
+                            if open.outcome.is_ok()
+                                && attachment
+                                    .slot
+                                    .lose_agent_launch_reply
+                                    .swap(false, Ordering::AcqRel)
+                            {
+                                open.outcome =
+                                    Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                            }
+                            open
+                        });
                         match outcome {
                             Ok(open) => match open.outcome {
                                 Ok(terminal) => {
@@ -2978,26 +3213,12 @@ impl Actor {
                                     return Err(error);
                                 }
                                 Err(error) => {
-                                    attachment
-                                        .finish_startup(StartupOutcome::Refused(error.to_string()));
-                                    attachment.slot.publish(
-                                        None,
-                                        false,
-                                        Some(error.to_string()),
-                                        Vec::new(),
-                                    );
+                                    attachment.refuse_launch(intent, error.to_string());
                                     return Ok(());
                                 }
                             },
                             Err(error) => {
-                                attachment
-                                    .finish_startup(StartupOutcome::Refused(error.to_string()));
-                                attachment.slot.publish(
-                                    None,
-                                    false,
-                                    Some(error.to_string()),
-                                    Vec::new(),
-                                );
+                                attachment.refuse_launch(intent, error.to_string());
                                 return Ok(());
                             }
                         }
@@ -3109,11 +3330,22 @@ impl Actor {
                 .iter()
                 .find(|entry| entry.terminal == terminal)
             {
-                None => view.slot.finish_close(Ok(())),
+                None => {
+                    if client.terminal_retired(boot, terminal)? {
+                        view.slot.finish_close(Ok(()));
+                    } else {
+                        view.slot.finish_close(Err(CLOSE_UNKNOWN.into()));
+                    }
+                }
                 Some(entry) if entry.cleanup_unverified => {
                     view.slot.finish_close(Err(CLOSE_UNKNOWN.into()));
                 }
                 Some(entry) if entry.closing => (),
+                Some(_) if !view.slot.admit_close_attempt() => (),
+                #[cfg(test)]
+                Some(_) if view.slot.lose_close_request.swap(false, Ordering::AcqRel) => {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
                 Some(_) => match client.close(terminal) {
                     Ok(()) => (),
                     Err(error) if error.code(rpc::TERMINAL_NOT_FOUND) => (),
@@ -3933,6 +4165,73 @@ mod tests {
     }
 
     #[test]
+    fn lost_agent_launch_reply_reattaches_on_the_same_boot() {
+        isolated_tabs(false, false, false, "claude", "layout-launch");
+    }
+
+    #[test]
+    fn a_saved_launch_intent_survives_an_older_tab_strip() {
+        isolated_tabs(false, false, false, "claude", "layout-old-strip");
+    }
+
+    #[test]
+    fn a_lost_launch_reply_recovers_from_the_global_copy_after_checkout_write_failure() {
+        isolated_tabs(false, false, false, "claude", "layout-global-only");
+    }
+
+    #[test]
+    fn a_saved_bound_launch_survives_an_older_tab_strip() {
+        isolated_tabs(false, false, false, "claude", "layout-old-strip-bound");
+    }
+
+    #[test]
+    fn a_definitely_refused_launch_can_be_closed_without_a_server_receipt() {
+        isolated_tabs(false, false, false, "claude", "layout-refused");
+    }
+
+    #[test]
+    fn a_launch_cannot_run_when_neither_checkpoint_copy_can_commit() {
+        isolated_tabs(false, false, false, "claude", "layout-no-checkpoint");
+    }
+
+    #[test]
+    fn confirmed_agent_close_is_not_restored_from_an_older_layout() {
+        isolated_tabs(false, false, false, "claude", "layout-close");
+    }
+
+    #[test]
+    fn replacement_desktop_observes_close_cleanup_that_was_still_pending() {
+        isolated_tabs(false, false, false, "claude", "layout-close-pending");
+    }
+
+    #[test]
+    fn a_close_lost_before_the_effect_does_not_hide_a_live_agent() {
+        isolated_tabs(false, false, false, "claude", "layout-close-not-sent");
+    }
+
+    #[test]
+    fn an_unconfirmed_agent_close_keeps_its_project() {
+        isolated_tabs(false, false, false, "claude", "layout-project-close");
+    }
+
+    #[test]
+    fn an_uncertain_close_request_is_not_replayed_after_reconnect() {
+        isolated_tabs(false, false, false, "claude", "layout-close-wire-lost");
+    }
+
+    #[test]
+    fn an_unqualified_layout_identity_does_not_attach_or_close_an_agent() {
+        for scenario in ["layout-wrong-boot", "layout-unknown-generation"] {
+            isolated_tabs(false, false, false, "claude", scenario);
+        }
+    }
+
+    #[test]
+    fn a_broken_server_placeholder_does_not_discard_its_saved_placement() {
+        isolated_tabs(false, false, false, "claude", "layout-broken-view");
+    }
+
+    #[test]
     fn retry_adopts_the_replacement_after_renaming_its_pane() {
         isolated_tabs(false, false, false, "claude", "rename");
     }
@@ -3953,7 +4252,7 @@ mod tests {
             .tempdir_in("/tmp")
             .unwrap();
         let dir = fixture.path();
-        for child in ["bin", "scripts", "home", "state", "project", "zdot"] {
+        for child in ["bin", "scripts", "home", "state", "project", "zdot", "xdg"] {
             std::fs::create_dir(dir.join(child)).unwrap();
         }
         std::fs::write(dir.join("project/.owned-gld-012-fixture"), []).unwrap();
@@ -4016,6 +4315,9 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
             )
             .env("SHELL", if common { "/bin/zsh" } else { "/bin/sh" })
             .env("ZDOTDIR", dir.join("zdot"))
+            .env("XDG_CONFIG_HOME", dir.join("xdg"))
+            .env_remove("GUILD_SERVER_ROUTE")
+            .env_remove("GUILD_RUNTIME")
             .env("CODEX_HOME", dir.join("home/.codex"))
             .env("CLAUDE_CONFIG_DIR", dir.join("home/.claude"))
             .env("GUILD_STATE_DIR", dir.join("state"))
@@ -4024,7 +4326,22 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
             .env_remove("GUILD_SESSION")
             .env_remove("GUILD_HOOK_SOCKET")
             .env("GUILD_MANAGED_SERVER_FIXTURE", dir)
-            .env("GLD103_RETRY", retry)
+            .env(
+                "GLD105_LAYOUT",
+                if retry.starts_with("layout-") {
+                    retry
+                } else {
+                    ""
+                },
+            )
+            .env(
+                "GLD103_RETRY",
+                if retry.starts_with("layout-") {
+                    ""
+                } else {
+                    retry
+                },
+            )
             .env("GLD103_KIND", kind)
             .env("GUILD_COMMON_FIXTURE", if common { "1" } else { "0" })
             .env(
@@ -4127,6 +4444,41 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
         );
         let mut desk = Desk::default();
         let project = desk.open_in(desk.active_workspace(), &checkout);
+        let layout = std::env::var("GLD105_LAYOUT").unwrap();
+        let unread = (layout == "layout-unknown-generation").then(|| {
+            use guild_session::project_state::{self, OpenTab, ProjectState, SeatState, Shows};
+            let path = dir.join("unread");
+            std::fs::create_dir(&path).unwrap();
+            let workspace = desk.add_workspace("Unopened fixture", None).unwrap();
+            let project = desk.open_in(workspace, &path);
+            let mut record = guild_session::SessionRecord::new(
+                "Unread".into(),
+                project,
+                path.clone(),
+                Runs::Shell,
+            );
+            record.workspace = workspace;
+            let id = record.id;
+            project_state::save(
+                &path,
+                &ProjectState {
+                    sessions: vec![record],
+                    seats: [(
+                        workspace,
+                        SeatState {
+                            tabs: vec![OpenTab::showing(Shows::Session(id))],
+                            active: Some(0),
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let path = path.canonicalize().unwrap();
+            (path, dir.join("unread-away"), id)
+        });
         desk.look_at(Some(project), None);
         cx.update(|cx| DesktopStartup::qualify(state.path()).unwrap().install(cx));
         let boot = until(
@@ -4172,6 +4524,491 @@ exec /usr/bin/python3 -I "$(dirname "$0")/../scripts/pi" "$@"
             Runs::Pi(SessionMode::Terminal),
         ];
         let retry = std::env::var("GLD103_RETRY").unwrap();
+        if !layout.is_empty() {
+            let closing_pending = layout == "layout-close-pending";
+            let closing = layout == "layout-close" || closing_pending;
+            let old_strip = matches!(
+                layout.as_str(),
+                "layout-old-strip" | "layout-old-strip-bound"
+            );
+            let global_only = layout == "layout-global-only";
+            let lost_launch =
+                global_only || matches!(layout.as_str(), "layout-launch" | "layout-old-strip");
+            let refused = layout == "layout-refused";
+            let no_checkpoint = layout == "layout-no-checkpoint";
+            cx.executor().allow_parking();
+            let global = state.path().join("workspace.json");
+            let project_state = guild_session::project_state::dir(&checkout).join("state.json");
+            if no_checkpoint || global_only {
+                for path in std::iter::once(&project_state).chain(no_checkpoint.then_some(&global))
+                {
+                    for destination in [path.clone(), path.with_extension("json.bak")] {
+                        std::fs::create_dir_all(&destination).unwrap();
+                        std::fs::write(destination.join("blocked"), []).unwrap();
+                    }
+                }
+            }
+            let id = first.update(cx, |root, cx| {
+                if !no_checkpoint {
+                    root.restore_tabs(cx);
+                }
+                LOSE_NEXT_AGENT_LAUNCH_REPLY.set(lost_launch);
+                REFUSE_NEXT_AGENT_LAUNCH.set(refused);
+                root.open_tab_with_selection(
+                    project,
+                    Runs::Claude(SessionMode::Terminal),
+                    Some("original startup text".to_owned()),
+                    true,
+                    None,
+                    cx,
+                )
+                .unwrap()
+            });
+            if no_checkpoint || refused {
+                until(
+                    || {
+                        first.read_with(cx, |root, cx| {
+                            let body = root
+                                .tabs
+                                .iter()
+                                .flat_map(crate::Tab::bodies)
+                                .find(|body| body.session() == Some(id))?;
+                            assert!(
+                                !checkout.join("layout-starts").exists(),
+                                "the harness ran without a durable launch intent"
+                            );
+                            match body {
+                                crate::Body::Broken { .. } => Some(()),
+                                crate::Body::Terminal { view, .. } => {
+                                    view.read(cx).server_view()?.snapshot().problem.map(|_| ())
+                                }
+                                _ => panic!("not a launch view"),
+                            }
+                        })
+                    },
+                    "the uncommitted launch did not settle",
+                );
+                if refused {
+                    first.update(cx, |root, cx| {
+                        root.poll_status(cx);
+                        let tab = root
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.sessions().any(|session| session == id))
+                            .unwrap()
+                            .id;
+                        root.close_tab(tab, cx);
+                        assert!(
+                            root.tabs
+                                .iter()
+                                .all(|tab| !tab.sessions().any(|session| session == id)),
+                            "a definite refusal stranded the tab waiting for a nonexistent runtime"
+                        );
+                        let record = root.desk.session(id).unwrap();
+                        assert!(!record.open && record.server_launch_intent.is_none());
+                    });
+                }
+                drop(first);
+                cx.update(|cx| drop(cx.remove_global::<Backend>()));
+                let endpoint = Endpoint::local(&state, "fixture").unwrap();
+                let writer = until(|| state.writer().ok(), "writer stayed held");
+                let mut client = Client::connect(
+                    &socket,
+                    &endpoint.identity,
+                    writer.generation(),
+                    Stop::new().unwrap(),
+                )
+                .unwrap();
+                assert!(client.inventory().unwrap().sessions.is_empty());
+                let work = client.work().unwrap();
+                client
+                    .guarded_stop(work.boot, work.inventory_revision)
+                    .unwrap();
+                assert!(until(|| server.0.try_wait().unwrap(), "server did not stop").success());
+                return;
+            }
+            let witness = checkout.join(".gld012-claude-startup.json");
+            let launched: serde_json::Value = until(
+                || {
+                    first.read_with(cx, |root, cx| {
+                        let body = root
+                            .tabs
+                            .iter()
+                            .flat_map(crate::Tab::bodies)
+                            .find(|body| body.session() == Some(id))
+                            .unwrap();
+                        let crate::Body::Terminal { view, .. } = body else {
+                            panic!("the original Desktop did not create a terminal")
+                        };
+                        let remote = view.read(cx).server_view().unwrap();
+                        let snapshot = remote.snapshot();
+                        if let Some(problem) = snapshot.problem {
+                            assert_eq!(problem, "unexpected end of file", "initial launch");
+                        }
+                        if snapshot.exited {
+                            let screen: Vec<_> = snapshot
+                                .screen
+                                .iter()
+                                .flat_map(|screen| &screen.rows)
+                                .map(|row| row.plain_text())
+                                .collect();
+                            panic!("stand-in exited before startup: {screen:?}");
+                        }
+                    });
+                    serde_json::from_slice(&std::fs::read(&witness).ok()?).ok()
+                },
+                "the original server did not launch the stand-in",
+            );
+            assert_eq!(launched["prompt"], "original startup text");
+            let bound = (!lost_launch).then(|| {
+                until(
+                    || {
+                        first.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            root.desk.session(id)?.server_runtime.clone()
+                        })
+                    },
+                    "the open layout never recorded its exact runtime",
+                )
+            });
+            if layout == "layout-project-close" {
+                first.update(cx, |root, cx| {
+                    EXPIRE_NEXT_CLOSE.set(true);
+                    root.close_project_now(project, cx);
+                    assert!(!EXPIRE_NEXT_CLOSE.replace(false));
+                    assert!(
+                        root.desk.project(project).is_some(),
+                        "the project was dismissed before its terminal close settled"
+                    );
+                });
+            }
+            let close_wire_lost = layout == "layout-close-wire-lost";
+            if layout == "layout-close-not-sent" || close_wire_lost {
+                let view = first.update(cx, |root, cx| {
+                    let tab = root
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.sessions().any(|held| held == id))
+                        .unwrap();
+                    let Some(crate::Body::Terminal { view, .. }) = tab.body() else {
+                        panic!("target is not a terminal")
+                    };
+                    let view = view.clone();
+                    let tab = tab.id;
+                    EXPIRE_NEXT_CLOSE.set(!close_wire_lost);
+                    LOSE_NEXT_CLOSE_REQUEST.set(close_wire_lost);
+                    root.close_tab(tab, cx);
+                    assert!(!EXPIRE_NEXT_CLOSE.replace(false));
+                    assert!(!LOSE_NEXT_CLOSE_REQUEST.replace(false));
+                    view
+                });
+                if close_wire_lost {
+                    until(
+                        || {
+                            view.read_with(cx, |view, _| {
+                                (!view.server_view().unwrap().close_pending()).then_some(())
+                            })
+                        },
+                        "the interrupted Close did not settle",
+                    );
+                }
+            }
+            let global = state.path().join("workspace.json");
+            guild_session::store::flush();
+            if global_only {
+                assert!(project_state.is_dir());
+                assert!(project_state.with_extension("json.bak").is_dir());
+            }
+            if old_strip {
+                use guild_session::project_state::{self, OpenTab, SeatState, Shows};
+                let workspace = first.read_with(cx, |root, _| root.desk.active_workspace());
+                let mut project_state = project_state::load(&checkout);
+                project_state.set_seat(
+                    workspace,
+                    workspace,
+                    SeatState {
+                        tabs: vec![OpenTab::showing(Shows::Settings)],
+                        active: Some(0),
+                        ..Default::default()
+                    },
+                );
+                project_state::save(&checkout, &project_state).unwrap();
+            }
+            let unread_bytes = unread.as_ref().map(|(path, away, _)| {
+                let bytes =
+                    std::fs::read(guild_session::project_state::dir(path).join("state.json"))
+                        .unwrap();
+                std::fs::rename(path, away).unwrap();
+                bytes
+            });
+            let mut saved = guild_session::persist::load(&global);
+            if let Some((_, _, unread_id)) = unread {
+                assert!(
+                    saved.session(unread_id).is_none(),
+                    "the second project must be unread"
+                );
+            }
+            let record = saved.session(id).expect("the layout saved the session");
+            if layout != "layout-close-not-sent" {
+                assert!(record.open);
+            }
+            assert_eq!(record.server_runtime, bound);
+            assert!(record.server_admission.is_none());
+            first.update(cx, |root, cx| root.stop_every_process(cx));
+            drop(first);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+            let endpoint = Endpoint::local(&state, "fixture").unwrap();
+            let writer = until(|| state.writer().ok(), "first Desktop writer stayed held");
+            let mut client = Client::connect(
+                &socket,
+                &endpoint.identity,
+                writer.generation(),
+                Stop::new().unwrap(),
+            )
+            .unwrap();
+            let inventory = client.inventory().unwrap();
+            assert_eq!(inventory.boot, boot);
+            assert_eq!(inventory.sessions.len(), 1);
+            let original = inventory.sessions[0].terminal;
+            assert_eq!(original.session, id);
+            assert!(inventory.sessions[0].running);
+            if closing {
+                assert_eq!(bound.as_ref().unwrap().terminal, original);
+                // Commit the server effect without giving any Desktop a chance to save the close.
+                client.close(original).unwrap();
+                if closing_pending {
+                    assert!(
+                        client
+                            .inventory()
+                            .unwrap()
+                            .sessions
+                            .iter()
+                            .any(|entry| entry.terminal == original && entry.closing)
+                    );
+                } else {
+                    until(
+                        || {
+                            client
+                                .inventory()
+                                .unwrap()
+                                .sessions
+                                .is_empty()
+                                .then_some(())
+                        },
+                        "the original server did not finish closing the PTY",
+                    );
+                }
+            }
+            client.detach().unwrap();
+            drop(writer);
+            let broken_view = layout == "layout-broken-view";
+            let unqualified = broken_view
+                || matches!(
+                    layout.as_str(),
+                    "layout-wrong-boot" | "layout-unknown-generation"
+                );
+            if broken_view {
+                let mut records = saved.take_sessions();
+                let record = records.iter_mut().find(|record| record.id == id).unwrap();
+                record.server_runtime.as_mut().unwrap().workspace =
+                    guild_session::WorkspaceId::new();
+                saved.absorb_sessions(records);
+            } else if unqualified {
+                let mut wrong = bound.clone().unwrap();
+                if layout == "layout-wrong-boot" {
+                    wrong.boot = Uuid::new_v4();
+                } else {
+                    wrong.terminal.generation = Uuid::new_v4();
+                }
+                assert!(saved.record_server_runtime(wrong));
+            }
+            let startup = until(
+                || DesktopStartup::qualify(state.path()).ok(),
+                "writer stayed held",
+            );
+            let second = cx.update(|cx| {
+                startup.install(cx);
+                cx.new(|cx| crate::Root::diagnostic(saved, state.path().into(), cx))
+            });
+            until(
+                || {
+                    cx.update(|cx| matches!(connection(cx), Some(Connection::Running { boot: actual }) if actual == boot).then_some(()))
+                },
+                "the replacement Desktop did not attach to the original boot",
+            );
+            second.update(cx, |root, cx| root.restore_tabs(cx));
+            if closing_pending {
+                until(
+                    || {
+                        second.read_with(cx, |root, cx| {
+                            root.tabs.iter().flat_map(crate::Tab::bodies).find_map(
+                                |body| match body {
+                                    crate::Body::Terminal { session, view, .. }
+                                        if *session == id =>
+                                    {
+                                        view.read(cx).server_view()?.snapshot().problem.map(|_| ())
+                                    }
+                                    _ => None,
+                                },
+                            )
+                        })
+                    },
+                    "the replacement did not see the runtime while cleanup was pending",
+                );
+            }
+            if closing {
+                until(
+                    || {
+                        second.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            (!root.desk.session(id)?.open).then_some(())
+                        })
+                    },
+                    "the Desktop kept the confirmed closed runtime open",
+                );
+            } else if unqualified {
+                until(
+                    || {
+                        second.update(cx, |root, cx| {
+                            root.poll_status(cx);
+                            let body = root
+                                .tabs
+                                .iter()
+                                .flat_map(crate::Tab::bodies)
+                                .find(|body| body.session() == Some(id))?;
+                            assert!(root.desk.session(id).unwrap().open);
+                            match body {
+                                crate::Body::Broken { .. } => Some(()),
+                                crate::Body::Terminal { view, .. } => {
+                                    let remote = view.read(cx).server_view().unwrap();
+                                    assert!(remote.admission().is_none());
+                                    assert!(!remote.snapshot().live);
+                                    remote.snapshot().problem.is_some().then_some(())
+                                }
+                                _ => panic!("the unknown runtime was replaced by another view"),
+                            }
+                        })
+                    },
+                    "the unqualified attachment did not settle as unavailable",
+                );
+                second.update(cx, |root, cx| {
+                    let tab = root
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.sessions().any(|held| held == id))
+                        .unwrap();
+                    if broken_view {
+                        assert!(matches!(tab.body(), Some(crate::Body::Broken { .. })));
+                    }
+                    let tab = tab.id;
+                    root.close_tab(tab, cx);
+                    assert!(
+                        root.tabs.iter().any(|open| open.id == tab),
+                        "Close discarded the only placement without confirming the runtime outcome"
+                    );
+                    assert!(root.desk.session(id).unwrap().open);
+                });
+            } else {
+                let target =
+                    until(
+                        || {
+                            second.update(cx, |root, cx| {
+                                root.poll_status(cx);
+                                let view = root.tabs.iter().flat_map(crate::Tab::bodies).find_map(
+                                    |body| match body {
+                                        crate::Body::Terminal { session, view, .. }
+                                            if *session == id =>
+                                        {
+                                            view.read(cx).server_view()
+                                        }
+                                        _ => None,
+                                    },
+                                )?;
+                                view.snapshot().live.then_some(())?;
+                                root.desk
+                                    .session(id)
+                                    .filter(|record| record.open)?
+                                    .server_runtime
+                                    .clone()
+                            })
+                        },
+                        "the live, same-boot agent lost its Desktop attachment",
+                    );
+                assert_eq!(target.boot, boot);
+                assert_eq!(target.terminal, original);
+                assert_eq!(
+                    target.conversation,
+                    launched["conversation"].as_str().unwrap()
+                );
+            }
+            second.update(cx, |root, cx| {
+                root.restore_tabs(cx);
+                root.restore_tab(id, cx);
+                if old_strip {
+                    assert!(
+                        root.tabs
+                            .iter()
+                            .flat_map(crate::Tab::bodies)
+                            .any(|body| matches!(body, crate::Body::Settings { .. }))
+                    );
+                }
+                assert_eq!(
+                    root.tabs
+                        .iter()
+                        .flat_map(crate::Tab::sessions)
+                        .filter(|held| *held == id)
+                        .count(),
+                    usize::from(!closing)
+                );
+                root.stop_every_process(cx);
+            });
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("layout-starts"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+            drop(second);
+            cx.update(|cx| drop(cx.remove_global::<Backend>()));
+            guild_session::store::flush();
+            if let Some((path, away, unread_id)) = unread {
+                assert!(!path.exists(), "the unopened project was rewritten");
+                std::fs::rename(away, &path).unwrap();
+                assert_eq!(
+                    std::fs::read(guild_session::project_state::dir(&path).join("state.json"))
+                        .unwrap(),
+                    unread_bytes.unwrap()
+                );
+                assert!(
+                    guild_session::persist::load(&global)
+                        .session(unread_id)
+                        .unwrap()
+                        .open
+                );
+            }
+            let writer = until(|| state.writer().ok(), "writer stayed held after reattach");
+            let endpoint = Endpoint::local(&state, "fixture").unwrap();
+            let mut client = Client::connect(
+                &socket,
+                &endpoint.identity,
+                writer.generation(),
+                Stop::new().unwrap(),
+            )
+            .unwrap();
+            let inventory = client.inventory().unwrap();
+            assert_eq!(inventory.sessions.len(), usize::from(!closing));
+            if !closing {
+                assert_eq!(inventory.sessions[0].terminal, original);
+                assert!(inventory.sessions[0].running);
+            }
+            let work = client.work().unwrap();
+            client
+                .guarded_stop(work.boot, work.inventory_revision)
+                .unwrap();
+            assert!(until(|| server.0.try_wait().unwrap(), "server did not stop").success());
+            return;
+        }
         if !retry.is_empty() {
             cx.executor().allow_parking();
             let run = runs
@@ -5278,18 +6115,33 @@ fi
                 "hello",
                 serde_json::json!({"generations":[1], "build":"fixture"}),
             );
-            until(
-                || {
-                    first.update(cx, |root, cx| root.poll_status(cx));
-                    let inventory = rpc("session.list", serde_json::json!({}));
-                    inventory["sessions"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|entry| entry["terminal"]["session"] != pi_target)
-                        .then_some(())
-                },
-                "unadopted replacement PTY remained in the inventory",
+            let admission = first.read_with(cx, |root, cx| {
+                root.tabs
+                    .iter()
+                    .flat_map(crate::Tab::bodies)
+                    .find_map(|body| match body {
+                        crate::Body::Terminal { session, view, .. } if *session == pi_id => {
+                            view.read(cx).server_view()?.admission()
+                        }
+                        _ => None,
+                    })
+                    .expect("the admitted replacement lost its pane")
+            });
+            assert_ne!(
+                admission.1, replacement.terminal,
+                "Close left the pane on the retired predecessor"
+            );
+            let inventory = rpc("session.list", serde_json::json!({}));
+            assert!(
+                inventory["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| {
+                        entry["terminal"] == serde_json::to_value(admission.1).unwrap()
+                            && entry["running"] == true
+                    }),
+                "the admitted replacement was lost when closing its predecessor: {inventory}"
             );
             assert_eq!(
                 std::fs::read_to_string(checkout.join(".native-pi-input")).unwrap(),
@@ -7405,12 +8257,8 @@ fi
         });
         until(|| {
             shell_view.read_with(cx, |view, _| {
-                view.server_view()
-                    .unwrap()
-                    .slot
-                    .close_deadline()
-                    .is_none()
-                    .then_some(())
+                let remote = view.server_view().unwrap();
+                (!remote.close_pending() && remote.snapshot().live).then_some(())
             })
         });
         cx.run_until_parked();

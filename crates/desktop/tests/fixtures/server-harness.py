@@ -65,6 +65,13 @@ def save_claude_history(conversation):
                                   "message": {"role": "user", "content": "fixture"}}) + "\n")
 
 
+if os.getenv("GLD105_LAYOUT"):
+    if os.environ["GLD105_LAYOUT"] == "layout-close-pending":
+        import signal
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    with (cwd / "layout-starts").open("a") as out:
+        print(runtime, file=out)
+
 retry = os.getenv("GLD103_RETRY")
 if retry:
     attempts = cwd / "attempts.jsonl"

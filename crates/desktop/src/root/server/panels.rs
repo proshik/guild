@@ -201,7 +201,7 @@ fn target(view: &Entity<TerminalTab>, cx: &App) -> Option<Target> {
 }
 
 impl Root {
-    pub(in crate::root) fn wait_for_panel_close(
+    pub(in crate::root) fn wait_for_server_close(
         &self,
         views: &[Entity<TerminalTab>],
         done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
@@ -211,8 +211,10 @@ impl Root {
             .iter()
             .filter_map(|view| {
                 let remote = view.read(cx).server_view()?;
-                let (_, phase) = remote.panel()?;
-                (!matches!(phase, Phase::Refused(_) | Phase::Stale)).then_some(remote)
+                remote
+                    .panel()
+                    .is_none_or(|(_, phase)| !matches!(phase, Phase::Refused(_) | Phase::Stale))
+                    .then_some(remote)
             })
             .collect();
         if remotes
@@ -602,6 +604,7 @@ mod tests {
         ));
         *slot.close.lock().unwrap() = CloseState::Pending(CloseIntent {
             deadline: Instant::now(),
+            attempted: false,
             answer,
         });
 

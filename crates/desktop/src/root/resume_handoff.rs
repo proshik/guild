@@ -29,6 +29,7 @@ struct RetainedServerStartup {
     tab: crate::TabId,
     pane: guild_session::panes::PaneId,
     previous: gpui::EntityId,
+    source: std::sync::Arc<super::server::PanelAdmission>,
     body: Body,
     front: bool,
 }
@@ -873,19 +874,20 @@ impl Root {
                 ));
                 return;
             };
-            startup.source = match source
+            let permit = match source
                 .read(cx)
                 .server_view()
                 .expect("qualified server pane")
                 .panel_admission()
             {
-                Ok(panel) => Some(panel),
+                Ok(panel) => panel,
                 Err(error) => {
                     let result = self.continuation_receipts.finish(&attempt, false);
                     let _ = answer.send(reply(result.and(Err(error))));
                     return;
                 }
             };
+            startup.source = Some(permit.clone());
             let body = self.open_managed_server_agent(
                 attempt.session,
                 Some(conversation),
@@ -899,6 +901,7 @@ impl Root {
                     tab,
                     pane,
                     previous,
+                    source: permit,
                     body,
                     front,
                 }),
@@ -965,6 +968,10 @@ impl Root {
                 Some(Err(TryRecvError::Closed)) => StartupOutcome::Unknown,
                 None => StartupOutcome::Launched,
             };
+            let input_revoked = pending
+                .retained
+                .as_ref()
+                .is_some_and(|retained| retained.source.revoked());
             let adopted = !matches!(outcome, StartupOutcome::Launched)
                 || pending.retained.take().is_none_or(|retained| {
                     self.adopt_server_replacement(pending.attempt.session, retained, cx)
@@ -980,7 +987,7 @@ impl Root {
                     let _ = pending.answer.send(reply(Err(error)));
                     continue;
                 }
-                if !adopted {
+                if !adopted || input_revoked {
                     let result = self.continuation_receipts.finish_pi_startup(
                         &pending.attempt,
                         resume_handoff::PiDelivery::Unavailable,

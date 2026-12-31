@@ -1203,6 +1203,19 @@ impl Root {
         }
         // The keys go back to the area that had them.
         self.stage.focus(seat, focused);
+        if super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            let pending: Vec<_> = self
+                .desk
+                .sessions_of(seat)
+                .filter(|record| record.open && record.server_launch_intent.is_some())
+                .map(|record| record.id)
+                .collect();
+            for session in pending {
+                self.restore_tab(session, cx);
+            }
+        }
         seat_front
     }
 
@@ -2069,7 +2082,104 @@ impl Root {
     /// Takes a tab rather than a session: they are no longer the same
     /// thing. A tab with no session — settings today, a file from M8 —
     /// simply goes, with nothing to record and nothing to forget.
+    pub(super) fn has_unattached_server_records(&self, seat: Seat, cx: &gpui::App) -> bool {
+        self.desk.sessions_of(seat).any(|record| {
+            record.open
+                && (record.server_launch_intent.is_some() || record.server_admission.is_some() || record.server_runtime.is_some())
+                && !self.tabs.iter().filter(|tab| tab.seat == seat).flat_map(Tab::bodies).any(|body| {
+                    matches!(body, Body::Terminal { session, view, .. } if *session == record.id && view.read(cx).server_view().is_some())
+                })
+        })
+    }
+
+    pub(super) fn seat_terminal_views(
+        &self,
+        seat: Seat,
+    ) -> impl Iterator<Item = gpui::Entity<crate::terminal::view::TerminalTab>> + '_ {
+        self.tabs
+            .iter()
+            .filter(move |tab| tab.seat == seat)
+            .flat_map(Tab::bodies)
+            .filter_map(|body| match body {
+                Body::Terminal { view, .. } => Some(view.clone()),
+                _ => None,
+            })
+    }
+
+    fn terminal_views_for_close(
+        &self,
+        target: CloseTarget,
+    ) -> Vec<gpui::Entity<crate::terminal::view::TerminalTab>> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.id == target.tab())
+            .flat_map(|tab| tab.panes.bodies())
+            .filter_map(|(pane, body)| {
+                let Body::Terminal { view, .. } = body else {
+                    return None;
+                };
+                (target.includes_pane(pane)
+                    && !self.tabs.iter().any(|tab| {
+                        tab.panes.bodies().into_iter().any(|(other, body)| {
+                            (tab.id != target.tab() || !target.includes_pane(other))
+                                && matches!(body, Body::Terminal { view: held, .. } if held == view)
+                        })
+                    }))
+                .then(|| view.clone())
+            })
+            .collect()
+    }
+
+    fn wait_for_tab_close(&mut self, target: CloseTarget, cx: &mut Context<Self>) -> bool {
+        let unresolved = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.id == target.tab())
+            .flat_map(|tab| tab.panes.bodies())
+            .any(|(pane, body)| {
+                let Body::Broken { session, .. } = body else {
+                    return false;
+                };
+                target.includes_pane(pane)
+                    && self.desk.session(*session).is_some_and(|record| {
+                        record.open
+                            && (record.server_launch_intent.is_some()
+                                || record.server_admission.is_some()
+                                || record.server_runtime.is_some())
+                    })
+                    && !self.tabs.iter().any(|tab| {
+                        tab.panes.bodies().into_iter().any(|(other, body)| {
+                            (tab.id != target.tab() || !target.includes_pane(other))
+                                && body.session() == Some(*session)
+                        })
+                    })
+            });
+        if unresolved {
+            self.warn(super::server::CLOSE_UNKNOWN.into());
+            cx.notify();
+            return true;
+        }
+        let views = self.terminal_views_for_close(target);
+        let captured = views.clone();
+        self.wait_for_server_close(
+            &views,
+            move |root, cx| {
+                if root.terminal_views_for_close(target) != captured {
+                    return;
+                }
+                match target {
+                    CloseTarget::Tab(tab) => root.close_tab(tab, cx),
+                    CloseTarget::Pane(tab, pane) => root.close_pane(tab, pane, cx),
+                }
+            },
+            cx,
+        )
+    }
+
     pub(crate) fn close_tab(&mut self, tab: TabId, cx: &mut Context<Root>) {
+        if self.wait_for_tab_close(CloseTarget::Tab(tab), cx) {
+            return;
+        }
         self.note_place(cx);
         self.history.suspended += 1;
         self.close_tab_without_history(tab, cx);
@@ -2265,6 +2375,9 @@ impl Root {
     /// closed tab*), and the next frame does for one that has not — and
     /// leaves them alone when a dock, a field or a popup holds them.
     pub(crate) fn close_pane(&mut self, tab: TabId, pane: PaneId, cx: &mut Context<Root>) {
+        if self.wait_for_tab_close(CloseTarget::Pane(tab, pane), cx) {
+            return;
+        }
         self.note_place(cx);
         self.history.suspended += 1;
         self.close_pane_without_history(tab, pane, cx);

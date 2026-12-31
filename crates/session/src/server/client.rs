@@ -211,6 +211,8 @@ pub struct ManagedOptions {
     pub opencode_inline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_generation: Option<Uuid>,
 }
 
 pub fn agent_deadline_ms(deadline: Instant) -> Result<u64, Error> {
@@ -522,6 +524,7 @@ pub struct Client {
     delta_parts: bool,
     paste_parts: bool,
     terminal_proxy: bool,
+    terminal_retirement: bool,
     lifecycle: bool,
     commands: bool,
     agent_open: bool,
@@ -651,6 +654,7 @@ impl Client {
                 .capabilities
                 .contains(&Capability::TerminalPastePartsV1),
             terminal_proxy: welcome.capabilities.contains(&Capability::TerminalProxyV1),
+            terminal_retirement: welcome.methods.iter().any(|m| m == "terminal.retired"),
             agent_startup: welcome
                 .methods
                 .iter()
@@ -1345,6 +1349,11 @@ impl Client {
         )?;
         if receipt.command.session != Some(opened.terminal.session)
             || opened.terminal.generation.is_nil()
+            || receipt
+                .options
+                .as_ref()
+                .and_then(|options| options.layout_generation)
+                .is_some_and(|generation| generation != opened.terminal.generation)
         {
             return Err(Error::Protocol);
         }
@@ -1601,6 +1610,17 @@ impl Client {
             None,
         )?;
         Ok(())
+    }
+
+    pub fn terminal_retired(&mut self, boot: Uuid, terminal: TerminalId) -> Result<bool, Error> {
+        if boot != self.endpoint.boot || !self.terminal_retirement {
+            return Ok(false);
+        }
+        self.wire.call(
+            "terminal.retired",
+            json!({"attachment": self.attached.attachment, "terminal": terminal}),
+            None,
+        )
     }
 
     pub fn close(&mut self, terminal: TerminalId) -> Result<(), Error> {
@@ -1893,6 +1913,7 @@ mod tests {
             delta_parts: false,
             paste_parts: false,
             terminal_proxy: false,
+            terminal_retirement: false,
             lifecycle: false,
             commands: false,
             agent_open: false,

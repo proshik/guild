@@ -175,7 +175,7 @@ impl Root {
         else {
             return;
         };
-        if self.wait_for_panel_close(
+        if self.wait_for_server_close(
             &[view],
             move |root, cx| root.close_panel_terminal(project, id, cx),
             cx,

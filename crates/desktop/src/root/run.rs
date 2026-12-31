@@ -116,7 +116,7 @@ impl Root {
             .chain(entry.value.previous_server_view.iter())
             .cloned()
             .collect();
-        if self.wait_for_panel_close(
+        if self.wait_for_server_close(
             &views,
             move |root, cx| {
                 if root
@@ -355,7 +355,7 @@ impl Root {
                 view.clone(),
                 target,
                 phase,
-                remote.panel_is_closing(),
+                remote.close_pending(),
             ))
         });
         if let Some((id, view, target, phase, closing)) = &previous {

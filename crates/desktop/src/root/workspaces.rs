@@ -139,10 +139,19 @@ impl Root {
                 .map(|(project, _)| *project)
                 .filter(|project| self.desk.holders(*project) == [id])
                 .collect();
-            if !super::server::panels::restored(cx)
+            if (!super::server::panels::restored(cx)
                 && released
                     .iter()
-                    .any(|project| self.saved_panel_targets(*project, cx))
+                    .any(|project| self.saved_panel_targets(*project, cx)))
+                || projects.iter().any(|(project, _)| {
+                    self.has_unattached_server_records(
+                        Seat {
+                            workspace: id,
+                            project: *project,
+                        },
+                        cx,
+                    )
+                })
             {
                 self.warn(
                     "The session server is not ready to close this workspace's terminals.".into(),
@@ -153,15 +162,22 @@ impl Root {
             let views: Vec<_> = released
                 .iter()
                 .flat_map(|project| self.dock_runtime_views_of(*project))
+                .chain(projects.iter().flat_map(|(project, _)| {
+                    self.seat_terminal_views(Seat {
+                        workspace: id,
+                        project: *project,
+                    })
+                }))
                 .collect();
             let captured = views.clone();
             let projects_for_close: Vec<_> = projects.iter().map(|(project, _)| *project).collect();
-            if self.wait_for_panel_close(&views, move |root, cx| {
+            if self.wait_for_server_close(&views, move |root, cx| {
                 if root.desk.workspace(id).is_none() {
                     return;
                 }
                 let changed = !root.desk.projects_of(id).map(|project| project.id)
                     .eq(projects_for_close.iter().copied())
+                    || projects_for_close.iter().any(|&project| root.seat_terminal_views(Seat { workspace: id, project }).any(|view| !captured.contains(&view)))
                     || root.desk.projects_of(id).filter(|project| root.desk.holders(project.id) == [id])
                         .any(|project| !released.contains(&project.id) || root.dock_runtime_views_of(project.id).iter().any(|view| !captured.contains(view)));
                 if changed {

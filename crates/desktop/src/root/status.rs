@@ -243,6 +243,14 @@ impl Root {
     pub(crate) fn capture_server_bindings(&mut self, cx: &gpui::App) -> bool {
         let mut records_changed = false;
         for (boot, terminal) in self.tabs.iter().flat_map(Tab::bodies).filter_map(|body| {
+            let Body::Terminal { view, .. } = body else {
+                return None;
+            };
+            view.read(cx).server_view()?.take_refused_launch()
+        }) {
+            records_changed |= self.desk.clear_server_launch_intent(boot, terminal);
+        }
+        for (boot, terminal) in self.tabs.iter().flat_map(Tab::bodies).filter_map(|body| {
             let Body::Terminal { session, view, .. } = body else {
                 return None;
             };
@@ -278,6 +286,28 @@ impl Root {
         self.project_server_jobs(cx);
         self.settle_server_startups(cx);
         self.settle_server_live();
+        let retired: Vec<_> = self
+            .tabs
+            .iter()
+            .flat_map(|tab| {
+                tab.panes
+                    .bodies()
+                    .into_iter()
+                    .filter_map(|(pane, body)| {
+                        let Body::Terminal { view, .. } = body else {
+                            return None;
+                        };
+                        view.read(cx)
+                            .server_view()
+                            .is_some_and(|remote| remote.retired())
+                            .then_some((tab.id, pane))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (tab, pane) in retired {
+            self.close_pane(tab, pane, cx);
+        }
         let mut server_starts = Vec::new();
         let mut changed = false;
         let mut records_changed = self.capture_server_bindings(cx);

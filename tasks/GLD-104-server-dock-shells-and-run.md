@@ -144,9 +144,11 @@ accessibility buttons. The installed Guild was not targeted.
 - **Detach and Rerun:** Cmd+Q exited Desktop while the selected Run and two shells
   were live. The released Run exited 37 before Desktop relaunched. After reopening
   the docks, Desktop showed `RUN-FINAL` and `exit 37` on the same server boot and
-  terminal generations. Both original shell PIDs accepted a fresh marker and no
-  earlier marker or launch was repeated. Rerun after Stop and after reattach
-  each added exactly one launch; the latter replaced only the Run generation.
+  terminal generations. No earlier shell marker or Run launch was replayed.
+  The first shell accepted a fresh marker; the second attempt typed `m f` into
+  sidebar search (`/private/tmp/g104.moL9jZ/e/53-f-input.png`) and did not reach
+  its PTY (`fixture-two-shells.txt` contains only `d`). Rerun after Stop and after
+  reattach each added exactly one launch; the latter replaced only the Run generation.
 
 Local evidence: `/private/tmp/g104.moL9jZ/e`, including `15-hidden.png`,
 `17-closed-a.png`, `35-stop-complete.png`, `42-cancelled.png`,
@@ -155,6 +157,24 @@ Local evidence: `/private/tmp/g104.moL9jZ/e`, including `15-hidden.png`,
 The native run did not exercise production startup's implicit first shell or
 reopening dock visibility; it opened shells with `+` and revealed the restored
 docks explicitly. Actual wire reply loss remains covered by the socket test.
+
+#### Reattach and input focus repeat
+
+A fresh offline fixture used the same preview binaries and a new background
+Cua Driver session. After Cmd+Q and reattach, both shell PIDs, the server PID,
+boot and terminal generations matched. The marker logs were unchanged until
+new input. Switching projects while Terminal was visible left keyboard focus
+in the sidebar; a probe key opened sidebar search without reaching the PTY.
+After dismissing search and explicitly clicking the terminal body, the command
+was visible at the shell prompt before Enter. Each project recorded exactly
+one old and one new marker: `aa`/`az` at PID `33302` and `ba`/`bz` at PID `34226`.
+The shell attachment and focused input behaved as expected; no code changed.
+
+Repeat evidence in `/private/tmp/g104-focus.07s0SK/e`: `06-first-before.png`
+and `18-first-after.png`, `11-second-before.png` and `24-second-after.png`,
+`20-focus-probe.png`, `first-before.txt`, `first-after.txt`, `second-before.txt`,
+`second-after.txt`, and matching `11-before-targets.json` and
+`24-after-targets.json`. The original evidence was not overwritten.
 
 ## Limits / non-goals
 

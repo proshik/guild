@@ -133,6 +133,26 @@ pub(crate) fn valid_display(display: &Display) -> bool {
 }
 
 pub(crate) fn validate(command: &Command) -> Result<(), Failure> {
+    validate_command(command, false)
+}
+
+fn validate_command(command: &Command, panel_run: bool) -> Result<(), Failure> {
+    const RUN_LINE_BYTES: usize = 64 * 1024;
+    let run_line = if panel_run {
+        match command.args.as_slice() {
+            [flag, _] if flag == "-c" => Some(1),
+            [login, flag, _] if login == "-l" && flag == "-c" => Some(2),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if run_line.is_some_and(|index| command.args[index].len() > RUN_LINE_BYTES) {
+        return Err((
+            -32602,
+            "Run command exceeds the server limit of 65536 bytes",
+        ));
+    }
     if command.name.is_empty()
         || command.name.len() > 128
         || command.name.chars().any(char::is_control)
@@ -147,7 +167,8 @@ pub(crate) fn validate(command: &Command) -> Result<(), Failure> {
         || command
             .args
             .iter()
-            .any(|arg| arg.len() > 8192 || arg.contains('\0'))
+            .enumerate()
+            .any(|(index, arg)| (Some(index) != run_line && arg.len() > 8192) || arg.contains('\0'))
         || !valid_geometry(command.geometry)
         || !valid_display(&command.display)
     {
@@ -1519,11 +1540,16 @@ impl Terminals {
             previous,
             ..
         } = launch;
-        validate(&command)?;
+        validate_command(&command, kind == PanelKind::Run)?;
         if command.session != Some(terminal.session)
             || terminal.generation.is_nil()
             || command.path.is_some()
-            || env.len() > 32
+            || env.len() > 256
+            || env
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum::<usize>()
+                > 64 * 1024
             || env.iter().any(|(key, value)| {
                 key.is_empty()
                     || key.len() > 128
@@ -1566,16 +1592,7 @@ impl Terminals {
         }
         let mut builder = CommandBuilder::new(&command.program);
         builder.args(&command.args);
-        for key in [
-            ROUTE,
-            guild_session::SESSION_VAR,
-            guild_session::SOCKET_VAR,
-            guild_session::HOOK_SOCKET_VAR,
-            "GUILD_RUNTIME",
-            "GUILD_IDENTITY_DIR",
-        ] {
-            builder.env_remove(key);
-        }
+        builder.env_clear();
         for (key, value) in env {
             builder.env(key, value);
         }
@@ -1648,7 +1665,19 @@ impl Terminals {
     }
 
     pub(super) fn panel_status(&mut self, id: TerminalId) -> Result<PanelStatus, Failure> {
-        self.get(id)?.panel_status()
+        let terminal = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id && entry.is_panel())
+            .ok_or((rpc::TERMINAL_NOT_FOUND, "panel terminal is not available"))?;
+        if terminal.is_closing() {
+            return Ok(if terminal.cleanup_unverified() {
+                PanelStatus::Unverified
+            } else {
+                PanelStatus::Running
+            });
+        }
+        terminal.panel_status()
     }
 
     pub(super) fn stop_panel(&mut self, id: TerminalId) -> Result<(), Failure> {
@@ -2106,7 +2135,8 @@ impl Terminals {
         entry.closing = Some(Closing {
             deadline: Instant::now() + CLEANUP_TIMEOUT,
             receipt: if entry.run_cleanup().is_some() {
-                entry.emulator.hang_up_for_quit();
+                // The supervisor needs the PTY to stay open until it verifies cleanup.
+                entry.emulator.kill();
                 None
             } else {
                 entry.emulator.let_go_verified()

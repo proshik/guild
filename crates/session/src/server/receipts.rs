@@ -9,6 +9,12 @@ use uuid::Uuid;
 
 const MAX_EPOCHS: usize = 64;
 
+/// Identify an exact mutation without retaining its launch environment.
+pub fn intent_digest(value: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(value).into()
+}
+
 /// Server-issued ticket scoped to a qualified caller and one server boot.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Epoch {

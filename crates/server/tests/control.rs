@@ -78,6 +78,23 @@ fn dock_run_retains_detached_exit_and_loss_of_rerun_reply_does_not_launch_twice(
             "private Run PTYs are not agent sessions"
         );
         std::fs::write(project_a.join("release"), []).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let inventory = result(call(&mut cli, 3, "session.list", json!({})));
+            if inventory["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["terminal"] == a["terminal"] && entry["running"] == false)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Run did not finish while detached"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         let mut desktop = connect(socket);
         assert_eq!(panel_hello(&mut desktop), boot);
@@ -155,6 +172,82 @@ fn dock_run_retains_detached_exit_and_loss_of_rerun_reply_does_not_launch_twice(
             std::fs::read_to_string(project_a.join("starts")).unwrap(),
             "project-a:own-env\nproject-a:own-env\n"
         );
+    });
+}
+
+#[test]
+fn dock_run_accepts_a_long_shell_line_and_bounds_oversize_launches() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let boot = panel_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let launch = |len: usize| {
+            let terminal = json!({"session": Uuid::new_v4(), "generation": Uuid::new_v4()});
+            json!({"attachment":attached["attachment"], "boot":boot, "terminal":terminal,
+                "operation":operation(&attached), "kind":"run", "command":{
+                    "name":"Run", "session":terminal["session"], "program":"/bin/sh",
+                    "args":["-l", "-c", format!("printf 'long-run\\n'\n#{}", "x".repeat(len))],
+                    "cwd":state.path(), "geometry":[80,24]}, "env":{}})
+        };
+        let long = launch(8193);
+        result(call(&mut desktop, 3, "terminal.panel.open", long.clone()));
+        wait_for_screen(&mut desktop, &long, "long-run");
+        let refused = call(&mut desktop, 4, "terminal.panel.open", launch(128 * 1024));
+        assert_eq!(
+            refused["error"]["message"],
+            "Run command exceeds the server limit of 65536 bytes"
+        );
+    });
+}
+
+#[test]
+fn dock_close_of_a_live_run_retires_its_supervised_generation() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let boot = panel_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let terminal = json!({"session": Uuid::new_v4(), "generation": Uuid::new_v4()});
+        let script = state.path().join("same");
+        std::fs::write(
+            &script,
+            "trap 'exit 99' HUP INT TERM\nprintf 'live-run\\n'\nwhile :; do /bin/sleep .1; done\n",
+        )
+        .unwrap();
+        let launch = json!({"attachment":attached["attachment"], "boot":boot, "terminal":terminal,
+            "operation":operation(&attached), "kind":"run", "command":{
+                "name":"Run", "session":terminal["session"], "program":"/bin/sh",
+                "args":["-l", "-c", "/bin/sh ./same"], "cwd":state.path(), "geometry":[80,24]}, "env":{}});
+        result(call(&mut desktop, 3, "terminal.panel.open", launch.clone()));
+        wait_for_screen(&mut desktop, &launch, "live-run");
+        result(call(
+            &mut desktop,
+            4,
+            "terminal.close",
+            json!({"attachment":attached["attachment"], "terminal":terminal, "operation":operation(&attached)}),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let inventory = result(call(&mut desktop, 5, "session.list", json!({})));
+            let Some(entry) = inventory["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["terminal"] == terminal)
+            else {
+                break;
+            };
+            assert_ne!(
+                entry["cleanup_unverified"], true,
+                "live Run cleanup became unverified"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live Run generation did not retire"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     });
 }
 

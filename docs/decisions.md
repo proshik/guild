@@ -963,13 +963,16 @@ here; the comment beside the citation carries the rule it names.
       layout in Desktop. Server mode saves only the view's checkout identity,
       invocation and exact boot/generation references in Desktop state. A
       restore or an uncertain launch reply can inspect those references, never
-      replay a launch or input. A stale boot cannot turn a saved shell or a
-      Run's Rerun into a fresh launch. A Run replacement is a new generation under the
-      same runtime identity: the owner admits it only after verifying cleanup
-      of the captured predecessor and keeps the old screen if admission fails.
-      Run Stop retains the supervised terminal's screen; Close releases it.
-      Neither is inferred from hiding a dock or detaching Desktop. Run uses
-      the terminal supervisor, not the Terminal Jobs registry or receipts.
+      replay a launch or input. A first shell needs an explicit Terminal gesture,
+      not a visible dock restored from settings. A stale boot cannot turn a
+      saved shell or a Run's Rerun into a fresh launch. A Run replacement is a
+      new generation under the same runtime identity: the owner admits it only
+      after verifying cleanup of the captured predecessor and keeps the old
+      screen if admission fails. Run Stop retains the supervised terminal's
+      screen. Close retains the exact reference until the owner confirms it is
+      gone; a timeout is not proof of retirement. Neither is inferred from
+      hiding a dock or detaching Desktop. Run uses the terminal supervisor, not
+      the Terminal Jobs registry or receipts.
     - Stable Guild endpoints start with capabilities and a protocol
       generation, use one bounded framed stream over a private Unix socket
       or SSH stdio, and are not ACP or LSP endpoints. No server TCP listener.

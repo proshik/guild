@@ -2763,14 +2763,19 @@ impl Ui {
     /// the output and not the code repeats that in a nicer font.
     pub fn run_state(self, state: &crate::run::State, taken: &str) -> String {
         use crate::run::State;
-        match (self.0, state) {
-            (Language::English, State::Running) => format!("running · {taken}"),
-            (Language::Russian, State::Running) => format!("выполняется · {taken}"),
-            (Language::English, State::Finished { code }) => format!("exit {code} · {taken}"),
-            (Language::Russian, State::Finished { code }) => format!("код {code} · {taken}"),
-            (Language::English, State::Stopped) => format!("stopped · {taken}"),
-            (Language::Russian, State::Stopped) => format!("остановлено · {taken}"),
-            (_, State::Failed { .. }) => self.text(Text::RunFailed).to_owned(),
+        let label = match (self.0, state) {
+            (Language::English, State::Running) => "running".into(),
+            (Language::Russian, State::Running) => "выполняется".into(),
+            (Language::English, State::Finished { code }) => format!("exit {code}"),
+            (Language::Russian, State::Finished { code }) => format!("код {code}"),
+            (Language::English, State::Stopped) => "stopped".into(),
+            (Language::Russian, State::Stopped) => "остановлено".into(),
+            (_, State::Failed { .. }) => return self.text(Text::RunFailed).to_owned(),
+        };
+        if taken.is_empty() {
+            label
+        } else {
+            format!("{label} · {taken}")
         }
     }
 

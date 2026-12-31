@@ -78,6 +78,11 @@ impl Root {
         self.close_worktree_removal(window, cx);
         if let Some(project) = project {
             self.close_worktree_now(project, cx);
+            if self.desk.project(project).is_some() {
+                self.warn(self.ui().text(Text::WorktreeRemovalUnavailable).to_owned());
+                cx.notify();
+                return;
+            }
         }
         let queued = self.status_workers.get(&runner).is_some_and(|worker| {
             worker.try_run(crate::git::Write::WorktreeRemoveConfirmed {

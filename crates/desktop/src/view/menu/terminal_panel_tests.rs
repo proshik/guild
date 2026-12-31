@@ -152,7 +152,7 @@ fn closing_active_terminal_focuses_its_newly_drawn_neighbor(cx: &mut TestAppCont
     frames(cx);
     cx.update(|window, cx| {
         root.update(cx, |r, cx| {
-            r.close_panel_terminal(r.active_project.unwrap(), 2, window, cx)
+            r.close_panel_terminal(r.active_project.unwrap(), 2, cx)
         });
         window.simulate_next_frame(cx);
     });

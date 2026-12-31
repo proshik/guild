@@ -2536,10 +2536,12 @@ impl Root {
             // Something running in it — an agent, a Run command, a shell in
             // the Terminal tool — or an unsaved file: left open for the
             // person to close.
-            let running = self
-                .runs
-                .get(&project)
-                .is_some_and(|tabs| !tabs.entries().is_empty())
+            let running = (!super::server::panels::restored(cx)
+                && self.saved_panel_targets(project, cx))
+                || self
+                    .runs
+                    .get(&project)
+                    .is_some_and(|tabs| !tabs.entries().is_empty())
                 || self
                     .panel_terminals
                     .get(&project)

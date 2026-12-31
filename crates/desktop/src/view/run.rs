@@ -340,7 +340,7 @@ impl Root {
             )
             .child(div().flex_1())
             .children(run.map(|run| {
-                let taken = run::elapsed(run.taken());
+                let taken = run.taken().map(run::elapsed).unwrap_or_default();
                 div()
                     .flex_none()
                     .text_size(theme::size::META)

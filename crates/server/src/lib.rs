@@ -2053,7 +2053,12 @@ impl Owner<'_> {
             fields.remove("operation");
             let intent =
                 serde_json::to_vec(&(method, &params)).expect("serializable panel request");
-            Ok((writer, operation, target, intent))
+            Ok((
+                writer,
+                operation,
+                target,
+                guild_session::server::receipts::intent_digest(&intent),
+            ))
         })();
         let (writer, operation, target, intent) = match request {
             Ok(request) => request,

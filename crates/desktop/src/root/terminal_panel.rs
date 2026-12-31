@@ -39,11 +39,6 @@ impl Root {
         }
         if super::server::modes(cx).0
             == Some(guild_session::server::local::Mode::ExperimentalServer)
-            && (!super::server::panels::restored(cx)
-                || !matches!(
-                    super::server::connection(cx),
-                    Some(super::server::Connection::Running { .. })
-                ))
         {
             return;
         }
@@ -66,6 +61,11 @@ impl Root {
         }
         if server_mode {
             self.restore_server_panels(cx);
+            if !super::server::panels::restored(cx) {
+                self.warn("The session server is not ready to restore terminals.".into());
+                cx.notify();
+                return;
+            }
         }
         let Some(project) = self.active_project else {
             return;
@@ -165,9 +165,23 @@ impl Root {
         &mut self,
         project: ProjectId,
         id: u64,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(view) = self
+            .panel_terminals
+            .get(&project)
+            .and_then(|tabs| tabs.entries().iter().find(|entry| entry.id == id))
+            .map(|entry| entry.value.clone())
+        else {
+            return;
+        };
+        if self.wait_for_panel_close(
+            &[view],
+            move |root, cx| root.close_panel_terminal(project, id, cx),
+            cx,
+        ) {
+            return;
+        }
         if let Some(entry) = self
             .panel_terminals
             .get_mut(&project)

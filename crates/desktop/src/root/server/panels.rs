@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 use std::{path::Path, sync::Arc, time::Instant};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 pub(crate) struct Target {
     pub boot: Uuid,
     pub terminal: TerminalId,
@@ -120,7 +120,8 @@ pub(in crate::root) fn open(
             proxy: proxy.as_ref().map(TerminalProxy::new),
         },
         env: builder
-            .iter_extra_env_as_str()
+            .iter_full_env_as_str()
+            .filter(|(key, _)| !key.starts_with("GUILD_"))
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect(),
     };
@@ -200,16 +201,145 @@ fn target(view: &Entity<TerminalTab>, cx: &App) -> Option<Target> {
 }
 
 impl Root {
+    pub(in crate::root) fn wait_for_panel_close(
+        &self,
+        views: &[Entity<TerminalTab>],
+        done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let remotes: Vec<_> = views
+            .iter()
+            .filter_map(|view| {
+                let remote = view.read(cx).server_view()?;
+                let (_, phase) = remote.panel()?;
+                (!matches!(phase, Phase::Refused(_) | Phase::Stale)).then_some(remote)
+            })
+            .collect();
+        if remotes
+            .iter()
+            .any(|remote| remote.slot.close_deadline().is_some())
+        {
+            return true;
+        }
+        let answers: Vec<_> = remotes.into_iter().filter_map(Remote::close).collect();
+        if answers.is_empty() {
+            return false;
+        }
+        let held = views.to_vec();
+        cx.spawn(async move |root, cx| {
+            let mut failure = None;
+            for answer in answers {
+                if let Err(error) = answer
+                    .await
+                    .unwrap_or_else(|_| Err(super::CLOSE_UNKNOWN.into()))
+                {
+                    failure = Some(error);
+                }
+            }
+            let _ = root.update(cx, |root, cx| {
+                drop(held);
+                if let Some(error) = failure {
+                    root.warn(error);
+                    cx.notify();
+                } else {
+                    done(root, cx);
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    pub(in crate::root) fn dock_runtime_views_of(
+        &self,
+        project: ProjectId,
+    ) -> Vec<Entity<TerminalTab>> {
+        self.panel_terminals
+            .get(&project)
+            .into_iter()
+            .flat_map(|tabs| tabs.entries().iter().map(|entry| entry.value.clone()))
+            .chain(self.runs.get(&project).into_iter().flat_map(|tabs| {
+                tabs.entries().iter().flat_map(|entry| {
+                    entry
+                        .value
+                        .view
+                        .iter()
+                        .chain(entry.value.previous_server_view.iter())
+                        .cloned()
+                })
+            }))
+            .collect()
+    }
+
+    pub(in crate::root) fn saved_panel_targets(&self, project: ProjectId, cx: &App) -> bool {
+        cx.try_global::<Backend>()
+            .and_then(|backend| backend.startup.panel_views.0.get(&project))
+            .is_some_and(|saved| {
+                !saved.runs.entries.is_empty()
+                    || saved
+                        .shells
+                        .as_ref()
+                        .is_some_and(|shells| !shells.entries.is_empty())
+            })
+    }
+
     pub(in crate::root) fn restore_server_panels(&mut self, cx: &mut Context<Self>) {
         let Some(Connection::Running { boot }) = connection(cx) else {
             return;
         };
-        let backend = cx.global_mut::<Backend>();
+        let backend = cx.global::<Backend>();
         if backend.panels_restored {
             return;
         }
-        backend.panels_restored = true;
+        let Some(worker) = &backend.worker else {
+            return;
+        };
         let saved = backend.startup.panel_views.0.clone();
+        let mut remotes = std::collections::HashMap::new();
+        let mut attachments = Vec::new();
+        for (project, saved) in &saved {
+            if !self
+                .desk
+                .project(*project)
+                .is_some_and(|p| p.path == saved.path)
+            {
+                continue;
+            }
+            let targets = saved
+                .shells
+                .iter()
+                .flat_map(|shells| {
+                    shells
+                        .entries
+                        .iter()
+                        .map(|shell| shell.target)
+                        .filter(|target| target.boot == boot)
+                })
+                .chain(saved.runs.entries.iter().flat_map(|run| {
+                    std::iter::once(run.target).chain(run.previous.filter(|old| old.boot == boot))
+                }));
+            for target in targets {
+                remotes.entry(target).or_insert_with(|| {
+                    let slot = Arc::new(Slot::default());
+                    *slot.dock_panel.lock().unwrap() = Some((target, Phase::Pending));
+                    attachments.push((target, slot.clone()));
+                    worker.remote(slot)
+                });
+            }
+        }
+        if !attachments.is_empty()
+            && worker
+                .requests
+                .try_send(Request::RestorePanels(attachments))
+                .is_err()
+        {
+            return;
+        }
+        cx.global_mut::<Backend>().panels_restored = true;
+        let mut attach = |target, cwd: &Path, look, cx: &mut App| {
+            let remote = remotes.remove(&target)?;
+            Some(server_view(remote, cwd, look, &StartSize::default(), cx))
+        };
         for (project, saved) in saved {
             if !self
                 .desk
@@ -223,9 +353,7 @@ impl Root {
                 let mut tabs = crate::terminal_panel::TerminalTabs::default();
                 let mut selected = None;
                 for (index, shell) in shells.entries.into_iter().enumerate() {
-                    if shell.target.boot == boot
-                        && let Ok(shell) = view(shell.target, None, &shell.cwd, look(), cx)
-                    {
+                    if let Some(shell) = attach(shell.target, &shell.cwd, look(), cx) {
                         Self::hear_terminal_input(&shell, cx);
                         let id = tabs.add(shell);
                         if Some(index) == shells.selected {
@@ -243,17 +371,13 @@ impl Root {
             let mut selected = None;
             let selected_index = saved.runs.selected;
             for (index, saved) in saved.runs.entries.into_iter().enumerate() {
-                let Ok(current) = view(saved.target, None, &saved.invocation.cwd, look(), cx)
-                else {
+                let Some(current) = attach(saved.target, &saved.invocation.cwd, look(), cx) else {
                     continue;
                 };
                 Self::hear_terminal_input(&current, cx);
                 let previous = saved
                     .previous
-                    .filter(|previous| previous.boot == boot)
-                    .and_then(|previous| {
-                        view(previous, None, &saved.invocation.cwd, look(), cx).ok()
-                    });
+                    .and_then(|previous| attach(previous, &saved.invocation.cwd, look(), cx));
                 if let Some(previous) = &previous {
                     Self::hear_terminal_input(previous, cx);
                 }
@@ -415,7 +539,9 @@ impl Actor {
             }
             let phase = match client.panel_status(target.boot, target.terminal) {
                 Ok(status) => Phase::Ready(status),
-                Err(error) if error.definite_refusal() => Phase::Refused(error.to_string()),
+                Err(error) if error.code(guild_session::server::rpc::TERMINAL_NOT_FOUND) => {
+                    Phase::Refused(error.to_string())
+                }
                 Err(error) => return Err(error),
             };
             view.slot.panel_phase(phase);
@@ -440,6 +566,7 @@ impl Slot {
             Phase::Stale => Some(STALE.into()),
             _ => None,
         } {
+            self.finish_close(Ok(()));
             self.publish(None, false, Some(error), Vec::new());
         } else {
             let mut snapshot = self.view.lock().unwrap();
@@ -451,5 +578,35 @@ impl Slot {
             snapshot.generation = snapshot.generation.wrapping_add(1);
             self.changed.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::root::server::{CloseIntent, CloseState};
+
+    #[test]
+    fn a_definite_launch_refusal_settles_a_concurrent_close() {
+        let (answer, mut result) = tokio::sync::oneshot::channel();
+        let slot = Slot::default();
+        *slot.dock_panel.lock().unwrap() = Some((
+            Target {
+                boot: Uuid::new_v4(),
+                terminal: TerminalId {
+                    session: SessionId::new(),
+                    generation: Uuid::new_v4(),
+                },
+            },
+            Phase::Pending,
+        ));
+        *slot.close.lock().unwrap() = CloseState::Pending(CloseIntent {
+            deadline: Instant::now(),
+            answer,
+        });
+
+        slot.panel_phase(Phase::Refused("launch refused".into()));
+
+        assert_eq!(result.try_recv(), Ok(Ok(())));
     }
 }

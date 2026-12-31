@@ -527,7 +527,7 @@ pub(super) fn english(text: Text) -> &'static str {
         Text::TerminalModeNext => "Next launch",
         Text::TerminalModeUnknown => "Unavailable",
         Text::TerminalModeLimit => {
-            "In server mode, agents and terminals can keep running after you quit Guild. Run and the Terminal panel still require Standalone."
+            "In server mode, agents, Terminal shells, and Run commands can keep running after you quit Guild. How long they stay available depends on Stop server after."
         }
         Text::Lifetime => "Stop server after",
         Text::LifetimeHint => {

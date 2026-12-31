@@ -103,7 +103,7 @@ impl Root {
             .detach();
     }
 
-    fn delete_workspace_now(&mut self, id: WorkspaceId, cx: &mut Context<Self>) {
+    pub(super) fn delete_workspace_now(&mut self, id: WorkspaceId, cx: &mut Context<Self>) {
         self.note_place(cx);
         self.history.suspended += 1;
         self.delete_workspace_now_without_history(id, cx);
@@ -130,6 +130,50 @@ impl Root {
             .projects_of(id)
             .map(|project| (project.id, project.path.clone()))
             .collect();
+        if super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            self.restore_server_panels(cx);
+            let released: Vec<_> = projects
+                .iter()
+                .map(|(project, _)| *project)
+                .filter(|project| self.desk.holders(*project) == [id])
+                .collect();
+            if !super::server::panels::restored(cx)
+                && released
+                    .iter()
+                    .any(|project| self.saved_panel_targets(*project, cx))
+            {
+                self.warn(
+                    "The session server is not ready to close this workspace's terminals.".into(),
+                );
+                cx.notify();
+                return;
+            }
+            let views: Vec<_> = released
+                .iter()
+                .flat_map(|project| self.dock_runtime_views_of(*project))
+                .collect();
+            let captured = views.clone();
+            let projects_for_close: Vec<_> = projects.iter().map(|(project, _)| *project).collect();
+            if self.wait_for_panel_close(&views, move |root, cx| {
+                if root.desk.workspace(id).is_none() {
+                    return;
+                }
+                let changed = !root.desk.projects_of(id).map(|project| project.id)
+                    .eq(projects_for_close.iter().copied())
+                    || root.desk.projects_of(id).filter(|project| root.desk.holders(project.id) == [id])
+                        .any(|project| !released.contains(&project.id) || root.dock_runtime_views_of(project.id).iter().any(|view| !captured.contains(view)));
+                if changed {
+                    root.warn("The workspace projects or terminals changed. Delete the workspace again to confirm.".into());
+                    cx.notify();
+                    return;
+                }
+                root.delete_workspace_now(id, cx);
+            }, cx) {
+                return;
+            }
+        }
         if self.active_workspace != id {
             self.select_workspace(id, cx);
         }

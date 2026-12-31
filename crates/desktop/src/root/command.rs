@@ -1363,6 +1363,12 @@ impl Root {
                         // terminals go before the folder does.
                         if let Some(project) = project {
                             root.close_worktree_now(project, cx);
+                            if root.desk.project(project).is_some() {
+                                let _ = answer.send(Answer::Refused {
+                                    because: "Project close is not complete; retry worktree removal once the project is closed".into(),
+                                });
+                                return;
+                            }
                         }
                         let write = crate::git::Write::WorktreeRemove(path);
                         if root

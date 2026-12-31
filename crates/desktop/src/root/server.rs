@@ -1035,12 +1035,16 @@ impl Worker {
         self.requests
             .try_send(build(slot.clone()))
             .map_err(|_| "The session server cannot accept another request.".to_owned())?;
-        Ok(Remote {
+        Ok(self.remote(slot))
+    }
+
+    fn remote(&self, slot: Arc<Slot>) -> Remote {
+        Remote {
             slot,
             requests: self.requests.clone(),
             paste_busy: self.paste_busy.clone(),
             scroll_anchor: None,
-        })
+        }
     }
 }
 
@@ -1194,6 +1198,7 @@ enum Request {
         Option<Box<guild_session::server::client::PanelLaunch>>,
         Arc<Slot>,
     ),
+    RestorePanels(Vec<(panels::Target, Arc<Slot>)>),
     PanelControl(panels::Target, panels::Control, ResultSender<()>),
     Managed(ManagedOpen, Arc<Slot>),
     Input(Weak<Slot>, u64, Vec<u8>, Option<BusyPermit>),
@@ -1295,6 +1300,11 @@ impl Drop for BusyPermit {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXPIRE_NEXT_CLOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct CloseIntent {
@@ -1632,16 +1642,29 @@ impl Remote {
         self.slot.paste_notice.lock().unwrap().take()
     }
 
+    pub(in crate::root) fn panel_is_closing(&self) -> bool {
+        self.slot.close_deadline().is_some()
+    }
+
     pub fn close(&self) -> Option<oneshot::Receiver<Result<(), String>>> {
+        if self.panel().is_some_and(|(_, phase)| {
+            matches!(phase, panels::Phase::Refused(_) | panels::Phase::Stale)
+        }) {
+            return None;
+        }
         let (answer, result) = oneshot::channel();
         let mut close = self.slot.close.lock().unwrap();
         if !matches!(*close, CloseState::Open) {
             return None;
         }
-        *close = CloseState::Pending(CloseIntent {
-            deadline: Instant::now() + CLOSE_TIMEOUT,
-            answer,
-        });
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        #[cfg(test)]
+        let deadline = if EXPIRE_NEXT_CLOSE.replace(false) {
+            Instant::now()
+        } else {
+            deadline
+        };
+        *close = CloseState::Pending(CloseIntent { deadline, answer });
         self.slot.revoke_panel();
         self.slot.publish(None, false, None, Vec::new());
         Some(result)
@@ -1694,8 +1717,14 @@ impl Slot {
     }
 
     fn finish_close(&self, result: Result<(), String>) {
+        let retry = result.is_err() && self.dock_panel.lock().unwrap().is_some();
         let mut close = self.close.lock().unwrap();
-        if let CloseState::Pending(intent) = std::mem::replace(&mut *close, CloseState::Finished) {
+        let next = if retry {
+            CloseState::Open
+        } else {
+            CloseState::Finished
+        };
+        if let CloseState::Pending(intent) = std::mem::replace(&mut *close, next) {
             let _ = intent.answer.send(result);
         }
     }
@@ -2787,6 +2816,11 @@ impl Actor {
             Request::PanelOpen(target, launch, slot) => {
                 self.open_panel(client.as_mut(), target, launch, slot)?;
             }
+            Request::RestorePanels(views) => {
+                for (target, slot) in views {
+                    self.open_panel(None, target, None, slot)?;
+                }
+            }
             Request::PanelControl(target, control, answer) => {
                 let outcome = client
                     .as_mut()
@@ -3049,7 +3083,12 @@ impl Actor {
                 continue;
             };
             if boot != client.endpoint().boot {
-                view.slot.finish_close(Err(CLOSE_UNKNOWN.into()));
+                let panel = view.slot.dock_panel.lock().unwrap().is_some();
+                view.slot.finish_close(if panel {
+                    Ok(())
+                } else {
+                    Err(CLOSE_UNKNOWN.into())
+                });
                 continue;
             }
             if self.views.iter().any(|other| {
@@ -7074,6 +7113,7 @@ fi
                 ("HOME", home.path().as_os_str()),
                 ("ZDOTDIR", home.path().as_os_str()),
                 ("SHELL", std::ffi::OsStr::new("/bin/sh")),
+                ("GLD104_CURRENT", std::ffi::OsStr::new("desktop")),
             ],
         ) {
             return;
@@ -7128,6 +7168,8 @@ fi
                 std::process::Command::new(&binary)
                     .arg("--state-dir")
                     .arg(state.path())
+                    .env("GLD104_CURRENT", "server")
+                    .env("GLD104_REMOVED", "server-only")
                     .spawn()
                     .unwrap(),
             )
@@ -7142,14 +7184,36 @@ fi
         until(|| {
             cx.update(|cx| matches!(connection(cx), Some(Connection::Running { .. })).then_some(()))
         });
+        root.update(cx, |root, cx| {
+            root.select_project(projects[0], cx);
+            root.reveal_tool(Tool::Terminal, cx);
+            root.poll_runs(cx);
+            root.ensure_panel_terminals(cx);
+            assert!(
+                root.active_panel_terminal().is_none(),
+                "rendering a saved visible dock must not start a shell"
+            );
+            root.hide_dock(root.docks().dock_of(Tool::Terminal), cx);
+        });
         let mut shell_targets = Vec::new();
-        for project in projects {
+        for (index, project) in projects.into_iter().enumerate() {
             let view = root.update(cx, |root, cx| {
                 root.select_project(project, cx);
-                root.reveal_tool(Tool::Terminal, cx);
-                root.new_panel_terminal(cx);
+                if index == 0 {
+                    root.show_tool(Tool::Terminal, cx);
+                } else {
+                    root.reveal_tool(Tool::Terminal, cx);
+                    root.new_panel_terminal(cx);
+                }
                 let view = root.active_panel_terminal().expect("dock shell was not routed to the server");
-                root.start_run("printf x >> starts; while [ ! -f release ]; do /bin/sleep .02; done; printf '%s\\n' \"${PWD##*/}\"; exit 37".into(), cx);
+                let path = root.desk.project(project).unwrap().path.clone();
+                root.start_invocation(project, crate::run::tabs::Invocation {
+                    cwd: path,
+                    line: "printf '%s:%s' \"$GLD104_CURRENT\" \"${GLD104_REMOVED-unset}\" > run-env; printf x >> starts; while [ ! -f release ]; do /bin/sleep .02; done; printf '%s\\n' \"${PWD##*/}\"; exit 37".into(),
+                    task: Some(crate::run::source::Identity {
+                        source: "justfile".into(), runner: crate::run::source::Runner::Just, name: "same".into(),
+                    }),
+                }, cx);
                 assert!(root.active_run().is_some(), "Run was not routed to the server");
                 view
             });
@@ -7162,7 +7226,7 @@ fi
             assert!(view.read_with(cx, |view, _| {
                 view.server_view()
                     .unwrap()
-                    .send(b"printf y >> shell-input\n")
+                    .send(b"printf y >> shell-input; printf '%s:%s' \"$GLD104_CURRENT\" \"${GLD104_REMOVED-unset}\" > shell-env\n")
             }));
             shell_targets.push(target);
         }
@@ -7172,6 +7236,19 @@ fi
                     && std::fs::read(path.join("shell-input")).ok()? == b"y")
                     .then_some(())
             });
+        }
+        for path in &paths {
+            for file in ["run-env", "shell-env"] {
+                let observed = until(|| {
+                    std::fs::read_to_string(path.join(file))
+                        .ok()
+                        .filter(|line| !line.is_empty())
+                });
+                assert_eq!(
+                    observed, "desktop:unset",
+                    "new launch inherited the server's environment: {file}"
+                );
+            }
         }
         use guild_session::server::client::PanelStatus;
         let active_runs = until(|| {
@@ -7249,10 +7326,29 @@ fi
             startup.install(cx);
             cx.new(|cx| crate::Root::from_state(Settings::default(), desk.clone(), cx))
         });
+        until(|| {
+            cx.update(|cx| matches!(connection(cx), Some(Connection::Running { .. })).then_some(()))
+        });
+        root.update(cx, |root, cx| {
+            let (saturated, _receiver) = mpsc::sync_channel(0);
+            let requests = |cx: &mut gpui::App, queue| {
+                std::mem::replace(
+                    &mut cx.global_mut::<Backend>().worker.as_mut().unwrap().requests,
+                    queue,
+                )
+            };
+            let original = requests(cx, saturated);
+            root.poll_runs(cx);
+            requests(cx, original);
+            assert!(
+                !panels::restored(cx),
+                "a full queue must not consume saved panel views"
+            );
+        });
         for (((project, text), target), run_target) in projects
             .into_iter()
             .zip(["first", "second"])
-            .zip(shell_targets)
+            .zip(shell_targets.iter().copied())
             .zip(run_targets)
         {
             until(|| {
@@ -7281,6 +7377,10 @@ fi
                         "restore must not replace a Run generation"
                     );
                     let screen = remote.snapshot().screen?;
+                    assert!(
+                        run.taken().is_none(),
+                        "a reattached Run must not measure from the new window"
+                    );
                     (run.state == crate::run::State::Finished { code: 37 }
                         && screen
                             .rows
@@ -7294,6 +7394,77 @@ fi
             assert_eq!(std::fs::read(path.join("starts")).unwrap(), starts);
             assert_eq!(std::fs::read(path.join("shell-input")).unwrap(), b"y");
         }
+        let project = projects[1];
+        let shell_view = root.update(cx, |root, cx| {
+            let entry = root.panel_terminals[&project].active().unwrap();
+            let (id, view) = (entry.id, entry.value.clone());
+            EXPIRE_NEXT_CLOSE.set(true);
+            root.close_panel_terminal(project, id, cx);
+            assert!(!EXPIRE_NEXT_CLOSE.get());
+            view
+        });
+        until(|| {
+            shell_view.read_with(cx, |view, _| {
+                view.server_view()
+                    .unwrap()
+                    .slot
+                    .close_deadline()
+                    .is_none()
+                    .then_some(())
+            })
+        });
+        cx.run_until_parked();
+        root.update(cx, |root, cx| {
+            assert_eq!(
+                root.panel_terminals[&project]
+                    .active()
+                    .map(|entry| &entry.value),
+                Some(&shell_view),
+                "unconfirmed Close must retain the exact live terminal"
+            );
+            assert!(
+                shell_view
+                    .read(cx)
+                    .server_view()
+                    .unwrap()
+                    .send(b"printf z >> after-timeout\n")
+            );
+        });
+        until(|| (std::fs::read(paths[1].join("after-timeout")).ok()? == b"z").then_some(()));
+        drop(shell_view);
+        root.update(cx, |root, cx| root.stop_every_process(cx));
+        drop(root);
+        cx.update(|cx| drop(cx.remove_global::<Backend>()));
+        guild_session::store::flush();
+        let mut workspace_desk = desk.clone();
+        let extra_workspace = workspace_desk
+            .add_workspace("Second fixture", None)
+            .unwrap();
+        assert!(workspace_desk.move_projects(desk.active_workspace(), extra_workspace, &[project]));
+        let startup = until(|| DesktopStartup::qualify(state.path()).ok());
+        let root = cx.update(|cx| {
+            startup.install(cx);
+            cx.new(|cx| crate::Root::from_state(Settings::default(), workspace_desk, cx))
+        });
+        until(|| {
+            cx.update(|cx| matches!(connection(cx), Some(Connection::Running { .. })).then_some(()))
+        });
+        root.update(cx, |root, cx| {
+            assert!(!panels::restored(cx));
+            root.delete_workspace_now(extra_workspace, cx);
+            assert!(
+                root.desk.holders(project).contains(&extra_workspace),
+                "workspace deletion must retain the project until terminal close is confirmed"
+            );
+        });
+        until(|| {
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                (root.desk.workspace(extra_workspace).is_none()
+                    && root.desk.project(project).is_none())
+                .then_some(())
+            })
+        });
         root.update(cx, |root, cx| root.stop_every_process(cx));
         drop(root);
         cx.update(|cx| drop(cx.remove_global::<Backend>()));
@@ -7308,6 +7479,22 @@ fi
             )
             .ok()
         });
+        let inventory = client.inventory().unwrap();
+        for target in [shell_targets[1], run_targets[1]] {
+            assert!(
+                !inventory
+                    .sessions
+                    .iter()
+                    .any(|entry| entry.terminal == target.terminal),
+                "closing the project before the first poll must retire its saved generations"
+            );
+        }
+        assert!(
+            inventory
+                .sessions
+                .iter()
+                .any(|entry| entry.terminal == shell_targets[0].terminal && entry.running)
+        );
         let work = client.work().unwrap();
         client
             .guarded_stop(work.boot, work.inventory_revision)
@@ -7330,7 +7517,12 @@ fi
         root.update(cx, |root, cx| {
             root.select_project(projects[0], cx);
             root.reveal_tool(Tool::Terminal, cx);
-            root.poll_runs(cx);
+            root.rerun(cx);
+            assert_eq!(
+                root.runs.get(&projects[0]).unwrap().entries().len(),
+                1,
+                "Rerun before the first poll must not duplicate a restored editor task"
+            );
             root.ensure_panel_terminals(cx);
             assert!(
                 root.active_panel_terminal().is_none(),

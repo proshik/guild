@@ -9,7 +9,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let project = self.active_project?;
-        let tabs = self.panel_terminals.get(&project)?;
+        let empty = Default::default();
+        let tabs = self.panel_terminals.get(&project).unwrap_or(&empty);
         let theme = self.theme;
         let active = tabs.active().map(|entry| entry.id);
         let ui = self.ui();
@@ -126,9 +127,9 @@ impl Root {
                                         })
                                         .into()
                                     })
-                                    .on_click(cx.listener(move |root, _, window, cx| {
+                                    .on_click(cx.listener(move |root, _, _, cx| {
                                         cx.stop_propagation();
-                                        root.close_panel_terminal(project, id, window, cx);
+                                        root.close_panel_terminal(project, id, cx);
                                     }))
                                     .child(
                                         icons::toolbar("icons/close.svg")
@@ -143,7 +144,8 @@ impl Root {
 
     pub(crate) fn render_terminal_panel(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let project = self.active_project?;
-        let tabs = self.panel_terminals.get(&project)?;
+        let empty = Default::default();
+        let tabs = self.panel_terminals.get(&project).unwrap_or(&empty);
         let theme = self.theme;
         let ui = self.ui();
         Some(

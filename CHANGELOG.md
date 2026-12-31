@@ -7,6 +7,8 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+## [nightly-2026-12-31-2845200] - 2026-12-31
+
 ### Fixed
 - In Experimental server mode, reopening Guild finds the same agent after an interrupted launch without starting it again. An unconfirmed close keeps the tab; a confirmed close no longer brings its tab back.
 

@@ -41,6 +41,19 @@ impl Root {
             return;
         }
         self.reveal_tool(tool, cx);
+        if tool == Tool::Terminal
+            && super::server::modes(cx).0
+                == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            self.restore_server_panels(cx);
+            if super::server::panels::restored(cx)
+                && self
+                    .active_project
+                    .is_some_and(|project| !self.panel_terminals.contains_key(&project))
+            {
+                self.new_panel_terminal(cx);
+            }
+        }
         // A person's gesture activates what it opens: the
         // focus goes in, so its keys and a stretch reach it. `reveal_tool`
         // alone does not — a command and a click elsewhere open a tool

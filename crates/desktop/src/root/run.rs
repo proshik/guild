@@ -7,16 +7,21 @@
 //! not lines of our own.
 //!
 //! **A run belongs to the project, not to the window.** Switching
-//! projects leaves it running, the way closing a tab leaves a session
-//! running — section 2.3 of the spec. It ends when the project is closed
-//! or the window quits, because the emulator owns the pty and its `Drop`
-//! kills and reaps.
+//! projects leaves it running. Closing a project explicitly closes its runs.
+//! Quit stops embedded runs but only detaches from server-owned runs.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use super::server::panels::{self, Control, Phase};
 use gpui::{Context, Entity, Window};
-use guild_session::{ProjectId, Tool};
+use guild_session::{
+    ProjectId, Tool,
+    server::{
+        client::{PanelKind, PanelStatus},
+        local::Mode,
+    },
+};
 
 use crate::picker::Take;
 use crate::root::picker::{Focus, Holds, Scroll};
@@ -54,8 +59,9 @@ pub(crate) struct Run {
     /// The terminal it is drawn in — nothing when it never started.
     pub view: Option<Entity<TerminalTab>>,
     restart: Option<gpui::Task<()>>,
+    pub(super) previous_server_view: Option<Entity<TerminalTab>>,
     /// When it started.
-    started: Instant,
+    started: Option<Instant>,
     /// When it ended, so the clock stops where the run did.
     ended: Option<Instant>,
     /// What has become of it.
@@ -67,9 +73,27 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    pub(super) fn restored_server(
+        line: String,
+        view: Entity<TerminalTab>,
+        previous_server_view: Option<Entity<TerminalTab>>,
+    ) -> Self {
+        Self {
+            line,
+            view: Some(view),
+            previous_server_view,
+            restart: None,
+            started: None,
+            ended: None,
+            state: run::State::Running,
+            shown: 0,
+        }
+    }
+
     /// How long it has been going, or how long it took.
-    pub fn taken(&self) -> Duration {
-        self.ended.unwrap_or_else(Instant::now) - self.started
+    pub fn taken(&self) -> Option<Duration> {
+        self.started
+            .map(|started| self.ended.unwrap_or_else(Instant::now) - started)
     }
 }
 
@@ -78,15 +102,54 @@ impl Root {
         if let Some(tabs) = self.runs.get_mut(&project) {
             tabs.select(id);
         }
+        self.save_server_panels(project, cx);
         cx.notify();
     }
 
     fn close_run_now(&mut self, project: ProjectId, id: u64, cx: &mut Context<Self>) {
-        if let Some(entry) = self.runs.get_mut(&project).and_then(|tabs| tabs.remove(id))
-            && let Some(view) = entry.value.view
-        {
-            view.update(cx, |view, cx| view.hang_up_for_quit(cx));
+        let Some(entry) = self.runs.get(&project).and_then(|tabs| tabs.get(id)) else {
+            return;
+        };
+        let current = entry.value.view.clone();
+        let views: Vec<_> = current
+            .iter()
+            .chain(entry.value.previous_server_view.iter())
+            .cloned()
+            .collect();
+        if self.wait_for_panel_close(
+            &views,
+            move |root, cx| {
+                if root
+                    .runs
+                    .get(&project)
+                    .and_then(|tabs| tabs.get(id))
+                    .is_some_and(|entry| entry.value.view == current)
+                {
+                    root.close_run_now(project, id, cx);
+                }
+            },
+            cx,
+        ) {
+            if let Some(entry) = self
+                .runs
+                .get_mut(&project)
+                .and_then(|tabs| tabs.entries_mut().iter_mut().find(|entry| entry.id == id))
+            {
+                entry.value.restart.take();
+            }
+            return;
         }
+        if let Some(entry) = self.runs.get_mut(&project).and_then(|tabs| tabs.remove(id)) {
+            for view in entry
+                .value
+                .view
+                .into_iter()
+                .chain(entry.value.previous_server_view)
+            {
+                self.release_run_view(&view, cx);
+            }
+        }
+        self.save_server_panels(project, cx);
         cx.notify();
     }
 
@@ -113,10 +176,20 @@ impl Root {
             gpui::PromptButton::new(self.ui().text(crate::i18n::Text::RunStopAndClose)),
             gpui::PromptButton::cancel(self.ui().text(crate::i18n::Text::Cancel)),
         ];
+        let confirmed = entry.value.view.clone();
         let answer = window.prompt(gpui::PromptLevel::Warning, &title, None, &answers, cx);
         cx.spawn(async move |root, cx| {
             if answer.await == Ok(0) {
-                let _ = root.update(cx, |root, cx| root.close_run_now(project, id, cx));
+                let _ = root.update(cx, |root, cx| {
+                    if root
+                        .runs
+                        .get(&project)
+                        .and_then(|tabs| tabs.get(id))
+                        .is_some_and(|entry| entry.value.view == confirmed)
+                    {
+                        root.close_run_now(project, id, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -155,6 +228,10 @@ impl Root {
         invocation: run::tabs::Invocation,
         cx: &mut Context<Self>,
     ) {
+        if super::server::modes(cx).0 == Some(Mode::ExperimentalServer) {
+            self.start_server_invocation(project, invocation, cx);
+            return;
+        }
         if let Err(error) = super::server::require_embedded(cx) {
             self.fail(error.to_string());
             cx.notify();
@@ -229,17 +306,7 @@ impl Root {
                 }
             };
 
-        // Remembered whatever happened to it: a command that would not
-        // start is exactly the one a person wants back to fix a typo in.
-        let remembered = if invocation.task.is_some() {
-            format!(
-                "cd {} && {line}",
-                run::source::shell_line(&[invocation.cwd.to_string_lossy().into_owned()])
-            )
-        } else {
-            line.clone()
-        };
-        self.remember_command(project, &remembered);
+        self.remember_invocation(project, &invocation);
 
         self.runs.entry(project).or_default().insert(
             invocation,
@@ -247,7 +314,8 @@ impl Root {
                 line,
                 view,
                 restart: None,
-                started: Instant::now(),
+                previous_server_view: None,
+                started: Some(Instant::now()),
                 ended: None,
                 state,
                 shown: 0,
@@ -256,8 +324,221 @@ impl Root {
         cx.notify();
     }
 
+    fn start_server_invocation(
+        &mut self,
+        project: ProjectId,
+        invocation: run::tabs::Invocation,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_server_panels(cx);
+        if !panels::restored(cx) {
+            self.warn("Run terminals are not ready to restore.".into());
+            cx.notify();
+            return;
+        }
+        let Some(command) = run::command(&invocation.line) else {
+            return;
+        };
+        let existing = self
+            .runs
+            .get(&project)
+            .and_then(|tabs| tabs.find(&invocation));
+        if existing.is_some_and(|entry| entry.value.restart.is_some()) {
+            return;
+        }
+        let previous = existing.and_then(|entry| {
+            let view = entry.value.view.as_ref()?;
+            let remote = view.read(cx).server_view()?;
+            let (target, phase) = remote.panel()?;
+            Some((
+                entry.id,
+                view.clone(),
+                target,
+                phase,
+                remote.panel_is_closing(),
+            ))
+        });
+        if let Some((id, view, target, phase, closing)) = &previous {
+            if *closing {
+                return;
+            }
+            if matches!(phase, Phase::Stale)
+                || matches!(super::server::connection(cx), Some(super::server::Connection::Running { boot }) if boot != target.boot)
+            {
+                self.fail(panels::STALE.into());
+                cx.notify();
+                return;
+            }
+            match phase {
+                Phase::Pending if existing.is_some_and(|entry| entry.value.started.is_none()) => {
+                    self.wait_to_rerun(project, *id, invocation, view.clone(), None, cx);
+                    return;
+                }
+                Phase::Pending => return,
+                Phase::Ready(PanelStatus::Running) if matches!(super::server::connection(cx), Some(super::server::Connection::Running { boot }) if boot == target.boot) =>
+                {
+                    let answer = view
+                        .read(cx)
+                        .server_view()
+                        .unwrap()
+                        .panel_control(Control::Stop);
+                    match answer {
+                        Ok(answer) => self.wait_to_rerun(
+                            project,
+                            *id,
+                            invocation,
+                            view.clone(),
+                            Some(answer),
+                            cx,
+                        ),
+                        Err(error) => self.fail(error),
+                    }
+                    return;
+                }
+                Phase::Ready(PanelStatus::Unverified) => {
+                    self.fail("Previous Run cleanup could not be verified.".into());
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let previous = previous.filter(|(_, _, _, phase, _)| !matches!(phase, Phase::Refused(_)));
+        let look = Look::of(&self.settings, self.theme);
+        let started = panels::open(
+            &command,
+            &invocation.cwd,
+            PanelKind::Run,
+            previous.as_ref().map(|(_, _, target, _, _)| *target),
+            look,
+            cx,
+        );
+        self.remember_invocation(project, &invocation);
+        let (view, state, previous_server_view) = match started {
+            Ok(view) => {
+                Self::hear_terminal_input(&view, cx);
+                (
+                    Some(view),
+                    run::State::Running,
+                    previous.map(|(_, view, _, _, _)| view),
+                )
+            }
+            Err(reason) => {
+                self.fail(self.ui().notice_run_failed(&invocation.line, &reason));
+                if previous.is_some() {
+                    cx.notify();
+                    return;
+                }
+                (None, run::State::Failed { reason }, None)
+            }
+        };
+        self.runs.entry(project).or_default().insert(
+            invocation.clone(),
+            Run {
+                line: invocation.line,
+                view,
+                state,
+                restart: None,
+                previous_server_view,
+                started: Some(Instant::now()),
+                ended: None,
+                shown: 0,
+            },
+        );
+        self.save_server_panels(project, cx);
+        cx.notify();
+    }
+
+    fn wait_to_rerun(
+        &mut self,
+        project: ProjectId,
+        id: u64,
+        invocation: run::tabs::Invocation,
+        view: Entity<TerminalTab>,
+        answer: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn(async move |root, cx| {
+            let attaching = answer.is_none();
+            if let Some(answer) = answer {
+                let _ = answer.await;
+            }
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let retry = loop {
+                let phase = cx.update(|cx| {
+                    view.read(cx)
+                        .server_view()
+                        .and_then(|remote| remote.panel())
+                        .map(|(_, phase)| phase)
+                });
+                match phase {
+                    Some(Phase::Ready(PanelStatus::Finished { .. } | PanelStatus::Stopped)) => {
+                        break true;
+                    }
+                    Some(Phase::Ready(PanelStatus::Running)) if attaching => break true,
+                    Some(Phase::Pending | Phase::Ready(PanelStatus::Running))
+                        if Instant::now() < deadline => {}
+                    _ => break false,
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            };
+            let _ = root.update(cx, |root, cx| {
+                if let Some(entry) = root
+                    .runs
+                    .get_mut(&project)
+                    .and_then(|tabs| tabs.entries_mut().iter_mut().find(|entry| entry.id == id))
+                    && entry.value.view.as_ref() == Some(&view)
+                {
+                    entry.value.restart.take();
+                    if retry {
+                        root.start_server_invocation(project, invocation, cx);
+                    } else {
+                        root.warn("Previous Run cleanup could not be verified.".into());
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        if let Some(entry) = self
+            .runs
+            .get_mut(&project)
+            .and_then(|tabs| tabs.entries_mut().iter_mut().find(|entry| entry.id == id))
+        {
+            entry.value.restart = Some(task);
+        }
+    }
+
+    fn remember_invocation(&mut self, project: ProjectId, invocation: &run::tabs::Invocation) {
+        let line = if invocation.task.is_some() {
+            format!(
+                "cd {} && {}",
+                run::source::shell_line(&[invocation.cwd.to_string_lossy().into_owned()]),
+                invocation.line
+            )
+        } else {
+            invocation.line.clone()
+        };
+        self.remember_command(project, &line);
+    }
+
+    fn release_run_view(&self, view: &Entity<TerminalTab>, cx: &mut Context<Self>) {
+        if !self.close_remote_terminal(view, cx) {
+            view.update(cx, |view, cx| view.hang_up_for_quit(cx));
+        }
+    }
+
     /// Run the last command of the project in front, if it has one.
     pub(crate) fn rerun(&mut self, cx: &mut Context<Self>) {
+        if super::server::modes(cx).0 == Some(Mode::ExperimentalServer) {
+            self.restore_server_panels(cx);
+            if !panels::restored(cx) {
+                self.warn("Run terminals are not ready to restore.".into());
+                cx.notify();
+                return;
+            }
+        }
         let Some(project) = self.active_project else {
             return;
         };
@@ -338,6 +619,25 @@ impl Root {
         else {
             return;
         };
+        if let Some(remote) = view.read(cx).server_view() {
+            match remote.panel_control(Control::Stop) {
+                Ok(answer) => cx
+                    .spawn(async move |root, cx| {
+                        if let Ok(Err(reason)) = answer.await {
+                            let _ = root.update(cx, |root, cx| {
+                                root.warn(reason);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach(),
+                Err(reason) => {
+                    self.warn(reason);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         view.update(cx, |terminal, cx| {
             terminal.stop(cx);
             terminal.hang_up_for_quit(cx);
@@ -376,7 +676,11 @@ impl Root {
     /// closing: the two are different instants, and only one of them
     /// carries a number.
     pub(crate) fn poll_runs(&mut self, cx: &mut Context<Self>) {
+        self.restore_server_panels(cx);
+        self.poll_panel_launches(cx);
+        let mut changed_views = std::collections::BTreeSet::new();
         let mut moved = false;
+        let mut failed = Vec::new();
         let mut clock_changed = false;
         let shown_project = self
             .active_project
@@ -388,6 +692,51 @@ impl Root {
         }) {
             if run.state.is_over() {
                 continue;
+            }
+            if let Some((_, phase)) = run
+                .view
+                .as_ref()
+                .and_then(|view| view.read(cx).server_view())
+                .and_then(|remote| remote.panel())
+            {
+                let state = match phase {
+                    Phase::Pending => None,
+                    Phase::Stale => {
+                        run.previous_server_view.take();
+                        Some(run::State::Failed {
+                            reason: panels::STALE.into(),
+                        })
+                    }
+                    Phase::Ready(status) => {
+                        if run.previous_server_view.take().is_some() {
+                            changed_views.insert(project);
+                        }
+                        match status {
+                            PanelStatus::Running => None,
+                            PanelStatus::Finished { code } => Some(run::State::Finished { code }),
+                            PanelStatus::Stopped => Some(run::State::Stopped),
+                            PanelStatus::Unverified => Some(run::State::Failed {
+                                reason: "Run cleanup could not be verified.".into(),
+                            }),
+                        }
+                    }
+                    Phase::Refused(reason) => {
+                        failed.push((run.line.clone(), reason.clone()));
+                        run.view = run.previous_server_view.take();
+                        changed_views.insert(project);
+                        moved = true;
+                        if run.view.is_some() {
+                            continue;
+                        }
+                        Some(run::State::Failed { reason })
+                    }
+                };
+                if let Some(state) = state {
+                    run.state = state;
+                    run.ended = Some(Instant::now());
+                    moved = true;
+                    continue;
+                }
             }
             if let Some(view) = &run.view
                 && let Some(result) = view.read(cx).job_completion()
@@ -405,11 +754,18 @@ impl Root {
             // The clock, and only when the second it shows has changed:
             // a silent `cargo build` writes nothing for a minute, and
             // the elapsed time still has to count.
-            let seconds = run.taken().as_secs();
-            if seconds != run.shown {
+            if let Some(seconds) = run.taken().map(|taken| taken.as_secs())
+                && seconds != run.shown
+            {
                 run.shown = seconds;
                 clock_changed |= shown_project == Some(project);
             }
+        }
+        for project in changed_views {
+            self.save_server_panels(project, cx);
+        }
+        for (line, reason) in failed {
+            self.fail(self.ui().notice_run_failed(&line, &reason));
         }
         if moved {
             cx.notify();
@@ -625,10 +981,16 @@ impl Root {
     pub(crate) fn forget_run(&mut self, project: ProjectId, cx: &mut Context<Self>) {
         if let Some(tabs) = self.runs.remove(&project) {
             for entry in tabs.entries() {
-                if let Some(view) = &entry.value.view {
-                    view.update(cx, |view, cx| view.hang_up_for_quit(cx));
+                for view in entry
+                    .value
+                    .view
+                    .iter()
+                    .chain(entry.value.previous_server_view.iter())
+                {
+                    self.release_run_view(view, cx);
                 }
             }
+            self.save_server_panels(project, cx);
         }
     }
 }

@@ -243,6 +243,14 @@ fn the_state_line_says_the_code() {
             .contains("101"),
         "the code survives translation"
     );
+    assert_eq!(
+        english.run_state(&run::State::Finished { code: 37 }, ""),
+        "exit 37"
+    );
+    assert_eq!(
+        russian.run_state(&run::State::Finished { code: 37 }, ""),
+        "код 37"
+    );
     assert!(english.run_state(&run::State::Running, "3s").contains("3s"));
     assert_ne!(
         english.run_state(&run::State::Stopped, "3s"),

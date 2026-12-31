@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub enum Runner {
     Just,
     Make,
@@ -39,7 +39,7 @@ impl Runner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct Identity {
     pub source: PathBuf,
     pub runner: Runner,

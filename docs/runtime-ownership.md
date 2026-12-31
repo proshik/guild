@@ -259,9 +259,25 @@ invocation captures its source identity, quoted command and cwd. Distinct
 invocations retain independent TerminalTab owners; rerunning the same invocation
 joins its previous process tree before replacing that entry. Rerun, Stop, Clear
 and terminal menus address the selected/captured entry. Hiding a panel or switching
-projects does not dispose it. A live close asks Stop and close or Cancel; project
-disposal and quit stop and reap every retained Run terminal. No Run is restarted
-from project state.
+projects does not dispose it. A live close asks Stop and close or Cancel. In
+Standalone, project disposal and quit stop and reap every retained Run terminal.
+
+In Experimental server mode, the same actions address the exact server boot and
+PTY generation. A visible dock restored without a shell stays empty until an
+explicit Terminal gesture. Project disposal closes its terminals and retains
+its references until closure is confirmed; quitting Desktop detaches. Desktop
+stores the invocation and exact view identities without a queue for replaying
+launches or input. Reattach reads the retained screen and the supervisor's
+completion. Desktop does not estimate elapsed time from reattachment. Stop
+requests cleanup of one Run without discarding its screen. Rerun waits for
+verified cleanup, then requests one replacement with a fresh terminal
+generation. A lost launch reply resolves by exact-generation inspection,
+not by starting again. Neither dock shell nor Run uses the Terminal Jobs ledger.
+
+Fresh panel launches use the Desktop launch environment, not a stale server
+inheritance. The request carries bounded UTF-8 entries without `GUILD_*` caller
+variables; the owner applies the scoped proxy policy. Receipts keep a digest of
+the request intent, not its environment.
 
 Discovery reads bounded source snapshots off-thread through the registered
 grammars, without running a build system. Incomplete walks and unresolved import

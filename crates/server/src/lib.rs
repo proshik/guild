@@ -888,6 +888,7 @@ impl Owner<'_> {
                 Capability::TerminalDeltaPartsV1,
                 Capability::TerminalPastePartsV1,
                 Capability::TerminalProxyV1,
+                Capability::TerminalPanelV1,
             ];
             if self.hook_socket.is_some() {
                 capabilities.extend([Capability::AgentRuntimeV1, Capability::AgentLaunchPolicyV1]);
@@ -963,6 +964,10 @@ impl Owner<'_> {
                             "desktop.activation",
                             "desktop.epoch",
                             "terminal.open",
+                            "terminal.panel.open",
+                            "terminal.panel.status",
+                            "terminal.panel.stop",
+                            "terminal.panel.clear",
                             "terminal.close",
                             "terminal.resize",
                             "terminal.input",
@@ -991,6 +996,8 @@ impl Owner<'_> {
                             .contains(&Capability::TerminalPastePartsV1);
                         peer.terminal_proxy =
                             welcome.capabilities.contains(&Capability::TerminalProxyV1);
+                        peer.terminal_panel =
+                            welcome.capabilities.contains(&Capability::TerminalPanelV1);
                         peer.agent_runtime =
                             welcome.capabilities.contains(&Capability::AgentRuntimeV1);
                         peer.agent_launch_policy = welcome
@@ -1075,6 +1082,11 @@ impl Owner<'_> {
             "agent.submit" | "agent.delivery" if peer.agent_runtime => {
                 return self.live(peer, id, params, method == "agent.delivery", expires);
             }
+            "terminal.panel.open" | "terminal.panel.stop" | "terminal.panel.clear"
+                if peer.terminal_panel =>
+            {
+                return Decision::Reply(self.panel_mutation(peer, id, params, method), false);
+            }
             "terminal.resize" => return Decision::Reply(self.resize(peer, id, params), false),
             "terminal.close" => {
                 return Decision::Reply(self.close_terminal(peer, id, params), false);
@@ -1120,6 +1132,10 @@ impl Owner<'_> {
             })(),
             "ide.bridge" => self.poll_ide_adapter(peer, params),
             "ide.status" | "ide.poll" | "ide.answer" => self.desktop_ide(peer, method, params),
+            "terminal.panel.status" if peer.terminal_panel => (|| {
+                let target = self.panel_target(peer, &params)?;
+                Ok(json!(self.terminals.panel_status(target)?))
+            })(),
             "terminal.attach" => return screen(id, self.subscribe(peer, params)),
             "terminal.next" => return screen(id, self.next(peer, params)),
             "terminal.delta" => return screen(id, self.delta(peer, params)),
@@ -2009,6 +2025,73 @@ impl Owner<'_> {
         Ok(
             json!({"epoch":epoch, "retry_ms":RECEIPT_RETRY.as_millis(), "admission_ms": admission.as_millis()}),
         )
+    }
+
+    fn panel_target(&self, peer: &Peer, params: &Value) -> Result<TerminalId, Failure> {
+        self.qualified(peer, parse(params["attachment"].clone())?)?;
+        if parse::<Uuid>(params["boot"].clone())? != self.endpoint.boot {
+            return Err((rpc::NOT_QUALIFIED, "server boot changed"));
+        }
+        parse(params["terminal"].clone())
+    }
+
+    fn panel_mutation(
+        &mut self,
+        peer: &Peer,
+        id: rpc::RequestId,
+        mut params: Value,
+        method: &str,
+    ) -> Reply {
+        use guild_session::server::client::PanelLaunch;
+        let request = (|| {
+            let target = self.panel_target(peer, &params)?;
+            let attachment = parse(params["attachment"].take())?;
+            let writer = self.qualified(peer, attachment)?.writer;
+            let operation = parse(params["operation"].take())?;
+            let fields = params.as_object_mut().expect("qualified panel parameters");
+            fields.remove("attachment");
+            fields.remove("operation");
+            let intent =
+                serde_json::to_vec(&(method, &params)).expect("serializable panel request");
+            Ok((
+                writer,
+                operation,
+                target,
+                guild_session::server::receipts::intent_digest(&intent),
+            ))
+        })();
+        let (writer, operation, target, intent) = match request {
+            Ok(request) => request,
+            Err(error) => return answer(id, Err(error)),
+        };
+        let pool = if method == "terminal.panel.open" {
+            Pool::Ordinary
+        } else {
+            Pool::Control
+        };
+        self.mutate(id, writer, operation, &intent, pool, |owner| match method {
+            "terminal.panel.open" => {
+                let launch: PanelLaunch = parse(params)?;
+                if launch.command.proxy.is_some() && !peer.terminal_proxy {
+                    return Err((
+                        rpc::ADMISSION_REFUSED,
+                        "terminal proxy policy was not negotiated",
+                    ));
+                }
+                owner
+                    .terminals
+                    .open_panel(launch, &owner.endpoint.machine_label)?;
+                Ok(json!({"terminal":target}))
+            }
+            "terminal.panel.stop" => {
+                owner.terminals.stop_panel(target)?;
+                Ok(json!({}))
+            }
+            _ => {
+                owner.terminals.clear_panel(target)?;
+                Ok(json!({}))
+            }
+        })
     }
 
     fn close_terminal(&mut self, peer: &Peer, id: rpc::RequestId, params: Value) -> Reply {

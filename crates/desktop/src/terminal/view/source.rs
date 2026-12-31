@@ -266,8 +266,12 @@ impl Source {
         self.embedded()?.sync_deadline()
     }
     pub fn clear(&mut self) {
-        if let Some(terminal) = self.embedded_mut() {
-            terminal.clear();
+        match self {
+            Self::Embedded(terminal) => terminal.clear(),
+            Self::Server(remote, _) if remote.panel().is_some() => {
+                let _ = remote.panel_control(crate::root::server::panels::Control::Clear);
+            }
+            Self::Server(..) => {}
         }
     }
     pub fn clear_selection(&mut self) {

@@ -447,11 +447,50 @@ impl Root {
             self.fail(self.ui().text(crate::i18n::Text::ScratchFailure).into());
             return;
         }
+        let holders = self.desk.holders(project);
+        let released = holders.len() <= 1;
+        if released
+            && super::server::modes(cx).0
+                == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            self.restore_server_panels(cx);
+            if !super::server::panels::restored(cx) && self.saved_panel_targets(project, cx) {
+                self.warn(
+                    "The session server is not ready to close this project's terminals.".into(),
+                );
+                cx.notify();
+                return;
+            }
+            let views = self.dock_runtime_views_of(project);
+            let captured = views.clone();
+            if self.wait_for_panel_close(
+                &views,
+                move |root, cx| {
+                    if !root.desk.holders(project).contains(&workspace) {
+                        return;
+                    }
+                    if root
+                        .dock_runtime_views_of(project)
+                        .iter()
+                        .any(|view| !captured.contains(view))
+                    {
+                        root.warn(
+                            "The project terminals changed. Close the project again to confirm."
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    root.close_project_seat(workspace, project, forget, cx);
+                },
+                cx,
+            ) {
+                return;
+            }
+        }
         self.restored_moved_seats.remove(&seat);
         self.saved_strips.get_mut().remove(&seat);
         self.prepared_seats.remove(&seat);
-        let holders = self.desk.holders(project);
-        let released = holders.len() <= 1;
         let path = self
             .desk
             .project(project)

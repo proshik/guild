@@ -37,6 +37,11 @@ impl Root {
                 .unwrap_or(0);
             self.panel_terminal_scroll.scroll_to_item(selected + 1);
         }
+        if super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer)
+        {
+            return;
+        }
         if let Some(project) = self.active_project
             && !self.panel_terminals.contains_key(&project)
         {
@@ -47,10 +52,20 @@ impl Root {
     }
 
     pub(crate) fn new_panel_terminal(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = super::server::require_embedded(cx) {
+        let server_mode = super::server::modes(cx).0
+            == Some(guild_session::server::local::Mode::ExperimentalServer);
+        if !server_mode && let Err(error) = super::server::require_embedded(cx) {
             self.fail(error.to_string());
             cx.notify();
             return;
+        }
+        if server_mode {
+            self.restore_server_panels(cx);
+            if !super::server::panels::restored(cx) {
+                self.warn("The session server is not ready to restore terminals.".into());
+                cx.notify();
+                return;
+            }
         }
         let Some(project) = self.active_project else {
             return;
@@ -66,6 +81,15 @@ impl Root {
         let look = Look::of(&self.settings, self.theme);
         let mut command = crate::terminal::shell::panel_command();
         crate::terminal::shell::align_theme(&mut command, self.theme.kind);
+        if server_mode {
+            use guild_session::server::client::PanelKind;
+            match super::server::panels::open(&command, &path, PanelKind::Shell, None, look, cx) {
+                Ok(view) => self.add_panel_terminal(project, view, cx),
+                Err(error) => self.fail(error),
+            }
+            cx.notify();
+            return;
+        }
         if let Err(error) =
             crate::network::apply_pty(&mut command, guild_session::network::Scope::Terminal)
         {
@@ -101,6 +125,7 @@ impl Root {
         self.panel_terminal_scroll
             .scroll_to_item(tabs.entries().len());
         self.activate_dock(self.docks().dock_of(Tool::Terminal));
+        self.save_server_panels(project, cx);
     }
 
     pub(crate) fn new_panel_terminal_by_hand(
@@ -132,6 +157,7 @@ impl Root {
             }
         }
         self.activate_dock(self.docks().dock_of(Tool::Terminal));
+        self.save_server_panels(project, cx);
         cx.notify();
     }
 
@@ -139,9 +165,23 @@ impl Root {
         &mut self,
         project: ProjectId,
         id: u64,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(view) = self
+            .panel_terminals
+            .get(&project)
+            .and_then(|tabs| tabs.entries().iter().find(|entry| entry.id == id))
+            .map(|entry| entry.value.clone())
+        else {
+            return;
+        };
+        if self.wait_for_panel_close(
+            &[view],
+            move |root, cx| root.close_panel_terminal(project, id, cx),
+            cx,
+        ) {
+            return;
+        }
         if let Some(entry) = self
             .panel_terminals
             .get_mut(&project)
@@ -153,7 +193,37 @@ impl Root {
         if self.active_project == Some(project) {
             self.activate_dock(self.docks().dock_of(Tool::Terminal));
         }
+        self.save_server_panels(project, cx);
         cx.notify();
+    }
+
+    pub(super) fn poll_panel_launches(&mut self, cx: &mut Context<Self>) {
+        if !super::server::panels::restored(cx) {
+            return;
+        }
+        let mut refused = Vec::new();
+        for (project, tabs) in &mut self.panel_terminals {
+            let failed: Vec<_> = tabs
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    let (_, phase) = entry.value.read(cx).server_view()?.panel()?;
+                    match phase {
+                        super::server::panels::Phase::Refused(reason) => Some((entry.id, reason)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            for (id, reason) in failed {
+                tabs.remove(id);
+                refused.push((*project, reason));
+            }
+        }
+        for (project, reason) in refused {
+            self.save_server_panels(project, cx);
+            self.fail(reason);
+            cx.notify();
+        }
     }
 
     pub(crate) fn forget_panel_terminals(&mut self, project: ProjectId, cx: &mut Context<Self>) {
@@ -163,6 +233,7 @@ impl Root {
                     entry.value.update(cx, |terminal, _| terminal.let_go());
                 }
             }
+            self.save_server_panels(project, cx);
         }
     }
 }

@@ -31,6 +31,309 @@ fn common_api_generation_refusal_names_the_machine() {
     });
 }
 
+#[test]
+fn dock_run_retains_detached_exit_and_loss_of_rerun_reply_does_not_launch_twice() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let boot = panel_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let project_a = state.path().join("project-a");
+        let project_b = state.path().join("project-b");
+        std::fs::create_dir(&project_a).unwrap();
+        std::fs::create_dir(&project_b).unwrap();
+        let make_run = |cwd: &std::path::Path| {
+            let terminal = json!({"session": Uuid::new_v4(), "generation": Uuid::new_v4()});
+            json!({
+                "attachment": attached["attachment"], "boot": boot,
+                "terminal": terminal, "operation": operation(&attached), "kind": "run",
+                "command": {"name":"same", "session": terminal["session"], "program":"/bin/sh",
+                    "args":["-c", "printf '%s:%s\\n' \"${PWD##*/}\" \"$GLD_FIXTURE\" >> starts; while [ ! -e release ]; do /bin/sleep .02; done; printf 'last-line\\n'; exit 37"],
+                    "cwd":cwd, "geometry":[80,24]}, "env":{"GLD_FIXTURE":"own-env"}
+            })
+        };
+        let a = make_run(&project_a);
+        let b = make_run(&project_b);
+        for launch in [&a, &b] {
+            assert_eq!(
+                result(call(&mut desktop, 3, "terminal.panel.open", launch.clone()))["terminal"],
+                launch["terminal"]
+            );
+        }
+        wait_for_file(&project_a.join("starts"));
+        wait_for_file(&project_b.join("starts"));
+        result(call(&mut desktop, 4, "desktop.detach", json!({})));
+        drop(desktop);
+        let mut cli = connect(socket);
+        common_hello(&mut cli);
+        let agents = result(call(
+            &mut cli,
+            2,
+            "command.runtime",
+            json!({"origin":{"boot":boot}, "command":{"command":"agent_list"}}),
+        ));
+        assert_eq!(
+            agents["agents"],
+            json!([]),
+            "private Run PTYs are not agent sessions"
+        );
+        std::fs::write(project_a.join("release"), []).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let inventory = result(call(&mut cli, 3, "session.list", json!({})));
+            if inventory["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["terminal"] == a["terminal"] && entry["running"] == false)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Run did not finish while detached"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut desktop = connect(socket);
+        assert_eq!(panel_hello(&mut desktop), boot);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let make_target = |launch: &Value| json!({"attachment": attached["attachment"], "boot":boot, "terminal":launch["terminal"]});
+        let a_target = make_target(&a);
+        let b_target = make_target(&b);
+        let mut premature = make_run(&project_b);
+        premature["attachment"] = attached["attachment"].clone();
+        premature["operation"] = operation(&attached);
+        premature["terminal"]["session"] = b["terminal"]["session"].clone();
+        premature["command"]["session"] = b["terminal"]["session"].clone();
+        premature["previous"] = b["terminal"].clone();
+        assert!(
+            call(&mut desktop, 5, "terminal.panel.open", premature)
+                .get("error")
+                .is_some()
+        );
+        let mut stop = b_target.clone();
+        stop["operation"] = operation(&attached);
+        result(call(&mut desktop, 6, "terminal.panel.stop", stop));
+        wait_for_panel_state(&mut desktop, &b_target, json!({"state":"stopped"}));
+        wait_for_panel_state(
+            &mut desktop,
+            &a_target,
+            json!({"state":"finished","code":37}),
+        );
+        wait_for_screen(&mut desktop, &a_target, "last-line");
+        assert_eq!(
+            std::fs::read_to_string(project_a.join("starts")).unwrap(),
+            "project-a:own-env\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project_b.join("starts")).unwrap(),
+            "project-b:own-env\n"
+        );
+
+        let mut rerun = a;
+        rerun["attachment"] = attached["attachment"].clone();
+        rerun["operation"] = operation(&attached);
+        rerun["previous"] = rerun["terminal"].clone();
+        rerun["terminal"]["generation"] = json!(Uuid::new_v4());
+        write_frame(
+            desktop.get_mut(),
+            &serde_json::to_vec(
+                &json!({"jsonrpc":"2.0","id":11,"method":"terminal.panel.open","params":rerun}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(project_a.join("starts"))
+            .unwrap()
+            .lines()
+            .count()
+            < 2
+        {
+            assert!(std::time::Instant::now() < until, "rerun did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(desktop);
+        let mut desktop = connect(socket);
+        assert_eq!(panel_hello(&mut desktop), boot);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        rerun["attachment"] = attached["attachment"].clone();
+        let target =
+            json!({"attachment":attached["attachment"], "boot":boot, "terminal":rerun["terminal"]});
+        wait_for_panel_state(&mut desktop, &target, json!({"state":"finished","code":37}));
+        assert_eq!(
+            result(call(&mut desktop, 12, "terminal.panel.open", rerun.clone()))["terminal"],
+            rerun["terminal"]
+        );
+        wait_for_screen(&mut desktop, &target, "last-line");
+        assert_eq!(
+            std::fs::read_to_string(project_a.join("starts")).unwrap(),
+            "project-a:own-env\nproject-a:own-env\n"
+        );
+    });
+}
+
+#[test]
+fn dock_run_accepts_a_long_shell_line_and_bounds_oversize_launches() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let boot = panel_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let launch = |len: usize| {
+            let terminal = json!({"session": Uuid::new_v4(), "generation": Uuid::new_v4()});
+            json!({"attachment":attached["attachment"], "boot":boot, "terminal":terminal,
+                "operation":operation(&attached), "kind":"run", "command":{
+                    "name":"Run", "session":terminal["session"], "program":"/bin/sh",
+                    "args":["-l", "-c", format!("printf 'long-run\\n'\n#{}", "x".repeat(len))],
+                    "cwd":state.path(), "geometry":[80,24]}, "env":{}})
+        };
+        let long = launch(8193);
+        result(call(&mut desktop, 3, "terminal.panel.open", long.clone()));
+        wait_for_screen(&mut desktop, &long, "long-run");
+        let refused = call(&mut desktop, 4, "terminal.panel.open", launch(128 * 1024));
+        assert_eq!(
+            refused["error"]["message"],
+            "Run command exceeds the server limit of 65536 bytes"
+        );
+    });
+}
+
+#[test]
+fn dock_close_of_a_live_run_retires_its_supervised_generation() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let boot = panel_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let terminal = json!({"session": Uuid::new_v4(), "generation": Uuid::new_v4()});
+        let script = state.path().join("same");
+        std::fs::write(
+            &script,
+            "trap 'exit 99' HUP INT TERM\nprintf 'live-run\\n'\nwhile :; do /bin/sleep .1; done\n",
+        )
+        .unwrap();
+        let launch = json!({"attachment":attached["attachment"], "boot":boot, "terminal":terminal,
+            "operation":operation(&attached), "kind":"run", "command":{
+                "name":"Run", "session":terminal["session"], "program":"/bin/sh",
+                "args":["-l", "-c", "/bin/sh ./same"], "cwd":state.path(), "geometry":[80,24]}, "env":{}});
+        result(call(&mut desktop, 3, "terminal.panel.open", launch.clone()));
+        wait_for_screen(&mut desktop, &launch, "live-run");
+        result(call(
+            &mut desktop,
+            4,
+            "terminal.close",
+            json!({"attachment":attached["attachment"], "terminal":terminal, "operation":operation(&attached)}),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let inventory = result(call(&mut desktop, 5, "session.list", json!({})));
+            let Some(entry) = inventory["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["terminal"] == terminal)
+            else {
+                break;
+            };
+            assert_ne!(
+                entry["cleanup_unverified"], true,
+                "live Run cleanup became unverified"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live Run generation did not retire"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+#[test]
+fn dock_shell_launch_refuses_a_missing_directory_and_close_is_exact() {
+    with_server(|state, socket, _| {
+        let writer = state.writer().unwrap();
+        let mut desktop = connect(socket);
+        let boot = panel_hello(&mut desktop);
+        let attached = desktop_attachment(&mut desktop, writer.generation());
+        let shell = |cwd: &std::path::Path| {
+            let terminal = json!({"session":Uuid::new_v4(), "generation":Uuid::new_v4()});
+            json!({"attachment":attached["attachment"], "boot":boot, "terminal":terminal,
+                "operation":operation(&attached), "kind":"shell", "command":{"name":"Shell",
+                    "session":terminal["session"], "program":"/bin/sh", "args":["-c",
+                    "test -z \"$GUILD_SESSION$GUILD_SERVER_ROUTE$GUILD_SOCKET\" && printf 'no-caller\\n'; exec /bin/cat"],
+                    "cwd":cwd, "geometry":[80,24]}})
+        };
+        let missing = shell(&state.path().join("missing"));
+        assert!(
+            call(&mut desktop, 3, "terminal.panel.open", missing)
+                .get("error")
+                .is_some()
+        );
+        let a = shell(state.path());
+        let b = shell(state.path());
+        for launch in [&a, &b] {
+            result(call(&mut desktop, 3, "terminal.panel.open", launch.clone()));
+        }
+        let a_close = json!({"attachment":attached["attachment"], "terminal":a["terminal"], "operation":operation(&attached)});
+        result(call(&mut desktop, 4, "terminal.close", a_close));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let inventory = result(call(&mut desktop, 4, "session.list", json!({})));
+            if !inventory["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["terminal"] == a["terminal"])
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the selected shell was not reaped"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let b_target = json!({"attachment":attached["attachment"], "terminal":b["terminal"]});
+        wait_for_screen(&mut desktop, &b_target, "no-caller");
+        let mut input = b_target.clone();
+        input["operation"] = operation(&attached);
+        input["bytes"] = json!("c3RpbGwtYWxpdmUK");
+        assert_eq!(
+            result(call(&mut desktop, 5, "terminal.input", input))["accepted"],
+            true
+        );
+        wait_for_screen(&mut desktop, &b_target, "still-alive");
+    });
+}
+
+fn panel_hello(desktop: &mut BufReader<UnixStream>) -> Value {
+    result(call(
+        desktop,
+        1,
+        "hello",
+        json!({"generations":[1], "build":"fixture", "capabilities":["terminal.panel.v1"]}),
+    ))["endpoint"]["boot"]
+        .clone()
+}
+
+fn wait_for_panel_state(desktop: &mut BufReader<UnixStream>, target: &Value, expected: Value) {
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = result(call(desktop, 6, "terminal.panel.status", target.clone()));
+        if status == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "expected {expected}; got {status}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn common_hello(client: &mut BufReader<UnixStream>) -> Value {
     result(call(
         client,

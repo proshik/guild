@@ -1,7 +1,7 @@
 //! Runtime invocation identity is independent of selection and terminal lifetime.
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Invocation {
     pub cwd: PathBuf,
     pub line: String,

@@ -12,7 +12,7 @@ use guild_session::{
     server::{
         client::{
             AgentInput, AgentReconnect, AgentSnapshot, AgentStatus, Command, Display, ManagedAgent,
-            TerminalId,
+            PanelKind, PanelLaunch, PanelStatus, TerminalId,
         },
         rpc,
     },
@@ -133,6 +133,26 @@ pub(crate) fn valid_display(display: &Display) -> bool {
 }
 
 pub(crate) fn validate(command: &Command) -> Result<(), Failure> {
+    validate_command(command, false)
+}
+
+fn validate_command(command: &Command, panel_run: bool) -> Result<(), Failure> {
+    const RUN_LINE_BYTES: usize = 64 * 1024;
+    let run_line = if panel_run {
+        match command.args.as_slice() {
+            [flag, _] if flag == "-c" => Some(1),
+            [login, flag, _] if login == "-l" && flag == "-c" => Some(2),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if run_line.is_some_and(|index| command.args[index].len() > RUN_LINE_BYTES) {
+        return Err((
+            -32602,
+            "Run command exceeds the server limit of 65536 bytes",
+        ));
+    }
     if command.name.is_empty()
         || command.name.len() > 128
         || command.name.chars().any(char::is_control)
@@ -147,7 +167,8 @@ pub(crate) fn validate(command: &Command) -> Result<(), Failure> {
         || command
             .args
             .iter()
-            .any(|arg| arg.len() > 8192 || arg.contains('\0'))
+            .enumerate()
+            .any(|(index, arg)| (Some(index) != run_line && arg.len() > 8192) || arg.contains('\0'))
         || !valid_geometry(command.geometry)
         || !valid_display(&command.display)
     {
@@ -176,6 +197,7 @@ pub(crate) struct Terminal {
     pub name: String,
     pub agent: Option<Agent>,
     job_cleanup: Option<CleanupReceipt>,
+    panel: Option<Panel>,
     pub exited: bool,
     agent_exit: Option<portable_pty::ExitStatus>,
     released_quiescent: bool,
@@ -229,7 +251,51 @@ struct Closing {
     unverified: bool,
 }
 
+enum Panel {
+    Shell,
+    Run {
+        cleanup: CleanupReceipt,
+        stopping: bool,
+    },
+}
+
 impl Terminal {
+    pub(super) fn is_panel(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    fn run_cleanup(&self) -> Option<&CleanupReceipt> {
+        match &self.panel {
+            Some(Panel::Run { cleanup, .. }) => Some(cleanup),
+            _ => None,
+        }
+    }
+
+    fn panel_status(&mut self) -> Result<PanelStatus, Failure> {
+        match self.panel.as_ref() {
+            Some(Panel::Shell) => Ok(match self.emulator.exit_status() {
+                Some(status) => PanelStatus::Finished {
+                    code: status.exit_code(),
+                },
+                None => PanelStatus::Running,
+            }),
+            Some(Panel::Run { cleanup, stopping }) => Ok(match self.emulator.job_completion() {
+                Some(Ok(status)) if cleanup.settled() == Some(true) => {
+                    if *stopping {
+                        PanelStatus::Stopped
+                    } else {
+                        PanelStatus::Finished {
+                            code: status.exit_code(),
+                        }
+                    }
+                }
+                Some(Err(_)) => PanelStatus::Unverified,
+                _ => PanelStatus::Running,
+            }),
+            None => Err((rpc::TERMINAL_NOT_FOUND, "panel terminal is not available")),
+        }
+    }
+
     pub(crate) fn known_binding(&self) -> bool {
         self.agent.as_ref().is_some_and(|agent| {
             agent.bound
@@ -532,6 +598,7 @@ impl Terminal {
                 Some(TerminalEvent::SchemeChanged { foreground, light }) => {
                     self.emulator.send_scheme_change(foreground, light);
                 }
+                Some(TerminalEvent::Exited) if self.run_cleanup().is_some() => {}
                 Some(TerminalEvent::Exited) => {
                     if let Some(grant) = &self.managed_write {
                         grant.revoke();
@@ -793,9 +860,12 @@ impl Terminals {
     }
 
     fn work_state(&self, t: &Terminal) -> WorkState {
-        if t.cleanup_unverified() {
+        if t.cleanup_unverified()
+            || t.run_cleanup()
+                .is_some_and(|receipt| receipt.settled() == Some(false))
+        {
             WorkState::Unverified
-        } else if t.is_closing() {
+        } else if t.is_closing() || matches!(t.panel, Some(Panel::Run { stopping: true, .. })) {
             WorkState::Closing
         } else if let Some(agent) = &t.agent {
             match self.board.reported(t.id.session) {
@@ -1349,6 +1419,7 @@ impl Terminals {
             worktree: Some(command.cwd),
             agent,
             job_cleanup: None,
+            panel: None,
             exited: false,
             agent_exit: None,
             released_quiescent: false,
@@ -1456,6 +1527,182 @@ impl Terminals {
         Ok(())
     }
 
+    pub(super) fn open_panel(
+        &mut self,
+        launch: PanelLaunch,
+        hostname: &str,
+    ) -> Result<(), Failure> {
+        let PanelLaunch {
+            terminal,
+            command,
+            kind,
+            env,
+            previous,
+            ..
+        } = launch;
+        validate_command(&command, kind == PanelKind::Run)?;
+        if command.session != Some(terminal.session)
+            || terminal.generation.is_nil()
+            || command.path.is_some()
+            || env.len() > 256
+            || env
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum::<usize>()
+                > 64 * 1024
+            || env.iter().any(|(key, value)| {
+                key.is_empty()
+                    || key.len() > 128
+                    || key.starts_with("GUILD_")
+                    || key.contains(['=', '\0'])
+                    || value.len() > 8192
+                    || value.contains('\0')
+            })
+            || previous.is_some_and(|old| {
+                kind != PanelKind::Run || old.session != terminal.session || old == terminal
+            })
+        {
+            return Err((-32602, "invalid dock terminal launch"));
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.id.session == terminal.session && Some(entry.id) != previous)
+        {
+            return Err((rpc::ADMISSION_REFUSED, "dock terminal identity is in use"));
+        }
+        if let Some(old) = previous {
+            let old = self.get(old)?;
+            if !matches!(old.panel, Some(Panel::Run { .. }))
+                || old.worktree.as_ref() != Some(&command.cwd)
+                || !matches!(
+                    old.panel_status()?,
+                    PanelStatus::Finished { .. } | PanelStatus::Stopped
+                )
+            {
+                return Err((
+                    rpc::ADMISSION_REFUSED,
+                    "previous run cleanup is not confirmed",
+                ));
+            }
+        }
+        self.check_live_capacity(previous)?;
+        if !command.cwd.is_dir() {
+            return Err((rpc::ADMISSION_REFUSED, "terminal directory is unavailable"));
+        }
+        let mut builder = CommandBuilder::new(&command.program);
+        builder.args(&command.args);
+        builder.env_clear();
+        for (key, value) in env {
+            builder.env(key, value);
+        }
+        for (key, value) in launch_network(&command, None)? {
+            if let Some(value) = value {
+                builder.env(key, value);
+            } else {
+                builder.env_remove(key);
+            }
+        }
+        let material = if kind == PanelKind::Shell {
+            guild_terminal::terminal::shell_integration::prepare(&mut builder).map_err(|_| {
+                (
+                    rpc::ADMISSION_REFUSED,
+                    "terminal shell integration could not start",
+                )
+            })?
+        } else {
+            None
+        };
+        let cleanup = CleanupReceipt::default();
+        self.failed_starts.push(cleanup.clone());
+        let size = GridSize::new(command.geometry[0].into(), command.geometry[1].into());
+        let options = Launch {
+            hostname: hostname.to_owned(),
+            cleanup: Some(cleanup.clone()),
+            ..Default::default()
+        };
+        let (emulator, panel) = match kind {
+            PanelKind::Shell => (
+                Emulator::spawn_server(builder, &command.cwd, size, options),
+                Panel::Shell,
+            ),
+            PanelKind::Run => (
+                Emulator::spawn_with(builder, &command.cwd, size, options, true),
+                Panel::Run {
+                    cleanup,
+                    stopping: false,
+                },
+            ),
+        };
+        let mut emulator =
+            emulator.map_err(|_| (rpc::ADMISSION_REFUSED, "terminal could not start"))?;
+        self.failed_starts.pop();
+        emulator.hold_shell_material(material);
+        if let Some(old) = previous {
+            self.entries.retain(|entry| entry.id != old);
+        }
+        self.entries.push(Terminal {
+            id: terminal,
+            emulator,
+            name: command.name,
+            display: command.display,
+            launch: None,
+            record: None,
+            worktree: Some(command.cwd),
+            agent: None,
+            job_cleanup: None,
+            panel: Some(panel),
+            exited: false,
+            agent_exit: None,
+            released_quiescent: false,
+            view: None,
+            managed_write: None,
+            waiting: Vec::new(),
+            closing: None,
+        });
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub(super) fn panel_status(&mut self, id: TerminalId) -> Result<PanelStatus, Failure> {
+        let terminal = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id && entry.is_panel())
+            .ok_or((rpc::TERMINAL_NOT_FOUND, "panel terminal is not available"))?;
+        if terminal.is_closing() {
+            return Ok(if terminal.cleanup_unverified() {
+                PanelStatus::Unverified
+            } else {
+                PanelStatus::Running
+            });
+        }
+        terminal.panel_status()
+    }
+
+    pub(super) fn stop_panel(&mut self, id: TerminalId) -> Result<(), Failure> {
+        let entry = self.get(id)?;
+        let status = entry.panel_status()?;
+        let Some(Panel::Run { stopping, .. }) = &mut entry.panel else {
+            return Err((rpc::ADMISSION_REFUSED, "not a Run terminal"));
+        };
+        if status == PanelStatus::Running && !*stopping {
+            *stopping = true;
+            entry.emulator.kill();
+            self.revision += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_panel(&mut self, id: TerminalId) -> Result<(), Failure> {
+        let entry = self.get(id)?;
+        if entry.panel.is_none() {
+            return Err((rpc::TERMINAL_NOT_FOUND, "panel terminal is not available"));
+        }
+        entry.emulator.clear();
+        Ok(())
+    }
+
     pub(crate) fn open_job(
         &mut self,
         spec: &guild_session::terminal_job::LaunchSpec,
@@ -1508,6 +1755,7 @@ impl Terminals {
             emulator,
             agent: None,
             job_cleanup: Some(cleanup),
+            panel: None,
             exited: false,
             agent_exit: None,
             released_quiescent: false,
@@ -1886,7 +2134,13 @@ impl Terminals {
         entry.view = None;
         entry.closing = Some(Closing {
             deadline: Instant::now() + CLEANUP_TIMEOUT,
-            receipt: entry.emulator.let_go_verified(),
+            receipt: if entry.run_cleanup().is_some() {
+                // The supervisor needs the PTY to stay open until it verifies cleanup.
+                entry.emulator.kill();
+                None
+            } else {
+                entry.emulator.let_go_verified()
+            },
             unverified: false,
         });
         self.revision += 1;
@@ -1925,8 +2179,12 @@ impl Terminals {
         let mut i = 0;
         while i < self.entries.len() {
             let terminal = &mut self.entries[i];
+            let run_cleanup = terminal
+                .run_cleanup()
+                .map(|receipt| receipt.settled().ok_or(TryRecvError::Empty));
             if let Some(closing) = &mut terminal.closing {
-                let result = closing.receipt.as_ref().map(Receiver::try_recv);
+                let result =
+                    run_cleanup.or_else(|| closing.receipt.as_ref().map(Receiver::try_recv));
                 match result {
                     Some(Ok(true)) => {
                         let terminal = &self.entries[i];
@@ -1965,6 +2223,16 @@ impl Terminals {
                 continue;
             }
             if terminal.drain_events() {
+                self.revision += 1;
+            }
+            if !terminal.exited
+                && run_cleanup == Some(Ok(true))
+                && terminal
+                    .emulator
+                    .job_completion()
+                    .is_some_and(|result| result.is_ok())
+            {
+                terminal.exited = true;
                 self.revision += 1;
             }
             if terminal.exited
@@ -2052,7 +2320,11 @@ impl Terminals {
             .iter_mut()
             .filter_map(|terminal| {
                 terminal.view = None;
-                if let Some(cleanup) = terminal.job_cleanup.take() {
+                if let Some(cleanup) = terminal
+                    .job_cleanup
+                    .take()
+                    .or_else(|| terminal.run_cleanup().cloned())
+                {
                     terminal.emulator.hang_up_for_quit();
                     jobs.push(cleanup);
                     return None;

@@ -1,12 +1,12 @@
-{{- /* The download, the source beside it, and what Guild runs on. */ -}}
+{{- $releases := "https://github.com/proshik/guild/releases" -}}
+{{- $tag := site.Params.nightlyTag -}}
+{{- $archive := printf "Guild-%s-macos-arm64.zip" $tag -}}
 <div class="g-actions">
-  <a class="g-btn g-btn--primary" href="https://github.com/proshik/guild/releases">
+  <a class="g-btn g-btn--primary" href="{{ $releases }}/download/{{ $tag }}/{{ $archive }}">
     {{- partial "utils/icon.html" (dict "name" "download" "attributes" "height=18 aria-hidden=true") -}}
     <span>{{ T "download" }}</span>
   </a>
-  <a class="g-btn g-btn--chip" href="https://github.com/proshik/guild">
-    {{- partial "utils/icon.html" (dict "name" "github" "attributes" "height=18 aria-hidden=true") -}}
-    <span>{{ T "source" }}</span>
-  </a>
+  <a class="g-btn g-btn--chip" href="{{ $releases }}/tag/{{ $tag }}">{{ T "releaseNotes" }}</a>
+  <a class="g-btn g-btn--chip" href="{{ $releases }}">{{ T "allReleases" }}</a>
 </div>
-<p class="g-note">{{ T "platformNote" }}</p>
+<p class="g-note">{{ $tag }} · {{ T "platformNote" }}</p>

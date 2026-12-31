@@ -224,7 +224,7 @@ Press the new keys, and they are in force at once.
 Follow macOS or pick a theme, and tint it with a colour of your own.
 {{< /landing/entry >}}
 {{< landing/entry name="Your plans’ limits" where="Title bar" >}}
-How much of your Claude Code or Codex plan is left.
+See available Claude and Codex subscription limits together, no matter which tab is open.
 {{< /landing/entry >}}
 {{< landing/entry name="Open In" where="Title bar" >}}
 The project in your editor, terminal or Finder.
@@ -236,7 +236,7 @@ A new nightly shows up as Update, with what it brings.
 {{< /landing/catalog >}}
 
 {{< landing/bento id="local" title="Local, and yours"
-  lead="A window on your Mac around the agent CLIs you already use. Nothing in it needs a server."
+  lead="A window on your Mac around the agent CLIs you already use. No external server required."
 >}}
 {{< landing/tile size="lead" title="The agents’ own CLIs" shot="tile-start"
   alt="A worktree’s start screen in Guild: Claude Code, OpenCode, Codex and a terminal to start"
@@ -279,7 +279,7 @@ another agent there with a task, wait for it and read its answer. One that was i
 cannot start another. [The window](https://github.com/proshik/guild/blob/main/docs/guide.md#the-window)
 {{< /landing/qa >}}
 {{< landing/qa q="Does it need an account or a server?" >}}
-No. Sessions, tabs and settings are local files in `~/.config/guild`.
+Guild needs no Guild account or external server. Sessions, tabs and settings are local files in `~/.config/guild`. The optional experimental session server also runs on your Mac.
 [Running it](https://github.com/proshik/guild/blob/main/docs/guide.md#running-it)
 {{< /landing/qa >}}
 {{< landing/qa q="Does Guild change my agent’s settings?" >}}
@@ -293,8 +293,7 @@ Guild writes to a repository through twenty-one named git commands and nothing e
 [Decisions](https://github.com/proshik/guild/blob/main/docs/decisions.md)
 {{< /landing/qa >}}
 {{< landing/qa q="How does it update?" >}}
-Start with the preview, Guild 0.1.0. Guild is also released as nightlies: when one is ready,
-Update appears in the title bar, with what it brings. [Changelog](https://github.com/proshik/guild/blob/main/CHANGELOG.md)
+In **Settings ▸ Updates**, choose **Remote ▸ Nightly** for signed GitHub releases. Guild shows download progress and verifies the build before offering to install it. Use **Local** only for a build you prepared from source. [Changelog](https://github.com/proshik/guild/blob/main/CHANGELOG.md)
 {{< /landing/qa >}}
 {{< landing/qa q="Is Guild open source?" >}}
 Yes: Guild is licensed under [MIT](https://github.com/proshik/guild/blob/main/LICENSE-MIT) or
@@ -309,10 +308,11 @@ macOS 13 or later, on Apple silicon.
 {{< landing/close title="Download Guild" shot="close"
   alt="The Commit panel with a message ready, beside the Git log"
 >}}
-1. Download **Guild 0.1.0, the preview**, from
-   [its release](https://github.com/proshik/guild/releases/tag/v0.1.0) and move it to Applications.
+The ZIP above is a Nightly prerelease. Use **All releases** to choose another version.
+
+1. Download and unzip the archive, then move `Guild.app` to Applications.
 2. Choose **Open…** in the empty window (or **File ▸ Open…**) and pick a repository.
-3. Choose an agent on the start screen that appears, or with the agent button beside the tabs.
+3. Choose an installed agent on the start screen or from **+** beside the tabs.
 
 Guild is not notarized yet, so macOS refuses it the first time. On macOS 15 and later, open it once, then choose Open Anyway in System Settings ▸ Privacy & Security. On macOS 13 and 14, Control-click it in Applications and choose Open.
 {{< /landing/close >}}

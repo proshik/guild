@@ -1,8 +1,9 @@
 # Слова страницы, которые живут в шаблонах; содержание — content/_index.ru.md.
 learnMore: Подробнее
 download: Скачать для macOS
-source: Исходники
-platformNote: Для Apple silicon, macOS 13 и новее.
+releaseNotes: Что нового
+allReleases: Все версии
+platformNote: Apple silicon, macOS 13 и новее
 colFeature: Функция
 colWhat: Что делает
 colWhere: Где

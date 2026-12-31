@@ -1,8 +1,9 @@
 # The page's own words that live in its templates; the content is content/_index.md.
 learnMore: Learn more
 download: Download for macOS
-source: Source
-platformNote: For Apple silicon, macOS 13 or later.
+releaseNotes: What’s new
+allReleases: All releases
+platformNote: Apple silicon, macOS 13 or later
 colFeature: Feature
 colWhat: What it does
 colWhere: Where

@@ -72,7 +72,7 @@ languages:
         - name: Changelog
           url: "https://github.com/proshik/guild/blob/main/CHANGELOG.md"
           weight: 2
-        - name: Download
+        - name: Releases
           url: "https://github.com/proshik/guild/releases"
           weight: 3
         - name: Language
@@ -106,7 +106,7 @@ languages:
         - name: Изменения
           url: "https://github.com/proshik/guild/blob/main/CHANGELOG.md"
           weight: 2
-        - name: Скачать
+        - name: Релизы
           url: "https://github.com/proshik/guild/releases"
           weight: 3
         - name: Язык
@@ -132,6 +132,7 @@ languages:
         отвечает на командную строку, которой пользуются и ваши агенты.
 
 params:
+  nightlyTag: nightly-2026-12-31-e3e5f84
   externalLinkDecoration: false
 
   navbar:

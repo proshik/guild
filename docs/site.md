@@ -43,6 +43,10 @@ release's `hugo_<version>_checksums.txt`.
   the window's places as Guild's Russian interface does
   (`crates/desktop/src/i18n/russian.rs`); `site/static/og-ru.png` is its
   preview.
+- `params.nightlyTag` in `site/hugo.yaml` sets the featured Nightly in both
+  languages. After the release is public, update the tag and confirm its
+  `Guild-<tag>-macos-arm64.zip` is present on GitHub. The download and release
+  notes links are generated from that tag.
 - The faces and the icon are not copied: module mounts in `site/hugo.yaml`
   serve Inter and JetBrains Mono from `crates/desktop/assets/fonts` and
   `assets/icon.svg` as the logo and favicon.

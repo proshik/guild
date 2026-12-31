@@ -1018,16 +1018,13 @@ labels! {
     UsageSession,
     UsageWeek,
     UsageNothingToRead,
-    /// *All providers* — the card's fold, M12.12.
-    UsageAllProviders,
-    /// *not installed* — no `codex` on the login shell's `PATH`.
-    UsageNotInstalled,
-    /// *couldn't read* — a provider asked and gave no windows.
+    UsageUnavailable,
+    UsageFiveHours,
+    UsageLastKnown,
+    UsageNoRecent,
+    UsageStale,
     UsageCouldNotRead,
-    /// *rate limited* — the server answered 429 and is waited out.
     UsageRateLimited,
-    /// *not signed in* — no Claude Code credentials in the Keychain.
-    UsageNotSignedIn,
     UsageRefresh,
     UsageAsking,
     PiUsageCurrentSession,
@@ -2853,7 +2850,7 @@ impl Ui {
         }
     }
 
-    /// A window by its length, as *All providers* lists it: *5h*, *7d*,
+    /// A window by its compact length: *5h*, *7d*,
     /// *7d · Fable*, a span as itself — M12.12.
     pub fn usage_window_short(self, name: &crate::usage::WindowName) -> String {
         use crate::usage::WindowName;

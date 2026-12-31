@@ -123,25 +123,6 @@ fn a_reset_is_said_in_its_two_largest_units() {
 
 use guild_desktop::agents::Agent;
 
-/// The chip follows the agent in front; a file or a shell in front
-/// keeps the last agent's figure; Claude Code before any — decision 47.
-#[test]
-fn the_front_agent_is_the_active_one_or_the_last() {
-    assert_eq!(
-        usage::front(Some(Agent::Codex), Agent::ClaudeCode),
-        Agent::Codex
-    );
-    assert_eq!(
-        usage::front(None, Agent::Codex),
-        Agent::Codex,
-        "a file tab after Codex"
-    );
-    assert_eq!(
-        usage::front(Some(Agent::OpenCode), Agent::Codex),
-        Agent::OpenCode
-    );
-}
-
 /// Each kind wears its harness's mark.
 #[test]
 fn an_agent_wears_its_harness_mark() {
@@ -151,7 +132,7 @@ fn an_agent_wears_its_harness_mark() {
     assert_eq!(Agent::OpenCode.mark(), DefaultTab::OpenCode);
 }
 
-/// *All providers* names a window by its length, `5h` and `7d`,
+/// The compact window length, `5h` and `7d`,
 /// in the window's language.
 #[test]
 fn a_window_has_a_short_name_by_its_length() {

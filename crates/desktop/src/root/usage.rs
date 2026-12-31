@@ -28,6 +28,8 @@ use crate::agents::Agent;
 use crate::usage::{self, Window, codex};
 
 mod pi;
+#[cfg(feature = "native-preview")]
+pub(crate) mod preview;
 
 /// Where Claude Code's limits are asked.
 const ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -160,14 +162,30 @@ impl Provider {
             .is_some_and(|failed| self.fetched_at.is_none_or(|fetched| failed > fetched))
     }
 
-    /// Whether the figures shown are old: [`OUTDATED`], or a window whose
-    /// reset `now` has passed — its share is not what it says any more.
-    pub(crate) fn outdated(&self, now: time::OffsetDateTime) -> bool {
-        self.fetched_ago().is_some_and(|ago| ago >= OUTDATED)
-            || self
-                .windows
-                .iter()
-                .any(|window| window.resets_at.is_some_and(|at| at <= now))
+    pub(crate) fn current(&self, window: &Window, now: time::OffsetDateTime) -> bool {
+        self.fetched_ago().is_some_and(|age| age < OUTDATED)
+            && window.resets_at.is_none_or(|reset| reset > now)
+    }
+
+    pub(crate) fn limiting_window(&self, now: time::OffsetDateTime) -> Option<&Window> {
+        self.windows
+            .iter()
+            .filter(|window| self.current(window, now))
+            .min_by_key(|window| (window.left, window.name != usage::WindowName::Session))
+    }
+
+    fn crossed_expiry(
+        &self,
+        (since, wall_since): (Instant, time::OffsetDateTime),
+        (now, wall_now): (Instant, time::OffsetDateTime),
+    ) -> bool {
+        self.fetched_at
+            .is_some_and(|at| since < at + OUTDATED && at + OUTDATED <= now)
+            || self.windows.iter().any(|window| {
+                window
+                    .resets_at
+                    .is_some_and(|reset| (reset > wall_since) != (reset > wall_now))
+            })
     }
 
     /// Whether a session's figures are young enough to stand in for the
@@ -184,11 +202,6 @@ impl Provider {
     /// The last failure, while it is the last word.
     pub(crate) fn failure(&self) -> Option<&Failure> {
         self.failure.as_ref().filter(|_| self.failed())
-    }
-
-    /// Whether it has ever answered — with windows or with none.
-    pub(crate) fn answered(&self) -> bool {
-        self.fetched_at.is_some()
     }
 
     /// Whether a 429's pause is not out yet.
@@ -318,24 +331,27 @@ pub(crate) struct Usage {
     claude: Provider,
     codex: Provider,
     pi: pi::PiUsage,
+    last_display_tick: Option<(Instant, time::OffsetDateTime)>,
+    #[cfg(feature = "native-preview")]
+    preview_refresh: Option<bool>,
     /// Claude's token, held between requests.
     token: Option<String>,
 }
 
 impl Usage {
-    /// A kind of agent's limits; `None` for OpenCode, which has none.
-    pub(crate) fn of(&self, agent: Agent) -> Option<&Provider> {
-        match agent {
-            Agent::ClaudeCode => Some(&self.claude),
-            Agent::Codex => Some(&self.codex),
-            Agent::OpenCode | Agent::Pi => None,
-        }
+    pub(crate) fn subscriptions(&self) -> [(Agent, &Provider); 2] {
+        [
+            (Agent::Codex, &self.codex),
+            (Agent::ClaudeCode, &self.claude),
+        ]
     }
 
-    /// The provider the Refresh row speaks of: the one in front, or
-    /// Claude's when that is OpenCode.
-    pub(crate) fn shown(&self, agent: Agent) -> &Provider {
-        self.of(agent).unwrap_or(&self.claude)
+    fn display_expired(&mut self, now: (Instant, time::OffsetDateTime)) -> bool {
+        self.last_display_tick.replace(now).is_some_and(|since| {
+            self.subscriptions()
+                .iter()
+                .any(|(_, provider)| provider.crossed_expiry(since, now))
+        })
     }
 
     /// Take Claude's answer in, and the token with it.
@@ -365,7 +381,7 @@ impl Root {
         self.put_fields_away();
         self.showing_usage = opening;
         self.poll_pi_usage(cx);
-        if opening && self.usage_front() != Agent::Pi {
+        if opening && !self.pi_usage_focused() {
             if self.usage.claude.due_on_opening() {
                 self.ask_claude();
             }
@@ -376,16 +392,11 @@ impl Root {
         cx.notify();
     }
 
-    /// The agent whose limits the chip shows — decision 47 — and the one
-    /// remembered for when a file or a shell is in front.
-    pub(crate) fn usage_front(&self) -> Agent {
-        let active = self
-            .active_tab
-            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
-            .and_then(|tab| self.tab_agent(tab));
-        let front = usage::front(active, self.usage_last.get());
-        self.usage_last.set(front);
-        front
+    pub(crate) fn pi_usage_focused(&self) -> bool {
+        self.active_body()
+            .and_then(crate::Body::session)
+            .and_then(|session| self.desk.session(session))
+            .is_some_and(|record| record.runs.harness() == Some(guild_session::HarnessKind::Pi))
     }
 
     /// On the watch loop's clock: take what the sessions carried and the
@@ -394,7 +405,17 @@ impl Root {
     /// activation observer's, never a paint's (docs/traps.md).
     pub(crate) fn poll_usage(&mut self, cx: &mut Context<Self>) {
         self.poll_pi_usage(cx);
+        if self
+            .usage
+            .display_expired((Instant::now(), time::OffsetDateTime::now_utc()))
+        {
+            cx.notify();
+        }
         if !self.integrations.external() {
+            #[cfg(feature = "native-preview")]
+            if self.usage.preview_refresh.is_some() {
+                self.settle_usage(cx);
+            }
             return;
         }
         #[cfg(test)]
@@ -403,10 +424,6 @@ impl Root {
             cx.notify();
         }
         self.settle_usage(cx);
-        // The last agent in front, recorded here too: the chip and the card
-        // record it only while they are drawn, and a tab switched before any
-        // figures came would otherwise be missed — decision 47.
-        self.usage_front();
         if self.usage.claude.due(self.window_focused) {
             self.ask_claude();
         }
@@ -420,14 +437,18 @@ impl Root {
     /// inside a 429's pause: it is the person's own click, rare beside the
     /// clock, and a person who presses it wants to know now. A 429 it
     /// earns only lengthens the pause.
-    pub(crate) fn ask_usage(&mut self, cx: &mut Context<Self>) {
-        if self.usage_front() == Agent::Pi {
-            self.usage.pi.refresh();
-            self.poll_pi_usage(cx);
+    pub(crate) fn ask_usage(&mut self) {
+        #[cfg(feature = "native-preview")]
+        if self.usage.ask_preview() {
             return;
         }
         self.ask_claude();
         self.ask_codex();
+    }
+
+    pub(crate) fn refresh_pi_usage(&mut self, cx: &mut Context<Self>) {
+        self.usage.pi.refresh();
+        self.poll_pi_usage(cx);
     }
 
     fn pi_usage_target(&self, cx: &gpui::App) -> Option<pi::Target> {
@@ -525,8 +546,7 @@ impl Root {
         }
         // GLD-078: `codex app-server` is not run for a Codex never run
         // here — it is what creates `~/.codex` and its databases. The card
-        // shows the agent in front, and a Codex tab in front has a home by
-        // then: the next tick asks.
+        // can still show Claude. Once Codex has a home the next tick asks.
         if !guild_session::harness::known(&guild_session::harness::CodexHarness::home()) {
             return;
         }
@@ -877,7 +897,7 @@ mod tests {
         let now = time::OffsetDateTime::now_utc();
         let mut provider = Provider::default();
         provider.heard(vec![session_window(60)], Instant::now(), "claude");
-        assert!(!provider.outdated(now));
+        assert!(provider.limiting_window(now).is_some());
 
         let mut old = Provider::default();
         old.heard(
@@ -885,7 +905,7 @@ mod tests {
             Instant::now() - OUTDATED,
             "claude",
         );
-        assert!(old.outdated(now));
+        assert!(old.limiting_window(now).is_none());
 
         let mut reset = Provider::default();
         reset.heard(
@@ -896,7 +916,39 @@ mod tests {
             Instant::now(),
             "claude",
         );
-        assert!(reset.outdated(now));
+        assert!(reset.limiting_window(now).is_none());
+    }
+
+    #[test]
+    fn display_redraws_once_when_a_reading_expires() {
+        let clock = Instant::now();
+        let wall = time::OffsetDateTime::now_utc();
+        let mut usage = Usage::default();
+        usage.codex.heard(
+            vec![Window {
+                resets_at: Some(wall + time::Duration::SECOND),
+                ..session_window(0)
+            }],
+            clock,
+            "fixture",
+        );
+        assert_eq!(usage.codex.limiting_window(wall).unwrap().left, 0);
+        assert!(!usage.display_expired((clock, wall)));
+        let reset = (
+            clock + Duration::from_secs(1),
+            wall + time::Duration::SECOND,
+        );
+        assert!(usage.display_expired(reset));
+        assert!(!usage.display_expired(reset));
+        assert!(usage.codex.limiting_window(reset.1).is_none());
+        usage.codex = Provider::default();
+
+        usage
+            .claude
+            .heard(vec![session_window(60)], clock, "fixture");
+        let age_limit = (clock + OUTDATED, reset.1);
+        assert!(usage.display_expired(age_limit));
+        assert!(!usage.display_expired(age_limit));
     }
 
     /// A rollout line's time becomes an instant as long ago as it was

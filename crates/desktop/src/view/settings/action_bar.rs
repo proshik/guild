@@ -204,7 +204,7 @@ impl Root {
                 Entry::Choice(Choice {
                     label: Label::Text(label(item)),
                     mark: match item {
-                        Item::Usage => Mark::Harness(self.usage_front().mark()),
+                        Item::Usage => Mark::Icon("ui/activity-ring.svg"),
                         Item::OpenIn => Mark::Icon("ui/title-open-in.svg"),
                         Item::TerminalJobs => Mark::Icon("ui/workspace-terminal.svg"),
                         Item::SessionServer => Mark::Icon("ui/workspace-monitor.svg"),
@@ -239,24 +239,11 @@ impl Root {
             .text_size(theme::size::META)
             .text_color(rgb(theme.text.tertiary));
         match item {
-            Item::Usage => {
-                let front = self.usage_front();
-                let reading = self
-                    .usage
-                    .of(front)
-                    .and_then(|provider| crate::usage::lowest(provider.windows()));
-                sample
-                    .px(theme::space::CHIP_PADDING)
-                    .gap(theme::space::STATUS_BUTTON_GAP)
-                    .child(crate::view::kind::harness_mark(
-                        front.mark(),
-                        theme,
-                        theme::size::META,
-                        crate::view::kind::Shade::Full,
-                    ))
-                    .child(reading.map_or_else(|| "-".to_owned(), |left| format!("{left}%")))
-                    .into_any_element()
-            }
+            Item::Usage => sample
+                .px(theme::space::CHIP_PADDING)
+                .gap(theme::space::USAGE_CHIP_GAP)
+                .children(self.usage_chip_readings())
+                .into_any_element(),
             Item::OpenIn | Item::TerminalJobs | Item::SessionServer => sample
                 .size(theme::space::STATUS_BUTTON)
                 .justify_center()

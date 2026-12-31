@@ -816,9 +816,9 @@ pub mod space {
     pub const USAGE_METRIC_ROW: Rems = from_px(22.0);
     /// The usage card's width — the language servers' list's. Section 5.
     pub const USAGE_CARD: Rems = from_px(360.0);
-    /// The column *All providers* says a reset in — `3d 11h` at `meta`
-    /// fits. Section 5, M12.12.
-    pub const USAGE_RESET_COLUMN: Rems = from_px(56.0);
+    pub const USAGE_PROVIDER_MARK: Rems = from_px(18.0);
+    pub const USAGE_CHIP_MARK: Rems = from_px(14.0);
+    pub const USAGE_CHIP_GAP: Rems = from_px(5.0);
     /// How wide the card over the Update pill is — a width, not a limit,
     /// since a line wraps only against a width it has. Section 5, M5.16.
     pub const NOTES_CARD: Rems = from_px(360.0);

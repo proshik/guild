@@ -75,6 +75,40 @@ pub fn tooltip_root(
     Ok(root)
 }
 
+pub fn usage_root(
+    fixture: &std::path::Path,
+    scenario: &str,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> anyhow::Result<gpui::Entity<crate::Root>> {
+    use crate::root::usage::preview::Scenario;
+    let scenario = match scenario {
+        "week" => Scenario::Week,
+        "both" => Scenario::Both,
+        "stale" => Scenario::Stale,
+        "empty" => Scenario::Empty,
+        _ => anyhow::bail!("Unknown subscription fixture"),
+    };
+    let root = tooltip_root(fixture, window, cx)?;
+    root.update(cx, |root, cx| {
+        root.usage.preview(scenario);
+        cx.notify();
+    });
+    let weak = root.downgrade();
+    window
+        .spawn(cx, async move |cx| {
+            while let Ok(Ok(())) =
+                cx.update(|_, cx| weak.update(cx, |root, cx| root.poll_usage(cx)))
+            {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+            }
+        })
+        .detach();
+    Ok(root)
+}
+
 pub mod runtime_diff;
 pub mod runtime_idle;
 pub mod runtime_worktrees;

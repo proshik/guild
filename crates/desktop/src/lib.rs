@@ -516,13 +516,6 @@ pub struct Root {
     /// the card that hangs under it.
     showing_usage: bool,
     usage_at: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
-    /// The agent whose limits the chip showed last — what a file or a
-    /// shell in front keeps showing, decision 47. A cell because the
-    /// chip is drawn from `&self`, as `usage_at` is.
-    usage_last: std::cell::Cell<agents::Agent>,
-    /// Whether the card's *All providers* is open; open until folded,
-    /// and not saved.
-    usage_all_open: bool,
     /// Where the Open In button was drawn, for the menu under it; the
     /// installed applications and their icons, loaded before the first render.
     /// Opening gestures revalidate the selected bundle and refresh this cache
@@ -1479,8 +1472,6 @@ impl Root {
             forge: Default::default(),
             showing_usage: false,
             usage_at: Default::default(),
-            usage_last: std::cell::Cell::new(agents::Agent::ClaudeCode),
-            usage_all_open: true,
             open_in_at: Default::default(),
             open_in_apps: None,
             #[cfg(test)]

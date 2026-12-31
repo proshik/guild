@@ -173,7 +173,12 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
     // The padded card itself owns the full drag target, including its edge.
     let source = cx.debug_bounds("action-bar-row-terminal_jobs").unwrap();
     let edge = gpui::point(source.left() + px(3.), source.top() + px(3.));
-    let target = cx.debug_bounds("action-bar-row-usage").unwrap().center();
+    let usage = cx.debug_bounds("action-bar-row-usage").unwrap();
+    let viewport = cx.debug_bounds("action-bar-order-scroll").unwrap();
+    let left = usage.left().max(viewport.left());
+    let right = usage.right().min(viewport.right());
+    assert!(left < right, "the drop target must be visible");
+    let target = gpui::point((left + right) / 2., usage.center().y);
     cx.simulate_mouse_down(edge, gpui::MouseButton::Left, Default::default());
     cx.simulate_mouse_move(target, gpui::MouseButton::Left, Default::default());
     settle(cx);
@@ -262,34 +267,25 @@ fn real_drag_cancel_keyboard_reset_and_titlebar(cx: &mut TestAppContext) {
         keystroke: gpui::Keystroke::parse("enter").unwrap(),
     });
     settle(cx);
-    // Choices reuse the real action marks, including the last cached Usage harness.
     root.read_with(cx, |root, _| {
         use crate::view::menu::{Entry, Mark};
-        for front in [
-            crate::agents::Agent::ClaudeCode,
-            crate::agents::Agent::Codex,
-            crate::agents::Agent::OpenCode,
-        ] {
-            root.usage_last.set(front);
-            let choices = root.action_bar_choices();
-            let marks = choices
-                .iter()
-                .map(|entry| match entry {
-                    Entry::Choice(choice) => choice.mark.clone(),
-                    _ => panic!("Add contains choices only"),
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                marks,
-                [
-                    Mark::Harness(front.mark()),
-                    Mark::Icon("ui/title-open-in.svg"),
-                    Mark::Icon("ui/workspace-terminal.svg"),
-                    Mark::Icon("ui/workspace-monitor.svg"),
-                ],
-                "Add identifies each real action"
-            );
-        }
+        let marks = root
+            .action_bar_choices()
+            .iter()
+            .map(|entry| match entry {
+                Entry::Choice(choice) => choice.mark.clone(),
+                _ => panic!("Add contains choices only"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            marks,
+            [
+                Mark::Icon("ui/activity-ring.svg"),
+                Mark::Icon("ui/title-open-in.svg"),
+                Mark::Icon("ui/workspace-terminal.svg"),
+                Mark::Icon("ui/workspace-monitor.svg"),
+            ]
+        );
     });
     let add_jobs = cx.debug_bounds("menu-item-2").unwrap().center();
     cx.simulate_click(add_jobs, Default::default());

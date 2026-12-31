@@ -87,11 +87,84 @@ fn real_chip_hover_toggle_and_outside_click(cx: &mut TestAppContext) {
     let root = root.unwrap();
     cx.simulate_resize(gpui::size(px(700.), px(700.)));
     let outside = gpui::point(px(50.), px(550.));
+    let now = time::OffsetDateTime::now_utc();
+    let window = |name, left, offset| Window {
+        name,
+        left,
+        resets_at: Some(now + time::Duration::hours(offset)),
+    };
+    cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            r.usage.codex.take(
+                Ok(vec![window(usage::WindowName::Week, 43, 142)]),
+                "fixture",
+            );
+            r.usage.claude.take(Err(Failure::NoCredentials), "fixture");
+            r.showing_usage = true;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("usage-chip-Codex-43%").is_some(),
+        "a Codex reading must be visible without a Codex tab"
+    );
+    assert!(cx.debug_bounds("usage-provider-Codex").is_some());
+    assert!(cx.debug_bounds("usage-provider-Claude Code").is_none());
+    cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            r.usage.claude.heard(
+                vec![
+                    window(usage::WindowName::Week, 82, 80),
+                    window(usage::WindowName::Session, 68, 2),
+                    window(usage::WindowName::WeekOf("Fixture".into()), 2, -1),
+                ],
+                Instant::now(),
+                "fixture",
+            );
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let codex = cx.debug_bounds("usage-chip-Codex-43%").unwrap();
+    let claude = cx.debug_bounds("usage-chip-Claude Code-68% 5h").unwrap();
+    assert!(codex.left() < claude.left());
+    let codex = cx.debug_bounds("usage-provider-Codex").unwrap();
+    let claude = cx.debug_bounds("usage-provider-Claude Code").unwrap();
+    assert!(codex.top() < claude.top());
+    assert!(cx.debug_bounds("usage-last-known-2").is_some());
+    assert!(cx.debug_bounds("usage-provider-status").is_some());
+    cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            r.usage.codex.heard(
+                vec![window(usage::WindowName::Week, 43, 142)],
+                Instant::now(),
+                "fixture",
+            );
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("usage-provider-status").is_none(),
+        "matching freshness belongs in the footer, not on both subscriptions"
+    );
+    cx.update(|_, cx| {
+        root.update(cx, |r, cx| {
+            r.usage.claude.fetched_at = Some(Instant::now() - OUTDATED);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("usage-chip-Codex-43%").is_some());
+    assert!(cx.debug_bounds("usage-chip-Claude Code-stale").is_some());
+    assert!(cx.debug_bounds("usage-chip-Claude Code-68% 5h").is_none());
     for missing in [false, true] {
         cx.update(|_, cx| {
             root.update(cx, |r, cx| {
                 r.showing_usage = false;
                 r.usage.claude = Provider::default();
+                r.usage.codex = Provider::default();
                 r.usage.codex.take(Err(Failure::NotInstalled), "fixture");
                 if missing {
                     r.usage.claude.take(Err(Failure::NoCredentials), "fixture");
@@ -141,8 +214,8 @@ fn real_chip_hover_toggle_and_outside_click(cx: &mut TestAppContext) {
             cx.debug_bounds("guild-control-tooltip").is_none(),
             "no tooltip over the open usage card"
         );
-        let fold = cx.debug_bounds("usage-all").unwrap();
-        cx.simulate_click(fold.center(), Default::default());
+        let refresh = cx.debug_bounds("usage-refresh").unwrap();
+        cx.simulate_click(refresh.center(), Default::default());
         cx.run_until_parked();
         assert!(
             cx.update(|_, cx| root.read(cx).showing_usage),

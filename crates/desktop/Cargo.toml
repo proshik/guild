@@ -183,6 +183,10 @@ name = "harness-failure-preview"
 required-features = ["native-preview"]
 
 [[example]]
+name = "subscription-limits-preview"
+required-features = ["native-preview"]
+
+[[example]]
 name = "tooltip-preview"
 required-features = ["native-preview"]
 

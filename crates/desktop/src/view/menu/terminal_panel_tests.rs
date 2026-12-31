@@ -2983,8 +2983,11 @@ fn codex_session_start_receipt_preserves_fresh_disk_only_evidence(cx: &mut TestA
         assert_eq!(r.latch.status(session), Status::Working);
         assert_eq!(
             r.usage
-                .of(crate::agents::Agent::Codex)
+                .subscriptions()
+                .into_iter()
+                .find(|(agent, _)| *agent == crate::agents::Agent::Codex)
                 .unwrap()
+                .1
                 .windows()
                 .first()
                 .map(|window| window.left),

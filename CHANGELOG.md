@@ -7,6 +7,9 @@ would notice adds its line under `Unreleased` in its own branch.
 
 ## [Unreleased]
 
+### Changed
+- See available Codex and Claude subscription balances together in the title bar, regardless of which tab is open. Open Usage for reset times and clearly marked older readings.
+
 ## [nightly-2026-12-31] - 2026-12-31
 
 ### Added

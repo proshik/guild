@@ -78,7 +78,7 @@ This keeps the current UI rather than adding recovery controls.
 - [x] Extend the existing server terminal owner and qualified Desktop transport
       for dock shell and supervised Run PTYs. Keep attachment read-only and
       distinguish retained Run completion from disconnected screen state.
-- [ ] Wire existing Desktop actions and restore exact saved views; prove the
+- [x] Wire existing Desktop actions and restore exact saved views; prove the
       full lifecycle with two disposable projects and an isolated native window.
 - [ ] Run the configured code review and `just check`; record evidence and
       lasting rules in decisions, or state that none arose.
@@ -124,26 +124,37 @@ Unreleased line.
 - Decision 61 records the lasting ownership and stale-target rules. No visual
   design, runner discovery, provider tests or `test-live` were added or run.
 
-### Manual window verification (not yet run)
+### Native window evidence
 
-Use a disposable, offline dev window with a private state directory, private
-home and the matching server binary. Do not drive the installed Guild or bring
-an automated test window to the foreground. The worker's Accessibility and
-Screen Recording preflight returned false for both.
+The macOS trial ran implementation `9663232` in an offline diagnostic preview
+with private HOME, state and server. The preview seeded two disposable projects
+and empty shell strips, and scheduled the existing Run poll; it did not change
+Terminal, Run or server behavior. Cua Driver 0.38.0 sent background-only events
+to the identified preview PID and window; the native confirmation used its
+accessibility buttons. The installed Guild was not targeted.
 
-1. Open two temporary projects with an identically named `./same` script.
-   Make it append to a project-local start log, wait for a project-local release
-   file, print the checkout name and a final marker, then exit 37.
-2. Use the Terminal dock by mouse and `Alt+F12`. Open two shells, record `$$`
-   and `$PWD` in each, and type a marker once. Hide and show the dock; the same
-   shell must accept the next marker. Close one shell and check its sibling.
-3. Launch `./same` in each project through the Run chooser, once by click and
-   once by keyboard. Use Stop on the selected project; verify the other still
-   runs. Cancel a live Run close, then confirm a close and check its target.
-4. Start a Run, detach the dev window and release that Run. Reattach to the same
-   server boot and verify the original shell PID, one typed marker, Run's exit
-   37 and final output. Explicit Rerun adds exactly one line to the start log.
-   Lost-reply admission is exercised separately by the socket regression.
+- **Terminal:** Alt+F12 revealed the dock; pointer presses opened shells in both
+  projects. Marker files recorded the expected cwd and environment and distinct
+  shell PIDs. Pointer hide and Alt+F12 show kept the processes alive. Closing the
+  first shell ended only its PID; its sibling accepted another marker.
+- **Run:** the same `./same` command was launched by pointer selection in one
+  project and Enter in the other. Both logged their own cwd and environment.
+  Stop ended only the selected Run and retained its output. Cancel preserved
+  both live Runs; confirming Close ended only the captured Run and removed its tab.
+- **Detach and Rerun:** Cmd+Q exited Desktop while the selected Run and two shells
+  were live. The released Run exited 37 before Desktop relaunched. After reopening
+  the docks, Desktop showed `RUN-FINAL` and `exit 37` on the same server boot and
+  terminal generations. Both original shell PIDs accepted a fresh marker and no
+  earlier marker or launch was repeated. Rerun after Stop and after reattach
+  each added exactly one launch; the latter replaced only the Run generation.
+
+Local evidence: `/private/tmp/g104.moL9jZ/e`, including `15-hidden.png`,
+`17-closed-a.png`, `35-stop-complete.png`, `42-cancelled.png`,
+`44-two-closed.png`, `48-reattached-run.png`, `60-final-verified.png`,
+`fixture*-starts.txt`, `fixture*-shells.txt` and the before/after target records.
+The native run did not exercise production startup's implicit first shell or
+reopening dock visibility; it opened shells with `+` and revealed the restored
+docks explicitly. Actual wire reply loss remains covered by the socket test.
 
 ## Limits / non-goals
 

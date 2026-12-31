@@ -22,16 +22,7 @@ struct AgentPane<'a> {
 }
 
 impl Root {
-    /// What kind of agent a tab holds: its session's record, or — a shell
-    /// with an agent CLI typed into it, M12.3 — what the terminal runs in
-    /// front. `None` for a file, a diff, a shell at its prompt.
-    ///
-    /// The focused pane's, since M12.8 — the agent in front.
-    pub(crate) fn tab_agent(&self, tab: &Tab) -> Option<agents::Agent> {
-        self.body_agent(tab.body()?)
-    }
-
-    /// [`Root::tab_agent`] for one pane's body.
+    /// The body’s agent, including a harness running in a shell.
     pub(crate) fn body_agent(&self, body: &crate::Body) -> Option<agents::Agent> {
         let record = self.desk.session(body.session()?)?;
         agents::kind_of(record.runs).or_else(|| match body {

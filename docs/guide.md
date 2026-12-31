@@ -59,6 +59,13 @@ conversation identity. Settings no longer offer a session mode.
 
 Along the top is the title bar: Workspaces and Back and Forward at its left, and at the column's right edge the button that switches it between Projects and Sessions; the branch of the project in front with a ↓ beside it that updates the branch from a source picked in a list, after a question; *Update* while a nightly is offered; and at its right the controls Settings lets you order — the plans' usage, Open In, and the terminal jobs to recover. A double click on it does what the system is set to do — that is a person's own setting, and its default is zoom rather than full screen, which is `ctrl-cmd-f`.
 
+**Usage** shows the available Codex and Claude subscription readings together,
+regardless of the focused tab. A percent alone is the weekly balance; `5h`
+marks the five-hour window when it is the more limiting one. Click the control
+or press `ctrl-cmd-u` to see each available window, its reset, and **Refresh**.
+Old readings are marked rather than shown as current. When a Pi session has
+focus, its local token totals and estimated cost appear separately in the card.
+
 Down the left is the column: **a project is a repository and its rows are its worktrees**, read from `git worktree list` — a worktree made by hand or by an agent in a terminal is there as surely as one made here — each with its agents' marks and git's count. Under a worktree are its agent and terminal tabs, each with its agent's mark and status, a click away. A worktree is made from a project's `+` and removed from its row, after a sheet that names what git would delete without a word. Projects can be gathered into named, collapsible groups, dragged into one order, and a group can be bound to the folder that holds its repositories, where a session sees them all. The column belongs to a workspace, a named set of roots, and the foot of it switches between them. Switched to **Sessions**, the column lists the workspace's agents instead, by who needs you first — waiting for you, working, done, idle — each with its project, branch and how long since it last did something; agents idle for days and conversations closed lately wait under Settled, where a closed one can be continued.
 
 Beside it, the tabs of the worktree in front. **A tab is a view onto something, not a session:** agent sessions and terminals, Guild's own settings, files — Markdown drawn as a document — diffs, Annotate, and a workflow's Process page. A mark says which — its shape agent, shell or settings, its colour the harness — and a dot appears only when a tab is waiting for an answer. With no tab open, the start screen shows the default harness, a tile per kind of tab and what was said in this folder before.

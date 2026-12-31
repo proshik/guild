@@ -10,6 +10,9 @@ would notice adds its line under `Unreleased` in its own branch.
 ### Added
 - In Experimental server mode, use the Terminal dock and Run as usual. Reopen Guild while the server is still running to return to the same shells and see the output and exit result of commands that finished while the window was closed.
 
+### Changed
+- See available Codex and Claude subscription balances together in the title bar, regardless of which tab is open. Open Usage for reset times and clearly marked older readings.
+
 ## [nightly-2026-12-31] - 2026-12-31
 
 ### Added

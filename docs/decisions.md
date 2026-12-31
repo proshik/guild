@@ -334,14 +334,20 @@ here; the comment beside the citation carries the rule it names.
     line in its own branch. The changelog parser is ours, in `guild-session`,
     and the release writes through the same module.
 
-46. **The title bar carries the plans' limits and Open In.** Claude Code's
-    figures are read with its own Keychain token, which Guild never writes;
-    Open In is a menu of installed applications. The look is Guild's.
-
-47. **Codex's limits come from `codex app-server`, and the chip follows the
-    agent in front.** Guild never holds Codex's token; the child's group is
-    killed after a bounded exchange. The chip shows the active tab's agent and
-    keeps the last one while a file or a shell is in front.
+46. **The title bar carries available subscription limits and Open In.**
+    The limits are shown together, Codex then Claude, and do not follow focus.
+    The chip uses the least remaining current window for each subscription,
+    with `5h` only for the five-hour window. Expired windows and old readings
+    stay in the card as last known, never as live balances. Missing readings
+    are not zero and do not add per-provider placeholders. Pi's focused
+    session metrics are separate. Open In is a menu of installed applications.
+47. **Usage sources keep their own identity.** Claude Code's network figures
+    use its own Keychain token, which Guild never writes. Codex's come from
+    `codex app-server`: Guild never holds Codex's token and stops the child's
+    group after a bounded exchange. Both can use fresher readings from their
+    existing session sources. No model name or focused client associates,
+    merges or relabels these readings; presentation does not change the polling
+    intervals or the rate-limit cooldown.
 
 48. **A worktree with no tab open is a start screen.** The default harness as
     a card `enter` starts, a tile per kind of tab, and the recent sessions of

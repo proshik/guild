@@ -5,7 +5,7 @@
 //! the OAuth token Claude Code keeps in the login Keychain, and the
 //! undocumented `https://api.anthropic.com/api/oauth/usage`. **This file is
 //! pure**: the two answers read, a window named, the level of a share, a
-//! duration said, the agent in front. The Keychain read and the request
+//! duration said. The Keychain read and the request
 //! are `root::usage`, on a thread. **[`codex`] is not**: beside reading
 //! Codex's answer it runs `codex app-server` to get one, so that a test can
 //! drive the exchange through the crate's public door.
@@ -149,16 +149,6 @@ fn left_of(used: f64) -> u8 {
 
 fn reset(window: &Value) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(window.get("resets_at")?.as_str()?, &Rfc3339).ok()
-}
-
-/// Whose limits the chip shows — decision 47: the agent in the active
-/// tab, else the last one that was in front. The caller starts `last` at
-/// Claude Code.
-pub fn front(
-    active: Option<crate::agents::Agent>,
-    last: crate::agents::Agent,
-) -> crate::agents::Agent {
-    active.unwrap_or(last)
 }
 
 /// What the chip shows: the scarcest window's share.
